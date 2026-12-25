@@ -82,6 +82,8 @@ impl Drop for Renderer {
         self.surface_shaders.clear();
         self.textures.clear();
         self.color_luts.clear();
+        // Материалы и текстуры вернули свои места; набор уничтожается до sampler и layout.
+        self.bindless.take();
         if let Some(device) = self.device.as_ref() {
             if let Some(pool) = self.frame_descriptor_pool.take() {
                 // SAFETY: the device is idle; destroying the pool frees its frame sets.
@@ -331,6 +333,7 @@ impl Renderer {
         leak_option!(screen_shader_layout);
         leak_vec!(frame_uniforms);
         leak_option!(builtin_user_uniform);
+        leak_option!(bindless);
         leak_option!(brdf_image);
         leak_vec!(environments);
         leak_option!(shadow_image);

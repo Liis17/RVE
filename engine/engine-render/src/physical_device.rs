@@ -121,6 +121,7 @@ pub(crate) fn classify_probe_instance_failure(error: vk::Result) -> ProbeInstanc
 /// либо физических устройств нет, возвращается `Ok(Vec::new())`. Прочие
 /// ошибки probe возвращаются как `RenderError`, а устройства, которые не
 /// проходят требования, представлены отчётами с `suitable == false`.
+/// `bindless_unsupported` на `suitable` не влияет: без bindless renderer работает обычным путём.
 pub fn probe_devices() -> Result<Vec<DeviceReport>, RenderError> {
     let entry =
         engine_platform::load_vulkan().map_err(|error| RenderError::Loader(error.to_string()))?;
@@ -190,6 +191,8 @@ pub(crate) struct DeviceChoice {
     pub(crate) texture_sampler_anisotropy: Option<f32>,
     /// `multiDrawIndirect` и `drawIndirectFirstInstance`: нужны occlusion culling.
     pub(crate) indirect_instancing: bool,
+    /// Чего не хватает для bindless-материалов; пусто — путь доступен.
+    pub(crate) bindless_unsupported: Vec<String>,
     pub(crate) timestamp_valid_bits: u32,
     pub(crate) timestamp_period: f32,
 }
@@ -336,6 +339,7 @@ pub(crate) fn inspect_device(
         storage_image_extended_formats,
         texture_sampler_anisotropy,
         indirect_instancing,
+        dynamic_texture_indexing,
     ) = {
         let mut features_2 = vk::PhysicalDeviceFeatures2::default();
         // SAFETY: querying core features uses a valid physical device and null pNext chain.
@@ -350,17 +354,33 @@ pub(crate) fn inspect_device(
             ),
             features_2.features.multi_draw_indirect != vk::FALSE
                 && features_2.features.draw_indirect_first_instance != vk::FALSE,
+            features_2
+                .features
+                .shader_sampled_image_array_dynamic_indexing
+                != vk::FALSE,
         )
     };
+    let mut features_12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut features_13 = vk::PhysicalDeviceVulkan13Features::default();
     let mut extended_dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
     let mut features_2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut features_12)
         .push_next(&mut features_13)
         .push_next(&mut extended_dynamic_state);
     // SAFETY: querying Vulkan 1.3 and extension feature structures uses a valid pNext chain.
     unsafe { instance.get_physical_device_features2(physical_device, &mut features_2) };
     let dynamic_rendering = features_13.dynamic_rendering != vk::FALSE;
     let synchronization2 = features_13.synchronization2 != vk::FALSE;
+    let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+    let mut properties_2 = vk::PhysicalDeviceProperties2::default().push_next(&mut indexing);
+    // SAFETY: the property query uses a valid physical device and pNext chain.
+    unsafe { instance.get_physical_device_properties2(physical_device, &mut properties_2) };
+    let bindless_unsupported = bindless_unsupported_reasons(
+        dynamic_texture_indexing,
+        &features_12,
+        &indexing,
+        &properties.limits,
+    );
 
     // SAFETY: extension enumeration is read-only for the live physical device.
     let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }?;
@@ -432,6 +452,7 @@ pub(crate) fn inspect_device(
         discrete: properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
         suitable: reasons.is_empty(),
         reasons,
+        bindless_unsupported,
     };
 
     Ok(DeviceInspection {
@@ -444,6 +465,104 @@ pub(crate) fn inspect_device(
         queue_families,
         graphics_queue_family_indices: evaluation.graphics_queue_family_indices,
     })
+}
+
+/// Дескрипторы остальных наборов, которые вместе с bindless-набором считаются в лимиты
+/// update-after-bind: карты теней, IBL, буферы и attachments. Взято с запасом.
+const BINDLESS_OTHER_RESOURCES: u32 = 64;
+/// Samplers fragment-этапа: материалы, тени и два IBL.
+const BINDLESS_SAMPLERS: u32 = 4;
+/// SSBO pipeline layout растительности: четыре набора кадра, четыре карточек и таблица материалов.
+const BINDLESS_STORAGE_BUFFERS: u32 = 9;
+
+/// Причины, по которым устройство рисует материалы обычным путём; пусто — bindless доступен.
+/// На пригодность устройства они не влияют.
+pub(crate) fn bindless_unsupported_reasons(
+    dynamic_texture_indexing: bool,
+    features: &vk::PhysicalDeviceVulkan12Features<'_>,
+    indexing: &vk::PhysicalDeviceDescriptorIndexingProperties<'_>,
+    limits: &vk::PhysicalDeviceLimits,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for (supported, name) in [
+        (
+            dynamic_texture_indexing,
+            "shaderSampledImageArrayDynamicIndexing",
+        ),
+        (
+            features.shader_sampled_image_array_non_uniform_indexing != vk::FALSE,
+            "shaderSampledImageArrayNonUniformIndexing",
+        ),
+        (
+            features.descriptor_binding_partially_bound != vk::FALSE,
+            "descriptorBindingPartiallyBound",
+        ),
+        (
+            features.descriptor_binding_sampled_image_update_after_bind != vk::FALSE,
+            "descriptorBindingSampledImageUpdateAfterBind",
+        ),
+        (
+            features.descriptor_binding_update_unused_while_pending != vk::FALSE,
+            "descriptorBindingUpdateUnusedWhilePending",
+        ),
+    ] {
+        if !supported {
+            reasons.push(format!("не поддерживается {name}"));
+        }
+    }
+    let textures = bindless_shader::BINDLESS_TEXTURE_CAPACITY + BINDLESS_OTHER_RESOURCES;
+    for (available, required, name) in [
+        (
+            indexing.max_per_stage_descriptor_update_after_bind_sampled_images,
+            textures,
+            "maxPerStageDescriptorUpdateAfterBindSampledImages",
+        ),
+        (
+            indexing.max_descriptor_set_update_after_bind_sampled_images,
+            textures,
+            "maxDescriptorSetUpdateAfterBindSampledImages",
+        ),
+        (
+            indexing.max_per_stage_update_after_bind_resources,
+            textures,
+            "maxPerStageUpdateAfterBindResources",
+        ),
+        (
+            indexing.max_update_after_bind_descriptors_in_all_pools,
+            textures,
+            "maxUpdateAfterBindDescriptorsInAllPools",
+        ),
+        (
+            indexing.max_per_stage_descriptor_update_after_bind_samplers,
+            BINDLESS_SAMPLERS,
+            "maxPerStageDescriptorUpdateAfterBindSamplers",
+        ),
+        (
+            indexing.max_descriptor_set_update_after_bind_samplers,
+            BINDLESS_SAMPLERS,
+            "maxDescriptorSetUpdateAfterBindSamplers",
+        ),
+        (
+            indexing.max_per_stage_descriptor_update_after_bind_storage_buffers,
+            BINDLESS_STORAGE_BUFFERS,
+            "maxPerStageDescriptorUpdateAfterBindStorageBuffers",
+        ),
+        (
+            indexing.max_descriptor_set_update_after_bind_storage_buffers,
+            BINDLESS_STORAGE_BUFFERS,
+            "maxDescriptorSetUpdateAfterBindStorageBuffers",
+        ),
+        (
+            limits.max_storage_buffer_range,
+            MATERIAL_TABLE_SIZE as u32,
+            "maxStorageBufferRange",
+        ),
+    ] {
+        if available < required {
+            reasons.push(format!("{name} {available} меньше {required}"));
+        }
+    }
+    reasons
 }
 
 /// Cull compute has nine SSBOs. Graphics has four foliage SSBOs plus set 0:
@@ -738,6 +857,7 @@ pub(crate) fn choose_device(
             wireframe: inspection.wireframe,
             texture_sampler_anisotropy: inspection.texture_sampler_anisotropy,
             indirect_instancing: inspection.indirect_instancing,
+            bindless_unsupported: inspection.report.bindless_unsupported,
             timestamp_valid_bits,
             timestamp_period: inspection.timestamp_period,
         });
@@ -998,6 +1118,121 @@ mod maintenance_tests {
         assert_eq!(
             select_swapchain_maintenance(&instance, &device, false),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod bindless_tests {
+    use super::*;
+    use crate::bindless_shader::BINDLESS_TEXTURE_CAPACITY;
+    use crate::init::vulkan12_features;
+
+    fn indexing() -> vk::PhysicalDeviceDescriptorIndexingProperties<'static> {
+        let textures = BINDLESS_TEXTURE_CAPACITY + BINDLESS_OTHER_RESOURCES;
+        vk::PhysicalDeviceDescriptorIndexingProperties::default()
+            .max_per_stage_descriptor_update_after_bind_sampled_images(textures)
+            .max_descriptor_set_update_after_bind_sampled_images(textures)
+            .max_per_stage_update_after_bind_resources(textures)
+            .max_update_after_bind_descriptors_in_all_pools(textures)
+            .max_per_stage_descriptor_update_after_bind_samplers(BINDLESS_SAMPLERS)
+            .max_descriptor_set_update_after_bind_samplers(BINDLESS_SAMPLERS)
+            .max_per_stage_descriptor_update_after_bind_storage_buffers(BINDLESS_STORAGE_BUFFERS)
+            .max_descriptor_set_update_after_bind_storage_buffers(BINDLESS_STORAGE_BUFFERS)
+    }
+
+    fn limits(range: usize) -> vk::PhysicalDeviceLimits {
+        vk::PhysicalDeviceLimits {
+            max_storage_buffer_range: range as u32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exact_minimum_enables_bindless_and_every_shortfall_is_named() {
+        let features = vulkan12_features(false, true);
+        let minimum = limits(MATERIAL_TABLE_SIZE);
+        assert!(bindless_unsupported_reasons(true, &features, &indexing(), &minimum).is_empty());
+
+        let named = |reasons: Vec<String>, name: &str| {
+            assert_eq!(reasons.len(), 1, "{reasons:?}");
+            assert!(reasons[0].contains(name), "{reasons:?}");
+        };
+        named(
+            bindless_unsupported_reasons(false, &features, &indexing(), &minimum),
+            "shaderSampledImageArrayDynamicIndexing",
+        );
+        for (features, name) in [
+            (
+                features.shader_sampled_image_array_non_uniform_indexing(false),
+                "shaderSampledImageArrayNonUniformIndexing",
+            ),
+            (
+                features.descriptor_binding_partially_bound(false),
+                "descriptorBindingPartiallyBound",
+            ),
+            (
+                features.descriptor_binding_sampled_image_update_after_bind(false),
+                "descriptorBindingSampledImageUpdateAfterBind",
+            ),
+            (
+                features.descriptor_binding_update_unused_while_pending(false),
+                "descriptorBindingUpdateUnusedWhilePending",
+            ),
+        ] {
+            named(
+                bindless_unsupported_reasons(true, &features, &indexing(), &minimum),
+                name,
+            );
+        }
+        let small = BINDLESS_TEXTURE_CAPACITY;
+        for (indexing, name) in [
+            (
+                indexing().max_per_stage_descriptor_update_after_bind_sampled_images(small),
+                "maxPerStageDescriptorUpdateAfterBindSampledImages",
+            ),
+            (
+                indexing().max_descriptor_set_update_after_bind_sampled_images(small),
+                "maxDescriptorSetUpdateAfterBindSampledImages",
+            ),
+            (
+                indexing().max_per_stage_update_after_bind_resources(small),
+                "maxPerStageUpdateAfterBindResources",
+            ),
+            (
+                indexing().max_update_after_bind_descriptors_in_all_pools(small),
+                "maxUpdateAfterBindDescriptorsInAllPools",
+            ),
+        ] {
+            named(
+                bindless_unsupported_reasons(true, &features, &indexing, &minimum),
+                name,
+            );
+        }
+        named(
+            bindless_unsupported_reasons(
+                true,
+                &features,
+                &indexing(),
+                &limits(MATERIAL_TABLE_SIZE - 1),
+            ),
+            "maxStorageBufferRange",
+        );
+    }
+
+    #[test]
+    fn vulkan12_features_serve_reflex_and_bindless_independently() {
+        let reflex = vulkan12_features(true, false);
+        assert_eq!(reflex.timeline_semaphore, vk::TRUE);
+        assert_eq!(reflex.descriptor_binding_partially_bound, vk::FALSE);
+        let bindless = vulkan12_features(false, true);
+        assert_eq!(bindless.timeline_semaphore, vk::FALSE);
+        assert_eq!(bindless.descriptor_binding_partially_bound, vk::TRUE);
+        let both = vulkan12_features(true, true);
+        assert_eq!(both.timeline_semaphore, vk::TRUE);
+        assert_eq!(
+            both.shader_sampled_image_array_non_uniform_indexing,
+            vk::TRUE
         );
     }
 }

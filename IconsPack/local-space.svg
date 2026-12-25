@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Local Space">
   <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m10.9 8.2 5.5 2.8v5.6l-5.5 2.8-5.5-2.8V11Z" fill="#334456"/>
-    <path d="m10.9 8 .1-5m5.4 10.6 4.3 1.8M6 16.2l-3.2 2.5"/>
-    <path d="m6.3 11.5 4.6 2.3 4.5-2.3m-4.5 2.3v4.7" stroke="#d5e2ee"/>
+    <path d="M12 2.5v11L2.474 19M12 13.5 21.526 19"/>
+    <path d="M12 7 17.629 10.25v6.5L12 20 6.371 16.75v-6.5Z" fill="#334456"/>
+    <path d="M6.371 10.25 12 13.5 17.629 10.25M12 13.5V20" stroke="#d5e2ee"/>
   </g>
 </svg>

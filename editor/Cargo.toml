@@ -65,7 +65,8 @@ resvg = { version = "=0.49.0", default-features = false }
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { workspace = true, features = ["NSScreen"] }
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSScreen", "NSMenu", "NSMenuItem", "NSEvent", "NSView"] }
 objc2-foundation.workspace = true
 
 [target.'cfg(windows)'.dependencies]

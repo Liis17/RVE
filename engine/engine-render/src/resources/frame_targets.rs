@@ -131,9 +131,12 @@ impl FrameResources {
         instance: &ash::Instance,
         device: &ash::Device,
         physical_device: vk::PhysicalDevice,
+        materials: &[Option<GpuMaterial>],
         views: impl IntoIterator<Item = &'a [DrawCommand]>,
     ) -> Result<(vk::Buffer, Vec<u32>), RenderError> {
-        let (bytes, bases) = pack_instances(views);
+        let (bytes, bases) = pack_instances(views, |draw| {
+            material_for_draw(materials, draw).map_or(0, GpuMaterial::index)
+        });
         if bytes.is_empty() {
             return Ok((vk::Buffer::null(), bases));
         }
@@ -262,7 +265,9 @@ impl OffscreenTarget {
             physical_device,
             extent,
             DEPTH_FORMAT,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
             depth_subresource_range(),
         )?;
         let (depth_pool, depth_set) = allocate_depth_set(device, depth_set_layout, depth.view)?;

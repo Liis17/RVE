@@ -2,16 +2,115 @@
 
 use crate::*;
 
-const USER_MATERIAL_WITH_UV_SIZE: usize = USER_MATERIAL_UNIFORMS_SIZE + 2 * size_of::<[f32; 4]>();
+pub(crate) const USER_MATERIAL_WITH_UV_SIZE: usize =
+    USER_MATERIAL_UNIFORMS_SIZE + 2 * size_of::<[f32; 4]>();
 
 impl Renderer {
-    pub(crate) fn upload_material(&self, material: &Material) -> Result<GpuMaterial, RenderError> {
-        let device = self.device()?;
+    /// Текстуры карт Lit и пользовательских слотов с учётом fallback.
+    #[allow(clippy::type_complexity)]
+    fn material_textures(
+        &self,
+        material: &Material,
+    ) -> Result<([Arc<Texture>; 7], [Arc<Texture>; 8]), RenderError> {
         let shader_properties = material
             .shader
             .and_then(|shader| self.surface_shaders.get(shader.0))
             .and_then(Option::as_ref)
             .map_or(&[][..], |shader| shader.properties.as_slice());
+        let texture_for = |texture: Option<TextureId>, fallback: usize| {
+            self.textures
+                .get(texture.map_or(fallback, |texture| texture.0))
+                .and_then(Option::as_ref)
+                .cloned()
+                .ok_or(RenderError::InvalidState("material texture отсутствует"))
+        };
+        let texture_refs = [
+            texture_for(material.base_color_texture, WHITE_SRGB_TEXTURE)?,
+            texture_for(material.metallic_roughness_texture, WHITE_LINEAR_TEXTURE)?,
+            texture_for(material.normal_texture, FLAT_NORMAL_TEXTURE)?,
+            texture_for(material.emissive_texture, WHITE_SRGB_TEXTURE)?,
+            texture_for(material.occlusion_texture, WHITE_LINEAR_TEXTURE)?,
+            texture_for(material.roughness_texture, WHITE_LINEAR_TEXTURE)?,
+            texture_for(material.metallic_texture, WHITE_LINEAR_TEXTURE)?,
+        ];
+        let user_texture_refs: [Arc<Texture>; 8] = (0..8)
+            .map(|slot| {
+                // Binding 15 is shared, never aliased within a shader: Lit reads height,
+                // custom surfaces keep their eighth texture. No new descriptor limit.
+                if material.shader.is_none() && slot == 7 {
+                    return texture_for(material.height_texture, WHITE_LINEAR_TEXTURE);
+                }
+                let property = shader_properties.iter().find(|property| {
+                    property.kind == SurfacePropertyKind::Texture && property.slot == slot
+                });
+                let fallback = match property.map(|property| property.fallback) {
+                    Some(SurfaceTextureFallback::Black) => BLACK_TEXTURE,
+                    Some(SurfaceTextureFallback::Normal) => FLAT_NORMAL_TEXTURE,
+                    Some(SurfaceTextureFallback::White) => property
+                        .and_then(|property| property.color_space)
+                        .map_or(WHITE_LINEAR_TEXTURE, |space| match space {
+                            TextureColorSpace::Srgb => WHITE_SRGB_TEXTURE,
+                            TextureColorSpace::Linear => WHITE_LINEAR_TEXTURE,
+                        }),
+                    None => WHITE_LINEAR_TEXTURE,
+                };
+                self.textures
+                    .get(material.user_textures[slot].map_or(fallback, |texture| texture.0))
+                    .and_then(Option::as_ref)
+                    .cloned()
+                    .ok_or(RenderError::InvalidState(
+                        "user material texture отсутствует",
+                    ))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .map_err(|_| RenderError::InvalidState("неверное число user textures"))?;
+        Ok((texture_refs, user_texture_refs))
+    }
+
+    pub(crate) fn upload_material(&self, material: &Material) -> Result<GpuMaterial, RenderError> {
+        let (textures, user_textures) = self.material_textures(material)?;
+        let binding = match &self.bindless {
+            Some(bindless) => {
+                let mut indices = [0; RECORD_TEXTURES];
+                for (index, texture) in indices
+                    .iter_mut()
+                    .zip(textures.iter().chain(&user_textures))
+                {
+                    *index = texture
+                        .slot
+                        .as_ref()
+                        .ok_or(RenderError::InvalidState("текстура вне bindless-таблицы"))?
+                        .index();
+                }
+                MaterialBinding::Bindless {
+                    set: bindless.set,
+                    slot: bindless.create_material(&material_record_bytes(material, indices))?,
+                }
+            }
+            None => self.create_material_set(material, &textures, &user_textures)?,
+        };
+        Ok(GpuMaterial {
+            binding,
+            double_sided: material.double_sided,
+            _textures: textures,
+            _user_textures: user_textures,
+            alpha_mode: material.alpha_mode,
+            shader: material.shader,
+            tree: material.tree.is_some(),
+            wetness: material.wetness,
+            ripple_strength: material.ripple_strength,
+        })
+    }
+
+    /// Обычный путь: собственные uniform-буферы и набор дескрипторов материала.
+    fn create_material_set(
+        &self,
+        material: &Material,
+        texture_refs: &[Arc<Texture>; 7],
+        user_texture_refs: &[Arc<Texture>; 8],
+    ) -> Result<MaterialBinding, RenderError> {
+        let device = self.device()?;
         let uniform_buffer = HostBuffer::new(
             self.instance()?,
             device,
@@ -43,158 +142,94 @@ impl Renderer {
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&pool_sizes);
-        // SAFETY: the pool holds two material uniforms, fifteen images and one sampler.
-        let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }?;
-        let result = (|| {
-            let layouts = [self.material_set_layout()?];
-            let allocate_info = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(pool)
-                .set_layouts(&layouts);
-            // SAFETY: the pool was sized for one material set of this layout.
-            let set = unsafe { device.allocate_descriptor_sets(&allocate_info) }?
-                .into_iter()
-                .next()
-                .ok_or(RenderError::InvalidState(
-                    "не создан material descriptor set",
-                ))?;
+        // The pool holds two material uniforms, fifteen images and one sampler.
+        let pool = OwnedDescriptorPool::new(device, &pool_info)?;
+        let layouts = [self.material_set_layout()?];
+        let allocate_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool.handle)
+            .set_layouts(&layouts);
+        // SAFETY: the pool was sized for one material set of this layout.
+        let set = unsafe { device.allocate_descriptor_sets(&allocate_info) }?
+            .into_iter()
+            .next()
+            .ok_or(RenderError::InvalidState(
+                "не создан material descriptor set",
+            ))?;
 
-            let texture_for = |texture: Option<TextureId>, fallback: usize| {
-                self.textures
-                    .get(texture.map_or(fallback, |texture| texture.0))
-                    .and_then(Option::as_ref)
-                    .cloned()
-                    .ok_or(RenderError::InvalidState("material texture отсутствует"))
-            };
-            let texture_refs = [
-                texture_for(material.base_color_texture, WHITE_SRGB_TEXTURE)?,
-                texture_for(material.metallic_roughness_texture, WHITE_LINEAR_TEXTURE)?,
-                texture_for(material.normal_texture, FLAT_NORMAL_TEXTURE)?,
-                texture_for(material.emissive_texture, WHITE_SRGB_TEXTURE)?,
-                texture_for(material.occlusion_texture, WHITE_LINEAR_TEXTURE)?,
-                texture_for(material.roughness_texture, WHITE_LINEAR_TEXTURE)?,
-                texture_for(material.metallic_texture, WHITE_LINEAR_TEXTURE)?,
-            ];
-            let user_texture_refs: [Arc<Texture>; 8] = (0..8)
-                .map(|slot| {
-                    // Binding 15 is shared, never aliased within a shader: Lit reads height,
-                    // custom surfaces keep their eighth texture. No new descriptor limit.
-                    if material.shader.is_none() && slot == 7 {
-                        return texture_for(material.height_texture, WHITE_LINEAR_TEXTURE);
-                    }
-                    let property = shader_properties.iter().find(|property| {
-                        property.kind == SurfacePropertyKind::Texture && property.slot == slot
-                    });
-                    let fallback = match property.map(|property| property.fallback) {
-                        Some(SurfaceTextureFallback::Black) => BLACK_TEXTURE,
-                        Some(SurfaceTextureFallback::Normal) => FLAT_NORMAL_TEXTURE,
-                        Some(SurfaceTextureFallback::White) => property
-                            .and_then(|property| property.color_space)
-                            .map_or(WHITE_LINEAR_TEXTURE, |space| match space {
-                                TextureColorSpace::Srgb => WHITE_SRGB_TEXTURE,
-                                TextureColorSpace::Linear => WHITE_LINEAR_TEXTURE,
-                            }),
-                        None => WHITE_LINEAR_TEXTURE,
-                    };
-                    self.textures
-                        .get(material.user_textures[slot].map_or(fallback, |texture| texture.0))
-                        .and_then(Option::as_ref)
-                        .cloned()
-                        .ok_or(RenderError::InvalidState(
-                            "user material texture отсутствует",
-                        ))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .try_into()
-                .map_err(|_| RenderError::InvalidState("неверное число user textures"))?;
-            let image_infos: [vk::DescriptorImageInfo; 7] = std::array::from_fn(|index| {
-                vk::DescriptorImageInfo::default()
-                    .image_view(texture_refs[index].image.view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            });
-            let user_image_infos: [vk::DescriptorImageInfo; 8] = std::array::from_fn(|index| {
-                vk::DescriptorImageInfo::default()
-                    .image_view(user_texture_refs[index].image.view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            });
-            let sampler = self
-                .sampler
-                .ok_or(RenderError::InvalidState("sampler отсутствует"))?;
-            let sampler_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
-            let buffer_info = [vk::DescriptorBufferInfo::default()
-                .buffer(uniform_buffer.buffer)
-                .offset(0)
-                .range(MATERIAL_UNIFORMS_SIZE as vk::DeviceSize)];
-            let user_buffer_info = [vk::DescriptorBufferInfo::default()
-                .buffer(user_uniform_buffer.buffer)
-                .offset(0)
-                .range(USER_MATERIAL_WITH_UV_SIZE as vk::DeviceSize)];
-            let mut writes = vec![
+        let image_infos: [vk::DescriptorImageInfo; 7] = std::array::from_fn(|index| {
+            vk::DescriptorImageInfo::default()
+                .image_view(texture_refs[index].image.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        });
+        let user_image_infos: [vk::DescriptorImageInfo; 8] = std::array::from_fn(|index| {
+            vk::DescriptorImageInfo::default()
+                .image_view(user_texture_refs[index].image.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        });
+        let sampler = self
+            .sampler
+            .ok_or(RenderError::InvalidState("sampler отсутствует"))?;
+        let sampler_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+        let buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(uniform_buffer.buffer)
+            .offset(0)
+            .range(MATERIAL_UNIFORMS_SIZE as vk::DeviceSize)];
+        let user_buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(user_uniform_buffer.buffer)
+            .offset(0)
+            .range(USER_MATERIAL_WITH_UV_SIZE as vk::DeviceSize)];
+        let mut writes = vec![
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&buffer_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&user_buffer_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&sampler_info),
+        ];
+        for index in 0..5 {
+            writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&buffer_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(7)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&user_buffer_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(6)
-                    .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&sampler_info),
-            ];
-            for index in 0..5 {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(index as u32 + 1)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&image_infos[index..index + 1]),
-                );
-            }
-            for (index, binding) in [(5, 16), (6, 17)] {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&image_infos[index..index + 1]),
-                );
-            }
-            for index in 0..8 {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(index as u32 + 8)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&user_image_infos[index..index + 1]),
-                );
-            }
-            // SAFETY: texture_refs keep every image alive until this material descriptor pool drops.
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
-            Ok(GpuMaterial {
-                device: device.clone(),
-                pool,
-                set,
-                double_sided: material.double_sided,
-                _uniform_buffer: uniform_buffer,
-                _user_uniform_buffer: user_uniform_buffer,
-                _textures: texture_refs,
-                _user_textures: user_texture_refs,
-                alpha_mode: material.alpha_mode,
-                shader: material.shader,
-                tree: material.tree.is_some(),
-                wetness: material.wetness,
-                ripple_strength: material.ripple_strength,
-            })
-        })();
-        if result.is_err() {
-            // SAFETY: allocation failed before the descriptor pool was published or used.
-            unsafe { device.destroy_descriptor_pool(pool, None) };
+                    .dst_binding(index as u32 + 1)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&image_infos[index..index + 1]),
+            );
         }
-        result
+        for (index, binding) in [(5, 16), (6, 17)] {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&image_infos[index..index + 1]),
+            );
+        }
+        for index in 0..8 {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(index as u32 + 8)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&user_image_infos[index..index + 1]),
+            );
+        }
+        // SAFETY: the material keeps every image alive until its descriptor pool drops.
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        Ok(MaterialBinding::Own {
+            _pool: Box::new(pool),
+            set,
+            _uniform_buffer: Box::new(uniform_buffer),
+            _user_uniform_buffer: user_uniform_buffer,
+        })
     }
 }
 
@@ -213,16 +248,30 @@ pub(crate) struct Texture {
     pub(crate) image: DeviceImage,
     pub(crate) color_space: TextureColorSpace,
     pub(crate) upload_serial: u64,
+    /// Место в таблице bindless-пути.
+    pub(crate) slot: Option<BindlessSlot>,
 }
 
-/// Материал владеет uniform buffer и descriptor pool для собственного набора.
+/// Set 1 материала.
+pub(crate) enum MaterialBinding {
+    // Пул уничтожается раньше буферов, на которые ссылается его набор.
+    Own {
+        _pool: Box<OwnedDescriptorPool>,
+        set: vk::DescriptorSet,
+        _uniform_buffer: Box<HostBuffer>,
+        _user_uniform_buffer: Arc<HostBuffer>,
+    },
+    /// Набор общий для всех материалов, запись выбирает `slot`.
+    Bindless {
+        set: vk::DescriptorSet,
+        slot: BindlessSlot,
+    },
+}
+
+/// Материал владеет своей привязкой и держит текстуры, на которые она ссылается.
 pub(crate) struct GpuMaterial {
-    pub(crate) device: ash::Device,
-    pub(crate) pool: vk::DescriptorPool,
-    pub(crate) set: vk::DescriptorSet,
+    pub(crate) binding: MaterialBinding,
     pub(crate) double_sided: bool,
-    pub(crate) _uniform_buffer: HostBuffer,
-    pub(crate) _user_uniform_buffer: Arc<HostBuffer>,
     pub(crate) _textures: [Arc<Texture>; 7],
     pub(crate) _user_textures: [Arc<Texture>; 8],
     pub(crate) alpha_mode: AlphaMode,
@@ -232,11 +281,18 @@ pub(crate) struct GpuMaterial {
     pub(crate) ripple_strength: f32,
 }
 
-impl Drop for GpuMaterial {
-    fn drop(&mut self) {
-        if self.pool != vk::DescriptorPool::null() {
-            // SAFETY: retirement waits for submitted frames; this frees the set before owned texture refs.
-            unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
+impl GpuMaterial {
+    pub(crate) fn set(&self) -> vk::DescriptorSet {
+        match &self.binding {
+            MaterialBinding::Own { set, .. } | MaterialBinding::Bindless { set, .. } => *set,
+        }
+    }
+
+    /// Номер записи в общей таблице; обычный путь его не читает.
+    pub(crate) fn index(&self) -> u32 {
+        match &self.binding {
+            MaterialBinding::Own { .. } => 0,
+            MaterialBinding::Bindless { slot, .. } => slot.index(),
         }
     }
 }

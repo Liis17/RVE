@@ -145,6 +145,7 @@ impl Renderer {
             &instance,
             &device,
             self.physical_device,
+            &self.materials,
             [frame.draws],
         )?;
         let instances = InstanceRange {
