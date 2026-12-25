@@ -705,6 +705,8 @@ For `kind: "lod_group"`, `value` has the fields of the [LOD group component](../
 
 ### Terrain collision fields
 
+For `kind: "terrain"`, the optional `stream_distance` is a finite positive number in metres. Omit it on replacement for automatic [chunk streaming](../scenes/terrain.md#chunk-streaming). An invalid value rejects the edit. For example, on the Ground scene below send `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"ground","kind":"terrain","merge":true,"value":{"stream_distance":640}}}}`.
+
 For `kind: "terrain"`, `set_component` accepts `terrain` (required declared `.rveterrain` path), `casts_shadow` (boolean, default true), `collides` (boolean, default true) and `physics_material` (optional `.rvephysmat` path, default absent). Missing collision material uses friction 0.5 and bounciness 0. The material is added to scene assets. `get_object` returns these settings under `object.terrain`; default-true booleans and an absent material may be omitted. Treat omitted `collides` as true. Unknown fields, invalid paths or a non-static/non-root object reject the edit; incompatible physics components reject physics preparation. Play must be stopped. See [terrain component](../scenes/components.md#terrain) and [Terrain Inspector](terrain-tools.md).
 
 **Minimal toggle.** Open the complete Ground scene from the [terrain component examples](../scenes/components.md#terrain), which uses object ID `ground`, and grant `edit_scene` and `read`. Send these requests through the existing MCP session. The first is undoable; the second returns `object.terrain.collides = false`.

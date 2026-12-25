@@ -183,12 +183,15 @@ pub(crate) fn scripts_thread(
         return;
     }
     let mut physics_client = physics_client;
+    let mut terrain_worker = None;
+    let mut moving = None;
     let mut physics_sync = None;
     match (physics_client.as_mut(), physics_initialization) {
         (Some(_), Some(initialization)) => {
             let prepared = match prebuilt_physics.take() {
                 Some((sync, shapes)) => {
                     spawn_physics.shapes = shapes;
+                    spawn_physics.shapes.take_streamed_chunks();
                     Ok(sync)
                 }
                 None => PhysicsSceneSync::new(&world, initialization.bindings),
@@ -390,6 +393,9 @@ pub(crate) fn scripts_thread(
             match received {
                 Ok(PhysicsWait::Idle) => {}
                 Ok(PhysicsWait::Step(result)) => {
+                    if !gpu_scene.terrain_streams.is_empty() {
+                        moving = Some(result.snapshot.moving_bounds().collect());
+                    }
                     if let Err(error) = apply_physics_step(&mut scripts, &mut world, sync, result) {
                         status.record_failure(format!("ошибка синхронизации физики: {error}"));
                         let _ = render_tx.send(RenderControl::Shutdown);
@@ -712,6 +718,16 @@ pub(crate) fn scripts_thread(
                 }
             }
             commands.append(&mut spawn_physics.velocities);
+            if let Err(error) = crate::terrain_stream::Worker::sync(
+                &mut terrain_worker,
+                &gpu_scene,
+                sync,
+                &mut changes,
+            ) {
+                status.record_failure(format!("terrain streaming: {error}"));
+                let _ = render_tx.send(RenderControl::Shutdown);
+                break;
+            }
             if let Err(error) = client.step_with_changes(dt, changes, commands) {
                 // Остановка выставляет interrupt до Shutdown физики: шаг, отправленный уже
                 // после выхода сервера, — ожидаемое завершение, а не сбой.
@@ -763,6 +779,10 @@ pub(crate) fn scripts_thread(
         let ui_paint = scripts.ui_mut().paint();
         timings.record(script_phase::LOOP, script_phase::UI, ui_started.elapsed());
         let snapshot_started = Instant::now();
+        let terrain_output = terrain_worker
+            .as_ref()
+            .map(|worker| worker.update(&scene_frame, moving.take()));
+        timings.terrain.clone_from(&terrain_output);
         let made = make_snapshot(
             scene_frame,
             &world,
@@ -772,6 +792,7 @@ pub(crate) fn scripts_thread(
             scripts.fog_quality(),
         )
         .map(|mut snapshot| {
+            snapshot.terrain_output = terrain_output;
             snapshot.sim_time = sim_time;
             snapshot.particle_commands = std::mem::take(&mut particle_commands);
             snapshot.ui = ui_paint;
@@ -827,6 +848,7 @@ pub(crate) fn scripts_thread(
         }
     }
 
+    drop(terrain_worker);
     scripts.destroy(
         &mut world,
         ScriptTime {

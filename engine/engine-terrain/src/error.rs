@@ -24,6 +24,9 @@ pub enum TerrainError {
     UnknownFoliageTypeId(u8),
     InvalidChunkLength,
     InvalidChunkFile(String),
+    /// The derived `far.rvetfar` file is damaged or inconsistent.
+    InvalidFarFile(String),
+    UnsupportedFarVersion(u16),
     InvalidRegion,
     RegionBufferLength,
 }
@@ -62,6 +65,10 @@ impl fmt::Display for TerrainError {
             Self::UnknownFoliageTypeId(id) => write!(f, "unknown foliage type id {id}"),
             Self::InvalidChunkLength => f.write_str("terrain chunk has an invalid byte length"),
             Self::InvalidChunkFile(message) => write!(f, "invalid terrain chunk: {message}"),
+            Self::InvalidFarFile(message) => write!(f, "invalid terrain far data: {message}"),
+            Self::UnsupportedFarVersion(version) => {
+                write!(f, "unsupported terrain far data version {version}")
+            }
             Self::InvalidRegion => f.write_str("terrain region is invalid or too large"),
             Self::RegionBufferLength => f.write_str("terrain region buffer has the wrong length"),
         }

@@ -4,7 +4,15 @@ Terrain provides static collision for bodies, character controllers and physics 
 
 ## Concepts
 
-An active terrain object with `collides = true` creates one static body per chunk. Two objects referencing the same terrain each have their own bodies. Each body uses the object's collision layer and optional physical material. Collision follows the same two triangles per cell as the visible height surface, including the chunk's height base and the object's translation. Missing chunks have no surface.
+An active terrain object with `collides = true` creates one static body per loaded collision chunk. Two objects referencing the same terrain each have their own bodies. Each body uses the object's collision layer and optional physical material. Collision follows the same two triangles per cell as the visible height surface, including the chunk's height base and the object's translation. Missing chunks have no surface.
+
+### Pending collision
+
+The player loads collision around the camera and along the next second of motion of dynamic and kinematic bodies, with a 32 m margin. A distant crate can rest on terrain even when only the coarse surface is visible. The server and embedded Play keep every collision chunk ready.
+
+A disabled collider neither requests terrain nor holds its body in place. Re-enabling it restores both checks on the next physics step. A dynamic body whose swept bounds intersect a pending chunk and its height range stays in place until collision arrives. It acts as a static obstacle, stays fixed when a joint moves the other body, and resumes with its saved velocity. Velocity changes and impulses update that velocity. Forces applied during the hold are discarded. Teleports, including network corrections, and collider changes still apply. Bodies entirely above or below the range can move.
+
+Character movement pauses at a pending surface. A kinematic platform can move ahead of loading and leave a passenger behind. Raycasts, overlaps and shape casts cannot find terrain in pending chunks. After a streaming error the chunk stays pending until reload.
 
 ## Reference
 
@@ -179,7 +187,7 @@ Terrain contacts recover bodies penetrating below the height surface upward. Thi
 
 - Chunk seams use separate contact manifolds. They are not welded into one collision mesh; match all shared heights. For a sphere whose center is on or above the triangle plane, contacts use the closest point, including edges and vertices. When its center is below the plane, recovery uses the upward surface orientation and signed plane distance. This preserves shallow vertical contacts on plateaus beside descending slopes.
 - Sphere, box, capsule and convex hull can collide with terrain. Two nonconvex surfaces (terrain/terrain, terrain/triangle mesh or triangle mesh/triangle mesh) do not collide, including trigger pairs. A static triangle-mesh trigger above terrain can still detect convex bodies.
-- CCD tests translation against static/kinematic obstacles. It does not cover rotation, fast dynamic/dynamic pairs or triggers. An obstacle body already touching the moving body can be skipped by CCD; an adjacent terrain chunk is a separate obstacle body.
+- CCD tests translation against static and kinematic obstacles. A dynamic body held while terrain loads also acts as an obstacle. CCD does not cover rotation, pairs of moving dynamic bodies or triggers. An obstacle body already touching the moving body can be skipped by CCD; an adjacent terrain chunk is a separate obstacle body.
 - Large overlap shapes or sweeps over dense grids can exceed the budget of 16,384 candidate triangles per tested body pair and fail. Simulation can skip failed pairs and log degraded results. Reduce the query footprint or split the operation. Raycasts use grid traversal instead of the volume-query triangle budget.
 - Terrain collision is frozen when the scene is prepared. Editing terrain during Play does not rebuild its physics; Stop and restart. Embedded Play starts with the editor's CPU terrain data; scenes loaded later read disk assets.
 - Network scene compatibility checks do not hash chunk contents. Matching scene settings do not guarantee matching terrain data: distribute identical chunk files to all peers.

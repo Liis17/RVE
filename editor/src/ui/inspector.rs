@@ -463,6 +463,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
 }
 
+/// Value shown when a custom stream distance is turned on, in metres.
+const DEFAULT_STREAM_DISTANCE: f32 = 500.0;
+
 fn show_terrain_physics(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -504,6 +507,36 @@ fn show_terrain_physics(
                     }
                 }
                 ui.end_row();
+                ui.label("Custom Stream Distance")
+                    .on_hover_text("Off: rve-player derives it from the LOD and foliage distances");
+                let mut custom = terrain.stream_distance.is_some();
+                if ui.checkbox(&mut custom, "").changed() {
+                    state.edit_scene(|scene| {
+                        scene.edit_object(id, None, |object| {
+                            if let Some(terrain) = &mut object.terrain {
+                                terrain.stream_distance = custom.then_some(DEFAULT_STREAM_DISTANCE);
+                            }
+                            Ok(())
+                        })
+                    });
+                }
+                ui.end_row();
+                if let Some(mut distance) = terrain.stream_distance {
+                    ui.label("Stream Distance")
+                        .on_hover_text("Full chunks are loaded within this distance of the camera");
+                    let response = ui.add(
+                        egui::DragValue::new(&mut distance)
+                            .speed(1.0)
+                            .range(1.0..=f32::MAX)
+                            .suffix(" m"),
+                    );
+                    commit(state, id, "terrain_stream_distance", &response, |object| {
+                        if let Some(terrain) = &mut object.terrain {
+                            terrain.stream_distance = Some(distance);
+                        }
+                    });
+                    ui.end_row();
+                }
             });
     });
 }

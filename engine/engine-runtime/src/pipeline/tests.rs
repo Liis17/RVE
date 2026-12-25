@@ -875,6 +875,7 @@ fn empty_snapshot() -> FrameSnapshot {
         particles: Vec::new(),
         fog_volumes: Vec::new(),
         leaf_obstacles: Vec::new(),
+        terrain_output: None,
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -928,6 +929,7 @@ fn motion_snapshot(
         particles: Vec::new(),
         fog_volumes: Vec::new(),
         leaf_obstacles: Vec::new(),
+        terrain_output: None,
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -4736,6 +4738,7 @@ kind = \"dynamic\"
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
                 other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
@@ -4940,6 +4943,7 @@ return Switcher
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
                 other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
@@ -5082,6 +5086,7 @@ fn scene_preparation_leaves_the_current_scene_ticking_until_its_result_arrives()
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
                 other => panic!("в сцене нет соединений: {other:?}"),
             }
         }

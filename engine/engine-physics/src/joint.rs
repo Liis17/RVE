@@ -9,7 +9,7 @@ use glam::{Mat3, Quat, Vec3};
 
 use crate::Pose;
 use crate::solver::SolverBody;
-use crate::world::{Body, BodyHandle, BodyKind, PhysicsWorldError, SOLVER_ITERATIONS};
+use crate::world::{Body, BodyHandle, PhysicsWorldError, SOLVER_ITERATIONS};
 
 /// Наибольший сдвиг центра масс коррекцией соединений за подшаг, м.
 const MAX_LINEAR_CORRECTION: f32 = 0.2;
@@ -483,13 +483,13 @@ impl JointConstraint {
         let frame = second_body.map_or(Pose::IDENTITY, |body| body.pose);
         let second_point = frame.position + frame.rotation * desc.connected_anchor;
         let first_arm = Arm {
-            inverse_mass: first_body.inverse_mass,
-            inverse_inertia: first_body.inverse_inertia_world(),
+            inverse_mass: first_body.solver_inverse_mass(),
+            inverse_inertia: first_body.solver_inverse_inertia_world(),
             radius: first_point - first_body.center_of_mass_world(),
         };
         let second_arm = second_body.map_or(Arm::WORLD, |body| Arm {
-            inverse_mass: body.inverse_mass,
-            inverse_inertia: body.inverse_inertia_world(),
+            inverse_mass: body.solver_inverse_mass(),
+            inverse_inertia: body.solver_inverse_inertia_world(),
             radius: second_point - body.center_of_mass_world(),
         });
         let hinge_axis = first_body.pose.rotation * desc.axis;
@@ -699,8 +699,12 @@ impl CorrectionBody {
             center: body.center_of_mass_world(),
             rotation: body.pose.rotation,
             center_local: body.center_of_mass_local,
-            inverse_mass: body.inverse_mass,
-            inverse_inertia_local: body.inverse_inertia_local,
+            inverse_mass: body.solver_inverse_mass(),
+            inverse_inertia_local: if body.held {
+                Mat3::ZERO
+            } else {
+                body.inverse_inertia_local
+            },
         }
     }
 
@@ -733,7 +737,7 @@ pub(crate) fn position_targets(
     let awake = |handle: BodyHandle| {
         bodies
             .get(&handle)
-            .is_some_and(|body| body.kind == BodyKind::Dynamic && !body.sleeping)
+            .is_some_and(|body| body.is_movable() && !body.sleeping)
     };
     let active: Vec<&JointDesc> = joints
         .values()
@@ -766,7 +770,7 @@ pub(crate) fn position_targets(
     let mut targets = Vec::new();
     for (handle, state) in states {
         let body = &bodies[&handle];
-        if body.kind != BodyKind::Dynamic {
+        if !body.is_movable() {
             continue;
         }
         let start = CorrectionBody::from_body(body);

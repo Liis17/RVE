@@ -136,6 +136,7 @@ pub(crate) struct FrameSnapshot {
     /// Объёмы тумана кадра с уже выбранным качеством; пусто, если туман выключен.
     pub fog_volumes: Vec<engine_render::FogVolume>,
     /// Активные экземпляры тирейна кадра.
+    pub terrain_output: Option<Arc<crate::terrain_stream::Output>>,
     pub terrains: Vec<TerrainFrame>,
     pub leaf_obstacles: Vec<engine_scene_render::leaves::Obstacle>,
     /// Команды эмиттеров, поставленные скриптами за кадр: перезапуск и выброс.
@@ -249,6 +250,7 @@ pub(crate) struct GpuSceneTable {
     /// LUT цветокоррекции камер по каноническому пути `.cube`; живут как экранные шейдеры.
     pub color_luts: HashMap<String, ColorLutId>,
     /// Один GPU-ресурс на virtual path; объекты сцены ссылаются на общую запись.
+    pub terrain_streams: HashMap<TerrainResourceKey, crate::terrain_stream::Seed>,
     pub terrains: HashMap<String, (TerrainResourceKey, TerrainId)>,
     pub terrain_meshes: HashMap<String, GpuLevels>,
     pub leaf_collision_terrains: HashSet<TerrainId>,

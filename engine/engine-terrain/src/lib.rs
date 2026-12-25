@@ -3,6 +3,7 @@
 mod chunk;
 mod coord;
 mod error;
+mod far;
 mod foliage;
 mod format;
 mod manifest;
@@ -13,6 +14,10 @@ pub use coord::{
     CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, GridRect, global_cell_location, global_vertex_location,
 };
 pub use error::TerrainError;
+pub use far::{
+    FAR_CHUNK_VERTICES, FAR_VERTEX_STEP, MAX_FAR_CHUNKS, TerrainFar, TerrainFarBuilder,
+    TerrainFarChunk, TerrainFarSource,
+};
 pub use format::{CHUNK_HEADER_LEN, CHUNK_UNCOMPRESSED_LEN};
 pub use manifest::{
     DEFAULT_CELL_SIZE, DEFAULT_HEIGHT_STEP, DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH,
