@@ -131,9 +131,12 @@ impl FrameResources {
         instance: &ash::Instance,
         device: &ash::Device,
         physical_device: vk::PhysicalDevice,
+        materials: &[Option<GpuMaterial>],
         views: impl IntoIterator<Item = &'a [DrawCommand]>,
     ) -> Result<(vk::Buffer, Vec<u32>), RenderError> {
-        let (bytes, bases) = pack_instances(views);
+        let (bytes, bases) = pack_instances(views, |draw| {
+            material_for_draw(materials, draw).map_or(0, GpuMaterial::index)
+        });
         if bytes.is_empty() {
             return Ok((vk::Buffer::null(), bases));
         }

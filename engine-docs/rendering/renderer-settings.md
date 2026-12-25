@@ -6,6 +6,8 @@ Startup options control frame presentation. Each camera independently requests a
 
 Windows needs a working Vulkan driver. macOS needs the Vulkan loader and MoltenVK. The device must provide Vulkan 1.3, dynamic rendering, synchronization2 and a presentable swapchain. An incompatible driver can prevent windowed startup. The headless server does not render. Foliage requires `maxStorageBufferRange` of at least 33,554,432 bytes, `maxPerStageDescriptorStorageBuffers` of at least 9 and `maxDescriptorSetStorageBuffers` of at least 9. Devices below these limits are rejected at startup with the failing requirement.
 
+When the GPU supports Vulkan descriptor indexing with large texture arrays, the renderer keeps all materials and textures in shared tables, so neighboring objects that use the same mesh and render state can share a draw call even when their materials differ. Otherwise each material is bound separately. The choice is automatic, has no setting and does not change the image. The shared tables hold up to 16,384 textures and 16,384 materials at the same time, including the few built-in ones; creating more fails with an error that names the limit.
+
 ## Reference
 
 In project-root `bootstrap.rves` use one case-sensitive key=value per line. Duplicate keys, unknown keys and invalid values fail parsing.

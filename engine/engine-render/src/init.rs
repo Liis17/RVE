@@ -2,6 +2,19 @@
 
 use crate::*;
 
+/// Возможности Vulkan 1.2, которые включают Reflex и bindless-материалы.
+pub(crate) fn vulkan12_features(
+    low_latency: bool,
+    bindless: bool,
+) -> vk::PhysicalDeviceVulkan12Features<'static> {
+    vk::PhysicalDeviceVulkan12Features::default()
+        .timeline_semaphore(low_latency)
+        .shader_sampled_image_array_non_uniform_indexing(bindless)
+        .descriptor_binding_partially_bound(bindless)
+        .descriptor_binding_sampled_image_update_after_bind(bindless)
+        .descriptor_binding_update_unused_while_pending(bindless)
+}
+
 impl Renderer {
     /// Загружает Vulkan и создаёт renderer. Окно удерживается до уничтожения surface.
     pub fn new<W>(
@@ -85,6 +98,7 @@ impl Renderer {
             indirect_instancing: false,
             frame_set_layout: None,
             material_set_layout: None,
+            bindless: None,
             environment_set_layout: None,
             compute_set_layout: None,
             texture_set_layout: None,
@@ -168,6 +182,7 @@ impl Renderer {
                 low_latency: false,
                 present_fence: false,
                 transfer_queue: false,
+                bindless_materials: false,
             },
             window,
         };
@@ -428,6 +443,18 @@ impl Renderer {
         } else {
             RetiredSwapchains::new(FRAMES_IN_FLIGHT)
         };
+        let bindless_materials =
+            !self.config.disable_bindless_materials && choice.bindless_unsupported.is_empty();
+        if bindless_materials {
+            log::info!("материалы: bindless-путь");
+        } else if self.config.disable_bindless_materials {
+            log::info!("материалы: обычный путь, bindless отключён настройкой");
+        } else {
+            log::info!(
+                "материалы: обычный путь, bindless недоступен: {}",
+                choice.bindless_unsupported.join(", ")
+            );
+        }
         self.capabilities = Capabilities {
             device_name: choice.device_name,
             vendor_id: choice.vendor_id,
@@ -440,6 +467,7 @@ impl Renderer {
             low_latency: false,
             present_fence: self.swapchain_maintenance.is_some(),
             transfer_queue: choice.transfer_queue_family_index.is_some(),
+            bindless_materials,
         };
         if let Some(maintenance) = self.swapchain_maintenance {
             log::debug!(
@@ -516,7 +544,8 @@ impl Renderer {
             .shader_storage_image_extended_formats(true)
             .sampler_anisotropy(self.texture_sampler_anisotropy.is_some())
             .multi_draw_indirect(self.indirect_instancing)
-            .draw_indirect_first_instance(self.indirect_instancing);
+            .draw_indirect_first_instance(self.indirect_instancing)
+            .shader_sampled_image_array_dynamic_indexing(bindless_materials);
         let mut features_13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
@@ -525,8 +554,8 @@ impl Renderer {
                 .extended_dynamic_state(true);
         let mut present_id_features =
             vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
-        let mut timeline_features =
-            vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        // Одна структура на Reflex и bindless: повтор sType в pNext запрещён.
+        let mut features_12 = vulkan12_features(low_latency_ready, bindless_materials);
         let mut swapchain_maintenance_features =
             vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
                 .swapchain_maintenance1(self.swapchain_maintenance.is_some());
@@ -537,9 +566,10 @@ impl Renderer {
             .push_next(&mut features_13)
             .push_next(&mut extended_dynamic_state);
         if low_latency_ready {
-            device_info = device_info
-                .push_next(&mut present_id_features)
-                .push_next(&mut timeline_features);
+            device_info = device_info.push_next(&mut present_id_features);
+        }
+        if low_latency_ready || bindless_materials {
+            device_info = device_info.push_next(&mut features_12);
         }
         if self.swapchain_maintenance.is_some() {
             device_info = device_info.push_next(&mut swapchain_maintenance_features);
