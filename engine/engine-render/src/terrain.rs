@@ -2317,7 +2317,13 @@ pub(crate) fn terrain_staging_reservation(
         .chunk_stride
         .checked_mul(chunk_count)?;
     let block_end = upload_data_layout(0, bytes, upload_alignment)?.1;
-    let capacity = upload_batch_capacity(block_end, upload_alignment)?;
+    // A streamed group is flushed with the frame. Allocating a full 64 MiB upload batch
+    // for one or two chunks dominates publication time on a moving camera.
+    let capacity = if chunk_count <= 2 {
+        block_end
+    } else {
+        upload_batch_capacity(block_end, upload_alignment)?
+    };
     let oversized = capacity > DEFAULT_UPLOAD_BATCH_CAPACITY;
     let flush_before = upload_flush_required(
         current_oversized,
@@ -4488,6 +4494,12 @@ mod tests {
             upload_batch_capacity(block_end, alignment).unwrap()
         );
         assert!(group.capacity > upload_batch_capacity(group.bytes, alignment).unwrap());
+        for count in [1, 2] {
+            let small = terrain_staging_reservation(0, 0, false, count, 256).unwrap();
+            assert!(small.capacity < 2 * 1024 * 1024);
+            assert!(upload_data_layout(0, small.bytes, 256).unwrap().1 <= small.capacity);
+            assert!(!small.oversized);
+        }
         let flush = terrain_staging_reservation(500_000, 1_000_000, false, 1, 256).unwrap();
         assert!(flush.flush_before);
         let fits = terrain_staging_reservation(0, 2_000_000, false, 1, 256).unwrap();
