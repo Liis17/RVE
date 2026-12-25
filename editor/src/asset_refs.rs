@@ -493,7 +493,10 @@ pub fn move_batch(
         .collect::<Vec<_>>();
     let found = scan_all(project_root, assets, &remaps);
     if !found.errors.is_empty() {
-        return Err(format!("Перенос отменён: {}", found.errors.join("; ")));
+        return Err(format!(
+            "Перенос отменён: {}",
+            unreadable_message(&found.errors)
+        ));
     }
     let mut sources: Vec<_> = found
         .references
@@ -509,7 +512,7 @@ pub fn move_batch(
     }
     let mut rewrites = Vec::new();
     for source in &sources {
-        let rewrite = prepare_rewrite(project_root, assets, source, &remaps)
+        let rewrite = prepare_rewrite(project_root, assets, source, &remaps, None)
             .map_err(|error| format!("{source}: {error}"))?;
         rewrites.extend(rewrite);
     }
@@ -555,47 +558,82 @@ fn moved_gltf(assets: &AssetsDir, remaps: &[PathRemap]) -> Result<Vec<String>, S
     Ok(files)
 }
 
-/// Переводит ссылки проекта с `path` на уже существующий `target`; сам файл не перемещается.
+/// Ошибка [`retarget_references`].
+#[derive(Debug)]
+pub struct RetargetError {
+    pub message: String,
+    /// Записей не было либо все затронутые файлы побайтно совпадают с исходными.
+    pub restored: bool,
+}
+
+/// Переводит ссылки проекта с изображения `path` на уже созданный из него PNG `target`; сам файл
+/// не перемещается, явно заданный `mimeType` изображений glTF обновляется.
 /// При ошибке уже записанные файлы восстанавливаются.
 pub fn retarget_references(
     project_root: &Path,
     assets: &AssetsDir,
     path: &str,
     target: &str,
-) -> Result<Vec<ReferenceSource>, String> {
+) -> Result<Vec<ReferenceSource>, RetargetError> {
+    retarget_with_writer(project_root, assets, path, target, &mut |file, contents| {
+        write_atomic(file, contents)
+    })
+}
+
+fn retarget_with_writer(
+    project_root: &Path,
+    assets: &AssetsDir,
+    path: &str,
+    target: &str,
+    write: &mut FileWriter<'_>,
+) -> Result<Vec<ReferenceSource>, RetargetError> {
+    let untouched = |message| RetargetError {
+        message,
+        restored: true,
+    };
     let remap = [PathRemap::new(path, target)];
     let found = scan_all(project_root, assets, &remap);
     if !found.errors.is_empty() {
-        return Err(found.errors.join("; "));
+        return Err(untouched(unreadable_message(&found.errors)));
     }
-    let mut written: Vec<(PreparedRewrite, std::path::PathBuf)> = Vec::new();
-    for reference in found.references {
-        let source = &reference.source;
-        let result = prepare_rewrite(project_root, assets, source, &remap).and_then(|rewrite| {
-            let Some(rewrite) = rewrite else {
-                return Ok(None);
-            };
-            let file = source_file(project_root, assets, source)?;
-            write_atomic(&file, &rewrite.rewritten)?;
-            Ok(Some((rewrite, file)))
-        });
-        match result {
-            Ok(rewrite) => written.extend(rewrite),
-            Err(error) => {
-                let mut message = format!("{source}: {error}");
-                for (rewrite, file) in written.iter().rev() {
-                    if let Err(error) = write_atomic(file, &rewrite.original) {
-                        message.push_str(&format!("; не восстановлен {}: {error}", rewrite.source));
-                    }
-                }
-                return Err(message);
-            }
+    // Все правки готовятся до первой записи.
+    let mut prepared = Vec::new();
+    for Reference { source, .. } in &found.references {
+        let rewrite = prepare_rewrite(project_root, assets, source, &remap, Some("image/png"))
+            .and_then(|rewrite| Ok((rewrite, source_file(project_root, assets, source)?)))
+            .map_err(|error| untouched(format!("{source}: {error}")))?;
+        if let (Some(rewrite), file) = rewrite {
+            prepared.push((rewrite, file));
         }
     }
-    Ok(written
+    for (index, (rewrite, file)) in prepared.iter().enumerate() {
+        let Err(error) = write(file, &rewrite.rewritten) else {
+            continue;
+        };
+        let mut message = format!("{}: {error}", rewrite.source);
+        for (rewrite, file) in prepared[..index].iter().rev() {
+            if let Err(error) = write(file, &rewrite.original) {
+                message.push_str(&format!("; не восстановлен {}: {error}", rewrite.source));
+            }
+        }
+        // Файл, на котором запись упала, тоже проверяется: итог важнее ответа записи.
+        let restored = prepared[..=index].iter().all(|(rewrite, file)| {
+            std::fs::read(file).is_ok_and(|contents| contents == rewrite.original)
+        });
+        return Err(RetargetError { message, restored });
+    }
+    Ok(prepared
         .into_iter()
         .map(|(rewrite, _)| rewrite.source)
         .collect())
+}
+
+/// Нечитаемый файл может ссылаться на ресурс в любой папке, поэтому операция не выполняется.
+fn unreadable_message(errors: &[String]) -> String {
+    format!(
+        "ссылки в этих файлах нельзя проверить, исправьте их или уберите из Assets: {}",
+        errors.join("; ")
+    )
 }
 
 /// Переносит ресурс между папками с теми же проверками и откатом, что и переименование.
@@ -628,7 +666,7 @@ fn relocate_with_writer(
     let remaps = [PathRemap::new(path, target)];
     let mut prepared = Vec::new();
     for reference in references {
-        let rewrite = prepare_rewrite(project_root, assets, &reference.source, &remaps)
+        let rewrite = prepare_rewrite(project_root, assets, &reference.source, &remaps, None)
             .map_err(|error| format!("{}: {error}", reference.source))?;
         prepared.extend(rewrite);
     }
@@ -670,11 +708,13 @@ fn relocate_with_writer(
 }
 
 /// Читает файл по пути до переименования и готовит его новое содержимое; `None` — менять нечего.
+/// `image_type` — новый MIME-тип, если изображения заменяются файлами другого формата.
 fn prepare_rewrite(
     project_root: &Path,
     assets: &AssetsDir,
     source: &ReferenceSource,
     remaps: &[PathRemap],
+    image_type: Option<&str>,
 ) -> Result<Option<PreparedRewrite>, String> {
     let file = source_file(project_root, assets, source)?;
     let original = std::fs::read(&file).map_err(|error| error.to_string())?;
@@ -690,7 +730,7 @@ fn prepare_rewrite(
     };
     let rewritten = match (source, &target) {
         (ReferenceSource::Asset(old), ReferenceSource::Asset(new)) if is_gltf(old) => {
-            engine_assets::rewrite_gltf_references(&original, old, new, |file| {
+            engine_assets::rewrite_gltf_references(&original, old, new, image_type, |file| {
                 map_all(remaps, file)
             })?
             .map(|(bytes, _)| bytes)
@@ -1255,6 +1295,65 @@ mod tests {
         .unwrap_err();
         assert_eq!(project.read("Assets/models/hero.gltf"), GLTF);
         assert!(project.0.join("Assets/tex/skin.png").is_file());
+    }
+
+    #[test]
+    fn unreadable_gltf_blocks_moves_and_retargeting_without_changes() {
+        // Битый файл лежит отдельно, но может ссылаться на любую папку.
+        let project = gltf_project();
+        let assets = project.assets();
+        project.write(
+            "Assets/vendor/broken.gltf",
+            "{\"images\":[{\"uri\":\"../tex/",
+        );
+        fs::create_dir(project.0.join("Assets/props")).unwrap();
+        let moves = [("tex/skin.png".to_owned(), "props/skin.png".to_owned())];
+
+        let error = move_batch(&project.0, &assets, &moves).unwrap_err();
+        assert!(error.contains("vendor/broken.gltf"), "{error}");
+        assert!(project.0.join("Assets/tex/skin.png").is_file());
+        let error =
+            retarget_references(&project.0, &assets, "tex/skin.png", "tex/new.png").unwrap_err();
+        assert!(error.message.contains("vendor/broken.gltf"), "{error:?}");
+        assert!(error.restored);
+        assert_eq!(project.read("Assets/models/hero.gltf"), GLTF);
+
+        fs::remove_file(project.0.join("Assets/vendor/broken.gltf")).unwrap();
+        move_batch(&project.0, &assets, &moves).unwrap();
+        assert_eq!(
+            project.read("Assets/models/hero.gltf"),
+            GLTF.replace("../tex/", "../props/")
+        );
+    }
+
+    #[test]
+    fn failed_retargeting_reports_whether_every_file_was_restored() {
+        // Сбой второй записи; третья — откат первого файла.
+        for (failed, restored) in [(&[1][..], true), (&[1, 2][..], false)] {
+            let project = gltf_project();
+            project.write("Assets/models/copy.gltf", GLTF);
+            let mut calls = 0;
+            let error = retarget_with_writer(
+                &project.0,
+                &project.assets(),
+                "tex/skin.png",
+                "tex/new.png",
+                &mut |file, contents| {
+                    calls += 1;
+                    if failed.contains(&(calls - 1)) {
+                        return Err("injected".into());
+                    }
+                    write_atomic(file, contents)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.restored, restored, "{error:?}");
+            assert_eq!(calls, 3);
+            let unchanged = ["Assets/models/hero.gltf", "Assets/models/copy.gltf"]
+                .iter()
+                .all(|path| project.read(path) == GLTF);
+            assert_eq!(unchanged, restored);
+        }
     }
 
     struct TempProject(PathBuf);

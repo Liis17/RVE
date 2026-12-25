@@ -373,7 +373,7 @@ struct RawGltf<'a> {
     #[serde(borrow, default)]
     buffers: Vec<RawUri<'a>>,
     #[serde(borrow, default)]
-    images: Vec<RawUri<'a>>,
+    images: Vec<RawImage<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -382,20 +382,42 @@ struct RawUri<'a> {
     uri: Option<&'a RawValue>,
 }
 
+#[derive(Deserialize)]
+struct RawImage<'a> {
+    #[serde(borrow, default)]
+    uri: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "mimeType")]
+    mime_type: Option<&'a RawValue>,
+}
+
+/// URI буфера или изображения: литерал в исходном JSON и его значение.
+struct UriLiteral<'a> {
+    literal: &'a str,
+    uri: String,
+    /// Литерал `mimeType` изображения, если он задан.
+    mime_type: Option<&'a str>,
+}
+
 fn json_text(bytes: &[u8]) -> Result<&str, String> {
     let (json, _) = split_container(bytes)?;
     std::str::from_utf8(json).map_err(|_| "JSON glTF не является UTF-8".to_owned())
 }
 
-/// URI буферов и изображений: литерал в исходном JSON и его значение.
-fn raw_uris(text: &str) -> Result<Vec<(&str, String)>, String> {
+fn raw_uris(text: &str) -> Result<Vec<UriLiteral<'_>>, String> {
     let invalid = |error: serde_json::Error| format!("ошибка glTF: {error}");
     let raw: RawGltf<'_> = serde_json::from_str(text).map_err(invalid)?;
-    raw.buffers
-        .iter()
-        .chain(&raw.images)
-        .filter_map(|value| value.uri.map(RawValue::get))
-        .map(|literal| Ok((literal, serde_json::from_str(literal).map_err(invalid)?)))
+    let buffers = raw.buffers.iter().map(|buffer| (buffer.uri, None));
+    let images = raw.images.iter().map(|image| (image.uri, image.mime_type));
+    buffers
+        .chain(images)
+        .filter_map(|(uri, mime_type)| Some((uri?.get(), mime_type.map(RawValue::get))))
+        .map(|(literal, mime_type)| {
+            Ok(UriLiteral {
+                literal,
+                uri: serde_json::from_str(literal).map_err(invalid)?,
+                mime_type,
+            })
+        })
         .collect()
 }
 
@@ -406,7 +428,7 @@ pub fn gltf_references(bytes: &[u8], path: &str) -> Result<Vec<String>, String> 
     let model = path.trim_start_matches('/');
     Ok(raw_uris(json_text(bytes)?)?
         .iter()
-        .filter_map(|(_, uri)| resolve_uri(model, uri).ok().flatten())
+        .filter_map(|reference| resolve_uri(model, &reference.uri).ok().flatten())
         .collect())
 }
 
@@ -417,36 +439,52 @@ pub fn gltf_references(bytes: &[u8], path: &str) -> Result<Vec<String>, String> 
 /// только строки URI, остальной JSON и чанки GLB сохраняются побайтно. Возвращает новые байты и
 /// число изменённых ссылок; `None` — менять нечего.
 ///
+/// `image_type` — MIME-тип, если `remap` заменяет изображения файлами другого формата: им
+/// обновляется явно заданный `mimeType` заменённых изображений, отсутствующий не добавляется.
+///
 /// URI, которые загрузчик не принимает (другая схема, выход из каталога ресурсов), не меняются.
 pub fn rewrite_gltf_references(
     bytes: &[u8],
     old_path: &str,
     new_path: &str,
+    image_type: Option<&str>,
     remap: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<(Vec<u8>, usize)>, String> {
     let text = json_text(bytes)?;
     let old_model = old_path.trim_start_matches('/');
     let new_model = new_path.trim_start_matches('/');
+    // Литерал — подсрез `text`, поэтому разность адресов равна его смещению.
+    let range = |literal: &str| {
+        let start = literal.as_ptr() as usize - text.as_ptr() as usize;
+        start..start + literal.len()
+    };
+    let mut count = 0;
     let mut edits = Vec::new();
-    for (literal, uri) in raw_uris(text)? {
-        let Ok(Some(old_file)) = resolve_uri(old_model, &uri) else {
+    for reference in raw_uris(text)? {
+        let Ok(Some(old_file)) = resolve_uri(old_model, &reference.uri) else {
             continue;
         };
-        let new_file = remap(&old_file)
-            .map(|path| format!("/{}", path.trim_start_matches('/')))
-            .unwrap_or(old_file);
-        if resolve_uri(new_model, &uri).is_ok_and(|file| file.as_ref() == Some(&new_file)) {
+        let moved = remap(&old_file).map(|path| format!("/{}", path.trim_start_matches('/')));
+        if let (Some(_), Some(image_type), Some(literal)) =
+            (&moved, image_type, reference.mime_type)
+        {
+            edits.push((
+                range(literal),
+                serde_json::Value::from(image_type).to_string(),
+            ));
+        }
+        let new_file = moved.unwrap_or(old_file);
+        if resolve_uri(new_model, &reference.uri).is_ok_and(|file| file.as_ref() == Some(&new_file))
+        {
             continue;
         }
-        // Литерал — подсрез `text`, поэтому разность адресов равна его смещению.
-        let start = literal.as_ptr() as usize - text.as_ptr() as usize;
+        count += 1;
         let uri = relative_uri(new_model, new_file.trim_start_matches('/'));
-        edits.push((start..start + literal.len(), format!("\"{uri}\"")));
+        edits.push((range(reference.literal), format!("\"{uri}\"")));
     }
     if edits.is_empty() {
         return Ok(None);
     }
-    let count = edits.len();
     edits.sort_by_key(|(range, _)| range.start);
     let mut rewritten = String::with_capacity(text.len());
     let mut end = 0;

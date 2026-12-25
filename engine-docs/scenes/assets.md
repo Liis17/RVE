@@ -52,7 +52,9 @@ These cases stop the import with an error that names the model:
 
 These features are ignored without an error: vertex colors, morph targets, cameras, lights, nearest filtering and optional extensions such as clearcoat or unlit.
 
-The editor watches buffers and images next to the model and reloads it when they change. Renaming or moving a file in the Project panel with **Update references** rewrites the URIs inside `.gltf` and `.glb`; moving the model itself recalculates them. A release contains the prebuilt model and its external PNG files. Buffers and JPEG images are stored inside the prebuilt model, JPEG as lossless PNG.
+The editor watches buffers and images next to the model and reloads it when they change. Renaming or moving a file in the Project panel with **Update references** rewrites the URIs inside `.gltf` and `.glb`; moving the model itself recalculates them. **Convert to PNG** also changes the `mimeType` of the converted image when the file sets it. A release contains the prebuilt model and its external PNG files. Buffers and JPEG images are stored inside the prebuilt model, JPEG as lossless PNG.
+
+A `.gltf` or `.glb` that cannot be parsed, for example a truncated download, can refer to files in any folder. While such a file is in `Assets/`, moving assets and **Convert to PNG** stop without changes and Console names the file. Repair or delete it, then repeat the action. Rename only warns in Console and leaves the references of the unreadable file as they are.
 
 #### Collapsed scale
 

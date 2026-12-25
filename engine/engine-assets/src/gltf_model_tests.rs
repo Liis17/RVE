@@ -984,7 +984,7 @@ fn rewriting_references_changes_only_uri_strings() {
         ["/models/hero.bin", "/tex/a b.png"]
     );
     let rewrite = |new_path: &str, from: &str, to: &str| {
-        rewrite_gltf_references(text.as_bytes(), path, new_path, |file| {
+        rewrite_gltf_references(text.as_bytes(), path, new_path, None, |file| {
             file.strip_prefix(from).map(|rest| format!("{to}{rest}"))
         })
         .unwrap()
@@ -1011,7 +1011,7 @@ fn rewriting_references_changes_only_uri_strings() {
     );
 
     let binary = glb(text, b"abc");
-    let (rewritten, count) = rewrite_gltf_references(&binary, path, path, |file| {
+    let (rewritten, count) = rewrite_gltf_references(&binary, path, path, None, |file| {
         (file == "/tex/a b.png").then(|| "/tex/новый.png".to_owned())
     })
     .unwrap()
@@ -1024,6 +1024,43 @@ fn rewriting_references_changes_only_uri_strings() {
     let chunks = glb_chunks(&rewritten).unwrap();
     assert_eq!(chunks[1], (GLB_BIN, &b"abc\0"[..]));
     assert!(gltf_references(b"{", path).is_err());
+}
+
+#[test]
+fn converted_images_update_only_their_explicit_mime_type() {
+    let text = "{\"asset\":{\"version\":\"2.0\"},\n \"buffers\":[{\"uri\":\"wall.bin\",\"byteLength\":3}],\n \"images\":[{\"mimeType\" : \"image/jpeg\", \"uri\":\"wall.jpg\"},{\"uri\":\"wall.jpg\"},{\"uri\":\"roof.jpg\",\"mimeType\":\"image/jpeg\"},{\"bufferView\":0,\"mimeType\":\"image/jpeg\"},{\"uri\":\"data:image/jpeg;base64,AA==\",\"mimeType\":\"image/jpeg\"}]}";
+    let path = "/models/house.gltf";
+    let remap = |file: &str| (file == "/models/wall.jpg").then(|| "/models/wall.png".to_owned());
+    let expected = text.replace("wall.jpg", "wall.png").replace(
+        "\"mimeType\" : \"image/jpeg\"",
+        "\"mimeType\" : \"image/png\"",
+    );
+    let (rewritten, count) =
+        rewrite_gltf_references(text.as_bytes(), path, path, Some("image/png"), remap)
+            .unwrap()
+            .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(String::from_utf8(rewritten).unwrap(), expected);
+
+    // Переименование без смены формата mimeType не трогает.
+    let (renamed, _) = rewrite_gltf_references(text.as_bytes(), path, path, None, remap)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(renamed).unwrap(),
+        text.replace("wall.jpg", "wall.png")
+    );
+
+    let (binary, _) =
+        rewrite_gltf_references(&glb(text, b"abc"), path, path, Some("image/png"), remap)
+            .unwrap()
+            .unwrap();
+    let chunks = glb_chunks(&binary).unwrap();
+    assert_eq!(
+        std::str::from_utf8(chunks[0].1).unwrap().trim_end(),
+        expected
+    );
+    assert_eq!(chunks[1], (GLB_BIN, &b"abc\0"[..]));
 }
 
 /// Вершины части после палитры, в которой каждый узел скелета стоит в позе `pose`.
