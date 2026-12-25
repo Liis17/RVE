@@ -363,7 +363,7 @@ fn show_menus(
             ui.menu_button("Mesh", |ui| {
                 let models = state.assets_of_kind(crate::assets_fs::AssetKind::Model);
                 if models.is_empty() {
-                    ui.label("В Assets нет .fbx и .rvetree");
+                    ui.label("В Assets нет .fbx, .gltf, .glb и .rvetree");
                 }
                 for model in models {
                     if ui.button(&model).clicked() {

@@ -437,7 +437,7 @@ pub struct EditorState {
     /// Схемы `properties` lite-скриптов по пути; ошибка пишется в Console один раз.
     /// Кэшированные схемы читаются повторно после изменения исходного файла.
     pub lite_schemas: HashMap<String, Result<Option<ParamSchema>, String>>,
-    /// Фоновый разбор FBX для `models`.
+    /// Фоновый разбор моделей для `models`.
     pub model_loader: ModelLoader,
     /// Последняя ошибка компиляции экранного шейдера по пути `.glsl`; показывается в инспекторе.
     pub screen_shader_errors: HashMap<String, String>,
@@ -1247,7 +1247,7 @@ impl EditorState {
         }
         if !matches!(asset_kind, AssetKind::Model | AssetKind::Prefab) {
             self.log.error(format!(
-                "{path}: на сцену можно перетащить только .fbx, .rvetree, .rveprefab или .rveterrain"
+                "{path}: на сцену можно перетащить только .fbx, .gltf, .glb, .rvetree, .rveprefab или .rveterrain"
             ));
             return;
         }

@@ -1010,6 +1010,23 @@ pub(crate) fn convert_image(
             .error(format!("Не удалось конвертировать {path}: {error}"));
         return;
     }
+    // Модели glTF ссылаются на JPEG напрямую: исходник удаляется, только когда ссылки переведены.
+    match crate::asset_refs::retarget_references(&project.root, &project.assets_dir, path, target) {
+        Ok(written) => {
+            for source in written {
+                state
+                    .log
+                    .info(format!("{source}: {path} заменён на {target}"));
+            }
+        }
+        Err(error) => {
+            state.log.error(format!(
+                "{target} создан, но {path} оставлен: ссылки не обновлены: {error}"
+            ));
+            state.action(Action::RefreshTree);
+            return;
+        }
+    }
     state.log.info(format!("{path} конвертирован в {target}"));
     match project.assets_dir.trash_with(&[path.to_owned()], recycle) {
         Ok(outcome) => super::project_panel::apply_trash_outcome(state, outcome),

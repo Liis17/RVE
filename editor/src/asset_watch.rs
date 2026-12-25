@@ -43,15 +43,18 @@ impl AssetChanges {
         })
     }
 
-    /// Изменённые модели: FBX и деревья `.rvetree`.
+    /// Изменённые модели: FBX, glTF и деревья `.rvetree`.
     pub fn model_paths(&self) -> impl Iterator<Item = &VirtualPath> {
         self.paths
             .iter()
             .filter(|path| AssetKind::of(path.as_str()) == AssetKind::Model)
     }
 
-    pub fn png_paths(&self) -> impl Iterator<Item = &VirtualPath> {
-        self.paths_with_extension("png")
+    /// Файлы, которые модель читает рядом с собой: изображения и буферы glTF.
+    pub fn model_dependency_paths(&self) -> impl Iterator<Item = &VirtualPath> {
+        ["png", "jpg", "jpeg", "bin"]
+            .into_iter()
+            .flat_map(|extension| self.paths_with_extension(extension))
     }
 
     pub fn hdr_paths(&self) -> impl Iterator<Item = &VirtualPath> {
@@ -604,8 +607,11 @@ mod tests {
         result
             .paths
             .insert(VirtualPath::parse("oak.RVETREE").unwrap());
-        assert_eq!(result.model_paths().count(), 2);
-        assert_eq!(result.png_paths().count(), 1);
+        for path in ["hero.GLTF", "hero.glb", "hero.BIN", "wall.jpg", "wall.JPEG"] {
+            result.paths.insert(VirtualPath::parse(path).unwrap());
+        }
+        assert_eq!(result.model_paths().count(), 4);
+        assert_eq!(result.model_dependency_paths().count(), 4);
         assert_eq!(result.camera_settings_paths().count(), 1);
         assert_eq!(result.post_process_paths().count(), 1);
         assert_eq!(result.paths_with_extension("rveterrain").count(), 1);

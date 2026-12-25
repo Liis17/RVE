@@ -472,9 +472,9 @@ pub(super) fn prepare_foliage_assets(
         },
         &mut |path| {
             dependencies.borrow_mut().insert(path.to_owned());
-            // Recorded before loading: a missing PNG must bring the tree back when it appears.
-            if crate::assets_fs::is_tree(path) {
-                let textures = project_assets.model_dependencies(path);
+            // Recorded before loading: a missing file must bring the model back when it appears.
+            if crate::assets_fs::is_tree(path) || crate::assets_fs::is_gltf(path) {
+                let textures = project_assets.model_source_dependencies(path);
                 dependencies
                     .borrow_mut()
                     .extend(textures.unwrap_or_default());
@@ -2113,7 +2113,7 @@ impl SceneRenderer {
             &pending,
         );
         let unknown_dependencies_changed = changes.rescan
-            || changes.png_paths().next().is_some()
+            || changes.model_dependency_paths().next().is_some()
             || !changes.directory_paths.is_empty();
         if unknown_dependencies_changed {
             loader.stale_pending();
@@ -4359,7 +4359,7 @@ fn model_reload_plan<T>(
     pending: &[String],
 ) -> ModelReloadPlan {
     let unknown_dependencies_changed = changes.rescan
-        || changes.png_paths().next().is_some()
+        || changes.model_dependency_paths().next().is_some()
         || !changes.directory_paths.is_empty();
     let cached = models
         .iter()
@@ -5666,6 +5666,36 @@ mod tests {
         };
         let plan = model_reload_plan(&fbx_change, &models, &dependencies, &HashSet::new(), &[]);
         assert_eq!(plan.cached, HashSet::from(["/models/a.fbx".to_owned()]));
+    }
+
+    #[test]
+    fn changed_gltf_buffer_reloads_its_model_and_models_that_failed_to_load() {
+        let models = HashMap::from([
+            ("models/a.gltf".to_owned(), Some(())),
+            ("models/b.gltf".to_owned(), Some(())),
+            ("models/failed.gltf".to_owned(), None),
+        ]);
+        let dependencies = HashMap::from([
+            (
+                "models/a.gltf".to_owned(),
+                vec![VirtualPath::parse("models/a.bin").unwrap()],
+            ),
+            (
+                "models/b.gltf".to_owned(),
+                vec![VirtualPath::parse("models/b.bin").unwrap()],
+            ),
+        ]);
+        let changes = AssetChanges {
+            paths: HashSet::from([VirtualPath::parse("models/a.bin").unwrap()]),
+            ..AssetChanges::default()
+        };
+        let pending = ["models/loading.gltf".to_owned()];
+        let plan = model_reload_plan(&changes, &models, &dependencies, &HashSet::new(), &pending);
+        assert_eq!(
+            plan.cached,
+            HashSet::from(["models/a.gltf".to_owned(), "models/failed.gltf".to_owned()])
+        );
+        assert_eq!(plan.pending, HashSet::from(pending));
     }
 
     #[test]
