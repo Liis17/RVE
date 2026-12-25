@@ -15,7 +15,7 @@ An object is skipped when it, or any of its parents, has a dynamic or kinematic 
 
 The mesh is fixed after the bake. Opening doors, spawned prefabs, moving bodies and objects kept by `keep_on_load` do not change it. After a scene change scripts use the mesh of the new scene, or none if that scene has no usable mesh.
 
-The mesh remembers the settings, transforms, colliders, collision models and terrain heights it was baked from. When any of them changes, the file is stale.
+The mesh remembers the settings, transforms, colliders, collision models and terrain heights it was baked from. When any of them changes, the file is stale. When running a loose project, the player checks full-resolution heights across the entire terrain, including chunks outside the streaming distance. Rebake meshes made with the previous terrain hash in the editor. `rve-build` regenerates stale meshes automatically.
 
 | Where the scene runs | Missing, stale or damaged mesh |
 |---|---|

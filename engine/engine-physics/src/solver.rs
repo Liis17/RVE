@@ -46,14 +46,19 @@ pub(crate) struct SolverBody {
 
 impl SolverBody {
     fn from_body(body: &Body) -> Self {
+        let own = |value: Vec3| if body.held { Vec3::ZERO } else { value };
         Self {
             handle: body.handle,
-            kind: body.kind,
+            kind: if body.held {
+                BodyKind::Static
+            } else {
+                body.kind
+            },
             center_of_mass: body.center_of_mass_world(),
-            inverse_mass: body.inverse_mass,
-            inverse_inertia: body.inverse_inertia_world(),
-            linear_velocity: body.linear_velocity,
-            angular_velocity: body.angular_velocity,
+            inverse_mass: body.solver_inverse_mass(),
+            inverse_inertia: body.solver_inverse_inertia_world(),
+            linear_velocity: own(body.linear_velocity),
+            angular_velocity: own(body.angular_velocity),
             character_controller: body.character_controller,
         }
     }
@@ -538,7 +543,9 @@ pub(crate) fn correct_positions(
         if !is_awake_dynamic(body_a) && !is_awake_dynamic(body_b) {
             continue;
         }
-        let inverse_mass_sum = body_a.inverse_mass + body_b.inverse_mass;
+        let (inverse_mass_a, inverse_mass_b) =
+            (body_a.solver_inverse_mass(), body_b.solver_inverse_mass());
+        let inverse_mass_sum = inverse_mass_a + inverse_mass_b;
         if inverse_mass_sum <= f32::MIN_POSITIVE {
             continue;
         }
@@ -550,8 +557,8 @@ pub(crate) fn correct_positions(
             / manifold.contacts.len().max(1) as f32;
         let correction =
             ((penetration - POSITIONAL_SLOP).max(0.0) * POSITIONAL_CORRECTION) / inverse_mass_sum;
-        let translation_a = -manifold.normal * (correction * body_a.inverse_mass);
-        let translation_b = manifold.normal * (correction * body_b.inverse_mass);
+        let translation_a = -manifold.normal * (correction * inverse_mass_a);
+        let translation_b = manifold.normal * (correction * inverse_mass_b);
         if let Some(body) = bodies.get_mut(&BodyHandle(key.first))
             && translation_a != Vec3::ZERO
         {
@@ -596,5 +603,5 @@ fn tangent_basis(normal: Vec3) -> (Vec3, Vec3) {
 }
 
 fn is_awake_dynamic(body: &Body) -> bool {
-    body.kind == BodyKind::Dynamic && !body.sleeping
+    body.is_movable() && !body.sleeping
 }

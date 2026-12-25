@@ -712,6 +712,10 @@ After the write one Undo entry sets `[geo].path`. With heights it also sets `bas
 
 MCP `terrain_geo_import` uses the same job and checks: a terrain `path` or `object`, absolute `files` and `osm`, optional `center` (default: center of the height files) and `size_km`, `output` inside Assets and `overwrite`. It returns a job id; `terrain_generate_status` shows the import in `geo_import` with state, progress, error, report, `settings_error` and attribution, and `terrain_generate_cancel` cancels it.
 
+## Подгрузка чанков в Play
+
+`editor/src/terrain_edit.rs` сохраняет [[Engine/EngineTerrain#Дальние данные тирейна|дальние данные]] в общей транзакции с манифестом и чанками. Inspector и MCP поддерживают `stream_distance`. Расстояние применяется в [[Engine/EngineRuntime#Тирейн сцены|Play отдельным процессом]]. Редактор и встроенный Play работают со всеми чанками.
+
 ## Навигационная сетка
 
 Inspector без выделения показывает Scene → Navigation под Wind (кроме префабов): Add / Remove Navigation, профиль агента, размеры клетки и маска слоёв проходят через `EditorScene::set_navigation` и общую историю Undo. Во время Play поля заблокированы.

@@ -20,7 +20,7 @@ Terrain collision for the starting scene uses the editor's current CPU terrain d
 
 ### Process on
 
-**Process on**. Keep the matching SDK player installed. Press Play to start a separate player. The editor saves dirty terrain before launch and uses temporary snapshots for scene edits and pending prefab registrations. Watch the toolbar for loading, running, stopping, forced termination or exit. Check Console for launch errors, player messages and final status. Stop requests shutdown. A nonresponsive player can be terminated. Embedded Pause, live world queries and editor console commands are unavailable for that process.
+**Process on**. The separate player uses [chunk streaming](../scenes/terrain.md#chunk-streaming). Embedded Play keeps all chunks loaded. Keep the matching SDK player installed. Press Play to start a separate player. The editor saves dirty terrain before launch and uses temporary snapshots for scene edits and pending prefab registrations. Watch the toolbar for loading, running, stopping, forced termination or exit. Check Console for launch errors, player messages and final status. Stop requests shutdown. A nonresponsive player can be terminated. Embedded Pause, live world queries and editor console commands are unavailable for that process.
 
 ### Network
 

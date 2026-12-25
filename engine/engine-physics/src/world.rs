@@ -9,6 +9,7 @@ use crate::broad::{BroadItem, BroadPhase, BroadPhaseOutput, CandidatePair};
 use crate::joint::{Joint, JointDesc, JointHandle};
 use crate::material::PhysicsMaterial;
 use crate::narrow::{ManifoldCache, PairKey, collide};
+use crate::pending::{PendingRegions, swept};
 use crate::query::{
     ColliderTree, QueryCollider, QueryColliderDesc, QueryError, QuerySnapshot, cast_against,
     expand_aabb,
@@ -113,6 +114,8 @@ pub enum BodyChange {
     RemoveJoint {
         handle: JointHandle,
     },
+    /// Заменяет весь набор ожидающих областей тирейна.
+    PendingRegions(PendingRegions),
 }
 
 impl BodyDesc {
@@ -426,9 +429,30 @@ pub(crate) struct Body {
     interpolation_start: Pose,
     /// Поза или коллайдер менялись с последнего `refresh_pairs`.
     pending_refresh: bool,
+    /// Dynamic-тело удержано над ожидающей областью: весь подшаг оно ведёт себя как static, а
+    /// `linear_velocity` и `angular_velocity` хранят скорость, с которой оно продолжит движение.
+    pub(crate) held: bool,
 }
 
 impl Body {
+    /// Dynamic-тело, которое двигает солвер: удержанное ведёт себя как static.
+    pub(crate) fn is_movable(&self) -> bool {
+        self.kind == BodyKind::Dynamic && !self.held
+    }
+
+    /// Обратная масса для солвера и позиционной коррекции.
+    pub(crate) fn solver_inverse_mass(&self) -> f32 {
+        if self.held { 0.0 } else { self.inverse_mass }
+    }
+
+    pub(crate) fn solver_inverse_inertia_world(&self) -> Mat3 {
+        if self.held {
+            Mat3::ZERO
+        } else {
+            self.inverse_inertia_world()
+        }
+    }
+
     pub(crate) fn mark_pose_changed(&mut self) {
         self.aabb = None;
         self.pose_reported = true;
@@ -450,7 +474,7 @@ impl Body {
             return true;
         }
         match self.kind {
-            BodyKind::Dynamic => self.pending_refresh || !self.sleeping,
+            BodyKind::Dynamic => self.pending_refresh || !(self.sleeping || self.held),
             BodyKind::Kinematic => {
                 self.pending_refresh || self.kinematic_target.is_some() || is_moving_kinematic(self)
             }
@@ -498,7 +522,7 @@ impl Body {
     }
 
     fn integrate_velocity(&mut self, gravity: Vec3, dt: f32) {
-        if self.kind != BodyKind::Dynamic || self.sleeping {
+        if !self.is_movable() || self.sleeping {
             return;
         }
         self.linear_velocity += gravity * (self.gravity_scale * dt);
@@ -508,7 +532,7 @@ impl Body {
 
     /// Двигает позу по скорости, уже решённой солвером; вызывается после контактов.
     fn integrate_position(&mut self, dt: f32) {
-        if self.kind != BodyKind::Dynamic || self.sleeping {
+        if !self.is_movable() || self.sleeping {
             return;
         }
         let center = self.center_of_mass_world() + self.linear_velocity * dt;
@@ -597,6 +621,8 @@ pub struct PhysicsWorld {
     /// BVH static-коллайдеров последнего снимка запросов; `query_snapshot` переиспользует его,
     /// пока static-коллайдеры не менялись. `Mutex`, потому что снимок строится по `&self`.
     query_static_tree: Mutex<Option<Arc<ColliderTree>>>,
+    /// Чанки тирейна, тела которых ещё не вставлены.
+    pending_regions: PendingRegions,
     solver_threads: NonZeroUsize,
     #[cfg(test)]
     test_parallel_min_constraints: usize,
@@ -628,6 +654,7 @@ impl PhysicsWorld {
             broadphase_degraded: false,
             collision_matrix: [u32::MAX; PHYSICS_LAYER_COUNT],
             query_static_tree: Mutex::new(None),
+            pending_regions: PendingRegions::default(),
             solver_threads: default_solver_threads(),
             #[cfg(test)]
             test_parallel_min_constraints: crate::solver::PARALLEL_MIN_CONSTRAINTS,
@@ -650,6 +677,11 @@ impl PhysicsWorld {
     /// Задаёт маски слоёв до вставки тел; пары, запрещённые матрицей, не создаются.
     pub fn set_collision_matrix(&mut self, masks: [u32; PHYSICS_LAYER_COUNT]) {
         self.collision_matrix = masks;
+    }
+
+    /// Заменяет ожидающие области тирейна. Удержание тел пересчитывается в начале подшага.
+    pub fn set_pending_regions(&mut self, regions: PendingRegions) {
+        self.pending_regions = regions;
     }
 
     pub fn insert_body(&mut self, desc: BodyDesc) -> Result<BodyHandle, PhysicsWorldError> {
@@ -695,6 +727,7 @@ impl PhysicsWorld {
                 pose_reported: true,
                 interpolation_start: pose,
                 pending_refresh: true,
+                held: false,
             },
         );
         self.next_body_id = self.next_body_id.max(handle.0.saturating_add(1));
@@ -912,6 +945,7 @@ impl PhysicsWorld {
             trigger_pairs,
             self.gravity,
             self.collision_matrix,
+            self.pending_regions.clone(),
             cached_static.as_ref(),
         )?;
         *cached_static = Some(Arc::clone(snapshot.static_tree()));
@@ -930,6 +964,11 @@ impl PhysicsWorld {
         self.bodies.get(&handle).map(|body| body.sleeping)
     }
 
+    /// Удержано ли dynamic-тело над незагруженным чанком тирейна на последнем подшаге.
+    pub fn body_is_held(&self, handle: BodyHandle) -> Option<bool> {
+        self.bodies.get(&handle).map(|body| body.held)
+    }
+
     pub fn active_pair_count(&self) -> usize {
         self.active_pairs.len()
     }
@@ -943,11 +982,47 @@ impl PhysicsWorld {
         crate::island::build(
             self.bodies
                 .values()
-                .filter(|body| body.kind == BodyKind::Dynamic)
+                .filter(|body| body.is_movable())
                 .map(|body| body.handle),
             &self.active_pairs,
             &self.joints,
         )
+    }
+
+    /// Решает, какие dynamic-тела удержаны на этом подшаге: AABB тела, растянутый на перемещение
+    /// подшага, пересекает ожидающую область. Освобождённое тело просыпается с сохранённой
+    /// скоростью, его пары пересчитываются, а накопленные импульсы контактов сбрасываются.
+    fn update_held_bodies(&mut self, dt: f32) -> Result<(), PhysicsWorldError> {
+        let mut released = Vec::new();
+        for body in self.bodies.values_mut() {
+            if !body.held && self.pending_regions.is_empty() {
+                continue;
+            }
+            let held = body.kind == BodyKind::Dynamic
+                && body.collider.enabled
+                && !self.pending_regions.is_empty()
+                && {
+                    let aabb = match body.aabb {
+                        Some(aabb) => aabb,
+                        None => body.collider_aabb()?,
+                    };
+                    let velocity = body.linear_velocity + self.gravity * (body.gravity_scale * dt);
+                    self.pending_regions.overlaps(swept(aabb, velocity * dt))
+                };
+            if body.held && !held {
+                released.push(body.handle);
+            }
+            body.held = held;
+        }
+        for handle in released {
+            if let Some(body) = self.bodies.get_mut(&handle) {
+                body.pending_refresh = true;
+            }
+            self.manifolds.remove_body(handle.0);
+            self.wake_neighbors(handle);
+            self.wake_body(handle);
+        }
+        Ok(())
     }
 
     fn step_substep(
@@ -957,6 +1032,7 @@ impl PhysicsWorld {
     ) -> Result<Vec<PhysicsEvent>, PhysicsWorldError> {
         // Semi-implicit порядок: скорости, контакты и импульсы, затем позы, затем позиционная
         // коррекция. Покоящееся тело не проседает на g·dt² до решения контактов.
+        self.update_held_bodies(dt)?;
         for body in self.bodies.values_mut() {
             body.integrate_velocity(self.gravity, dt);
             body.advance_kinematic(dt, remaining_substeps);
@@ -1006,7 +1082,7 @@ impl PhysicsWorld {
         self.bodies
             .values()
             .filter(|body| {
-                body.kind == BodyKind::Dynamic
+                body.is_movable()
                     && !body.sleeping
                     && body.collider.enabled
                     && !body.collider.trigger
@@ -1023,7 +1099,7 @@ impl PhysicsWorld {
     }
 
     /// CCD быстрых тел: перенос коллайдера от позы до интегрирования к новой проверяется броском
-    /// против включённых static и kinematic не-триггеров, разрешённых матрицей слоёв. При попадании
+    /// против включённых static, kinematic и удержанных не-триггеров, разрешённых матрицей слоёв. При попадании
     /// тело останавливается чуть внутри препятствия; скорость не меняется, а контакт, события и
     /// отскок даёт следующий подшаг. Препятствия, с которыми у тела уже есть пара, пропускаются:
     /// контакт с ними решает солвер, а бросок вдоль опоры иначе остановил бы скольжение.
@@ -1079,7 +1155,7 @@ impl PhysicsWorld {
         let shape = &body.collider.shape;
         let displacement = end.position - start.position;
         for other in self.bodies.values() {
-            let obstacle = matches!(other.kind, BodyKind::Static | BodyKind::Kinematic)
+            let obstacle = !other.is_movable()
                 && other.collider.enabled
                 && !other.collider.trigger
                 && layers_collide(&self.collision_matrix, body.layer, other.layer);
@@ -1174,7 +1250,7 @@ impl PhysicsWorld {
             let fixed = self
                 .bodies
                 .get(&other)
-                .is_some_and(|other| other.kind != BodyKind::Dynamic);
+                .is_some_and(|other| !other.is_movable());
             if let Some(manifold) = pair.manifold.as_ref().filter(|_| fixed) {
                 let depth = manifold
                     .contacts
@@ -1243,6 +1319,7 @@ impl PhysicsWorld {
         let mut changed = Vec::new();
         for body in self.bodies.values() {
             let stationary_blocker = body.kind == BodyKind::Static
+                || body.held
                 || (body.kind == BodyKind::Kinematic && !is_moving_kinematic(body));
             if stationary_blocker
                 && !body.collider.trigger
@@ -1443,11 +1520,11 @@ impl PhysicsWorld {
         let dynamic_awake_a = self
             .bodies
             .get(&first)
-            .is_some_and(|body| body.kind == BodyKind::Dynamic && !body.sleeping);
+            .is_some_and(|body| body.is_movable() && !body.sleeping);
         let dynamic_awake_b = self
             .bodies
             .get(&second)
-            .is_some_and(|body| body.kind == BodyKind::Dynamic && !body.sleeping);
+            .is_some_and(|body| body.is_movable() && !body.sleeping);
         let dynamic_sleeping_a = self
             .bodies
             .get(&first)
@@ -1469,7 +1546,7 @@ impl PhysicsWorld {
         let is_dynamic = |handle: BodyHandle| {
             self.bodies
                 .get(&handle)
-                .is_some_and(|body| body.kind == BodyKind::Dynamic)
+                .is_some_and(|body| body.is_movable())
         };
         let mut graph: BTreeMap<BodyHandle, Vec<BodyHandle>> = BTreeMap::new();
         for (key, pair) in &self.active_pairs {
@@ -1597,6 +1674,10 @@ impl PhysicsWorld {
                 let impulse = force * step_dt;
                 if !impulse.is_finite() {
                     return Err(PhysicsWorldError::InvalidBody);
+                }
+                // Постоянная сила за время удержания накопила бы огромную скорость.
+                if body.held {
+                    return Ok(());
                 }
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
@@ -1765,7 +1846,7 @@ impl PhysicsWorld {
     /// kinematic и не соединено с ним, а в острове нет шарнира с работающим мотором.
     fn update_sleep(&mut self, dt: f32, islands: &[crate::island::Island]) {
         for body in self.bodies.values_mut() {
-            if body.kind != BodyKind::Dynamic || body.sleeping {
+            if !body.is_movable() || body.sleeping {
                 continue;
             }
             if body.linear_velocity.length_squared() <= SLEEP_LINEAR_SPEED.powi(2)
@@ -1832,7 +1913,7 @@ impl PhysicsWorld {
 }
 
 fn is_awake_dynamic(body: &Body) -> bool {
-    body.kind == BodyKind::Dynamic && !body.sleeping
+    body.is_movable() && !body.sleeping
 }
 
 fn is_moving_kinematic(body: &Body) -> bool {
@@ -2047,6 +2128,7 @@ impl StepDriver {
                     Err(PhysicsWorldError::UnknownBody(_)) => {}
                     Err(error) => return Err(error),
                 },
+                BodyChange::PendingRegions(regions) => self.world.set_pending_regions(regions),
             }
         }
         let mut skipped_commands = 0;

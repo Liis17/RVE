@@ -1422,6 +1422,7 @@ impl EditorScene {
             casts_shadow: true,
             collides: true,
             physics_material: None,
+            stream_distance: None,
             resolved_material: None,
         });
 
@@ -5381,7 +5382,8 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect::<Vec<_>>();
-        assert_eq!(files.len(), generated.desc().chunks.len());
+        // Every chunk plus the derived far data file.
+        assert_eq!(files.len(), generated.desc().chunks.len() + 1);
         for coord in &generated.desc().chunks {
             let path = TerrainDesc::chunk_path(
                 &engine_files::VirtualPath::parse("Terrain.rveterrain").unwrap(),

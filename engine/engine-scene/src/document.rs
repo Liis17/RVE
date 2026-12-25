@@ -364,6 +364,16 @@ impl SceneDocument {
                         "terrain не может иметь keep_on_load",
                     ));
                 }
+                if terrain
+                    .stream_distance
+                    .is_some_and(|distance| !distance.is_finite() || distance <= 0.0)
+                {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "terrain.stream_distance должен быть конечным числом больше 0",
+                    ));
+                }
                 require_asset_path(
                     source,
                     &object.id,
@@ -2641,6 +2651,22 @@ id = "camera"
             &terrain("static = true\nkeep_on_load = true\n"),
             "keep_on_load",
         );
+        let radius = |value: &str| {
+            let source = terrain("static = true\n");
+            format!("{source}stream_distance = {value}\n")
+        };
+        let document = parse(&radius("640.5")).unwrap();
+        assert_eq!(
+            document.objects[1]
+                .terrain
+                .as_ref()
+                .unwrap()
+                .stream_distance,
+            Some(640.5)
+        );
+        for value in ["0.0", "-5.0", "inf", "nan"] {
+            error(&radius(value), "stream_distance");
+        }
 
         let child = format!(
             "{ASSET}{VALID}[[objects]]\nid = \"anchor\"\nstatic = true\n[objects.transform]\nscale = [2.0, 2.0, 2.0]\n[[objects]]\nid = \"terrain\"\nparent = \"anchor\"\nstatic = true\n[objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n"
