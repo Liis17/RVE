@@ -3,7 +3,9 @@
 use crate::asset_watch::AssetChanges;
 use engine_files::VirtualPath;
 use engine_scene::SceneDocument;
-use engine_terrain::{ChunkCoord, Terrain, TerrainChunk, TerrainDesc};
+use engine_terrain::{
+    ChunkCoord, Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainFarSource,
+};
 use engine_terrain_gen::GeneratorSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -257,6 +259,8 @@ pub struct EditorTerrain {
     render_error: Option<String>,
     disk_chunks: BTreeSet<ChunkCoord>,
     created_files: BTreeMap<String, Vec<u8>>,
+    /// The derived far data file is missing or was not built from the chunk files on disk.
+    far_outdated: bool,
     manifest_render_dirty: bool,
     changed_chunks: BTreeSet<ChunkCoord>,
     brush_changes: SurfaceChanges,
@@ -580,6 +584,7 @@ impl EditorTerrains {
                         render_error: None,
                         disk_chunks: BTreeSet::new(),
                         created_files: created_files.clone(),
+                        far_outdated: false,
                         manifest_render_dirty: true,
                         changed_chunks,
                         brush_changes: Default::default(),
@@ -1035,13 +1040,13 @@ impl EditorTerrains {
         let dirty = self
             .entries
             .values()
-            .filter(|entry| entry.is_dirty())
+            .filter(|entry| entry.is_dirty() || entry.far_outdated)
             .map(|entry| entry.slot)
             .collect::<Vec<_>>();
         for slot in dirty {
             let entry = self.entries.get(&slot).expect("slot collected above");
             let entry_path = entry.path.clone();
-            let (writes, deletes, current_chunks) = serialized_changes(entry)?;
+            let (writes, deletes, current_chunks) = serialized_changes(assets_root, entry)?;
             let expected = writes
                 .iter()
                 .map(|(path, bytes)| (path.clone(), Some(WriteFingerprint::new(bytes))))
@@ -1063,6 +1068,7 @@ impl EditorTerrains {
             let entry = self.entries.get_mut(&slot).expect("slot collected above");
             entry.disk_chunks = current_chunks;
             entry.dirty = false;
+            entry.far_outdated = false;
             entry.saved_generator = entry.generator.clone();
             entry.created_files.clear();
         }
@@ -1100,6 +1106,7 @@ impl EditorTerrains {
                 render_error: None,
                 disk_chunks,
                 created_files: BTreeMap::new(),
+                far_outdated: false,
                 manifest_render_dirty: true,
                 changed_chunks,
                 brush_changes: Default::default(),
@@ -1177,6 +1184,10 @@ fn entry_touches_path(entry: &EditorTerrain, path: &str) -> bool {
     let Ok(stem) = TerrainDesc::manifest_stem(&virtual_path) else {
         return false;
     };
+    // The far data file is derived from the chunks; losing it does not change the terrain.
+    if far_relative_path(&virtual_path).is_ok_and(|far| far == path) {
+        return false;
+    }
     if path == format!("{stem}.chunks")
         || path.starts_with(&format!("{stem}.chunks/"))
         || format!("{stem}.chunks").starts_with(&format!("{path}/"))
@@ -1219,12 +1230,14 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
         ));
     }
     let mut chunks = Vec::with_capacity(desc.chunks.len());
+    let mut file_lens = BTreeMap::new();
     for &coord in &desc.chunks {
         let chunk_path = TerrainDesc::chunk_path(&virtual_path, coord)
             .map_err(|error| format!("{path}: {error}"))?;
         let chunk_relative = chunk_path.as_str().trim_start_matches('/');
         let bytes = fs::read(assets_root.join(chunk_relative))
             .map_err(|error| format!("{chunk_relative}: {error}"))?;
+        file_lens.insert(coord, bytes.len() as u64);
         chunks.push(
             TerrainChunk::decode(&bytes, coord)
                 .map_err(|error| format!("{chunk_relative}: {error}"))?,
@@ -1232,6 +1245,8 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
     }
     let terrain = Terrain::from_parts(desc, chunks).map_err(|error| format!("{path}: {error}"))?;
     let disk_chunks = terrain.desc().chunks.iter().copied().collect();
+    let far_outdated = !read_far(assets_root, &virtual_path)
+        .is_some_and(|far| far.is_current(terrain.desc(), |coord| file_lens.get(&coord).copied()));
     let generator = load_generator(assets_root, path);
     Ok((
         EditorTerrain {
@@ -1248,13 +1263,28 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
             render_error: None,
             disk_chunks,
             created_files: BTreeMap::new(),
+            far_outdated,
             manifest_render_dirty: true,
         },
         recovered,
     ))
 }
 
-fn serialized_changes(entry: &EditorTerrain) -> Result<SerializedChanges, String> {
+fn far_relative_path(manifest_path: &VirtualPath) -> Result<String, String> {
+    let path = TerrainDesc::far_path(manifest_path).map_err(|error| error.to_string())?;
+    Ok(path.as_str().trim_start_matches('/').to_owned())
+}
+
+/// Reads the derived far data file; a missing or damaged file is rebuilt by the next Save.
+fn read_far(assets_root: &Path, manifest_path: &VirtualPath) -> Option<TerrainFar> {
+    let path = far_relative_path(manifest_path).ok()?;
+    TerrainFar::decode(&fs::read(assets_root.join(path)).ok()?).ok()
+}
+
+fn serialized_changes(
+    assets_root: &Path,
+    entry: &EditorTerrain,
+) -> Result<SerializedChanges, String> {
     let manifest_path = entry.path.trim_start_matches('/').to_owned();
     let virtual_path = VirtualPath::parse(&entry.path).map_err(|error| error.to_string())?;
     let current_chunks = entry
@@ -1265,6 +1295,35 @@ fn serialized_changes(entry: &EditorTerrain) -> Result<SerializedChanges, String
         .copied()
         .collect::<BTreeSet<_>>();
     let mut writes = Vec::new();
+    if entry.dirty || entry.far_outdated {
+        let chunks = entry.terrain.chunks().collect::<Vec<_>>();
+        let encoded = parallel_map(&chunks, |(coord, chunk)| {
+            let bytes = chunk.encode().map_err(|error| error.to_string())?;
+            Ok((**coord, bytes, chunk.content_hash()))
+        })?;
+        let sources = encoded
+            .iter()
+            .map(|(coord, bytes, content_hash)| {
+                let source = TerrainFarSource {
+                    file_len: bytes.len() as u64,
+                    content_hash: *content_hash,
+                };
+                (*coord, source)
+            })
+            .collect();
+        let far = TerrainFar::from_terrain(
+            &entry.terrain,
+            read_far(assets_root, &virtual_path).as_ref(),
+            &sources,
+        )
+        .and_then(|far| far.encode())
+        .map_err(|error| error.to_string())?;
+        writes.push((far_relative_path(&virtual_path)?, far));
+        for (coord, bytes, _) in encoded {
+            let path = TerrainDesc::chunk_path(&virtual_path, coord).map_err(|e| e.to_string())?;
+            writes.push((path.as_str().trim_start_matches('/').to_owned(), bytes));
+        }
+    }
     if entry.dirty {
         let manifest = entry
             .terrain
@@ -1273,15 +1332,6 @@ fn serialized_changes(entry: &EditorTerrain) -> Result<SerializedChanges, String
             .map_err(|error| error.to_string())?
             .into_bytes();
         writes.push((manifest_path, manifest));
-        let chunks = entry.terrain.chunks().collect::<Vec<_>>();
-        writes.extend(parallel_map(&chunks, |(coord, chunk)| {
-            let path =
-                TerrainDesc::chunk_path(&virtual_path, **coord).map_err(|e| e.to_string())?;
-            Ok((
-                path.as_str().trim_start_matches('/').to_owned(),
-                chunk.encode().map_err(|e| e.to_string())?,
-            ))
-        })?);
         writes.extend(
             entry
                 .created_files
@@ -1757,6 +1807,72 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, chunk.encode().unwrap()).unwrap();
         }
+        let far = root.join(far_relative_path(&virtual_path).unwrap());
+        fs::create_dir_all(far.parent().unwrap()).unwrap();
+        fs::write(far, far_data(terrain).encode().unwrap()).unwrap();
+    }
+
+    fn far_data(terrain: &Terrain) -> TerrainFar {
+        let mut builder = engine_terrain::TerrainFarBuilder::new(terrain.desc());
+        for (_, chunk) in terrain.chunks() {
+            builder
+                .add(chunk, chunk.encode().unwrap().len() as u64)
+                .unwrap();
+        }
+        builder.finish().unwrap()
+    }
+
+    #[test]
+    fn save_updates_far_data_and_restores_a_missing_or_stale_file() {
+        let root = root("far-data");
+        let path = "island.rveterrain";
+        let far_file = root.join("island.chunks/far.rvetfar");
+        let mut original = terrain();
+        original.add_chunk(ChunkCoord::new(1, 0)).unwrap();
+        write_fixture(&root, path, &original);
+        let doc = SceneDocument::parse(
+            "main.rvescene",
+            "[[assets]]\npath = \"/island.rveterrain\"\n[[objects]]\nid = \"terrain\"\nstatic = true\n[objects.terrain]\nterrain = \"/island.rveterrain\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        let read = || TerrainFar::decode(&fs::read(&far_file).unwrap()).unwrap();
+
+        let (mut terrains, _) = EditorTerrains::load_for_document(&doc, &root).unwrap();
+        let slot = terrains.slot_for_path(path).unwrap();
+        terrains
+            .apply_edit(
+                &TerrainEdit::AddChunk {
+                    slot,
+                    coord: ChunkCoord::new(0, 1),
+                },
+                true,
+            )
+            .unwrap();
+        terrains.save_dirty(&root).unwrap();
+        let saved = terrains.by_slot(slot).unwrap().terrain().clone();
+        assert_eq!(read(), far_data(&saved));
+        assert!(terrains.is_expected_write("island.chunks/far.rvetfar", &root));
+
+        // An unchanged terrain writes nothing while the file is current.
+        fs::write(&far_file, b"marker").unwrap();
+        terrains.save_dirty(&root).unwrap();
+        assert_eq!(fs::read(&far_file).unwrap(), b"marker");
+
+        for stale in [None, Some(far_data(&original).encode().unwrap())] {
+            match stale {
+                Some(bytes) => fs::write(&far_file, bytes).unwrap(),
+                None => fs::remove_file(&far_file).unwrap(),
+            }
+            let (mut terrains, _) = EditorTerrains::load_for_document(&doc, &root).unwrap();
+            assert!(!terrains.is_dirty());
+            assert!(!entry_touches_path(
+                terrains.by_slot(slot).unwrap(),
+                "island.chunks/far.rvetfar"
+            ));
+            terrains.save_dirty(&root).unwrap();
+            assert_eq!(read(), far_data(&saved));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1869,13 +1985,15 @@ mod tests {
                 render_error: None,
                 disk_chunks: old.desc().chunks.iter().copied().collect(),
                 created_files: BTreeMap::new(),
+                far_outdated: false,
                 manifest_render_dirty: false,
                 changed_chunks: BTreeSet::new(),
                 brush_changes: Default::default(),
                 generator: new_generator.clone(),
                 saved_generator: old_generator.clone(),
             };
-            let (writes, deletes, _) = serialized_changes(&entry).unwrap();
+            let (writes, deletes, _) =
+                serialized_changes(Path::new("unused-assets-root"), &entry).unwrap();
             let probe_root = root("operation-count");
             write_fixture(&probe_root, path, &old);
             if let GeneratorState::Loaded(settings) = &old_generator {
@@ -1922,6 +2040,12 @@ mod tests {
                     "failure point {fail_after} left a mixed terrain file set"
                 );
                 assert_eq!(
+                    fs::read(root.join("island.chunks/far.rvetfar")).unwrap(),
+                    far_data(reloaded.terrain()).encode().unwrap(),
+                    "failure point {fail_after} left far data of another version"
+                );
+                assert!(!reloaded.far_outdated);
+                assert_eq!(
                     reloaded.generator(),
                     if reloaded.terrain() == &new {
                         &entry.generator
@@ -1953,17 +2077,19 @@ mod tests {
             render_error: None,
             disk_chunks: old.desc().chunks.iter().copied().collect(),
             created_files: BTreeMap::new(),
+            far_outdated: false,
             manifest_render_dirty: false,
             changed_chunks: BTreeSet::new(),
             brush_changes: Default::default(),
             generator: GeneratorState::Missing,
             saved_generator: GeneratorState::Missing,
         };
-        let (writes, deletes, _) = serialized_changes(&entry).unwrap();
-        for fail_before in [9, 10, 11, 12, 13] {
+        let (writes, deletes, _) =
+            serialized_changes(Path::new("unused-assets-root"), &entry).unwrap();
+        for fail_before in [12, 13, 14, 15, 16, 17, 18] {
             let root = root(&format!("rollback-failure-{fail_before}"));
             write_fixture(&root, path, &old);
-            let mut ops = FileOps::with_before_failure(8, fail_before);
+            let mut ops = FileOps::with_before_failure(11, fail_before);
             let result = write_transaction_with_ops(
                 &root,
                 &journal_path(path).unwrap(),
@@ -1973,14 +2099,14 @@ mod tests {
                 &mut BTreeSet::new(),
             );
             assert!(result.is_err(), "rollback operation {fail_before}");
-            assert!(ops.failed_after.contains(&8));
+            assert!(ops.failed_after.contains(&11));
             assert!(ops.failed_before.contains(&fail_before));
             let journal_file = root.join("island.chunks/.save-journal");
             assert!(
                 journal_file.exists(),
                 "failed rollback operation {fail_before} must remain recoverable"
             );
-            if fail_before == 9 {
+            if fail_before == 12 {
                 let has_backup = [&root, &root.join("island.chunks")]
                     .into_iter()
                     .any(|folder| {
@@ -2020,13 +2146,15 @@ mod tests {
             render_error: None,
             disk_chunks: old.desc().chunks.iter().copied().collect(),
             created_files: BTreeMap::new(),
+            far_outdated: false,
             manifest_render_dirty: false,
             changed_chunks: BTreeSet::new(),
             brush_changes: Default::default(),
             generator: GeneratorState::Missing,
             saved_generator: GeneratorState::Missing,
         };
-        let (writes, deletes, _) = serialized_changes(&entry).unwrap();
+        let (writes, deletes, _) =
+            serialized_changes(Path::new("unused-assets-root"), &entry).unwrap();
         let root = root("cleanup-failure");
         write_fixture(&root, path, &old);
         let mut ops = FileOps::with_remove_failure();
@@ -2291,7 +2419,11 @@ mod tests {
         assert_eq!(entries.by_slot(slot).unwrap().revision(), revision);
         assert!(!entries.by_slot(slot).unwrap().manifest_render_dirty());
         assert!(entries.by_slot(slot).unwrap().changed_chunks().is_empty());
-        let (writes, deletes, _) = serialized_changes(entries.by_slot(slot).unwrap()).unwrap();
+        let (writes, deletes, _) = serialized_changes(
+            Path::new("unused-assets-root"),
+            entries.by_slot(slot).unwrap(),
+        )
+        .unwrap();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, generator_path(path));
         assert!(deletes.is_empty());

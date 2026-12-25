@@ -263,7 +263,12 @@ impl TerrainFar {
         if written != payload.len() {
             return Err(invalid("the payload has an invalid length"));
         }
-        let chunks = payload.chunks_exact(RECORD_LEN).map(read_record).collect();
+        let chunks = payload
+            .as_chunks::<RECORD_LEN>()
+            .0
+            .iter()
+            .map(|record| read_record(record))
+            .collect();
         Self::from_records(cell_size, height_step, chunks)
     }
 

@@ -28,7 +28,7 @@ use engine_scene::{
     ShaderAsset, ShaderPropertyDefault, expand,
 };
 use engine_script::{ScriptInterruptHandle, lite_properties};
-use engine_terrain::{Terrain, TerrainChunk, TerrainDesc};
+use engine_terrain::{Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainFarSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,8 @@ pub(crate) struct ProjectBuild {
     pub(crate) _prepared_model_temp: Option<Arc<TempDir>>,
     /// Keeps staged ready audio files alive until `build_project_archives` has consumed them.
     pub(crate) _prepared_audio_temp: Option<Arc<TempDir>>,
+    /// Keeps generated terrain far data alive until `build_project_archives` has consumed it.
+    pub(crate) _terrain_far_temp: Option<Arc<TempDir>>,
     pub(crate) model_preparation_mode: ModelPreparationMode,
 }
 
@@ -115,6 +117,36 @@ struct AssetPreparers {
     models: ModelPreparer,
     audio: AudioPreparer,
     acoustics: AcousticPreparer,
+    terrain_far: TerrainFarFiles,
+}
+
+/// Дальние данные тирейна, построенные из чанков: файлу из проекта сборка не доверяет.
+#[derive(Default)]
+struct TerrainFarFiles {
+    temp_dir: Option<TempDir>,
+    files: BTreeMap<VirtualPath, PathBuf>,
+}
+
+impl TerrainFarFiles {
+    fn write(&mut self, path: &VirtualPath, bytes: &[u8]) -> Result<(), BuildError> {
+        if self.files.contains_key(path) {
+            return Ok(());
+        }
+        let directory = match &self.temp_dir {
+            Some(directory) => directory,
+            None => self
+                .temp_dir
+                .insert(TempDir::create(&std::env::temp_dir(), "rve-build-far")?),
+        };
+        let file = directory
+            .path()
+            .join(format!("{}.rvetfar", self.files.len()));
+        fs::write(&file, bytes).map_err(|error| {
+            BuildError::operational(format!("не удалось записать {}: {error}", file.display()))
+        })?;
+        self.files.insert(path.clone(), file);
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -312,6 +344,7 @@ fn prepare_with_resources(
     let mut preparers = AssetPreparers {
         models: ModelPreparer::new(&project_dir, model_mode),
         audio: AudioPreparer::new(&project_dir, model_mode),
+        terrain_far: TerrainFarFiles::default(),
         acoustics: AcousticPreparer::new(
             &project_dir,
             &settings.audio,
@@ -602,6 +635,8 @@ fn prepare_with_resources(
                 source.to_path_buf()
             } else if let Some(source) = preparers.audio.file_for(path) {
                 source.to_path_buf()
+            } else if let Some(source) = preparers.terrain_far.files.get(path) {
+                source.clone()
             } else if let Some(source) = preparers.acoustics.file_for(path) {
                 source.to_path_buf()
             } else if preparers.acoustics.is_implicit_path(path) {
@@ -640,6 +675,7 @@ fn prepare_with_resources(
         heavy_scripts,
         _prepared_model_temp: prepared_model_temp,
         _prepared_audio_temp: prepared_audio_temp,
+        _terrain_far_temp: preparers.terrain_far.temp_dir.map(Arc::new),
         model_preparation_mode: model_mode,
     })
 }
@@ -858,6 +894,22 @@ fn note_dependency(
     }
 }
 
+fn record_usage(
+    usages: &mut BTreeMap<VirtualPath, AssetUsage>,
+    path: &VirtualPath,
+    owner: &Owner,
+    list_archive: Option<&str>,
+    walk: &mut AssetWalk<'_, '_>,
+) {
+    usages.entry(path.clone()).or_default().add_owner(owner);
+    if let Some(archive) = list_archive {
+        add_explicit_archive(usages, path, owner, archive.to_owned());
+        if let Some(trace) = walk.trace.as_deref_mut() {
+            trace.record_list_archive(path, owner, archive);
+        }
+    }
+}
+
 fn record_asset_recursive(
     usages: &mut BTreeMap<VirtualPath, AssetUsage>,
     sources: &AssetSources<'_>,
@@ -870,13 +922,7 @@ fn record_asset_recursive(
     if walk.preparers.acoustics.should_ignore_asset(path) {
         return Ok(());
     }
-    usages.entry(path.clone()).or_default().add_owner(owner);
-    if let Some(archive) = list_archive {
-        add_explicit_archive(usages, path, owner, archive.to_owned());
-        if let Some(trace) = walk.trace.as_deref_mut() {
-            trace.record_list_archive(path, owner, archive);
-        }
-    }
+    record_usage(usages, path, owner, list_archive, walk);
     if !visited.insert(path.clone()) {
         return Ok(());
     }
@@ -1221,6 +1267,7 @@ fn record_terrain_dependencies(
         .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
     let mut chunks = Vec::with_capacity(desc.chunks.len());
     let mut chunk_paths = Vec::with_capacity(desc.chunks.len());
+    let mut far_sources = BTreeMap::new();
     for &coord in &desc.chunks {
         let chunk_path = TerrainDesc::chunk_path(path, coord)
             .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
@@ -1232,11 +1279,33 @@ fn record_terrain_dependencies(
             .map_err(|error| resource_error(&format!("чанк тирейна {chunk_label}"), error))?;
         let chunk = TerrainChunk::decode(&bytes, coord)
             .map_err(|error| BuildError::input(format!("чанк тирейна {chunk_label}: {error}")))?;
+        far_sources.insert(
+            coord,
+            TerrainFarSource {
+                file_len: bytes.len() as u64,
+                content_hash: chunk.content_hash(),
+            },
+        );
         chunks.push(chunk);
         chunk_paths.push(chunk_path);
     }
     let terrain = Terrain::from_parts(desc, chunks)
         .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+
+    let far_path = TerrainDesc::far_path(path)
+        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    let far = TerrainFar::from_terrain(&terrain, None, &far_sources)
+        .and_then(|far| far.encode())
+        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    walk.preparers.terrain_far.write(&far_path, &far)?;
+    note_dependency(
+        walk.trace.as_deref_mut(),
+        owner,
+        path,
+        &far_path,
+        "дальние данные тирейна",
+    );
+    record_usage(usages, &far_path, owner, list_archive, walk);
 
     for chunk_path in chunk_paths {
         note_dependency(
