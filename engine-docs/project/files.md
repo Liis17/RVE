@@ -19,6 +19,8 @@ A virtual path selects the same resource in loose development files and packed g
 
 ### Terrain assets
 
+The editor saves derived [far data](../scenes/terrain.md#derived-far-data) in `<stem>.chunks/far.rvetfar`. Keep the manifest and all source chunks together. The builder regenerates the far file even if the project already contains one.
+
 A terrain uses a `.rveterrain` manifest and a sibling `<stem>.chunks/` folder of `.rvetchunk` files. Optional `<stem>.rveterraingen` stores editor-only generation settings. The settings can refer to an editor-only `.rvegeo` file, an imported [real-world area](../editor/real-world-terrain.md), and to a heightmap. Manage the group through Project; builds use saved chunks and exclude the settings file, the area and heightmaps used only for generation. See [Terrain generation](../editor/terrain-generation.md) for the complete settings format and workflows.
 
 ### Baked scene data

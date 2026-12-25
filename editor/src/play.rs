@@ -1297,28 +1297,31 @@ impl PlaySession {
         self.frame = frame_time.frame;
         self.watchdog
             .set_deadline(Some(Instant::now() + self.time_limit));
-        self.host.update_frame(&mut self.world, frame_time);
+        self.host
+            .update_frame_with_animation(&mut self.world, frame_time, |host, world| {
+                self.animation.apply(host.drain_animation_requests());
+                let events = self.animation.advance(frame_time.dt);
+                let mut finished = Vec::new();
+                let mut markers = Vec::new();
+                for event in events {
+                    match event {
+                        AnimationEvent::Finished { object, motion } => {
+                            finished.push((object, motion))
+                        }
+                        AnimationEvent::Marker {
+                            object,
+                            motion,
+                            clip,
+                            marker,
+                        } => markers.push((object, motion, clip, marker)),
+                    }
+                }
+                host.queue_animation_events(world, finished);
+                host.set_animation_matches(self.animation.matches());
+                markers
+            });
         self.watchdog.set_deadline(None);
         self.gamepad_requests = self.host.take_gamepad_requests();
-        // Порядок как в runtime: запросы скриптов, затем время; события уйдут в следующий update.
-        self.animation.apply(self.host.drain_animation_requests());
-        let events = self.animation.advance(frame_time.dt);
-        let mut finished = Vec::new();
-        let mut markers = Vec::new();
-        for event in events {
-            match event {
-                AnimationEvent::Finished { object, motion } => finished.push((object, motion)),
-                AnimationEvent::Marker {
-                    object,
-                    motion,
-                    clip,
-                    marker,
-                } => markers.push((object, motion, clip, marker)),
-            }
-        }
-        self.host.queue_animation_events(&self.world, finished);
-        self.host.queue_animation_markers(&self.world, markers);
-        self.host.set_animation_matches(self.animation.matches());
         if let Some(network) = &mut self.network {
             network.apply(&mut self.world, &mut self.host);
         }
@@ -2956,6 +2959,7 @@ local Hero = {}
 function Hero:on_start()
   rve.find("hero"):play_animation("Walk", { loop = false })
 end
+function Hero:on_late_update() rve.log_info("late") end
 function Hero:on_message(sender, name, value)
   rve.log_info(name .. ":" .. value)
 end
@@ -3017,6 +3021,37 @@ return Hero
 
     #[test]
     fn animation_marker_reaches_play_script_before_animation_finished() {
+        let source = r#"
+local Hero = {}
+function Hero:on_update()
+  rve.log_info("update")
+  if rve.time.frame == 3 then
+    rve.start_coroutine(function() rve.log_info("resume") end)
+    rve.send("hero", "ordinary", true)
+    rve.timer.after(0.25, function() rve.log_info("timer") end)
+  end
+end
+function Hero:on_late_update()
+  if rve.time.frame == 1 then rve.find("hero"):play_animation("Walk", {loop=false}) end
+  rve.log_info("late")
+end
+function Hero:on_animation_marker(marker, motion, clip)
+  assert(motion == "Walk" and clip == "Walk")
+  rve.log_info(marker)
+  if rve.time.frame == 4 then
+    rve.send("hero", "reply", true)
+    local hero = rve.find("hero")
+    hero:play_animation("Walk", {loop=false})
+    hero:set_animation_speed(4)
+  end
+end
+function Hero:on_message(sender, name, value)
+  assert(sender == "hero")
+  if name == "animation_finished" then assert(value == "Walk") end
+  rve.log_info(name)
+end
+return Hero
+"#;
         let document = document(ANIMATED_SCENE);
         let world = World::from_document(&document).unwrap();
         let mut model = crate::viewport::animation::test_support::walk_model();
@@ -3036,7 +3071,7 @@ return Hero
             world,
             None,
             &InputSettings::default(),
-            |_| Ok(ANIMATED_HERO.to_owned()),
+            |_| Ok(source.to_owned()),
             PlayPrefabs::default(),
             Vec::new(),
             &PhysicsSettings::default(),
@@ -3046,23 +3081,21 @@ return Hero
         )
         .unwrap();
 
-        for _ in 0..12 {
-            session.step(0.1).unwrap();
+        for frame in 1..=6 {
+            session.step(0.25).unwrap();
+            let messages: Vec<_> = session
+                .drain_events()
+                .into_iter()
+                .map(|event| event.message)
+                .collect();
+            let expected = match frame {
+                4 => vec!["update", "resume", "ordinary", "timer", "late", "last_step"],
+                5 => vec!["update", "animation_finished", "reply", "late", "last_step"],
+                6 => vec!["update", "animation_finished", "late"],
+                _ => vec!["update", "late"],
+            };
+            assert_eq!(messages, expected, "frame {frame}");
         }
-        let messages: Vec<_> = session
-            .drain_events()
-            .into_iter()
-            .map(|event| event.message)
-            .collect();
-        let marker = messages
-            .iter()
-            .position(|message| message == "animation_marker:last_step:Walk:Walk")
-            .expect("the Lua marker hook runs in Play");
-        let finished = messages
-            .iter()
-            .position(|message| message == "animation_finished:Walk")
-            .expect("animation_finished remains a message in Play");
-        assert!(marker < finished, "{messages:?}");
         assert!(session.drain_animation_warnings().is_empty());
     }
 

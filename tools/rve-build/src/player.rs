@@ -1772,6 +1772,7 @@ mod tests {
             _prepared_lit: None,
             _prepared_model_temp: None,
             _prepared_audio_temp: None,
+            _terrain_far_temp: None,
             model_preparation_mode: crate::models::ModelPreparationMode::Direct,
         }
     }

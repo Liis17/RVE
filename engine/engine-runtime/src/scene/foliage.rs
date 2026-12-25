@@ -5,7 +5,7 @@ use engine_terrain::{TerrainFoliageKind, TerrainFoliageType};
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     resources: &ResourceHandle,
-    terrain: &Terrain,
+    desc: &TerrainDesc,
     warn: &mut impl FnMut(&TerrainFoliageType, &str),
     set: &mut RenderAssetSet,
     load_model: &mut impl FnMut(&str) -> Result<Model, String>,
@@ -15,7 +15,7 @@ pub(super) fn prepare(
     let mut disabled = HashSet::new();
     let mut billboards = HashMap::new();
     let assets = Assets::with_resources(resources.clone());
-    for ty in &terrain.desc().foliage_types {
+    for ty in &desc.foliage_types {
         check_scene_interrupted(interrupted)?;
         let model_path = ty.model.as_deref().and_then(|p| VirtualPath::parse(p).ok());
         let mut cooked = None;
@@ -365,7 +365,7 @@ mod tests {
                 mesh.material.base_color = color;
                 let (disabled, mut billboards) = prepare(
                     &resources,
-                    &terrain,
+                    terrain.desc(),
                     &mut |_, error| panic!("{error}"),
                     &mut RenderAssetSet::default(),
                     &mut |_| Ok(tree.clone()),
@@ -512,7 +512,7 @@ mod tests {
             let mut warnings = Vec::new();
             let (disabled, billboards) = prepare(
                 &resources,
-                &terrain,
+                terrain.desc(),
                 &mut |ty, error| warnings.push((ty.id, error.to_owned())),
                 &mut set,
                 &mut |_| unreachable!(),

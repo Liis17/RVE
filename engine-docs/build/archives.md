@@ -20,6 +20,10 @@ For another example, a glTF image shared by metallic-roughness and occlusion pro
 
 Loose projects, custom Surface properties, separate metallic and roughness maps, height, terrain layers and HDR environments keep their existing formats. The builder can regenerate `.rve/texture-cache` from source assets.
 
+### Terrain data
+
+For every packaged terrain, the builder validates the source chunks and generates [far data](../scenes/terrain.md#derived-far-data) alongside them. For example, `/terrain/hill.rveterrain` uses `/terrain/hill.chunks/far.rvetfar`. Rebuild the game after editing chunks. A missing or corrupt far file prevents the archived scene from loading.
+
 ### Game archive assignment
 
 1. `base.rvepak` contains enabled scene files, the app icon, migration script, localization tables, included splash media and generated `/rve/project.toml`, `/rve/assets.toml` and `/rve/prefabs.toml`. Assigning a required base file elsewhere fails.

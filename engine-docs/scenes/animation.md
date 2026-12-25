@@ -65,6 +65,8 @@ The filename stem of each additional file becomes its clip name; a file with sev
 
 ### `[[objects.animator.markers]]`
 
+Runtime and editor Play deliver markers after late update in the script frame that advances the clip. A marker at the end of a one-shot clip runs before the next frame's `animation_finished` message.
+
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `clip` | string | required | Nonempty source clip |

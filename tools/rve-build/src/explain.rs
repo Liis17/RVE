@@ -812,6 +812,8 @@ mod tests {
             "{chunk}"
         );
         assert!(chunk.contains("чанк тирейна"), "{chunk}");
+        let far = explain(root.path(), "/terrain/island.chunks/far.rvetfar");
+        assert!(far.contains("дальние данные тирейна"), "{far}");
 
         let texture = explain(root.path(), "/textures/ground.png");
         assert!(

@@ -251,6 +251,7 @@ pub(crate) fn make_snapshot(
         draws,
         particles,
         fog_volumes,
+        terrain_output: None,
         terrains,
         leaf_obstacles: if leaf_collisions {
             engine_scene_render::leaves::obstacles(world)

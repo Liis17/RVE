@@ -2,6 +2,7 @@ use std::fmt;
 
 use glam::{Quat, Vec3};
 
+use crate::pending::swept;
 use crate::query::{QueryError, QueryFilter, QueryHit, QueryOverrides, QuerySnapshot};
 use crate::world::{BodyHandle, BodyKind};
 use crate::{GeometryError, Pose, Shape};
@@ -200,6 +201,22 @@ impl CharacterController {
         // заваливать её в пол и ступени. Вокруг Y капсула симметрична, поэтому поворот не нужен.
         let origin = start_pose.position;
         let shape = self.capsule()?;
+        // Земли под незагруженным чанком ещё нет: персонаж ждёт её на месте. Опора объявляется,
+        // чтобы скрипт не накапливал скорость падения за время ожидания.
+        let mut reach = shape.aabb(Pose::new(origin, Quat::IDENTITY)?)?;
+        reach.min.y -= self.snap_distance;
+        if snapshot
+            .pending_regions()
+            .overlaps(swept(reach, displacement))
+        {
+            return Ok(CharacterMoveResult {
+                translation: Vec3::ZERO,
+                blocked_displacement: displacement,
+                grounded: true,
+                hits: Vec::new(),
+                degraded: false,
+            });
+        }
         let overrides = QueryOverrides {
             excluded,
             enabled: enabled_overrides,

@@ -13,6 +13,7 @@ mod island;
 pub mod joint;
 mod material;
 pub mod narrow;
+mod pending;
 pub mod query;
 pub mod ray;
 pub mod scene;
@@ -41,6 +42,7 @@ pub use narrow::{
     GJK_MAX_ITERATIONS, MAX_MANIFOLD_POINTS, MAX_MESH_CANDIDATES, ManifoldCache, NarrowphaseError,
     PairKey, collide, distance,
 };
+pub use pending::PendingRegions;
 pub use query::{
     MAX_QUERY_CANDIDATES, MAX_SHAPE_CAST_ITERATIONS, QueryBodyState, QueryError, QueryFilter,
     QueryHit, QueryOverrides, QuerySnapshot,
@@ -49,8 +51,8 @@ pub use ray::{Ray, RayHit, raycast};
 pub use scene::{
     ModelGeometry, ModelMesh, ObjectWorldTransform, PhysicsSceneBinding, PhysicsSceneBody,
     PhysicsSceneDesc, PhysicsSceneError, PhysicsSceneSync, PhysicsSceneSyncError, ShapeCache,
-    character_capsule_shape, character_controller_scaled, joint_kind, object_world_transform,
-    primitive_collider_shape,
+    TerrainChunkShape, character_capsule_shape, character_controller_scaled, joint_kind,
+    object_world_transform, primitive_collider_shape,
 };
 pub use shape::{Aabb, MassProperties, Pose, Shape};
 pub use thread::{

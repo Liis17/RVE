@@ -244,6 +244,7 @@ Use a static root with identity rotation and scale. `parent`, `keep_on_load`, co
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `terrain` | path | required | Declared `.rveterrain` grid |
+| `stream_distance` | finite float > 0 | automatic | Full chunk radius in metres. Invalid values reject the scene. Values below eight times the resolved LOD base distance are raised to that minimum with a warning. See [Chunk streaming](terrain.md#chunk-streaming). |
 | `casts_shadow` | bool | true | Include in shadow pass |
 | `collides` | bool | true | One static collision body per chunk of an active object; omitted when true on save |
 | `physics_material` | path | absent | Declared `.rvephysmat`; all chunks use it. Without it: friction 0.5, bounciness 0 |
@@ -289,6 +290,7 @@ id = "ground"
 static = true
 [objects.terrain]
 terrain = "/Ground.rveterrain"
+stream_distance = 640.0
 collides = true
 physics_material = "/ground.rvephysmat"
 [[objects]]
@@ -459,6 +461,7 @@ Dynamic bodies require a root and exclude triangle meshes. Static objects allow 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `kind` | string | dynamic | dynamic, static or kinematic |
+| `ccd` | string | auto | [Continuous collision detection](../physics/simulation.md#continuous-collision-detection) accepts auto, off or on. Scene and prefab writers omit auto. |
 | `mass` | number | 1 | Positive body mass |
 | `linear_damping` | number | 0 | Nonnegative translation damping |
 | `angular_damping` | number | 0.05 | Nonnegative spin damping |

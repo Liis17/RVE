@@ -1,6 +1,6 @@
 [package]
 name = "rve-build"
-version = "0.37.0"
+version = "0.38.0"
 edition.workspace = true
 license.workspace = true
 
@@ -31,3 +31,7 @@ png.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[[test]]
+name = "terrain_navigation"
+path = "../../engine/engine-nav-scene/tests/terrain_navigation.rs"

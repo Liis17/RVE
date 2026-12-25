@@ -32,6 +32,7 @@ mod profiling;
 mod scene;
 mod scene_switch;
 mod splash_screen;
+mod terrain_stream;
 
 use activation::{ActivationFailure, InstanceOutcome, PendingActivation, acquire_or_activate};
 use cli::{PlayerArgs, SERVER_USAGE, USAGE};

@@ -2,7 +2,8 @@ use std::num::NonZeroUsize;
 
 use super::*;
 use crate::{
-    BodyChange, BodyDesc, PhysicsCommand, PhysicsEvent, PhysicsWorld, Shape, StepDriver, StepResult,
+    BodyChange, BodyDesc, BodyKind, PhysicsCommand, PhysicsEvent, PhysicsWorld, Shape, StepDriver,
+    StepResult,
 };
 
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
@@ -236,6 +237,32 @@ fn distance_limits_work_as_a_rope_and_a_rod() {
         assert!((length - 1.0).abs() < 0.01, "{length}");
     }
     assert!((world.body_pose(rope).unwrap().position.y + 2.0).abs() < 0.02);
+}
+
+#[test]
+fn ccd_impact_breaks_a_link_in_the_same_step_once() {
+    let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+    let lead = world.insert_body(ball(at(-1., 0., 0.))).unwrap();
+    let tail = world.insert_body(ball(at(-2., 0., 0.))).unwrap();
+    let mut joint = pair_joint(&world, JointKind::Fixed, lead, tail, -Vec3::X * 1.5);
+    joint.break_force = Some(1.);
+    world.insert_joint(JointHandle(1), joint).unwrap();
+    world
+        .insert_body(BodyDesc::static_collider(
+            Shape::cuboid(Vec3::new(0.01, 2., 2.)).unwrap(),
+            Pose::IDENTITY,
+        ))
+        .unwrap();
+    let mut driver = StepDriver::new(world, 60, 4).unwrap();
+    let commands = [lead, tail].map(|body| PhysicsCommand::SetVelocity {
+        body,
+        velocity: Vec3::X * 100.,
+    });
+    let result = driver.advance_step(driver.fixed_dt(), commands).unwrap();
+    assert_eq!(breaks(&result.events), 1);
+    assert!(driver.world().body_pose(lead).unwrap().position.x < 0.);
+    assert_eq!(driver.world().joint_count(), 0);
+    assert_eq!(breaks(&step(&mut driver, vec![]).events), 0);
 }
 
 #[test]
@@ -522,6 +549,7 @@ fn losing_the_last_dynamic_body_is_rejected_and_removed_bodies_drop_their_joints
         mass: 1.0,
         linear_damping: 0.0,
         angular_damping: 0.0,
+        ccd: Default::default(),
         gravity_scale: 1.0,
         lock_rotation: false,
     };
@@ -575,6 +603,7 @@ fn joints_are_inserted_after_commands_that_make_a_participant_dynamic() {
                 mass: 1.0,
                 linear_damping: 0.0,
                 angular_damping: 0.0,
+                ccd: Default::default(),
                 gravity_scale: 1.0,
                 lock_rotation: false,
             }],

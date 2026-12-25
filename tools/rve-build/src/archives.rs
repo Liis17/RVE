@@ -140,7 +140,10 @@ pub(crate) fn build_project_archives(
         if Path::new(path.as_str())
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvetchunk"))
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("rvetchunk")
+                    || extension.eq_ignore_ascii_case("rvetfar")
+            })
         {
             input.codec = Some(Codec::None);
         }
@@ -256,7 +259,9 @@ pub(crate) mod tests {
         CatalogLimits, Codec,
     };
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
-    use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+    use engine_terrain::{
+        ChunkCoord, Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainLayer,
+    };
     use png::{BitDepth, ColorType, Encoder};
     use std::collections::BTreeMap;
     use std::fs;
@@ -1064,6 +1069,11 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     fn terrain_manifest_chunks_and_layer_png_are_packed_with_the_scene() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-terrain").unwrap();
         let expected_chunk = create_terrain_project(project_root.path());
+        // Устаревший файл проекта не должен попасть в архив.
+        let project_far = project_root
+            .path()
+            .join("Assets/terrain/island.chunks/far.rvetfar");
+        fs::write(&project_far, b"stale").unwrap();
         fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n[geo]\npath = '/area.rvegeo'\n").unwrap();
         let area = project_root.path().join("Assets/area.rvegeo");
         fs::write(&area, b"editor-only area").unwrap();
@@ -1111,6 +1121,29 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         assert!(!archive.read_all(&manifest_path).unwrap().is_empty());
         assert_eq!(archive.read_all(&chunk_path).unwrap(), expected_chunk);
         assert!(!archive.read_all(&texture_path).unwrap().is_empty());
+
+        let far_path = VirtualPath::parse("/terrain/island.chunks/far.rvetfar").unwrap();
+        assert_eq!(registry.assets()[&far_path], "scene-main");
+        assert_eq!(archive.stat(&far_path).unwrap().codec, Codec::None);
+        let far = TerrainFar::decode(&archive.read_all(&far_path).unwrap()).unwrap();
+        let coord = ChunkCoord::new(0, 0);
+        let chunk = TerrainChunk::decode(&expected_chunk, coord).unwrap();
+        assert_eq!(far.chunks().len(), 1);
+        let record = far.chunk(coord).unwrap();
+        assert_eq!(record.file_len(), expected_chunk.len() as u64);
+        assert_eq!(*record.content_hash(), chunk.content_hash());
+        assert_eq!(fs::read(&project_far).unwrap(), b"stale");
+
+        // Без файла в проекте архив содержит те же дальние данные.
+        fs::remove_file(&project_far).unwrap();
+        let project = prepare_project(project_root.path()).unwrap();
+        let without_far = project_root.path().join("out-without-far");
+        build_project_archives(&project, &without_far, BuildCompression::default(), None).unwrap();
+        let rebuilt = Archive::open_file(without_far.join("scene-main.rvepak")).unwrap();
+        assert_eq!(
+            rebuilt.read_all(&far_path).unwrap(),
+            archive.read_all(&far_path).unwrap()
+        );
     }
 
     fn attach_foliage(root: &Path) {
