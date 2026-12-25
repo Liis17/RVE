@@ -29,7 +29,7 @@ Export `.gltf` with separate files, `.gltf` with embedded data or `.glb`. The sc
 |---|---|
 | Scene | The default scene, otherwise the first one. A file without scenes is loaded whole |
 | Primitives | Triangles, strips and fans. Points and lines are skipped. Parts follow file node order, then primitive order; `materials` uses this order |
-| Node transforms | Baked into the parts. Mirrored nodes keep front faces and normal maps correct |
+| Node transforms | Baked into the parts. Mirrored nodes keep front faces and normal maps correct. See [collapsed scale](#collapsed-scale) for nodes with zero scale |
 | Normals and tangents | Read from the file. Missing normals become flat; missing tangents are generated when the part has UVs |
 | Accessors | Sparse and normalized integer accessors are supported |
 | Skins | All `JOINTS_n`/`WEIGHTS_n` sets, reduced to the four largest influences. The transform of the skinned mesh node is ignored, as the specification requires |
@@ -47,12 +47,21 @@ These cases stop the import with an error that names the model:
 - A buffer is missing or shorter than declared, an accessor leaves its buffer, or the node hierarchy has a cycle.
 - Textures of one material use different UV sets or different `KHR_texture_transform` values. The engine stores one UV set per vertex.
 - A sampler uses `CLAMP_TO_EDGE` or `MIRRORED_REPEAT` and the UVs leave the 0–1 range. The engine always repeats textures. Inside 0–1 these modes are accepted.
-- A factor or `alphaCutoff` is outside 0–1. HDR emission needs `KHR_materials_emissive_strength`.
+- A factor or `alphaCutoff` is outside 0–1. `emissiveFactor` is checked before `emissiveStrength` multiplies it, so HDR emission needs `KHR_materials_emissive_strength`. A negative `emissiveStrength` is also an error.
 - A `matrix` of a skeleton or animated node has shear and cannot be split into translation, rotation and scale.
 
 These features are ignored without an error: vertex colors, morph targets, cameras, lights, nearest filtering and optional extensions such as clearcoat or unlit.
 
 The editor watches buffers and images next to the model and reloads it when they change. Renaming or moving a file in the Project panel with **Update references** rewrites the URIs inside `.gltf` and `.glb`; moving the model itself recalculates them. A release contains the prebuilt model and its external PNG files. Buffers and JPEG images are stored inside the prebuilt model, JPEG as lossless PNG.
+
+#### Collapsed scale
+
+A rigid mesh node can have a scale of 0 on one or more axes in the rest pose. A prop revealed by animation is one example. The result depends on whether the model contains a skin or animations.
+
+- With a skeleton the importer bakes the geometry using 1 for collapsed axes of the node and its parents. With an `animator` the part is collapsed in the rest pose and any clip can scale it up. Without an `animator` the part is drawn in full size at its place, and model bounds and mesh colliders use the same full size. Remove the node from the file if the part must not appear there.
+- Without a skeleton nothing can restore the scale, so the part stays collapsed.
+
+For a degenerate world transform, the importer replaces local scales smaller than 0.000001 in absolute value when baking vertices. If the result is still degenerate, bounds, colliders and rendering without an animator use mesh-local coordinates. A node that stores a collapsed transform as `matrix` instead of `scale` cannot be split into translation, rotation and scale and stops the import of a model with a skeleton.
 
 ### PNG textures
 

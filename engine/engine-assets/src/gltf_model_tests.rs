@@ -479,6 +479,25 @@ fn material_factors_outside_the_renderer_range_are_errors() {
             json!({ "emissiveFactor": [-1.0, 0.0, 0.0] }),
             "emissiveFactor",
         ),
+        (
+            json!({ "emissiveFactor": [0.0, 1.5, 0.0] }),
+            "emissiveFactor",
+        ),
+        // Слабый множитель не делает недопустимый исходный фактор допустимым.
+        (
+            json!({
+                "emissiveFactor": [2.0, 0.0, 0.0],
+                "extensions": { "KHR_materials_emissive_strength": { "emissiveStrength": 0.25 } },
+            }),
+            "emissiveFactor",
+        ),
+        (
+            json!({
+                "emissiveFactor": [1.0, 0.0, 0.0],
+                "extensions": { "KHR_materials_emissive_strength": { "emissiveStrength": -1.0 } },
+            }),
+            "emissiveStrength",
+        ),
     ] {
         let message = Doc::with_material(material).decode_failure();
         assert!(message.contains(name), "{message}");
@@ -1005,4 +1024,175 @@ fn rewriting_references_changes_only_uri_strings() {
     let chunks = glb_chunks(&rewritten).unwrap();
     assert_eq!(chunks[1], (GLB_BIN, &b"abc\0"[..]));
     assert!(gltf_references(b"{", path).is_err());
+}
+
+/// Вершины части после палитры, в которой каждый узел скелета стоит в позе `pose`.
+fn posed_vertices(
+    model: &Model,
+    pose: impl Fn(&ModelNode) -> ModelTransform,
+) -> Vec<(ModelVertex, [f32; 3])> {
+    let skeleton = model.skeleton.as_ref().unwrap();
+    let mut world: Vec<Mat4> = Vec::new();
+    for node in &skeleton.nodes {
+        let parent = node.parent.map_or(Mat4::IDENTITY, |parent| world[parent]);
+        world.push(parent * transform_matrix(pose(node)));
+    }
+    let mesh = &model.meshes[0];
+    let skin = mesh.skin.as_ref().unwrap();
+    mesh.vertices
+        .iter()
+        .zip(&skin.joints)
+        .map(|(vertex, joints)| {
+            let joint = &skeleton.joints[joints[0] as usize];
+            let palette = world[joint.node] * Mat4::from_cols_array_2d(&joint.inverse_bind);
+            let posed = palette.transform_point3(vertex.position.into());
+            (*vertex, posed.to_array())
+        })
+        .collect()
+}
+
+#[test]
+fn collapsed_rest_scale_keeps_the_geometry_for_animation() {
+    let shift = Vec3::new(2.0, 0.0, 0.0);
+    let turn = Quat::from_rotation_z(0.6);
+    // Масштаб узла, поворот родителя; ожидаемая поза считается напрямую из `world * vertex`.
+    for (scale, parent_rotation) in [
+        ([0.0, 0.0, 0.0], Quat::IDENTITY),
+        ([1.0, 0.0, 1.0], Quat::IDENTITY),
+        ([1.0, 0.0, 1.0], turn),
+        ([1e-9, 1e-9, 1e-9], turn),
+    ] {
+        let mut doc = Doc::new();
+        let quad = doc.quad();
+        let mesh = doc.mesh(quad);
+        doc.push(
+            "nodes",
+            json!({ "name": "Root", "rotation": parent_rotation.to_array(), "children": [1] }),
+        );
+        doc.push(
+            "nodes",
+            json!({
+                "name": "Prop", "mesh": mesh, "translation": shift.to_array(),
+                "rotation": turn.to_array(), "scale": scale,
+            }),
+        );
+        animate(
+            &mut doc,
+            Some("Appear"),
+            (1, "scale"),
+            "LINEAR",
+            &[0.0, 1.0],
+            &[scale, [1.0; 3]],
+        );
+        let temp = TempAssets::new("collapsed");
+        doc.write(&temp, "prop");
+        let model = temp.assets().load_model("/prop.gltf").unwrap();
+        let world = |scale: [f32; 3]| {
+            Mat4::from_quat(parent_rotation)
+                * Mat4::from_scale_rotation_translation(scale.into(), turn, shift)
+        };
+        let expect = |matrix: Mat4| QUAD.map(|point| matrix.transform_point3(point.into()));
+
+        let rest = posed_vertices(&model, |node| node.rest);
+        let shown = posed_vertices(&model, |node| {
+            let mut pose = node.rest;
+            if node.name == "Prop" {
+                pose.scale = model.animations[0].tracks[0].scale[1].value;
+            }
+            pose
+        });
+        let (rest_expected, full) = (expect(world(scale)), expect(world([1.0; 3])));
+        let (min, max) = model.bounds().unwrap();
+        assert_close(min, full.into_iter().reduce(Vec3::min).unwrap().to_array());
+        assert_close(max, full.into_iter().reduce(Vec3::max).unwrap().to_array());
+        for index in 0..QUAD.len() {
+            assert_close(rest[index].1, rest_expected[index].to_array());
+            assert_close(shown[index].1, full[index].to_array());
+            // Без аниматора, для границ и коллайдера часть стоит на месте в полном размере.
+            assert_close(shown[index].0.position, full[index].to_array());
+            let normal = shown[index].0.normal;
+            assert!((Vec3::from(normal).length() - 1.0).abs() < 1e-5);
+        }
+        assert_prebuilt_matches(&temp, "/prop.gltf", &[]);
+    }
+}
+
+#[test]
+fn collapsed_parent_keeps_the_geometry_of_its_children() {
+    let mut doc = Doc::new();
+    let quad = doc.quad();
+    let mesh = doc.mesh(quad);
+    doc.push(
+        "nodes",
+        json!({ "name": "Root", "translation": [0.0, 3.0, 0.0], "scale": [0.0, 0.0, 0.0], "children": [1] }),
+    );
+    doc.push(
+        "nodes",
+        json!({ "name": "Prop", "mesh": mesh, "translation": [2.0, 0.0, 0.0], "scale": [2.0, 2.0, 2.0] }),
+    );
+    animate(
+        &mut doc,
+        None,
+        (0, "scale"),
+        "LINEAR",
+        &[0.0, 1.0],
+        &[[0.0; 3], [1.0; 3]],
+    );
+    let model = doc.load().unwrap();
+    let shown = posed_vertices(&model, |node| ModelTransform {
+        scale: node
+            .rest
+            .scale
+            .map(|scale| if scale == 0.0 { 1.0 } else { scale }),
+        ..node.rest
+    });
+    for ((_, position), [x, y, z]) in shown.into_iter().zip(QUAD) {
+        assert_close(position, [2.0 * x + 2.0, 2.0 * y + 3.0, 2.0 * z]);
+    }
+}
+
+#[test]
+fn ordinary_and_static_nodes_bake_their_world_matrix() {
+    // Обратимый узел со скелетом: маленький и зеркальный масштаб вырожденным не считается.
+    for scale in [[0.001; 3], [-2.0, 1.0, 0.001]] {
+        let mut doc = Doc::new();
+        let quad = doc.quad();
+        let mesh = doc.mesh(quad);
+        doc.push(
+            "nodes",
+            json!({ "mesh": mesh, "translation": [2.0, 0.0, 0.0], "scale": scale }),
+        );
+        animate(
+            &mut doc,
+            None,
+            (0, "translation"),
+            "LINEAR",
+            &[0.0],
+            &[[2.0, 0.0, 0.0]],
+        );
+        let model = doc.load().unwrap();
+        for ((vertex, posed), point) in posed_vertices(&model, |node| node.rest)
+            .into_iter()
+            .zip(QUAD)
+        {
+            let expected = std::array::from_fn(|axis| {
+                point[axis] * scale[axis] + if axis == 0 { 2.0 } else { 0.0 }
+            });
+            assert_close(vertex.position, expected);
+            assert_close(posed, expected);
+        }
+    }
+    // Модель без скелета оживить нечем: сплющенный узел остаётся плоским.
+    let mut doc = Doc::new();
+    let quad = doc.quad();
+    let mesh = doc.mesh(quad);
+    doc.push(
+        "nodes",
+        json!({ "mesh": mesh, "translation": [2.0, 0.0, 0.0], "scale": [1.0, 0.0, 1.0] }),
+    );
+    let model = doc.load().unwrap();
+    assert!(model.skeleton.is_none());
+    for (vertex, [x, _, z]) in model.meshes[0].vertices.iter().zip(QUAD) {
+        assert_close(vertex.position, [x + 2.0, 0.0, z]);
+    }
 }

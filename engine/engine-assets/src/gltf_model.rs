@@ -44,6 +44,9 @@ const VIRTUAL_ELEMENT_LIMIT: usize = 16 * 1024 * 1024;
 /// Частота ключей, в которые запекается CUBICSPLINE.
 const SPLINE_RATE: f64 = 60.0;
 
+/// Масштаб оси, ниже которого матрица считается вырожденной: вершины после неё не восстановить.
+const MIN_SCALE: f32 = 1e-6;
+
 /// Допуск выхода UV за [0, 1] у текстур без повтора.
 const CLAMP_TOLERANCE: f32 = 1e-3;
 
@@ -780,6 +783,34 @@ impl NodeTable {
         })
     }
 
+    /// Обратимая матрица, в которой запекаются вершины узла с жёсткой привязкой.
+    ///
+    /// Обычно это мировая матрица позы покоя. Если узел или его предок в покое сплющен (масштаб 0
+    /// до первого ключа анимации), вырожденные оси берутся с масштабом 1: анимация сможет
+    /// вернуть геометрию, а саму позу покоя даёт палитра.
+    fn bind_world(&self, root: &json::Root, node: usize) -> Result<Mat4, String> {
+        if usable_rigid_bind(self.world[node]) {
+            return Ok(self.world[node]);
+        }
+        let mut bind = Mat4::IDENTITY;
+        let mut next = Some(node);
+        while let Some(node) = next {
+            let mut local = local_transform(&root.nodes[node], node)?;
+            for scale in &mut local.scale {
+                if scale.abs() < MIN_SCALE {
+                    *scale = 1.0;
+                }
+            }
+            bind = transform_matrix(local) * bind;
+            next = self.parents[node];
+        }
+        Ok(if usable_rigid_bind(bind) {
+            bind
+        } else {
+            Mat4::IDENTITY
+        })
+    }
+
     /// Скелет нужен при skin или дорожках анимации: тогда кости получают все части.
     fn needs_skeleton(&self, root: &json::Root, animations: &[ModelAnimation]) -> bool {
         !animations.is_empty()
@@ -862,7 +893,6 @@ struct SkeletonBuilder {
     skeleton: ModelSkeleton,
     names: HashSet<String>,
     nodes: HashMap<usize, usize>,
-    rigid: HashMap<usize, u32>,
     skins: HashMap<usize, SkinBinding>,
 }
 
@@ -900,26 +930,17 @@ impl SkeletonBuilder {
         Ok(index)
     }
 
-    /// Жёсткая привязка части к собственному узлу.
+    /// Жёсткая привязка частей к собственному узлу: матрица запекания вершин и кость.
+    /// `inverse_bind` обратна матрице запекания, поэтому палитра даёт `world(t) * vertex`.
     fn rigid_joint(
         &mut self,
         root: &json::Root,
         table: &NodeTable,
         node: usize,
-    ) -> Result<u32, String> {
-        if let Some(&joint) = self.rigid.get(&node) {
-            return Ok(joint);
-        }
+    ) -> Result<(Mat4, u32), String> {
         let index = self.node(root, table, node)?;
-        let world = table.world[node];
-        let inverse_bind = if is_invertible(world) {
-            world.inverse()
-        } else {
-            Mat4::IDENTITY
-        };
-        let joint = self.push_joint(index, inverse_bind)?;
-        self.rigid.insert(node, joint);
-        Ok(joint)
+        let bake = table.bind_world(root, node)?;
+        Ok((bake, self.push_joint(index, bake.inverse())?))
     }
 
     /// Кости skin. Трансформация узла меша по спецификации не участвует, поэтому вершины
@@ -969,6 +990,18 @@ fn is_invertible(matrix: Mat4) -> bool {
     matrix.determinant() != 0.0 && matrix.inverse().is_finite()
 }
 
+/// Матрица обратима без потери геометрии. Определитель сравнивается после нормировки осей: у
+/// сплющенной и повёрнутой матрицы он из-за округления не равен нулю точно.
+fn usable_rigid_bind(matrix: Mat4) -> bool {
+    let linear = Mat3::from_mat4(matrix);
+    let axes = [linear.x_axis, linear.y_axis, linear.z_axis];
+    if axes.iter().any(|axis| axis.length() < MIN_SCALE) {
+        return false;
+    }
+    let [x, y, z] = axes.map(|axis| axis / axis.length());
+    x.cross(y).dot(z).abs() > MIN_SCALE && is_invertible(matrix)
+}
+
 // Геометрия.
 
 struct Parts<'a> {
@@ -1001,15 +1034,16 @@ impl Parts<'_> {
                     palette: Some(binding.joints.clone()),
                 }
             }
-            (Some(skeleton), None) => Placement {
-                bake: self.nodes.world[node],
-                rigid: Some(
-                    skeleton
-                        .rigid_joint(&file.root, self.nodes, node)
-                        .map_err(decode)?,
-                ),
-                palette: None,
-            },
+            (Some(skeleton), None) => {
+                let (bake, joint) = skeleton
+                    .rigid_joint(&file.root, self.nodes, node)
+                    .map_err(decode)?;
+                Placement {
+                    bake,
+                    rigid: Some(joint),
+                    palette: None,
+                }
+            }
             (None, _) => Placement {
                 bake: self.nodes.world[node],
                 rigid: None,
@@ -1468,15 +1502,17 @@ impl Textures {
             .as_ref()
             .and_then(|extensions| extensions.emissive_strength.as_ref())
             .map_or(1.0, |strength| strength.emissive_strength.0);
-        let emissive = material.emissive_factor.0.map(|value| value * strength);
-        if !emissive
-            .iter()
-            .all(|value| value.is_finite() && *value >= 0.0)
-        {
+        if !(strength.is_finite() && strength >= 0.0) {
             return Err(context(
-                "emissiveFactor должен быть конечным и не меньше нуля".to_owned(),
+                "emissiveStrength должен быть конечным и не меньше нуля".to_owned(),
             ));
         }
+        let [red, green, blue] = material.emissive_factor.0;
+        let emissive = [
+            factor(red, "emissiveFactor")? * strength,
+            factor(green, "emissiveFactor")? * strength,
+            factor(blue, "emissiveFactor")? * strength,
+        ];
         let normal_scale = material
             .normal_texture
             .as_ref()
