@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Spot Light">
   <g fill="none" stroke="#a7803d" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="7.5" y="2.5" width="9" height="6" rx="1.5" fill="#605032"/>
-    <path d="M9 8.5 3.669 17.905M15 8.5l5.331 9.405"/>
-    <ellipse cx="12" cy="18.5" rx="8.5" ry="3" fill="#605032"/>
+    <path d="M6.5 7.5 9 2.5h6l2.5 5Z" fill="#605032"/>
+    <path d="M8.5 11h7l4.85 7.54H3.65Z" fill="#605032"/>
+    <ellipse cx="12" cy="19" rx="8.5" ry="2.5" fill="#a7803d"/>
   </g>
 </svg>
