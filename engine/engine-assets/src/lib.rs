@@ -4,17 +4,21 @@
 //! вида `/model/cube.fbx`: такой путь указывает на файл `assets/model/cube.fbx`.
 
 mod animation;
+#[cfg(feature = "gltf")]
+mod gltf_model;
 mod prebuilt;
 mod skin;
 mod tree;
 
 pub use animation::{ModelAnimation, ModelKey, ModelMarker, ModelTrack};
+#[cfg(feature = "gltf")]
+pub use gltf_model::{gltf_references, rewrite_gltf_references};
 /// Возвращает `true`, если байты начинаются с сигнатуры готовой модели.
 pub use prebuilt::{PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION, is_prebuilt_model};
 pub use skin::{ModelInheritMode, ModelJoint, ModelNode, ModelSkeleton, ModelSkin, ModelTransform};
 pub use tree::{ModelTreeKind, ModelTreeSurface, ModelTreeVertex};
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 use bevy_mikktspace::{Geometry, TangentSpace};
 use engine_resources::{ResourceError, ResourceErrorKind, ResourceHandle, ResourceStat};
 use engine_tree::TreeAsset;
@@ -65,6 +69,7 @@ pub struct ModelVertex {
     ///
     /// Bitangent равен `cross(normal, tangent.xyz) * w` и указывает в сторону роста
     /// исходного FBX `v`, то есть в сторону убывания `uv.y` (загрузчик пишет `uv.y = 1 − v`).
+    /// В glTF `v` уже направлен вниз, поэтому `uv` и `w` файла переносятся без изменений.
     /// `[0, 0, 0, 0]` — tangent отсутствует: у модели нет UV или базис вырожденный.
     pub tangent: [f32; 4],
 }
@@ -91,7 +96,8 @@ impl ModelMesh {
     }
 }
 
-/// Режим альфы: у FBX извлекается из opacity, у листвы деревьев — вырезание по порогу.
+/// Режим альфы: у FBX извлекается из opacity, у glTF задан материалом, у листвы деревьев —
+/// вырезание по порогу.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ModelAlphaMode {
     #[default]
@@ -153,7 +159,7 @@ impl Default for ModelMaterial {
 
 /// Модель, собранная из всех мешей файла в мировом пространстве сцены.
 ///
-/// `skeleton` и `animations` заданы, если в FBX есть skin или анимационные стеки;
+/// `skeleton` и `animations` заданы, если в файле есть skin или анимационные стеки;
 /// иначе модель статическая, как и раньше.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
@@ -337,11 +343,12 @@ impl Assets {
         decode_hdr(&bytes).map_err(|message| AssetError::Decode { path, message })
     }
 
-    /// Загружает модель: FBX с PNG-текстурами материалов или дерево `.rvetree`.
+    /// Загружает модель: FBX, glTF (`.gltf`, `.glb`) или дерево `.rvetree`.
     ///
     /// Внешняя текстура ищется по пути, записанному в FBX относительно файла модели,
     /// а затем по имени файла рядом с моделью. Встроенные в FBX PNG тоже поддерживаются.
-    /// Дерево генерируется из параметров файла и не требует feature `fbx`.
+    /// Буферы и изображения glTF читаются только из каталога ресурсов относительно модели.
+    /// Дерево генерируется из параметров файла и не требует features `fbx` и `gltf`.
     pub fn load_model(&self, asset_path: &str) -> Result<Model, AssetError> {
         self.load_model_cancellable(asset_path, &AtomicBool::new(false))
     }
@@ -359,19 +366,34 @@ impl Assets {
             let tree = tree::parse(&self.read_asset(asset_path, &path)?, &path)?;
             return tree::build(&tree, &path, self, cancel);
         }
-        require_extension(&path, "fbx")?;
+        require_model_extension(&path)?;
         check_cancel(cancel, &path)?;
         let bytes = self.read_model_asset(asset_path, &path)?;
+        let virtual_path = virtual_asset_path(asset_path);
         if prebuilt::is_prebuilt_model(&bytes) {
-            load_prebuilt_model(&bytes, &path, &virtual_asset_path(asset_path), self, cancel)
+            let prepared = decode_prebuilt(&bytes, &path)?;
+            assemble_model(prepared, &path, &virtual_path, self, cancel)
+        } else if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                let prepared =
+                    gltf_model::prepare(&bytes, &virtual_path, &path, cancel, &mut |file| {
+                        self.read_source_file(file)
+                    })?;
+                assemble_model(prepared, &path, &virtual_path, self, cancel)
+            }
+            #[cfg(not(feature = "gltf"))]
+            {
+                Err(unsupported_source(&path, "glTF"))
+            }
         } else {
             #[cfg(feature = "fbx")]
             {
-                load_fbx(&bytes, &virtual_asset_path(asset_path), &path, self, cancel)
+                load_fbx(&bytes, &virtual_path, &path, self, cancel)
             }
             #[cfg(not(feature = "fbx"))]
             {
-                Err(unsupported_fbx(&path))
+                Err(unsupported_source(&path, "FBX"))
             }
         }
     }
@@ -384,78 +406,110 @@ impl Assets {
         tree::build(tree, Path::new("<tree>"), self, &AtomicBool::new(false))
     }
 
-    /// Преобразует FBX в версионированный артефакт готовой модели.
-    #[cfg(feature = "fbx")]
+    /// Преобразует FBX или glTF в версионированный артефакт готовой модели.
+    #[cfg(any(feature = "fbx", feature = "gltf"))]
     pub fn convert_model(&self, asset_path: &str) -> Result<Vec<u8>, AssetError> {
-        let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
-        let bytes = self.read_model_asset(asset_path, &path)?;
-        self.convert_model_from_bytes(asset_path, &bytes)
+        self.convert_model_source(&self.read_model_source(asset_path)?)
     }
 
-    /// Преобразует переданный снимок FBX в артефакт готовой модели.
-    ///
-    /// Метод позволяет сборщику хешировать и преобразовывать одни и те же байты, не перечитывая
-    /// исходный файл между этими операциями.
-    #[cfg(feature = "fbx")]
+    /// Преобразует переданные байты модели в артефакт готовой модели; внешние буферы и JPEG
+    /// glTF читаются с диска.
+    #[cfg(any(feature = "fbx", feature = "gltf"))]
     pub fn convert_model_from_bytes(
         &self,
         asset_path: &str,
         bytes: &[u8],
     ) -> Result<Vec<u8>, AssetError> {
+        self.convert_model_source(&self.model_source_from_bytes(asset_path, bytes.to_vec())?)
+    }
+
+    /// Читает файл модели вместе с внешними файлами, которые попадают внутрь готовой модели.
+    ///
+    /// Снимок позволяет сборщику хешировать и преобразовывать одни и те же байты, не перечитывая
+    /// исходные файлы между этими операциями.
+    pub fn read_model_source(&self, asset_path: &str) -> Result<ModelSource, AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
-        let virtual_path = virtual_asset_path(asset_path);
-        let scene = load_fbx_scene(bytes, &virtual_path, &path)?;
-        let mut meshes = Vec::new();
-        let prepared = prepare_fbx_parts(&scene, &path, &AtomicBool::new(false), |mesh, _| {
-            meshes.push(mesh);
-            Ok(())
-        })?;
-        if meshes.is_empty() && !prepared.has_animation_stacks {
+        require_model_extension(&path)?;
+        let bytes = self.read_model_asset(asset_path, &path)?;
+        self.model_source_from_bytes(asset_path, bytes)
+    }
+
+    /// Как [`Self::read_model_source`], но файл самой модели уже прочитан.
+    pub fn model_source_from_bytes(
+        &self,
+        asset_path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<ModelSource, AssetError> {
+        let path = self.resolve(asset_path)?;
+        require_model_extension(&path)?;
+        let path_in_assets = virtual_asset_path(asset_path);
+        let mut files = Vec::new();
+        if is_gltf(&path) && !prebuilt::is_prebuilt_model(&bytes) {
+            #[cfg(feature = "gltf")]
+            for file in gltf_model::embedded_files(&bytes, &path_in_assets, &path)? {
+                match self.read_source_file(&file.path) {
+                    Ok(bytes) => files.push((file.path, bytes)),
+                    // Изображение может не использоваться ни одним материалом; если оно нужно,
+                    // об отсутствии сообщит преобразование.
+                    Err(error) if !file.required && is_missing_texture_candidate(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            #[cfg(not(feature = "gltf"))]
+            return Err(unsupported_source(&path, "glTF"));
+        }
+        // Повторяющиеся URI дают один файл, порядок не зависит от порядка записей в glTF.
+        files.sort_by(|left: &(String, Vec<u8>), right| left.0.cmp(&right.0));
+        Ok(ModelSource {
+            path: path_in_assets,
+            bytes,
+            files,
+        })
+    }
+
+    /// Преобразует снимок исходных файлов в артефакт готовой модели.
+    #[cfg(any(feature = "fbx", feature = "gltf"))]
+    pub fn convert_model_source(&self, source: &ModelSource) -> Result<Vec<u8>, AssetError> {
+        let path = self.resolve(&source.path)?;
+        let prepared = if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                gltf_model::prepare(
+                    &source.bytes,
+                    &source.path,
+                    &path,
+                    &AtomicBool::new(false),
+                    &mut |file| source.file(file, self),
+                )?
+            }
+            #[cfg(not(feature = "gltf"))]
+            {
+                return Err(unsupported_source(&path, "glTF"));
+            }
+        } else {
+            #[cfg(feature = "fbx")]
+            {
+                prepare_fbx(&source.bytes, &source.path, &path)?
+            }
+            #[cfg(not(feature = "fbx"))]
+            {
+                return Err(unsupported_source(&path, "FBX"));
+            }
+        };
+        if prepared.meshes.is_none() && !prepared.has_animation_stacks {
             return Err(AssetError::Decode {
                 path,
                 message: "в модели нет треугольников".to_owned(),
             });
         }
-        let (skeleton, model_animations) = if meshes.is_empty() {
-            (None, Vec::new())
-        } else if let Some(builder) = prepared.skeleton_builder {
-            let animations =
-                animation::bake_model_animations(&builder, &scene).map_err(|message| {
-                    AssetError::Decode {
-                        path: path.clone(),
-                        message,
-                    }
-                })?;
-            (Some(builder.finish()), animations)
-        } else {
-            (None, Vec::new())
-        };
-        let clips = animation::bake_clip_file(
-            &scene,
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("clip"),
-        )
-        .map_err(|message| AssetError::Decode {
-            path: path.clone(),
-            message,
-        })?;
-        prebuilt::encode(&prebuilt::PreparedModel {
-            texture_references: prepared.texture_references,
-            meshes: (!meshes.is_empty()).then_some(meshes),
-            skeleton,
-            model_animations,
-            has_animation_stacks: prepared.has_animation_stacks,
-            clips,
-        })
-        .map_err(|message| AssetError::Decode { path, message })
+        prebuilt::encode(&prepared).map_err(|message| AssetError::Decode { path, message })
     }
 
-    /// Загружает клипы из FBX, в котором нет мешей, например файл Mixamo только с анимацией.
+    /// Загружает клипы файла FBX или glTF; мешей в нём может не быть, например в файле Mixamo
+    /// только с анимацией.
     ///
-    /// Имя клипа — stem файла; если в файле несколько стеков, имя формируется как `stem:stack`.
+    /// Имя клипа — stem файла; если в файле несколько стеков (анимаций glTF), имя
+    /// формируется как `stem:stack`.
     /// Узлы сопоставляются со скелетом модели позже, по именам.
     pub fn load_animations(&self, asset_path: &str) -> Result<Vec<ModelAnimation>, AssetError> {
         let path = self.resolve(asset_path)?;
@@ -465,17 +519,36 @@ impl Assets {
                 message: "дерево .rvetree не содержит анимаций".to_owned(),
             });
         }
-        require_extension(&path, "fbx")?;
+        require_model_extension(&path)?;
         let bytes = self.read_model_asset(asset_path, &path)?;
+        let no_clips = |path| AssetError::Decode {
+            path,
+            message: "нет анимационных стеков с ключами".to_owned(),
+        };
         if prebuilt::is_prebuilt_model(&bytes) {
             let model = decode_prebuilt(&bytes, &path)?;
             if model.clips.is_empty() {
-                return Err(AssetError::Decode {
-                    path,
-                    message: "нет анимационных стеков с ключами".to_owned(),
-                });
+                return Err(no_clips(path));
             }
             return Ok(model.clips);
+        }
+        if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                let clips = gltf_model::clips(
+                    &bytes,
+                    &virtual_asset_path(asset_path),
+                    &path,
+                    &mut |file| self.read_source_file(file),
+                )?;
+                return if clips.is_empty() {
+                    Err(no_clips(path))
+                } else {
+                    Ok(clips)
+                };
+            }
+            #[cfg(not(feature = "gltf"))]
+            return Err(unsupported_source(&path, "glTF"));
         }
         #[cfg(feature = "fbx")]
         {
@@ -491,34 +564,56 @@ impl Assets {
                     message,
                 })?;
             if clips.is_empty() {
-                return Err(AssetError::Decode {
-                    path,
-                    message: "нет анимационных стеков с ключами".to_owned(),
-                });
+                return Err(no_clips(path));
             }
             Ok(clips)
         }
         #[cfg(not(feature = "fbx"))]
         {
-            Err(unsupported_fbx(&path))
+            Err(unsupported_source(&path, "FBX"))
         }
     }
 
-    /// Возвращает внешние PNG-зависимости FBX или `.rvetree` без декодирования изображений.
+    /// Возвращает внешние PNG, которые модель FBX, glTF или `.rvetree` читает при загрузке.
     ///
-    /// Встроенные изображения пропускаются. Внешние пути возвращаются как
-    /// канонические virtual paths с ведущим `/`, в порядке использования моделью.
+    /// Встроенные изображения, буферы и JPEG glTF пропускаются: они попадают внутрь готовой
+    /// модели, полный список исходных файлов даёт [`Self::model_source_dependencies`]. Внешние
+    /// пути возвращаются как канонические virtual paths с ведущим `/`, в порядке использования
+    /// моделью.
     pub fn model_dependencies(&self, asset_path: &str) -> Result<Vec<String>, AssetError> {
         let path = self.resolve(asset_path)?;
         if !tree::is_tree(&path) {
-            require_extension(&path, "fbx")?;
+            require_model_extension(&path)?;
         }
         let bytes = self.read_model_asset(asset_path, &path)?;
         self.model_dependencies_from_bytes(asset_path, &bytes)
     }
 
-    /// Возвращает внешние текстурные зависимости для переданного снимка FBX, готовой модели
-    /// или `.rvetree`.
+    /// Возвращает внешние файлы, изменение которых меняет модель.
+    ///
+    /// Для glTF это все буферы и изображения из URI, даже отсутствующие на диске: так наблюдатель
+    /// замечает их появление. Для остальных форматов список совпадает с
+    /// [`Self::model_dependencies`].
+    pub fn model_source_dependencies(&self, asset_path: &str) -> Result<Vec<String>, AssetError> {
+        #[cfg(feature = "gltf")]
+        {
+            let path = self.resolve(asset_path)?;
+            if is_gltf(&path) {
+                let bytes = self.read_model_asset(asset_path, &path)?;
+                if !prebuilt::is_prebuilt_model(&bytes) {
+                    return gltf_model::external_files(
+                        &bytes,
+                        &virtual_asset_path(asset_path),
+                        &path,
+                    );
+                }
+            }
+        }
+        self.model_dependencies(asset_path)
+    }
+
+    /// Возвращает внешние текстурные зависимости для переданного снимка FBX, glTF, готовой
+    /// модели или `.rvetree`.
     pub fn model_dependencies_from_bytes(
         &self,
         asset_path: &str,
@@ -528,7 +623,7 @@ impl Assets {
         if tree::is_tree(&path) {
             return Ok(tree::parse(bytes, &path)?.dependencies());
         }
-        require_extension(&path, "fbx")?;
+        require_model_extension(&path)?;
         ensure_model_data_size(bytes, &path, PREBUILT_MODEL_MAX_BYTES)?;
         if prebuilt::is_prebuilt_model(bytes) {
             let model = decode_prebuilt(bytes, &path)?;
@@ -542,6 +637,28 @@ impl Assets {
                 });
             }
             return prebuilt_dependencies(&model, &virtual_asset_path(asset_path), &path, self);
+        }
+        if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                let virtual_path = virtual_asset_path(asset_path);
+                let prepared = gltf_model::prepare(
+                    bytes,
+                    &virtual_path,
+                    &path,
+                    &AtomicBool::new(false),
+                    &mut |file| self.read_source_file(file),
+                )?;
+                if prepared.meshes.is_none() && !prepared.has_animation_stacks {
+                    return Err(AssetError::Decode {
+                        path,
+                        message: "в модели нет треугольников".to_owned(),
+                    });
+                }
+                return prebuilt_dependencies(&prepared, &virtual_path, &path, self);
+            }
+            #[cfg(not(feature = "gltf"))]
+            return Err(unsupported_source(&path, "glTF"));
         }
         #[cfg(feature = "fbx")]
         {
@@ -605,7 +722,7 @@ impl Assets {
         }
         #[cfg(not(feature = "fbx"))]
         {
-            Err(unsupported_fbx(&path))
+            Err(unsupported_source(&path, "FBX"))
         }
     }
 
@@ -616,8 +733,15 @@ impl Assets {
         bytes: &[u8],
     ) -> Result<(), AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
+        require_model_extension(&path)?;
         decode_prebuilt(bytes, &path).map(|_| ())
+    }
+
+    /// Читает внешний файл glTF по виртуальному пути.
+    #[cfg(feature = "gltf")]
+    fn read_source_file(&self, asset_path: &str) -> Result<Vec<u8>, AssetError> {
+        let path = self.resolve(asset_path)?;
+        self.read_asset(asset_path, &path)
     }
 
     fn read_asset(&self, asset_path: &str, path: &Path) -> Result<Vec<u8>, AssetError> {
@@ -699,6 +823,46 @@ impl Assets {
     }
 }
 
+/// Снимок исходных файлов модели: сам файл и внешние файлы, байты которых входят в готовую модель.
+///
+/// Внешние PNG в снимок не входят: готовая модель хранит только путь к ним.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSource {
+    path: String,
+    bytes: Vec<u8>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl ModelSource {
+    /// Виртуальный путь модели с ведущим `/`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Байты файла модели.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Буферы и внешние JPEG glTF: виртуальный путь и байты, по возрастанию пути.
+    pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+    }
+
+    #[cfg(feature = "gltf")]
+    fn file(&self, asset_path: &str, assets: &Assets) -> Result<Vec<u8>, AssetError> {
+        match self.files.iter().find(|(path, _)| path == asset_path) {
+            Some((_, bytes)) => Ok(bytes.clone()),
+            None => Err(AssetError::Io {
+                path: assets.resolve(asset_path)?,
+                error: io::ErrorKind::NotFound.into(),
+            }),
+        }
+    }
+}
+
 fn ensure_model_size(size: u64, path: &Path, limit: usize) -> Result<(), AssetError> {
     if size > limit as u64 {
         return Err(AssetError::Decode {
@@ -732,11 +896,7 @@ fn ensure_model_data_size(bytes: &[u8], path: &Path, limit: usize) -> Result<(),
 }
 
 fn require_extension(path: &Path, expected: &'static str) -> Result<(), AssetError> {
-    let matches = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected));
-    if matches {
+    if has_extension(path, expected) {
         Ok(())
     } else {
         Err(AssetError::UnsupportedFormat {
@@ -744,6 +904,29 @@ fn require_extension(path: &Path, expected: &'static str) -> Result<(), AssetErr
             expected,
         })
     }
+}
+
+/// Расширения моделей, которые загружаются из исходного файла или готовой модели.
+fn require_model_extension(path: &Path) -> Result<(), AssetError> {
+    if has_extension(path, "fbx") || is_gltf(path) {
+        Ok(())
+    } else {
+        Err(AssetError::UnsupportedFormat {
+            path: path.to_owned(),
+            expected: "fbx, gltf, glb или rvetree",
+        })
+    }
+}
+
+/// Возвращает `true` для файлов glTF: текстового `.gltf` и двоичного `.glb`.
+fn is_gltf(path: &Path) -> bool {
+    has_extension(path, "gltf") || has_extension(path, "glb")
+}
+
+fn has_extension(path: &Path, expected: &str) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
 
 fn virtual_asset_path(asset_path: &str) -> String {
@@ -1239,6 +1422,52 @@ fn load_fbx(
     Ok(model)
 }
 
+/// Готовит FBX для записи в RVEMODEL: те же части, что даёт потоковая загрузка, и клипы файла.
+#[cfg(feature = "fbx")]
+fn prepare_fbx(
+    bytes: &[u8],
+    virtual_path: &str,
+    path: &Path,
+) -> Result<prebuilt::PreparedModel, AssetError> {
+    let scene = load_fbx_scene(bytes, virtual_path, path)?;
+    let mut meshes = Vec::new();
+    let prepared = prepare_fbx_parts(&scene, path, &AtomicBool::new(false), |mesh, _| {
+        meshes.push(mesh);
+        Ok(())
+    })?;
+    let (skeleton, model_animations) = if meshes.is_empty() {
+        (None, Vec::new())
+    } else if let Some(builder) = prepared.skeleton_builder {
+        let animations = animation::bake_model_animations(&builder, &scene).map_err(|message| {
+            AssetError::Decode {
+                path: path.to_owned(),
+                message,
+            }
+        })?;
+        (Some(builder.finish()), animations)
+    } else {
+        (None, Vec::new())
+    };
+    let clips = animation::bake_clip_file(
+        &scene,
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("clip"),
+    )
+    .map_err(|message| AssetError::Decode {
+        path: path.to_owned(),
+        message,
+    })?;
+    Ok(prebuilt::PreparedModel {
+        texture_references: prepared.texture_references,
+        meshes: (!meshes.is_empty()).then_some(meshes),
+        skeleton,
+        model_animations,
+        has_animation_stacks: prepared.has_animation_stacks,
+        clips,
+    })
+}
+
 #[cfg(feature = "fbx")]
 struct FbxParts {
     texture_references: Vec<prebuilt::TextureReference>,
@@ -1408,22 +1637,22 @@ fn decode_prebuilt(bytes: &[u8], path: &Path) -> Result<prebuilt::PreparedModel,
     })
 }
 
-#[cfg(not(feature = "fbx"))]
-fn unsupported_fbx(path: &Path) -> AssetError {
+#[cfg(not(all(feature = "fbx", feature = "gltf")))]
+fn unsupported_source(path: &Path, format: &str) -> AssetError {
     AssetError::Decode {
         path: path.to_owned(),
-        message: "FBX не поддерживается этой сборкой; соберите релиз через rve-build".to_owned(),
+        message: format!("{format} не поддерживается этой сборкой; соберите релиз через rve-build"),
     }
 }
 
-fn load_prebuilt_model(
-    bytes: &[u8],
+/// Собирает модель из подготовленных данных: одинаково для готовой модели и glTF.
+fn assemble_model(
+    prepared: prebuilt::PreparedModel,
     path: &Path,
     virtual_path: &str,
     assets: &Assets,
     cancel: &AtomicBool,
 ) -> Result<Model, AssetError> {
-    let prepared = decode_prebuilt(bytes, path)?;
     let Some(meshes) = prepared.meshes else {
         return Err(AssetError::Decode {
             path: path.to_owned(),
@@ -1509,13 +1738,13 @@ fn prebuilt_dependencies(
 }
 
 /// Битовый ключ вершины: позиция, нормаль, UV, tangent, веса и индексы суставов.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 type VertexKey = [u32; 20];
 
 /// Собирает часть меша из углов треугольников, объединяя углы с побитово равными
 /// итоговыми атрибутами. Порядок треугольников и вершин в них сохраняется, поэтому
 /// швы UV/нормалей и skinning остаются отдельными вершинами.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 struct MeshPartBuilder {
     vertices: Vec<ModelVertex>,
     skin: Option<ModelSkin>,
@@ -1523,7 +1752,7 @@ struct MeshPartBuilder {
     lookup: HashMap<VertexKey, u32>,
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 impl MeshPartBuilder {
     fn new(corner_capacity: usize, skinned: bool) -> Self {
         Self {
@@ -1596,13 +1825,13 @@ impl MeshPartBuilder {
 ///
 /// Зеркальный узел переставляет вершины грани так же, как [`MeshPartBuilder::finish`],
 /// поэтому знак `w` соответствует winding, который увидит renderer.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 struct MikkGeometry<'a> {
     corners: &'a mut [ModelVertex],
     mirrored: bool,
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 impl MikkGeometry<'_> {
     /// Индекс угла части для вершины `vert` грани `face` в итоговом порядке.
     fn corner(&self, face: usize, vert: usize) -> usize {
@@ -1615,7 +1844,7 @@ impl MikkGeometry<'_> {
     }
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 impl Geometry for MikkGeometry<'_> {
     fn num_faces(&self) -> usize {
         self.corners.len() / 3
@@ -1635,7 +1864,7 @@ impl Geometry for MikkGeometry<'_> {
 
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
         // Загрузчик хранит uv.y = 1 − v; MikkTSpace должен получить исходный v,
-        // иначе знак `w` инвертируется. Возврат через 1 − (1 − v) ошибается не больше ulp.
+        // направленный вверх, иначе знак `w` инвертируется. Возврат через 1 − (1 − v) ошибается не больше ulp.
         let [u, v] = self.corners[self.corner(face, vert)].uv;
         [u, 1.0 - v]
     }
@@ -1649,7 +1878,7 @@ impl Geometry for MikkGeometry<'_> {
 /// Tangent из слоёв файла: `tangent` ортогонализуется к нормали, `w` выбирает сторону `bitangent`.
 ///
 /// Нулевой tangent или bitangent, лежащий в плоскости tangent и нормали, даёт `[0, 0, 0, 0]`.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 fn tangent_from_layers(normal: [f32; 3], tangent: [f32; 3], bitangent: [f32; 3]) -> [f32; 4] {
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let along_normal = dot(tangent, normal);
@@ -1859,6 +2088,8 @@ fn material_recipe(
             invert,
             transparency_scale,
         }),
+        normal_scale: 1.0,
+        alpha: prebuilt::AlphaRecipe::Auto,
     })
 }
 
@@ -1890,6 +2121,8 @@ fn default_material_recipe() -> prebuilt::MaterialRecipe {
         emissive_source: None,
         occlusion_source: None,
         opacity_source: None,
+        normal_scale: 1.0,
+        alpha: prebuilt::AlphaRecipe::Auto,
     }
 }
 
@@ -1958,35 +2191,41 @@ impl ModelMaterialLoader<'_> {
             .occlusion_source
             .map(|source| self.load_texture(source, texture_references))
             .transpose()?;
-        let has_transparent_base_alpha = base_color_texture.is_some_and(|index| {
-            self.model.textures[index]
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| pixel[3] < 255)
-        });
+        let alpha_mode = match recipe.alpha {
+            prebuilt::AlphaRecipe::Explicit(mode) => mode,
+            prebuilt::AlphaRecipe::Auto => {
+                let has_transparent_base_alpha = base_color_texture.is_some_and(|index| {
+                    self.model.textures[index]
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] < 255)
+                });
+                if recipe.opacity < 1.0
+                    || recipe.opacity_source.is_some()
+                    || has_transparent_base_alpha
+                {
+                    ModelAlphaMode::Blend
+                } else {
+                    ModelAlphaMode::Opaque
+                }
+            }
+        };
         Ok(ModelMaterial {
             base_color: recipe.base_color,
             metallic: recipe.metallic,
             roughness: recipe.roughness,
             emissive: recipe.emissive,
             opacity: recipe.opacity,
-            alpha_mode: if recipe.opacity < 1.0
-                || recipe.opacity_source.is_some()
-                || has_transparent_base_alpha
-            {
-                ModelAlphaMode::Blend
-            } else {
-                ModelAlphaMode::Opaque
-            },
+            alpha_mode,
             double_sided: recipe.double_sided,
             base_color_texture,
             metallic_roughness_texture,
             normal_texture,
             emissive_texture,
             occlusion_texture,
-            normal_scale: 1.0,
+            normal_scale: recipe.normal_scale,
             occlusion_strength: recipe.occlusion_strength,
             tree: None,
         })
@@ -2268,6 +2507,13 @@ fn load_texture_reference(
                 message: format!("встроенная текстура {name:?}: {message}"),
             })
         }
+        #[cfg(feature = "gltf")]
+        prebuilt::TextureReference::Jpeg { name, bytes } => {
+            gltf_model::decode_jpeg(bytes).map_err(|message| AssetError::Decode {
+                path: model.to_owned(),
+                message: format!("текстура {name:?}: {message}"),
+            })
+        }
         prebuilt::TextureReference::External {
             filename,
             relative_filename,
@@ -2439,7 +2685,7 @@ fn normalize_texture_reference(model: &str, reference: &str, rooted: bool) -> Op
     Some(components.join("/"))
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 fn normalize([x, y, z]: [f32; 3]) -> [f32; 3] {
     let length = (x * x + y * y + z * z).sqrt();
     if length > 0.0 && length.is_finite() {
@@ -3979,6 +4225,26 @@ mod tests {
                 error
                     .to_string()
                     .contains("FBX не поддерживается этой сборкой")
+            );
+        }
+    }
+
+    #[cfg(not(feature = "gltf"))]
+    #[test]
+    fn gltf_bytes_report_a_clear_error_without_the_feature() {
+        let temp = TempAssets::new("no-gltf");
+        temp.write("unsupported.gltf", b"{}");
+        let assets = temp.assets();
+        for error in [
+            assets.load_model("/unsupported.gltf").unwrap_err(),
+            assets.load_animations("/unsupported.gltf").unwrap_err(),
+            assets.model_dependencies("/unsupported.gltf").unwrap_err(),
+        ] {
+            assert!(matches!(error, AssetError::Decode { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("glTF не поддерживается этой сборкой")
             );
         }
     }
