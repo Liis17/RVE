@@ -85,7 +85,11 @@ impl Renderer {
                 }
                 MaterialBinding::Bindless {
                     set: bindless.set,
-                    slot: bindless.create_material(&material_record_bytes(material, indices))?,
+                    slot: bindless.create_material(&material_record_bytes(
+                        material,
+                        indices,
+                        textures[2].reconstruct_z,
+                    ))?,
                 }
             }
             None => self.create_material_set(material, &textures, &user_textures)?,
@@ -116,7 +120,7 @@ impl Renderer {
             device,
             self.physical_device,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
-            &material_uniform_bytes(material),
+            &lit_uniform_bytes(material, texture_refs[2].reconstruct_z),
         )?;
         let user_uniform_buffer = match &self.builtin_user_uniform {
             Some(shared) if uses_shared_user_uniform(material) => Arc::clone(shared),
@@ -245,6 +249,7 @@ pub(crate) struct FrameUniforms {
 
 /// Текстура в device-local памяти; материал выбирает её цветовое пространство.
 pub(crate) struct Texture {
+    pub(crate) reconstruct_z: bool,
     pub(crate) image: DeviceImage,
     pub(crate) color_space: TextureColorSpace,
     pub(crate) upload_serial: u64,
@@ -328,7 +333,14 @@ impl Drop for GpuSurfaceShader {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFORMS_SIZE] {
+    lit_uniform_bytes(material, false)
+}
+pub(crate) fn lit_uniform_bytes(
+    material: &Material,
+    reconstruct_z: bool,
+) -> [u8; MATERIAL_UNIFORMS_SIZE] {
     let (alpha_cutoff, alpha_mode) = match material.alpha_mode {
         AlphaMode::Opaque => (0.0, 0.0),
         AlphaMode::Mask { cutoff } => (cutoff, 1.0),
@@ -348,7 +360,9 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         material.metallic,
         material.roughness,
         material.normal_scale,
-        if material.normal_texture.is_some() {
+        if reconstruct_z {
+            2.0
+        } else if material.normal_texture.is_some() {
             1.0
         } else {
             0.0

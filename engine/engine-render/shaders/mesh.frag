@@ -1119,6 +1119,9 @@ Surface rve_default_surface() {
     vec3 normal = geometric_normal;
     if (RVE_MATERIAL.parameters.w > 0.5) {
         vec3 tangent_normal = normal_sample * 2.0 - 1.0;
+        if (RVE_MATERIAL.parameters.w > 1.5) {
+            tangent_normal.z = sqrt(max(0.0, 1.0 - dot(tangent_normal.xy, tangent_normal.xy)));
+        }
         tangent_normal.xy *= RVE_MATERIAL.parameters.z;
         normal = rve_perturb_normal(tangent_normal);
     } else if (!gl_FrontFacing) {

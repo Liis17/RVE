@@ -289,6 +289,68 @@ impl Renderer {
         Ok(TextureId(self.textures.len() - 1))
     }
 
+    /// Copies every cooked level, decoding blocks only for unsupported device formats.
+    pub fn create_lit_texture(
+        &mut self,
+        t: &engine_assets::lit::LitTexture,
+    ) -> Result<TextureId, RenderError> {
+        let (w, h) = (t.width(), t.height());
+        validate_texture_extent(w, h, self.max_texture_size)?;
+        let levels = mip_level_count(w, h);
+        let format = vk::Format::from_raw(t.map().vk_format() as i32);
+        let space = if format == vk::Format::BC7_SRGB_BLOCK {
+            TextureColorSpace::Srgb
+        } else {
+            TextureColorSpace::Linear
+        };
+        let instance = self.instance()?;
+        let gpu = self.physical_device;
+        let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+            | vk::FormatFeatureFlags::TRANSFER_DST;
+        // SAFETY: the device is owned by this instance and all calls only query capabilities.
+        let direct = unsafe {
+            instance
+                .get_physical_device_features(gpu)
+                .texture_compression_bc
+                != 0
+                && instance
+                    .get_physical_device_format_properties(gpu, format)
+                    .optimal_tiling_features
+                    .contains(required)
+                && match instance.get_physical_device_image_format_properties(
+                    gpu,
+                    format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::empty(),
+                ) {
+                    Ok(p) => {
+                        w <= p.max_extent.width
+                            && h <= p.max_extent.height
+                            && levels <= p.max_mip_levels
+                    }
+                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => false,
+                    Err(e) => return Err(e.into()),
+                }
+        };
+        let slot = self.reserve_texture_slot()?;
+        let rgba;
+        let (storage, bytes) = if direct {
+            (format, t.blocks())
+        } else {
+            rgba = t.rgba();
+            (texture_format(space), rgba.as_slice())
+        };
+        let (image, serial) =
+            self.upload_image(storage, levels, w, h, bytes, TextureRole::Normal)?;
+        let mut texture = self.finish_texture(image, space, serial, slot);
+        texture.reconstruct_z = format == vk::Format::BC5_UNORM_BLOCK;
+        self.textures.push(Some(Arc::new(texture)));
+        Ok(TextureId(self.textures.len() - 1))
+    }
+
     /// Uploads an sRGB colour texture whose mip levels were built by the caller: tightly packed
     /// RGBA8 levels, base first, down to one texel. Alpha is linear. A batch submission error is
     /// reported as in `create_texture`.

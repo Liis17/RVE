@@ -82,6 +82,7 @@ impl Renderer {
             bindless.write_texture(slot, image.view);
         }
         Texture {
+            reconstruct_z: false,
             image,
             color_space,
             upload_serial,
@@ -143,7 +144,11 @@ impl Renderer {
             vk::Extent2D { width, height },
             format,
             vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC
+                | if role == TextureRole::Color {
+                    vk::ImageUsageFlags::TRANSFER_SRC
+                } else {
+                    vk::ImageUsageFlags::empty()
+                }
                 | vk::ImageUsageFlags::TRANSFER_DST,
             color_mip_subresource_range(0, mip_levels),
         )?;
@@ -155,7 +160,21 @@ impl Renderer {
             RenderError::InvalidTexture("размер данных текстуры переполняет DeviceSize".to_owned()),
         )?;
         batch.staging.write_at(layout.0, data)?;
-        batch.record_image_upload(image.image, width, height, mip_levels, layout.0, role);
+        let plan = match format {
+            vk::Format::BC4_UNORM_BLOCK => block_plan(width, height, layout.0, 8),
+            vk::Format::BC5_UNORM_BLOCK
+            | vk::Format::BC7_UNORM_BLOCK
+            | vk::Format::BC7_SRGB_BLOCK => block_plan(width, height, layout.0, 16),
+            _ => mip_upload_plan(role, layout.0, width, height, mip_levels),
+        };
+        batch.record_image_upload(
+            image.image,
+            width,
+            height,
+            mip_levels,
+            (plan, layout.0),
+            role,
+        );
         batch.cursor = layout.1;
         let upload_serial = batch.serial;
         Ok((image, upload_serial))
@@ -603,6 +622,35 @@ pub(crate) enum MipUploadPlan {
     Copies(Vec<(u32, usize, vk::Extent2D)>),
 }
 
+fn block_plan(width: u32, height: u32, mut offset: usize, block: usize) -> MipUploadPlan {
+    MipUploadPlan::Copies(
+        (0..mip_level_count(width, height))
+            .map(|n| {
+                let w = (width >> n).max(1);
+                let h = (height >> n).max(1);
+                let start = offset;
+                offset += w.div_ceil(4) as usize * h.div_ceil(4) as usize * block;
+                (
+                    n,
+                    start,
+                    vk::Extent2D {
+                        width: w,
+                        height: h,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn block_offsets_include_partial_edges() {
+    let MipUploadPlan::Copies(c) = block_plan(7, 9, 16, 8) else {
+        panic!()
+    };
+    assert_eq!(c.iter().map(|v| v.1).collect::<Vec<_>>(), [16, 64, 72, 80]);
+}
+
 pub(crate) fn mip_upload_plan(
     role: TextureRole,
     base_offset: usize,
@@ -1039,13 +1087,13 @@ impl UploadBatch {
         width: u32,
         height: u32,
         mip_levels: u32,
-        buffer_offset: usize,
+        (plan, buffer_offset): (MipUploadPlan, usize),
         role: TextureRole,
     ) {
         let copy_buffer = self.copy_command_buffer();
         let barriers = image_upload_barriers(image, mip_levels, role, self.ownership);
         pipeline_barrier(&self.device, copy_buffer, barriers.before_copy);
-        let plan = mip_upload_plan(role, buffer_offset, width, height, mip_levels);
+
         let blit = match plan {
             MipUploadPlan::Copies(levels) => {
                 for (level, offset, extent) in levels {

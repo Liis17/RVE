@@ -278,11 +278,12 @@ pub(crate) fn create_bindless_set_layout(
 pub(crate) fn material_record_bytes(
     material: &Material,
     textures: [u32; RECORD_TEXTURES],
+    reconstruct_z: bool,
 ) -> [u8; MATERIAL_RECORD_SIZE] {
     let mut bytes = [0; MATERIAL_RECORD_SIZE];
     let (uniforms, rest) = bytes.split_at_mut(MATERIAL_UNIFORMS_SIZE);
     let (user, indices) = rest.split_at_mut(USER_MATERIAL_WITH_UV_SIZE);
-    uniforms.copy_from_slice(&material_uniform_bytes(material));
+    uniforms.copy_from_slice(&lit_uniform_bytes(material, reconstruct_z));
     user.copy_from_slice(&user_material_uniform_bytes(material));
     for (target, index) in indices.as_chunks_mut::<4>().0.iter_mut().zip(textures) {
         *target = index.to_ne_bytes();
@@ -352,7 +353,11 @@ mod tests {
         };
         material.user_values[15] = [1.0, 2.0, 3.0, 4.0];
         let textures = std::array::from_fn(|index| BINDLESS_TEXTURE_CAPACITY - 1 - index as u32);
-        let record = material_record_bytes(&material, textures);
+        let record = material_record_bytes(&material, textures, false);
+        assert_eq!(
+            &material_record_bytes(&material, textures, true)[28..32],
+            &2f32.to_ne_bytes()
+        );
         assert_eq!(record.len(), 448);
         assert_eq!(MATERIAL_TABLE_SIZE, 16_384 * 448);
         assert_eq!(record[..96], material_uniform_bytes(&material));
