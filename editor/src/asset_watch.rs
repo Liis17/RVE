@@ -50,7 +50,7 @@ impl AssetChanges {
             .filter(|path| AssetKind::of(path.as_str()) == AssetKind::Model)
     }
 
-    /// Файлы, которые модель читает рядом с собой: изображения и буферы glTF.
+    /// Типичные зависимости моделей. У буферов glTF расширение может быть произвольным.
     pub fn model_dependency_paths(&self) -> impl Iterator<Item = &VirtualPath> {
         ["png", "jpg", "jpeg", "bin"]
             .into_iter()
@@ -398,6 +398,22 @@ mod tests {
             &root.roots(),
         );
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn buffer_creation_preserves_paths_with_arbitrary_or_no_extension() {
+        let root = TempRoot::new();
+        for file in ["buffers/mesh.dat", "buffers/mesh"] {
+            let result = changes(
+                event(EventKind::Create(CreateKind::File), &[&root.0.join(file)]),
+                &root.roots(),
+            );
+            assert_eq!(
+                result.paths,
+                HashSet::from([VirtualPath::parse(file).unwrap()])
+            );
+            assert!(result.directory_paths.is_empty());
+        }
     }
 
     #[test]
