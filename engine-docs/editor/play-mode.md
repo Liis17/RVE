@@ -16,6 +16,8 @@ Play uses the current scene including unsaved scene edits. With no scene or a pr
 
 Terrain collision for the starting scene uses the editor's current CPU terrain data. Scenes requested later with `rve.scene.load` read terrain assets from disk. Preparation and insertion use the same terrain snapshot; failed preparation retains the current scene. Activation restores chunk collision from that snapshot, and chunk-body-limit warnings appear in Console. Changes to terrain during Play do not rebuild collision: Stop and restart to test them. See [Terrain collision](../physics/terrain-collision.md).
 
+**Navigation mesh**. A scene with a `[navigation]` section uses the `.rvenav` file next to it. If the mesh is missing or was baked from other settings or geometry, Console shows a warning and path queries report that navigation is unavailable. Play does not bake: use [Bake Navigation](scene-editing.md#scene-navigation) before starting. Process Play uses the same file.
+
 ### Process on
 
 **Process on**. The separate player uses [chunk streaming](../scenes/terrain.md#chunk-streaming). Embedded Play keeps all chunks loaded. Keep the matching SDK player installed. Press Play to start a separate player. The editor saves dirty terrain before launch and uses temporary snapshots for scene edits and pending prefab registrations. Watch the toolbar for loading, running, stopping, forced termination or exit. Check Console for launch errors, player messages and final status. Stop requests shutdown. A nonresponsive player can be terminated. Embedded Pause, live world queries and editor console commands are unavailable for that process.

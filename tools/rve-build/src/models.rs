@@ -1,4 +1,5 @@
 use crate::error::BuildError;
+use crate::navigation::navigation_cache_dir;
 use crate::temporary::TempDir;
 use engine_assets::{Assets, PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION};
 use engine_files::VirtualPath;
@@ -150,6 +151,15 @@ pub(crate) fn prune_audio_cache(project_dir: &Path, max_bytes: u64) -> io::Resul
     prune_cache_at(
         &project_dir.join(".rve").join("audio-cache"),
         "rveaudio",
+        max_bytes,
+        |path| fs::remove_file(path),
+    )
+}
+
+pub(crate) fn prune_navigation_cache(project_dir: &Path, max_bytes: u64) -> io::Result<()> {
+    prune_cache_at(
+        &navigation_cache_dir(project_dir),
+        engine_nav_scene::NAV_EXTENSION,
         max_bytes,
         |path| fs::remove_file(path),
     )

@@ -1243,8 +1243,20 @@ dependencies = [
 
 [[package]]
 name = "engine-nav"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "glam",
+]
+
+[[package]]
+name = "engine-nav-scene"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "engine-nav",
+ "engine-physics",
+ "engine-scene",
+ "engine-terrain",
  "glam",
 ]
 
@@ -1283,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "engine-physics"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "engine-files",
  "engine-scene",
@@ -1348,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "engine-resources"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "engine-core",
  "engine-files",
@@ -1358,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.64.0"
+version = "0.66.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1371,6 +1383,8 @@ dependencies = [
  "engine-files",
  "engine-gui",
  "engine-input",
+ "engine-nav",
+ "engine-nav-scene",
  "engine-network",
  "engine-physics",
  "engine-platform",
@@ -1400,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.46.0"
+version = "0.48.0"
 dependencies = [
  "blake3",
  "engine-files",
@@ -1424,11 +1438,12 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.42.0"
+version = "0.43.0"
 dependencies = [
  "engine-console",
  "engine-files",
  "engine-gui",
+ "engine-nav",
  "engine-physics",
  "engine-platform",
  "engine-project",
@@ -4141,14 +4156,16 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "blake3",
  "engine-assets",
  "engine-audio",
  "engine-files",
  "engine-gui",
+ "engine-nav-scene",
  "engine-pak",
+ "engine-physics",
  "engine-project",
  "engine-render",
  "engine-resources",
@@ -4176,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.101.0"
+version = "0.104.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4194,6 +4211,8 @@ dependencies = [
  "engine-gui",
  "engine-input",
  "engine-mcp",
+ "engine-nav",
+ "engine-nav-scene",
  "engine-network",
  "engine-physics",
  "engine-platform",
@@ -4245,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.35.0"
+version = "0.36.0"
 
 [[package]]
 name = "rve-server"

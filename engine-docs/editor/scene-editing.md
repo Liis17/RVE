@@ -54,6 +54,22 @@ Clear the object and Project asset selection to show **Scene → Wind** in Inspe
 
 Each completed drag occupies one Undo entry. Add, remove and field edits support Undo/Redo. Save stores `[wind]` in the scene; Play snapshots include unsaved wind settings. Scene and Game frames use the current world's wind, including changes made by scripts during Play. Wind affects vegetation and particle emitters with nonzero `wind_influence`.
 
+### Scene navigation
+
+Clear the object and Project asset selection to show **Scene → Navigation** in Inspector, below wind. **Add Navigation** adds the `[navigation]` section; **Remove Navigation** removes it. The controls are disabled during Play and are unavailable in prefabs.
+
+| Control | Range | Default |
+|---|---|---|
+| Agent Radius | 0–10 metres | 0.4 |
+| Agent Height | 0.1–20 metres | 1.8 |
+| Max Climb | 0–5 metres, less than Agent Height | 0.3 |
+| Max Slope | 0–89 degrees | 45 |
+| Cell Size | 0.05–10 metres | 0.2 |
+| Cell Height | 0.01–5 metres | 0.1 |
+| Layers | one or more of 32 layers | All |
+
+**Bake Navigation** writes `<scene>.rvenav` next to the scene in the background; **Cancel** stops it. The status line shows the polygon count or the error, and Console receives the same result. Bake again after changing static colliders or terrain: Play warns about a stale mesh and runs without path queries. See [Navigation mesh](../scenes/navigation.md).
+
 ## Examples
 
 ### Move the starter cube

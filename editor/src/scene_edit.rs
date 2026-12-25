@@ -1184,6 +1184,21 @@ impl EditorScene {
         })
     }
 
+    /// Changes scene navigation settings through the same validated history as object edits.
+    pub fn set_navigation(
+        &mut self,
+        navigation: Option<engine_scene::SceneNavigation>,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        if self.document.navigation == navigation {
+            return Ok(());
+        }
+        self.edit(coalesce, |document| {
+            document.navigation = navigation;
+            Ok(())
+        })
+    }
+
     /// Изменяет один объект; подходит для всех правок полей в Inspector.
     ///
     /// У корня экземпляра `name`, `transform` и `parent` пишутся в сам экземпляр.

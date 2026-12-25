@@ -1317,6 +1317,66 @@ Returns `status[,progress,error,reason]`. **Possible failure** — Build permiss
 {"id":51,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"idle\"}","type":"text"}],"structuredContent":{"status":"idle"}}}
 ```
 
+### bake_navigation
+
+`bake_navigation()`
+
+Start a background bake of the open scene's [navigation mesh](../scenes/navigation.md), including unsaved edits. The scene needs a saved path and a `[navigation]` section. Requires `build`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `status`. **Possible failures** — Play is running, a bake is already running, no project or scene is open, the scene is not saved or has no navigation section.
+
+```json
+{"id":52,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"bake_navigation"}}
+```
+
+```json
+{"id":52,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"running\"}","type":"text"}],"structuredContent":{"status":"running"}}}
+```
+
+### cancel_navigation_bake
+
+`cancel_navigation_bake()`
+
+Cancel the running navigation bake. The previous mesh file stays. Without a running bake it only returns the last status. Requires `build`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `status[,polygons,error]`. **Possible failure** — Build permission disabled.
+
+```json
+{"id":53,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"cancel_navigation_bake"}}
+```
+
+```json
+{"id":53,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"cancelled\"}","type":"text"}],"structuredContent":{"status":"cancelled"}}}
+```
+
+### navigation_bake_status
+
+`navigation_bake_status()`
+
+Return the status of the current or last navigation bake: `idle`, `running`, `succeeded` with `polygons`, `cancelled`, or `failed` with `error`. Opening another scene resets it to `idle`. Requires `build`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `status[,polygons,error]`. **Possible failure** — Build permission disabled.
+
+```json
+{"id":54,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"navigation_bake_status"}}
+```
+
+```json
+{"id":54,"jsonrpc":"2.0","result":{"content":[{"text":"{\"polygons\":12,\"status\":\"succeeded\"}","type":"text"}],"structuredContent":{"polygons":12,"status":"succeeded"}}}
+```
+
 
 ## Examples
 
@@ -1369,6 +1429,7 @@ All calls below with empty arguments take `{}`. Use the status result to decide 
 - **Review before editing.** Call editor_status, get_project_settings and describe_components. Check the active project, start scene and component defaults. After changing a field, call undo and inspect it. Use redo to restore the edit.
 - **Test a script change.** Call build_scripts and poll build_status until succeeded. Start embedded Play, call play_pause, inspect the play hierarchy, then call play_resume. Submit console_command with `{"command":"help"}`, read get_console_log and call play_stop.
 - **Check acoustics.** Read acoustic_bake_status. When a bake is needed and available, call bake_acoustics and follow acoustic_bake_status until it leaves running or cancelling. Inspect error or reason before retrying.
+- **Bake navigation.** After changing static colliders call bake_navigation, poll navigation_bake_status until it leaves running, then start Play and read get_console_log for navigation warnings.
 
 ## Pitfalls
 

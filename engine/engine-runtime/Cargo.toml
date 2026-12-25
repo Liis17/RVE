@@ -1,6 +1,6 @@
 [package]
 name = "engine-runtime"
-version = "0.64.0"
+version = "0.66.0"
 edition.workspace = true
 license.workspace = true
 
@@ -27,6 +27,8 @@ engine-files = { path = "../engine-files" }
 engine-gui = { path = "../engine-gui" }
 engine-audio = { path = "../engine-audio" }
 engine-animation = { path = "../engine-animation" }
+engine-nav = { path = "../engine-nav" }
+engine-nav-scene = { path = "../engine-nav-scene" }
 engine-network = { path = "../engine-network" }
 engine-physics = { path = "../engine-physics" }
 engine-platform = { path = "../engine-platform" }
@@ -55,3 +57,7 @@ rve-sdk = { path = "../rve-sdk" }
 crash-handler = { workspace = true, optional = true }
 minidumper = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
+
+[[test]]
+name = "terrain_navigation"
+path = "../engine-nav-scene/tests/terrain_navigation.rs"

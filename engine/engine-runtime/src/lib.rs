@@ -634,6 +634,7 @@ fn run_from_args(
                 prefabs,
                 sound_events,
                 physics_shapes,
+                navigation,
                 ui,
                 ..
             } = prepared;
@@ -691,6 +692,7 @@ fn run_from_args(
                         .map(|scene| scene.path.clone())
                         .collect(),
                     sources,
+                    navigation,
                     sound_events,
                     input_settings: project.input.clone(),
                     spatializer: match project.audio.spatializer {
