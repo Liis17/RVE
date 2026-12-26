@@ -974,7 +974,16 @@ impl EditorApp {
         }
     }
 
+    fn reset_terrain_compression(&mut self) {
+        self.state.compression.reset(|id| {
+            if let Some(gpu) = &mut self.gpu {
+                let _ = gpu.renderer.clear_terrain_preview(id);
+            }
+        });
+    }
+
     fn cancel_project_jobs(&mut self) {
+        self.reset_terrain_compression();
         self.state.build_settings = None;
         self.state.terrain_generate.reset();
         self.state.terrain_geo_import.close();
@@ -1615,6 +1624,7 @@ impl EditorApp {
     }
 
     fn set_scene(&mut self, scene: EditorScene) {
+        self.reset_terrain_compression();
         if let Some(scene) = &mut self.state.scene {
             scene.commit_terrain_stroke();
         }
@@ -3615,7 +3625,16 @@ fn render_scene_frame(
             &scene_frame.terrains,
             parts.log,
         )?;
-        let scene_terrain_frames = scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
+        let mut scene_terrain_frames =
+            scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
+        scene.sync_compression(
+            renderer,
+            parts.project,
+            parts.scene,
+            parts.compression,
+            playing || scene_size.is_none(),
+            &mut scene_terrain_frames,
+        );
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
@@ -4473,7 +4492,20 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
-        let terrain_preview_pending = self.state.terrain_generate.needs_poll();
+        let view = self.state.scene_view;
+        let drawable = self.gpu.is_some()
+            && self.state.scene.is_some()
+            && self.state.project.is_some()
+            && !self.state.is_playing()
+            && view.visible
+            && !view.size.contains(&0);
+        let compression_pending = self.state.compression.poll(drawable, |id| {
+            if let Some(gpu) = &mut self.gpu {
+                let _ = gpu.renderer.clear_terrain_preview(id);
+            }
+        });
+        let terrain_preview_pending =
+            self.state.terrain_generate.needs_poll() || compression_pending;
         let selected = self.state.scene.as_ref().and_then(|s| {
             let object = s.selected_object()?;
             let entry = s.terrain_for_object(&object.id)?;

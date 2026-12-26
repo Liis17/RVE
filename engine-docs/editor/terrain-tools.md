@@ -12,6 +12,14 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 **GameObject → Terrain** opens a naming dialog. Confirm a fresh asset name to create a root terrain with an initial chunk at `(0, 0)` and a default layer. Select the object and find **Terrain Chunks** in Inspector. X and Z are integer chunk coordinates. Click **+** to add the coordinate, select a row to copy its coordinates to the controls, or click **×** on that row to remove it. The editor allows up to 1,024 chunks per terrain. Stop Play before editing. Project → Create → Terrain also offers a named terrain asset. Save terrain changes before moving or deleting its manifest, chunk folder or textures.
 
+### Scene texture preview
+
+Select a terrain object or its manifest in Inspector. Under **Scene textures**, choose **Compressed** to preview the [player texture formats](../scenes/terrain.md#layer-and-grass-textures) for layers and grass cards. **Original** is the default. Preparation runs in the background and Scene keeps drawing the original until upload finishes. If preparation fails, check the error and click **Retry**.
+
+The choice applies to instances of this manifest in the current scene session. It creates no edit or Undo entry. Game, Play and generator previews keep the original textures. During comparison both material sets occupy GPU memory and share the same chunks. Identical grass cards share one preview texture. On hardware without a required BC format, a background worker prepares one fallback mip chain at a time. Hiding Scene cancels pending work and releases the comparison materials. Reopening Scene resumes the selected preview.
+
+The editor checks [original layer dimensions and memory](../scenes/terrain.md#layer-and-grass-textures) before loading the maps, including unsaved images. If a texture reload fails, Scene can keep drawing the previous original. Fix the source and retry the terrain upload. Compression resumes after the replacement succeeds.
+
 ### Terrain Generator
 
 Select a terrain outside Play and choose **Terrain Tools → Generate…** for noise, heightmap or real-world generation, preview and ordered layer/foliage rules. See [Terrain generation](terrain-generation.md) for all settings, application, Save, Undo and MCP workflows, and [Real-world terrain](real-world-terrain.md) for importing GeoTIFF heights and OpenStreetMap data. Brushes and Edit Chunks are blocked while preview is active. Cancel/Esc stops preview while keeping its settings window; Generate All overwrites brush edits in replaced data.

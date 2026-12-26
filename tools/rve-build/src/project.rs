@@ -1526,6 +1526,13 @@ fn record_terrain_dependencies(
                 walk.preparers.lit.dependency(path, &dependency);
             }
             if extensions == ["png"] {
+                if foliage.kind == Some(engine_terrain::TerrainFoliageKind::Card) {
+                    walk.preparers.lit.dependency(path, &dependency);
+                    walk.preparers
+                        .lit
+                        .card(sources.assets, &dependency)
+                        .map_err(|e| e.context(format!("растительность /{path}")))?;
+                }
                 sources
                     .assets
                     .load_texture(&format!("/{dependency}"))
@@ -1582,17 +1589,20 @@ fn record_terrain_dependencies(
         }
     }
 
+    let mut size = [0; 2];
     for texture_path in layer_paths {
         let texture_label = format!("/{texture_path}");
-        sources
-            .assets
-            .load_texture(&texture_label)
+        let [width, height] = walk
+            .preparers
+            .lit
+            .layer_dimensions(sources.assets, &texture_label)
             .map_err(|error| {
                 asset_error(
                     &format!("PNG карты слоя {texture_label} из манифеста /{path}"),
                     error,
                 )
             })?;
+        size = [size[0].max(width), size[1].max(height)];
         note_dependency(
             walk.trace.as_deref_mut(),
             owner,
@@ -1610,7 +1620,9 @@ fn record_terrain_dependencies(
             walk,
         )?;
     }
-    Ok(())
+    walk.preparers
+        .lit
+        .terrain(sources.assets, path, terrain.desc(), size)
 }
 
 fn read_asset_text(

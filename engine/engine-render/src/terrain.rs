@@ -95,9 +95,78 @@ impl Default for TerrainDesc<'_> {
     }
 }
 
+/// Complete chains for the three terrain arrays. A missing BC5 chain selects raw normals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CookedLayer {
+    pub albedo: engine_assets::lit::LitTexture,
+    pub normal: Option<engine_assets::lit::LitTexture>,
+    pub height: engine_assets::lit::LitTexture,
+    pub has_height: bool,
+    pub mean: [f32; 4],
+}
+
+/// Index order matches the three material arrays in a terrain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainArrayRole {
+    Albedo,
+    Normal,
+    Height,
+}
+impl TerrainArrayRole {
+    pub(crate) const ALL: [Self; 3] = [Self::Albedo, Self::Normal, Self::Height];
+}
+
+/// A fallback request leaves the preview cursor on the same slice until its worker replies.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerrainPreviewStep {
+    Uploaded,
+    Complete,
+    DecodeLayer {
+        layer: usize,
+        role: TerrainArrayRole,
+    },
+    DecodeCard(usize),
+}
+
+impl CookedLayer {
+    pub(crate) fn chain(&self, role: TerrainArrayRole) -> Option<&engine_assets::lit::LitTexture> {
+        [Some(&self.albedo), self.normal.as_ref(), Some(&self.height)][role as usize]
+    }
+
+    /// Build the same fallback chain for runtime uploads and background preview jobs.
+    pub fn decode_slice(
+        &self,
+        role: TerrainArrayRole,
+        normal: Option<&[u8]>,
+    ) -> Result<Vec<u8>, crate::RenderError> {
+        match role {
+            TerrainArrayRole::Albedo => Ok(self.albedo.rgba()),
+            TerrainArrayRole::Normal => {
+                if let Some(t) = &self.normal {
+                    return Ok(t.rgba());
+                }
+                let (w, h) = (self.albedo.width(), self.albedo.height());
+                let neutral;
+                let pixels = if let Some(pixels) = normal {
+                    pixels
+                } else {
+                    neutral = [128, 128, 255, 255].repeat(w as usize * h as usize);
+                    &neutral
+                };
+                Ok(crate::NormalMipChain::build(w, h, pixels)?.into_data())
+            }
+            TerrainArrayRole::Height => self
+                .height
+                .red()
+                .ok_or_else(|| invalid_terrain("expected BC4 height chain")),
+        }
+    }
+}
+
 /// Texture maps and sampling parameters for one terrain layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainLayerDesc<'a> {
+    pub cooked: Option<&'a CookedLayer>,
     /// Common width and height of this layer's maps.
     pub size: [u32; 2],
     /// sRGB RGBA8 albedo pixels, row-major from the top-left.
@@ -171,6 +240,7 @@ pub struct TerrainFarChunkData<'a> {
 /// A terrain instance submitted with a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainFrame {
+    pub compressed_preview: bool,
     /// Renderer-owned terrain identifier.
     pub id: TerrainId,
     /// World-space translation of the terrain grid.
@@ -260,7 +330,25 @@ pub(crate) fn validate_terrain_desc(desc: &TerrainDesc<'_>) -> Result<(), Render
         let rgba_bytes = pixels
             .checked_mul(4)
             .ok_or_else(|| invalid_terrain("layer RGBA byte count overflows"))?;
-        if layer.albedo.len() != rgba_bytes {
+        if layer.cooked.map(|m| m.normal.is_some())
+            != desc.layers[0].cooked.map(|m| m.normal.is_some())
+        {
+            return Err(invalid_terrain("inconsistent terrain array encoding"));
+        }
+        if let Some(c) = layer.cooked {
+            use engine_assets::lit::LitMap;
+            for (map, t) in [
+                (LitMap::Base, Some(&c.albedo)),
+                (LitMap::Normal, c.normal.as_ref()),
+                (LitMap::Occlusion, Some(&c.height)),
+            ] {
+                if t.is_some_and(|t| {
+                    [t.width(), t.height()] != layer.size || t.map().vk_format() != map.vk_format()
+                }) {
+                    return Err(invalid_terrain("invalid cooked terrain layer"));
+                }
+            }
+        } else if layer.albedo.len() != rgba_bytes {
             return Err(invalid_terrain(
                 "albedo must contain size.width * size.height RGBA8 bytes",
             ));
@@ -2041,7 +2129,7 @@ pub(crate) fn blend_cell_albedo(samples: &[([f32; 4], f32)], mean: [f32; 4]) -> 
 }
 
 /// Decodes and averages an sRGB RGBA8 texture in linear color space.
-pub(crate) fn average_srgb_rgba8(rgba: &[u8]) -> Result<[f32; 4], RenderError> {
+pub fn average_srgb_rgba8(rgba: &[u8]) -> Result<[f32; 4], RenderError> {
     if rgba.is_empty() || !rgba.len().is_multiple_of(4) {
         return Err(invalid_terrain(
             "albedo must contain a non-empty RGBA8 image",
@@ -2389,6 +2477,7 @@ mod tests {
     #[test]
     fn terrain_frame_validation_checks_ids_and_finite_origins() {
         let valid = [TerrainFrame {
+            compressed_preview: false,
             id: TerrainId(1),
             origin: [0.0, -2.0, 3.0],
             casts_shadow: true,
@@ -2488,6 +2577,7 @@ mod tests {
         height: Option<&'a [u8]>,
     ) -> TerrainLayerDesc<'a> {
         TerrainLayerDesc {
+            cooked: None,
             size,
             albedo,
             normal,

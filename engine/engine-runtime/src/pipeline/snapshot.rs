@@ -124,6 +124,7 @@ pub(crate) fn make_snapshot(
         }),
         |path| gpu_scene.terrains.get(path).map(|(_, id)| *id),
         |id, origin, casts_shadow| engine_render::TerrainFrame {
+            compressed_preview: false,
             id,
             origin,
             casts_shadow,

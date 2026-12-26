@@ -60,6 +60,7 @@ pub(crate) enum RetiredResource {
     Environment(#[allow(dead_code)] Box<GpuEnvironment>),
     SkinInstance(#[allow(dead_code)] Box<skin::SkinInstance>),
     ParticleEmitter(#[allow(dead_code)] Box<ParticleEmitter>),
+    TerrainPreview(#[allow(dead_code)] Box<terrain_gpu::TerrainPreview>),
     Terrain(TerrainId, #[allow(dead_code)] Box<TerrainResource>),
     ScreenShader(#[allow(dead_code)] Box<ScreenShaderPipelines>),
 }

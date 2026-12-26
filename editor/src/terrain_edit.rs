@@ -395,6 +395,9 @@ impl EditorTerrain {
             return Ok(None);
         }
         let outcome = publish(self).inspect_err(|error| {
+            // A failed dependency reload removes the upload but keeps the old GPU resource.
+            // Retry must still replace it even if the manifest itself did not change.
+            self.manifest_render_dirty |= gpu_revision.is_none();
             self.render_error = Some(error.to_string());
         })?;
         let TerrainPublication::Published { resource, complete } = outcome else {

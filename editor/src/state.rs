@@ -207,6 +207,7 @@ pub struct MaterialPreviewViewInfo {
 
 /// Раздельные заимствования состояния для подготовки кадра сцены.
 pub struct FrameParts<'a> {
+    pub compression: &'a mut crate::terrain_compression::Preview,
     pub world: &'a mut World,
     pub scene: &'a mut EditorScene,
     pub project: &'a OpenProject,
@@ -439,6 +440,7 @@ pub struct EditorState {
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
+    pub compression: crate::terrain_compression::Preview,
     pub terrain_generate: crate::terrain_generate::TerrainGenerateManager,
     pub terrain_geo_import: crate::terrain_geo_import::GeoImport,
     /// Background bake of the open scene's navigation mesh.
@@ -621,6 +623,7 @@ impl EditorState {
                 show_grid: true,
                 ..Default::default()
             },
+            compression: Default::default(),
             terrain_generate: Default::default(),
             terrain_geo_import: Default::default(),
             nav_bake: Default::default(),
@@ -911,6 +914,7 @@ impl EditorState {
             .map(|object| object.id.clone());
         let scene = self.scene.as_mut()?;
         Some(FrameParts {
+            compression: &mut self.compression,
             world,
             scene,
             project: self.project.as_ref()?,
