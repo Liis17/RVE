@@ -1599,6 +1599,17 @@ impl ScriptHost {
 
     /// Runs fixed, frame, message, timer/coroutine and late callbacks using one clock snapshot.
     pub fn update_frame(&mut self, world: &mut World, frame_time: ScriptFrameTime) {
+        self.update_frame_with_animation(world, frame_time, |_, _| Vec::new());
+    }
+
+    /// Advances animation once after late update. The bridge queues finished messages,
+    /// publishes matches and returns (object, motion, clip, marker) for this frame.
+    pub fn update_frame_with_animation(
+        &mut self,
+        world: &mut World,
+        frame_time: ScriptFrameTime,
+        advance: impl FnOnce(&mut Self, &World) -> Vec<(ObjectHandle, String, String, String)>,
+    ) {
         if self.destroyed {
             return;
         }
@@ -1625,16 +1636,8 @@ impl ScriptHost {
             &mut self.queued_animation_markers,
             &mut self.delivery_animation_markers,
         );
-        let dropped_animation_markers = std::mem::take(&mut self.dropped_animation_markers);
-        if dropped_animation_markers > 0 {
-            self.events.borrow_mut().push(ScriptEvent {
-                level: ScriptEventLevel::Warn,
-                source: self.scene_name.clone(),
-                message: format!(
-                    "dropped {dropped_animation_markers} animation marker event(s); limit is {MAX_ANIMATION_MARKERS_PER_FRAME} per frame"
-                ),
-            });
-        }
+        let remaining = MAX_ANIMATION_MARKERS_PER_FRAME - self.delivery_animation_markers.len();
+        let mut dropped_animation_markers = std::mem::take(&mut self.dropped_animation_markers);
         match self.fixed_step.advance(frame_time.dt) {
             Ok(substeps) => {
                 let fixed_dt = self.fixed_step.fixed_dt();
@@ -1659,6 +1662,27 @@ impl ScriptHost {
         self.fire_timers(world, time);
         self.sync_phase_boundary(world, time);
         self.run_phase(world, Phase::LateUpdate(frame_time.dt), time);
+        let markers = advance(self, world);
+        dropped_animation_markers += Self::collect_animation_markers(
+            &mut self.delivery_animation_markers,
+            world,
+            markers,
+            remaining,
+        );
+        if !self.delivery_animation_markers.is_empty() {
+            self.sync_after_run_phase(world, time);
+            self.deliver_animation_markers(world, time);
+            self.sync_phase_boundary(world, time);
+        }
+        if dropped_animation_markers > 0 {
+            self.events.borrow_mut().push(ScriptEvent {
+                level: ScriptEventLevel::Warn,
+                source: self.scene_name.clone(),
+                message: format!(
+                    "dropped {dropped_animation_markers} animation marker event(s); limit is {MAX_ANIMATION_MARKERS_PER_FRAME} per frame"
+                ),
+            });
+        }
         self.persist_save_changes();
     }
 
@@ -2090,21 +2114,37 @@ impl ScriptHost {
         world: &World,
         events: impl IntoIterator<Item = (ObjectHandle, String, String, String)>,
     ) {
+        self.dropped_animation_markers += Self::collect_animation_markers(
+            &mut self.queued_animation_markers,
+            world,
+            events,
+            MAX_ANIMATION_MARKERS_PER_FRAME,
+        );
+    }
+
+    fn collect_animation_markers(
+        batch: &mut Vec<QueuedAnimationMarker>,
+        world: &World,
+        events: impl IntoIterator<Item = (ObjectHandle, String, String, String)>,
+        limit: usize,
+    ) -> usize {
+        let mut dropped = 0;
         for (object, motion, clip, marker) in events {
             if world.object(object).is_none() {
                 continue;
             }
-            if self.queued_animation_markers.len() >= MAX_ANIMATION_MARKERS_PER_FRAME {
-                self.dropped_animation_markers = self.dropped_animation_markers.saturating_add(1);
+            if batch.len() >= limit {
+                dropped += 1;
                 continue;
             }
-            self.queued_animation_markers.push(QueuedAnimationMarker {
+            batch.push(QueuedAnimationMarker {
                 object,
                 marker,
                 motion,
                 clip,
             });
         }
+        dropped
     }
 
     pub fn command_catalog(&self) -> CommandCatalog {
@@ -2594,6 +2634,25 @@ impl ScriptHost {
         }
     }
 
+    fn pending_removal(&self, world: &World, object: ObjectHandle) -> bool {
+        let lifecycle = self.lifecycle.borrow();
+        if lifecycle.destroys.is_empty() {
+            return false;
+        }
+        let mut current = Some(object);
+        while let Some(handle) = current {
+            if lifecycle
+                .destroys
+                .iter()
+                .any(|request| request.handle == handle && request.due.is_none())
+            {
+                return true;
+            }
+            current = world.object(handle).and_then(|object| object.parent);
+        }
+        false
+    }
+
     fn deliver_animation_markers(&mut self, world: &mut World, time: ScriptTime) {
         if self.delivery_animation_markers.is_empty() {
             return;
@@ -2612,6 +2671,10 @@ impl ScriptHost {
                 };
                 if !instance.enabled || !instance.running || instance.handle != marker.object {
                     continue;
+                }
+                // An earlier callback can commit a subtree removal in the same batch.
+                if self.pending_removal(world, marker.object) {
+                    break;
                 }
                 match self.call_instance(
                     index,

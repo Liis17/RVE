@@ -80,7 +80,7 @@ pub struct SplineSample {
 /// Reason a spline call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplineError {
-    /// The host is older than ABI 39.
+    /// The host did not provide the requested spline callback.
     Unavailable,
     /// The object is not alive, a value or an index is invalid, or the callback is read-only.
     Rejected,

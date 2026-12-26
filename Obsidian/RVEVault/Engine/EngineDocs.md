@@ -31,3 +31,7 @@ Parent: [[Index]]
 | `console/` | `engine-console`, зарегистрированные консольные команды |
 | `networking/` | `engine-network`, сетевой режим `engine-runtime`, `rve-server` |
 | `editor/` | `rve-editor`, `engine-mcp`; `terrain-generation.md` — окно генератора, полный формат `.rveterraingen`, настройки и правила `engine-terrain-gen`; `real-world-terrain.md` — импорт реальной местности: `engine-geo-import`, окно Import Real World, `[geo]` и дороги; `mcp-tools.md` — генерация, статус, отмена и импорт |
+
+## Текстуры Lit в релизе
+
+В `engine-docs/build/archives.md` описаны поставка KTX2 для Lit, сохранение оригиналов, ограничения и CPU fallback.

@@ -51,9 +51,9 @@ use super::{
     batch_draws, instance_attributes, instance_binding, pack_instances,
 };
 use super::{
-    MipUploadPlan, NormalMipChain, TextureRole, color_mip_subresource_range, mip_chain_layout,
-    mip_upload_plan, normal_mip_chain, upload_flush_required, validate_texture_extent,
-    validate_texture_role,
+    MipSource, MipUploadPlan, NormalMipChain, TextureRole, color_mip_subresource_range,
+    mip_chain_layout, mip_upload_plan, normal_mip_chain, upload_flush_required,
+    validate_texture_extent, validate_texture_role,
 };
 use ash::vk::{self, Handle as _};
 use std::time::{Duration, Instant};
@@ -1537,10 +1537,10 @@ fn normal_role_requires_linear_color_space() {
 #[test]
 fn mip_upload_plan_copies_normal_levels_at_absolute_offsets() {
     assert_eq!(
-        mip_upload_plan(TextureRole::Color, 256, 4, 4, 3),
+        mip_upload_plan(MipSource::BaseLevel, 256, 4, 4, 3),
         MipUploadPlan::Blit
     );
-    let MipUploadPlan::Copies(copies) = mip_upload_plan(TextureRole::Normal, 256, 4, 4, 3) else {
+    let MipUploadPlan::Copies(copies) = mip_upload_plan(MipSource::AllLevels, 256, 4, 4, 3) else {
         panic!("normal map должна копировать уровни");
     };
     let offsets: Vec<(u32, usize)> = copies
@@ -1557,7 +1557,7 @@ fn mip_upload_plan_copies_normal_levels_at_absolute_offsets() {
 
 #[test]
 fn mip_upload_plan_normal_single_level_copies_only_base() {
-    let MipUploadPlan::Copies(copies) = mip_upload_plan(TextureRole::Normal, 64, 1, 1, 1) else {
+    let MipUploadPlan::Copies(copies) = mip_upload_plan(MipSource::AllLevels, 64, 1, 1, 1) else {
         panic!("normal map должна копировать уровни");
     };
     assert_eq!(
@@ -1633,7 +1633,7 @@ fn normal_mip_chain_upload_copies_end_exactly_at_chain_length() {
     // Загрузка готовой цепочки выбирает Copies: последний регион заканчивается на границе данных.
     let chain = NormalMipChain::build(5, 3, &[128; 5 * 3 * 4]).unwrap();
     let MipUploadPlan::Copies(copies) = mip_upload_plan(
-        TextureRole::Normal,
+        MipSource::AllLevels,
         0,
         chain.width(),
         chain.height(),

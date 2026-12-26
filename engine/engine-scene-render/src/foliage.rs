@@ -20,6 +20,20 @@ pub fn prepare_type(
     load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
 ) -> Result<(), String> {
+    prepare_type_with_maps(ty, set, read_text, load_model, load_texture, &mut |_, _| {
+        Ok(false)
+    })
+}
+
+/// A covered Lit slot does not require CPU pixels unless a billboard is baked.
+pub fn prepare_type_with_maps(
+    ty: &TerrainFoliageType,
+    set: &mut FoliageAssets,
+    read_text: &mut impl FnMut(&str) -> Result<String, String>,
+    load_model: &mut impl FnMut(&str) -> Result<Model, String>,
+    load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+    covered: &mut impl FnMut(&str, usize) -> Result<bool, String>,
+) -> Result<(), String> {
     match ty.kind {
         None => Err("kind is not set".into()),
         Some(TerrainFoliageKind::Card) => {
@@ -64,8 +78,12 @@ pub fn prepare_type(
                     if let Some(Some((path, _))) = resolved.textures.get(2) {
                         set.normal_scene_paths.insert(path.as_str().into());
                     }
-                    for (texture, _) in resolved.textures.into_iter().flatten() {
+                    for (slot, value) in resolved.textures.into_iter().enumerate() {
+                        let Some((texture, _)) = value else { continue };
                         let path = texture.as_str();
+                        if covered(path, slot)? && !ty.has_billboards() {
+                            continue;
+                        }
                         if !set.textures.contains_key(path) {
                             set.textures.insert(path.into(), load_texture(path)?);
                         }
@@ -137,6 +155,32 @@ mod tests {
         result.map(|()| set.models.remove("trees/oak.RVETREE").unwrap())
     }
 
+    #[test]
+    fn cooked_foliage_reads_original_only_for_billboards() {
+        for billboard in [false, true] {
+            let mut ty = tree_type();
+            ty.materials = vec!["/oak.rvemat".into()];
+            ty.billboard_distance = 60.;
+            ty.max_distance = if billboard { 120. } else { 60. };
+            let mut assets = FoliageAssets::default();
+            prepare_type_with_maps(
+                &ty,
+                &mut assets,
+                &mut |_| Ok("[properties]\nnormal_texture='/oak.png'".into()),
+                &mut |_| Ok(tree_model()),
+                &mut |_| {
+                    Ok(TextureData {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![128, 128, 255, 255],
+                    })
+                },
+                &mut |path, slot| Ok(path == "oak.png" && slot == 2),
+            )
+            .unwrap();
+            assert_eq!(assets.textures.contains_key("oak.png"), billboard);
+        }
+    }
     #[test]
     fn generated_trees_are_prepared_with_their_wind_data() {
         let model = tree_model();
