@@ -14,6 +14,11 @@ pub(crate) struct ProbeCache {
     generation: u64,
 }
 
+impl ProbeCache {
+    pub(crate) fn generation_for(&self, id: TemporalViewId) -> u64 {
+        self.views.get(&id).map_or(0, |v| v.status.generation)
+    }
+}
 #[derive(Default)]
 struct ProbeView {
     probes: Vec<ReflectionProbe>,

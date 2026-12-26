@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform texture2D current_hit;
+layout(set=0,binding=1) uniform texture2D current_depth;
+layout(set=0,binding=2) uniform texture2D velocity;
+layout(set=0,binding=3) uniform texture2D history_hit;
+layout(set=0,binding=4) uniform texture2D history_depth;
+layout(set=0,binding=5,rgba16f) uniform writeonly image2D resolved;
+layout(set=0,binding=6,r32f) uniform writeonly image2D saved_depth;
+layout(push_constant) uniform Temporal {
+    mat4 previous_from_current;
+    vec4 jitter; // current and previous jitters in render pixels
+    vec4 params; // previous near, far, history valid
+} pc;
+
+float linear_depth(float z) {
+    return pc.params.x / (1.0-z*(1.0-pc.params.x/pc.params.y));
+}
+vec4 resolve_hit(ivec2 p,ivec2 size,float z,vec4 hit) {
+    if (pc.params.z == 0.0 || hit.a <= 0.0 || z >= 1.0) return hit;
+    vec2 center = vec2(p)+0.5;
+    vec2 uv = (center-pc.jitter.xy)/vec2(size);
+    vec2 history_uv = uv + texelFetch(velocity,p,0).xy + pc.jitter.zw/vec2(size);
+    if (any(lessThan(history_uv,vec2(0.0))) || any(greaterThanEqual(history_uv,vec2(1.0)))) return hit;
+    vec4 previous = pc.previous_from_current * vec4(uv*vec2(2.0,-2.0)+vec2(-1.0,1.0),z,1.0);
+    if (previous.w <= 0.0 || previous.z < 0.0 || previous.z >= previous.w) return hit;
+    ivec2 q = ivec2(history_uv*vec2(size));
+    float prior_z = texelFetch(history_depth,q,0).r;
+    float expected = linear_depth(previous.z/previous.w);
+    if (prior_z >= 1.0 || abs(linear_depth(prior_z)-expected) > max(0.01,0.01*expected)) return hit;
+    vec4 prior = texelFetch(history_hit,q,0);
+    if (prior.a <= 0.0) return hit;
+    vec3 low = hit.rgb;
+    vec3 high = hit.rgb;
+    for (int y=-1;y<=1;y++) {
+        for (int x=-1;x<=1;x++) {
+            vec4 other = texelFetch(current_hit,clamp(p+ivec2(x,y),ivec2(0),size-1),0);
+            if (other.a > 0.0) {
+                low = min(low,other.rgb);
+                high = max(high,other.rgb);
+            }
+        }
+    }
+    return vec4(mix(hit.rgb,clamp(prior.rgb,low,high),0.85*prior.a),hit.a);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(current_depth,0);
+    if (any(greaterThanEqual(p,size))) return;
+    float z = texelFetch(current_depth,p,0).r;
+    imageStore(saved_depth,p,vec4(z));
+    imageStore(resolved,p,resolve_hit(p,size,z,texelFetch(current_hit,p,0)));
+}

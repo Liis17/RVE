@@ -60,6 +60,7 @@ impl Drop for Renderer {
         self.screen_shaders.clear();
         self.screen_shader_layout.take();
         self.screen_temporal.history.take();
+        self.screen_temporal.ssr = Default::default();
         self.screen_temporal.exposure_resources.take();
         #[cfg(windows)]
         self.screen_temporal.fsr.take();

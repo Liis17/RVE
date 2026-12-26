@@ -1,5 +1,7 @@
 //! Optional opaque MRT, final-depth min pyramid and additive specular replacement.
 use crate::*;
+mod history;
+pub(crate) use history::{History, Request};
 use std::collections::HashMap;
 use vk::{AccessFlags2 as A, DescriptorType as D, ImageLayout as L, PipelineStageFlags2 as Stage};
 
@@ -45,6 +47,7 @@ pub(crate) struct State {
     disabled: bool,
     hiz: Option<OcclusionPipelines>,
     trace: Pass,
+    resolve: Pass,
     compose: Pass,
 }
 
@@ -204,6 +207,14 @@ impl State {
             include_bytes!(concat!(env!("OUT_DIR"), "/ssr.comp.spv")),
             48,
         )?;
+        self.resolve.create(
+            device,
+            cache,
+            5,
+            2,
+            include_bytes!(concat!(env!("OUT_DIR"), "/ssr_temporal.comp.spv")),
+            96,
+        )?;
         self.compose.create(
             device,
             cache,
@@ -222,7 +233,7 @@ impl State {
             for (_, pipeline) in self.variants.drain() {
                 device.destroy_pipeline(pipeline, None)
             }
-            for pass in [&mut self.trace, &mut self.compose] {
+            for pass in [&mut self.trace, &mut self.resolve, &mut self.compose] {
                 device.destroy_pipeline(pass.pipeline, None);
                 device.destroy_pipeline_layout(pass.layout, None);
                 device.destroy_descriptor_set_layout(pass.set, None);
@@ -271,23 +282,23 @@ impl State {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(D::SAMPLED_IMAGE)
-                .descriptor_count(7),
+                .descriptor_count(12),
             vk::DescriptorPoolSize::default()
                 .ty(D::STORAGE_IMAGE)
-                .descriptor_count(1),
+                .descriptor_count(3),
         ];
         let pool = OwnedDescriptorPool::new(
             device,
             &vk::DescriptorPoolCreateInfo::default()
                 .pool_sizes(&pool_sizes)
-                .max_sets(2),
+                .max_sets(3),
         )?;
         // SAFETY: one set per pipeline; pool owned by this fence slot.
         let sets = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool.handle)
-                    .set_layouts(&[self.trace.set, self.compose.set]),
+                    .set_layouts(&[self.trace.set, self.compose.set, self.resolve.set]),
             )
         }?;
         write_set(
@@ -317,6 +328,8 @@ impl State {
             _pool: pool,
             trace_set: sets[0],
             compose_set: sets[1],
+            resolve_set: sets[2],
+            resolve: None,
         });
         Ok(true)
     }
@@ -357,6 +370,8 @@ pub(crate) struct Target {
     _pool: OwnedDescriptorPool,
     trace_set: vk::DescriptorSet,
     compose_set: vk::DescriptorSet,
+    resolve_set: vk::DescriptorSet,
+    resolve: Option<history::Resolve>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct View<'a> {
@@ -460,6 +475,9 @@ impl View<'_> {
             ],
         );
         transition(d, c, &t.trace, L::GENERAL, READ);
+        if let Some(resolve) = &t.resolve {
+            resolve.record(d, c, &self.state.resolve, t.resolve_set)
+        }
         transition(d, c, &target.color, READ, COLOR);
         transition(d, c, &target.velocity, READ, COLOR);
         transition(d, c, &target.depth, READ, DEPTH);

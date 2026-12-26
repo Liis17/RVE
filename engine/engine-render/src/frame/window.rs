@@ -502,6 +502,18 @@ impl Renderer {
                 target.render_extent,
                 frame.view.post.ssr_requested(frame.debug_view),
             )?;
+            self.screen_temporal.ssr.prepare(
+                &instance,
+                &device,
+                self.physical_device,
+                &mut target.scene,
+                ssr::Request {
+                    plan: temporal_plan,
+                    frame,
+                    serial: frame_serial,
+                    bake: self.probes.generation_for(TemporalViewId::Screen),
+                },
+            )?;
             prepare_fog(
                 &instance,
                 &device,

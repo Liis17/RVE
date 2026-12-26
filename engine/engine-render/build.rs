@@ -445,6 +445,12 @@ const SHADERS: &[ShaderBuild] = &[
         &[],
         "gtao_denoise.comp.spv",
     ),
+    (
+        "ssr_temporal.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "ssr_temporal.comp.spv",
+    ),
     ("ssr.comp", naga::ShaderStage::Compute, &[], "ssr.comp.spv"),
     ("ssr.frag", naga::ShaderStage::Fragment, &[], "ssr.frag.spv"),
     ("hiz.comp", naga::ShaderStage::Compute, &[], "hiz.comp.spv"),
