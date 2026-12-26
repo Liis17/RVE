@@ -62,12 +62,9 @@ pub(crate) fn install(lua: &Lua, rve: &Table) -> mlua::Result<()> {
         "quat_to_euler",
         lua.create_function(|lua, value: AnyUserData| {
             let q = value.borrow::<QuatUserData>()?.0;
-            let (y, x, z) = q.to_euler(EulerRot::YXZ);
-            lua.create_userdata(Vec3UserData(Vec3::new(
-                x.to_degrees(),
-                y.to_degrees(),
-                z.to_degrees(),
-            )))
+            // glam loses up to two degrees next to the poles, the SDK conversion does not.
+            let euler = rve_sdk::Quat::new(q.x, q.y, q.z, q.w).to_euler();
+            lua.create_userdata(Vec3UserData(Vec3::new(euler.x, euler.y, euler.z)))
         })?,
     )?;
     Ok(())
@@ -327,26 +324,38 @@ mod tests {
         }
 
         // Yaw and roll are ambiguous at the pole, so rotations on the floor and ceiling are compared.
-        let floor: Function = lua
+        let roundtrip: Function = lua
             .load(
-                "local pole,x,z=...; local q=rve.look_rotation(rve.vec3(0,pole,0),rve.vec3(x,0,z)); \
-                 local r=rve.quat(rve.quat_to_euler(q)); return r.x,r.y,r.z,r.w",
+                "local nx,ny,nz,x,z=...; local q=rve.look_rotation(rve.vec3(nx,ny,nz),rve.vec3(x,0,z)); \
+                 local r=rve.quat(rve.quat_to_euler(q)); return {q.x,q.y,q.z,q.w}, {r.x,r.y,r.z,r.w}",
             )
             .into_function()
             .unwrap();
         for pole in [1.0, -1.0] {
-            for degrees in 0..360 {
-                let (x, z) = (degrees as f32).to_radians().sin_cos();
-                let (qx, qy, qz, qw) = floor.call((pole, x, z)).unwrap();
-                let lua_q = SdkQuat::new(qx, qy, qz, qw);
-                let look =
-                    SdkQuat::look_rotation(SdkVec3::new(0.0, pole, 0.0), SdkVec3::new(x, 0.0, z));
-                let sdk_q = SdkQuat::from_euler(look.to_euler());
-                for axis in [SdkVec3::Y, SdkVec3::Z] {
-                    let expected = look.rotate_vec3(axis);
-                    for q in [lua_q, sdk_q] {
-                        let error = (q.rotate_vec3(axis) - expected).length();
-                        assert!(error < 1.0e-4, "pole {pole}, direction {degrees}: {error}");
+            for tilt in [0.0_f32, 1.0e-5, 1.0e-4] {
+                let normal = SdkVec3::new(tilt.sin() * 0.6, tilt.cos() * pole, tilt.sin() * 0.8);
+                for degrees in 0..360 {
+                    let (x, z) = (degrees as f32).to_radians().sin_cos();
+                    let (lua_look, lua_restored): ([f32; 4], [f32; 4]) = roundtrip
+                        .call((normal.x, normal.y, normal.z, x, z))
+                        .unwrap();
+                    let [lua_look, lua_restored] =
+                        [lua_look, lua_restored].map(|[x, y, z, w]| SdkQuat::new(x, y, z, w));
+                    let sdk_look = SdkQuat::look_rotation(normal, SdkVec3::new(x, 0.0, z));
+                    let sdk_restored = SdkQuat::from_euler(sdk_look.to_euler());
+                    for axis in [SdkVec3::Y, SdkVec3::Z] {
+                        let expected = sdk_look.rotate_vec3(axis);
+                        for (name, q) in [
+                            ("Lua look_rotation", lua_look),
+                            ("Lua round trip", lua_restored),
+                            ("SDK round trip", sdk_restored),
+                        ] {
+                            let error = (q.rotate_vec3(axis) - expected).length();
+                            assert!(
+                                error < 1.0e-4,
+                                "{name}, pole {pole}, tilt {tilt}, direction {degrees}: {error}"
+                            );
+                        }
                     }
                 }
             }
