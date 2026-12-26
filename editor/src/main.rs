@@ -5,6 +5,7 @@
 mod acoustic_bake;
 mod app;
 mod asset_refs;
+mod asset_viewer;
 mod asset_watch;
 mod assets_fs;
 mod autosave;
@@ -45,6 +46,7 @@ mod scene_edit;
 mod settings;
 mod state;
 mod terrain_brush;
+mod terrain_compression;
 mod terrain_edit;
 mod terrain_generate;
 mod terrain_geo_import;

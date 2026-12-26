@@ -10,6 +10,8 @@ dev-режиме. Инструмент является внешним crate wor
 [[Engine/EngineRuntime]], формат сцены — в [[Engine/EngineScene]], а формат архива и
 реестр — в [[Engine/EnginePak]].
 
+Карты слоёв получают таблицу по пути манифеста в /rve/lit/terrain/v1/. Карточки травы используют роль Base по PNG. Оба вида записей входят в общие лимиты Lit. Cooker устраняет повторы по рецепту перед кодированием даже в Check и Explain. Server-only пропускает подготовку этих карт.
+
 ## Конвейер
 
 Автоматическая публикация Windows x64 и macOS Apple Silicon SDK — матрица job

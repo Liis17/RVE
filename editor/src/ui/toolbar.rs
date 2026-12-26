@@ -39,6 +39,9 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     if ctx.input_mut(|input| input.consume_shortcut(&SAVE)) {
         state.action(Action::Save);
     }
+    if state.asset_preview() {
+        return;
+    }
     if ctx.input_mut(|input| input.consume_shortcut(&REDO_SHIFT)) {
         redo(state);
     }
@@ -227,6 +230,7 @@ fn show_menus(
 ) {
     let has_project = state.project.is_some();
     let editing = has_project && !state.is_playing();
+    let editable = editing && !state.asset_preview();
     let has_selection = state
         .scene
         .as_ref()
@@ -266,7 +270,7 @@ fn show_menus(
             state.action(Action::Save);
         }
         if ui
-            .add_enabled(editing, egui::Button::new("Save As…"))
+            .add_enabled(editable, egui::Button::new("Save As…"))
             .clicked()
         {
             state.action(Action::SaveAs);
@@ -322,7 +326,7 @@ fn show_menus(
             redo(state);
         }
         ui.separator();
-        let can_change = editing && has_selection;
+        let can_change = editable && has_selection;
         if ui
             .add_enabled(can_change, egui::Button::new("Delete").shortcut_text("Del"))
             .clicked()
@@ -342,7 +346,7 @@ fn show_menus(
         }
     });
     ui.menu_button("GameObject", |ui| {
-        ui.add_enabled_ui(editing, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
             let items = [
                 ("Create Empty", NewObject::Empty),
                 ("Camera", NewObject::Camera),
@@ -591,7 +595,10 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.add(snap_step(&mut snap.scale_step, "Scale ", ""));
     ui.separator();
     let playing = state.is_playing();
-    let bake_enabled = !playing && !state.pending_play && state.acoustic_bake_unavailable.is_none();
+    let bake_enabled = !state.asset_preview()
+        && !playing
+        && !state.pending_play
+        && state.acoustic_bake_unavailable.is_none();
     let bake_button = ui.add_enabled(
         bake_enabled,
         state.icons.button(ui, "bake-acoustics", "Bake acoustics"),

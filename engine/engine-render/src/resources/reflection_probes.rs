@@ -526,10 +526,8 @@ fn face_camera(position: [f32; 3], face: usize) -> FrameCamera {
             view[1][1] = -1.;
         }
     }
-    for axis in 0..3 {
-        view[3][axis] = -(0..3).map(|i| view[i][axis] * position[i]).sum::<f32>();
-    }
-    view[3][3] = 1.;
+    let [x, y, z] = [0, 1, 2].map(|axis| -(0..3).map(|i| view[i][axis] * position[i]).sum::<f32>());
+    view[3] = [x, y, z, 1.];
     let near = 0.05;
     let far = 1000.;
     let z = far / (near - far);

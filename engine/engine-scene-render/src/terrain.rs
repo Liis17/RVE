@@ -28,15 +28,46 @@ pub struct TerrainLayerImages<'a> {
 }
 
 /// Resampled maps for one terrain layer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerrainLayerMap {
+    pub cooked: Option<engine_render::CookedLayer>,
     pub albedo: Vec<u8>,
     pub normal: Option<Vec<u8>>,
     pub height: Option<Vec<u8>>,
 }
 
+impl TerrainLayerMap {
+    /// Only arrays that cannot represent negative Z need the original PNG normal.
+    pub fn from_cooked(
+        cooked: engine_render::CookedLayer,
+        normal: Option<&str>,
+        load: impl FnOnce(&str) -> Result<engine_assets::TextureData, String>,
+    ) -> Result<Self, String> {
+        let normal = if cooked.normal.is_none()
+            && let Some(path) = normal
+        {
+            let t = load(path)?;
+            Some(terrain_normal(
+                TerrainImage {
+                    size: [t.width, t.height],
+                    rgba: &t.rgba,
+                },
+                [cooked.albedo.width(), cooked.albedo.height()],
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            cooked: Some(cooked),
+            albedo: Vec::new(),
+            height: None,
+            normal,
+        })
+    }
+}
+
 /// Terrain maps at a common size, with warnings for source-size mismatches.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerrainLayerMaps {
     pub size: [u32; 2],
     pub layers: Vec<TerrainLayerMap>,
@@ -359,6 +390,7 @@ pub fn terrain_layer_maps(layers: &[TerrainLayerImages<'_>]) -> Result<TerrainLa
         }
     }
 
+    engine_assets::lit::terrain_map_bytes(size, layers.len(), [false; 3])?;
     let mismatched = layers.iter().any(|layer| {
         [Some(layer.albedo), layer.normal, layer.height]
             .into_iter()
@@ -368,6 +400,7 @@ pub fn terrain_layer_maps(layers: &[TerrainLayerImages<'_>]) -> Result<TerrainLa
     let mut maps = Vec::with_capacity(layers.len());
     for layer in layers {
         maps.push(TerrainLayerMap {
+            cooked: None,
             albedo: resample_rgba(layer.albedo, size, false)?,
             normal: layer
                 .normal
@@ -423,6 +456,7 @@ pub fn terrain_render_desc<'a>(
     for (manifest_layer, maps) in desc.layers.iter().zip(&layer_maps.layers) {
         layer_descs.push(RenderTerrainLayerDesc {
             size: layer_maps.size,
+            cooked: maps.cooked.as_ref(),
             albedo: &maps.albedo,
             normal: maps.normal.as_deref(),
             height: maps.height.as_deref(),
@@ -463,7 +497,7 @@ fn render_variation_projections(
     }
 }
 
-fn validate_image(image: TerrainImage<'_>) -> Result<(), String> {
+pub(super) fn validate_image(image: TerrainImage<'_>) -> Result<(), String> {
     if image.size.contains(&0) {
         return Err("terrain layer image dimensions must be positive".to_owned());
     }
@@ -480,7 +514,12 @@ fn validate_image(image: TerrainImage<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn resample_rgba(
+pub fn terrain_normal(image: TerrainImage<'_>, size: [u32; 2]) -> Result<Vec<u8>, String> {
+    validate_image(image)?;
+    resample_rgba(image, size, true)
+}
+
+pub(super) fn resample_rgba(
     image: TerrainImage<'_>,
     target: [u32; 2],
     normalize_normal: bool,
@@ -507,7 +546,7 @@ fn resample_rgba(
     Ok(output)
 }
 
-fn resample_red(image: TerrainImage<'_>, target: [u32; 2]) -> Result<Vec<u8>, String> {
+pub(super) fn resample_red(image: TerrainImage<'_>, target: [u32; 2]) -> Result<Vec<u8>, String> {
     let pixel_count = (target[0] as usize)
         .checked_mul(target[1] as usize)
         .ok_or_else(|| "terrain target image dimensions overflow".to_owned())?;
@@ -869,6 +908,23 @@ mod tests {
         assert_eq!(group[0], ChunkCoord::new(-1, -1));
         assert_eq!(group[8], ChunkCoord::new(1, 1));
         assert!(terrain_publish_group(&terrain, &[ChunkCoord::new(4, 4)]).is_empty());
+    }
+
+    #[test]
+    fn original_arrays_reject_crossed_extents_and_count_repeated_layers() {
+        let strip = vec![0; 65536 * 4];
+        let layer = |n| TerrainLayerImages {
+            albedo: image([n, 1], &strip[..n as usize * 4]),
+            normal: Some(image([1, n], &strip[..n as usize * 4])),
+            height: None,
+        };
+        assert!(terrain_layer_maps(&[layer(65536)]).is_err());
+        assert!(
+            terrain_layer_maps(&[layer(4096), layer(4096), layer(4096)])
+                .unwrap_err()
+                .contains("512 MiB")
+        );
+        assert_eq!(terrain_layer_maps(&[layer(2)]).unwrap().size, [2, 2]);
     }
 
     #[test]

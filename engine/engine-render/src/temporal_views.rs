@@ -556,6 +556,7 @@ mod foliage_history_tests {
                 .iter()
                 .map(|id| TerrainFrame {
                     layer: 0,
+                    compressed_preview: false,
                     id: TerrainId(*id),
                     origin: [*id as f32; 3],
                     casts_shadow: true,

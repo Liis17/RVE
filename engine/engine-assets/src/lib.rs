@@ -341,6 +341,14 @@ impl Assets {
         Ok(path)
     }
 
+    /// Inspect the PNG header without allocating the decoded image.
+    pub fn texture_dimensions(&self, asset_path: &str) -> Result<[u32; 2], AssetError> {
+        let path = self.resolve(asset_path)?;
+        require_extension(&path, "png")?;
+        let bytes = self.read_asset_prefix(asset_path, &path, 33)?;
+        png_dimensions(&bytes).map_err(|message| AssetError::Decode { path, message })
+    }
+
     /// Загружает PNG-текстуру и приводит её к RGBA8.
     pub fn load_texture(&self, asset_path: &str) -> Result<TextureData, AssetError> {
         let path = self.resolve(asset_path)?;
@@ -1112,8 +1120,7 @@ fn read_legacy(root: &Path, path: &Path) -> Result<Vec<u8>, AssetError> {
     fs::read(&path).map_err(|error| AssetError::Io { path, error })
 }
 
-/// Декодирует PNG любого цветового типа и глубины в RGBA8.
-pub fn decode_png(bytes: &[u8]) -> Result<TextureData, String> {
+fn png_decoder(bytes: &[u8]) -> png::Decoder<io::Cursor<&[u8]>> {
     let mut decoder = png::Decoder::new_with_limits(
         io::Cursor::new(bytes),
         png::Limits {
@@ -1121,11 +1128,36 @@ pub fn decode_png(bytes: &[u8]) -> Result<TextureData, String> {
         },
     );
     decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder
+}
+
+fn png_header(decoder: &mut png::Decoder<io::Cursor<&[u8]>>) -> Result<[u32; 2], String> {
+    let info = decoder
+        .read_header_info()
+        .map_err(|e| format!("PNG: {e}"))?;
+    (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= PNG_DECODE_LIMIT)
+        .ok_or("PNG RGBA8 exceeds 512 MiB")?;
+    Ok([info.width, info.height])
+}
+
+/// Read and bound the output dimensions without decompressing the pixel stream.
+pub fn png_dimensions(bytes: &[u8]) -> Result<[u32; 2], String> {
+    png_header(&mut png_decoder(bytes))
+}
+
+/// Декодирует PNG любого цветового типа и глубины в RGBA8.
+pub fn decode_png(bytes: &[u8]) -> Result<TextureData, String> {
+    let mut decoder = png_decoder(bytes);
+    png_header(&mut decoder)?;
     let mut reader = decoder
         .read_info()
         .map_err(|error| format!("ошибка PNG: {error}"))?;
     let size = reader
         .output_buffer_size()
+        .filter(|&n| n <= PNG_DECODE_LIMIT)
         .ok_or("PNG слишком велик для памяти")?;
     let mut pixels = vec![0; size];
     let frame = reader
@@ -3430,6 +3462,29 @@ mod tests {
             decode_png(&bytes).unwrap().rgba,
             [0, 0, 255, 255, 255, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn oversized_png_headers_are_rejected_before_allocating_pixels() {
+        for (color, width) in [
+            (png::ColorType::Grayscale, 16384),
+            (png::ColorType::Rgb, 12288),
+        ] {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, width, width);
+            encoder.set_color(color);
+            drop(encoder.write_header().unwrap());
+            bytes.truncate(33);
+            assert!(super::png_dimensions(&bytes).unwrap_err().contains("RGBA8"));
+            assert!(decode_png(&bytes).unwrap_err().contains("RGBA8"));
+        }
+    }
+
+    #[test]
+    fn size_probe_needs_only_ihdr_but_decode_requires_pixels() {
+        let bytes = rgba_png();
+        assert_eq!(super::png_dimensions(&bytes[..33]).unwrap(), [2, 1]);
+        assert!(decode_png(&bytes[..33]).is_err());
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub fn prepare_type_with_maps(
             let path = VirtualPath::parse(ty.texture.as_deref().ok_or("missing card texture")?)
                 .map_err(|error| error.to_string())?;
             let path = path.as_str();
-            if !set.textures.contains_key(path) {
+            if !covered(path, 0)? && !set.textures.contains_key(path) {
                 set.textures.insert(path.into(), load_texture(path)?);
             }
             Ok(())
