@@ -41,6 +41,7 @@ Vault: `Obsidian/RVEVault`
 - После merge: только отчёт.
 - Очистка: Очистить всё
 - Задачи и баги ведутся в GitHub Issues репозитория Liis17/RVE. Создавай issue только по явному запросу пользователя. Для задачи из issue добавь ссылку на него в PR.
+- Issues при планировании: Не проверять
 - Читай через `gh`: поиск `gh issue list --state open --search "<слова>"`, просмотр `gh issue view <N> --comments`.
 <!-- git-rules:end -->
 
