@@ -53,6 +53,7 @@ pub(crate) struct SkinDrawBuffers {
 
 /// Исходные данные skinning, которые живут вместе с мешем.
 pub(crate) struct SkinnedMesh {
+    pub decal_bounds: crate::decals::SkinBounds,
     pub skin: HostBuffer,
     pub joint_count: u32,
     pub vertex_count: u32,
@@ -260,6 +261,7 @@ impl Renderer {
             .and_then(Option::as_mut)
             .ok_or(RenderError::InvalidState("созданный меш отсутствует"))?;
         buffers.skin = Some(SkinnedMesh {
+            decal_bounds: crate::decals::SkinBounds::new(vertices, skin),
             skin: buffer,
             joint_count,
             vertex_count: vertices.len() as u32,

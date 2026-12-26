@@ -1363,6 +1363,7 @@ impl WindowHandler for Sandbox {
                 transforms
                     .iter()
                     .map(move |&(model, previous_model)| DrawCommand {
+                        layer: 0,
                         is_static: false,
                         wetness: None,
                         ripple_strength: None,
@@ -1477,6 +1478,7 @@ impl WindowHandler for Sandbox {
             particles: &self.particle_emitters,
             terrains: &terrain_frames,
             fog_volumes: fog_volumes.as_slice(),
+            decals: &[],
             reflection_probes: &[],
             particle_step,
             ribbons: Default::default(),

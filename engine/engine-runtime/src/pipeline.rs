@@ -26,7 +26,7 @@ use crate::scene_switch::{
     SceneUploadReply, start_scene_preparer,
 };
 use engine_animation::{AnimationBridge, AnimationEvent, PaletteRemap};
-use engine_assets::{Model, ModelAnimation, TextureData};
+use engine_assets::{Model, ModelAnimation};
 #[cfg(feature = "dev-console")]
 use engine_console::CommandLine;
 use engine_core::profile::ProfileBoard;
@@ -43,8 +43,8 @@ use engine_render::{
     FrameStatus, LatencyHandle, LatencyMarker, LocalLight, LocalLightShadow,
     LocalLightShadowMatrices, MaterialId, MeshId, ParticleEmitterDesc, ParticleEmitterFrame,
     ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess, ProceduralSky,
-    RenderError, Renderer, SHADOW_MAP_RESOLUTION, TerrainFrame, TerrainId, TextureColorSpace,
-    TextureId, Tonemapper as RenderTonemapper, ViewSettings,
+    RenderError, Renderer, SHADOW_MAP_RESOLUTION, TerrainFrame, TerrainId, TextureId,
+    Tonemapper as RenderTonemapper, ViewSettings,
 };
 use engine_render::{ColorLutId, SkinBinding, SkinId};
 #[cfg(feature = "dev-console")]
@@ -60,7 +60,7 @@ use engine_scene::{
     VoiceId, World, activity_audio_requests,
 };
 use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
-use engine_scene_render::{ParticleCommandQueue, fog_volume, particle_emitter_desc};
+use engine_scene_render::{ParticleCommandQueue, fog_volume};
 #[cfg(feature = "dev-console")]
 use engine_script::CommandError;
 use engine_script::{
@@ -135,6 +135,7 @@ pub(crate) struct FrameSnapshot {
     pub particles: Vec<ParticleSnapshot>,
     /// Объёмы тумана кадра с уже выбранным качеством; пусто, если туман выключен.
     pub fog_volumes: Vec<engine_render::FogVolume>,
+    pub decals: Vec<engine_render::Decal>,
     pub reflection_probes: Vec<engine_render::ReflectionProbe>,
     /// Активные экземпляры тирейна кадра.
     pub terrain_output: Option<Arc<crate::terrain_stream::Output>>,
@@ -217,6 +218,8 @@ pub(crate) struct SkinLevel {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GpuSceneTable {
     pub by_object: HashMap<ObjectHandle, GpuLevels>,
+    pub decals: HashMap<ObjectHandle, engine_scene_render::DecalMaterial>,
+    pub decal_templates: HashMap<String, Vec<(usize, engine_scene_render::DecalMaterial)>>,
     /// CPU material sources for scene objects and objects spawned from prefab templates.
     pub material_sources: HashMap<ObjectHandle, ObjectModel>,
     /// CPU material sources by object index for fast and loaded heavy prefabs.
@@ -230,14 +233,14 @@ pub(crate) struct GpuSceneTable {
     pub particles: HashMap<ObjectHandle, ParticleEmitterId>,
     /// Описания эмиттеров быстрых префабов по пути. Элемент `i` относится к объекту шаблона `i`.
     pub particle_templates: HashMap<String, Vec<Option<ParticleEmitterDesc>>>,
-    /// Scene cache owners for particle textures retained by active scene objects.
-    pub particle_texture_owners: HashMap<ObjectHandle, u64>,
+    /// Scene cache owners for particle and decal textures retained by active scene objects.
+    pub texture_owners: HashMap<ObjectHandle, u64>,
+    /// Scene cache owners for particle and decal textures retained by resident fast-prefab templates.
+    pub template_texture_owners: HashMap<String, u64>,
     /// Материалы лент объектов сцены и spawn-объектов.
     pub ribbons: HashMap<ObjectHandle, RibbonMaterials>,
     /// Материалы лент префабов по пути. Элемент `i` относится к объекту шаблона `i`.
     pub ribbon_templates: HashMap<String, Vec<Option<RibbonMaterials>>>,
-    /// Scene cache owners for particle textures retained by resident fast-prefab templates.
-    pub particle_template_owners: HashMap<String, u64>,
     /// Описания эмиттеров объектов загруженной при замене сцены: эмиттер создаёт render thread
     /// по заявке `ParticleRequest::Create` с финальным хендлом объекта.
     pub particle_descs: HashMap<ObjectHandle, ParticleEmitterDesc>,

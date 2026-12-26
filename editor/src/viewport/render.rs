@@ -1024,7 +1024,7 @@ fn scene_terrain_draws<Id: Copy>(
     terrains: &EditorTerrains,
     instances: &[TerrainInstance],
     origin: [f32; 3],
-) -> Vec<(Id, [f32; 3], bool)> {
+) -> Vec<(Id, [f32; 3], bool, u8)> {
     instances
         .iter()
         .filter_map(|instance| {
@@ -1041,6 +1041,7 @@ fn scene_terrain_draws<Id: Copy>(
                 gpu.id,
                 std::array::from_fn(|a| instance.origin[a] + offset[a]),
                 instance.casts_shadow,
+                instance.layer,
             ))
         })
         .collect()
@@ -1137,6 +1138,7 @@ pub struct SceneRenderer {
     grid: Option<MeshId>,
     grid_material: Option<MaterialId>,
     grid_shader: Option<ShaderId>,
+    decals: Vec<engine_render::Decal>,
     scene_draws: Vec<DrawCommand>,
     pub(crate) scene_masks: HashSet<(ObjectHandle, usize)>,
     pub(crate) leaves: [engine_scene_render::leaves::LeafFall; 3],
@@ -1344,6 +1346,7 @@ impl SceneRenderer {
             grid: None,
             grid_material: None,
             grid_shader: None,
+            decals: Vec::new(),
             scene_draws: Vec::new(),
             scene_masks: HashSet::new(),
             leaves: Default::default(),
@@ -1848,7 +1851,8 @@ impl SceneRenderer {
             self.preview_visible_origin,
         )
         .into_iter()
-        .map(|(id, origin, casts_shadow)| TerrainFrame {
+        .map(|(id, origin, casts_shadow, layer)| TerrainFrame {
+            layer,
             compressed_preview: false,
             id,
             origin,
@@ -1908,6 +1912,7 @@ impl SceneRenderer {
         }
         Ok(terrain_draws(&self.terrains, scene.terrains(), instances)
             .map(|(id, instance)| TerrainFrame {
+                layer: instance.layer,
                 compressed_preview: false,
                 id,
                 origin: instance.origin,
@@ -2369,6 +2374,10 @@ impl SceneRenderer {
             self.images_root = Some(project.root.clone());
             self.texture_wants.clear();
         }
+    }
+
+    pub fn decals(&self) -> &[engine_render::Decal] {
+        &self.decals
     }
 
     pub fn probe_asset_revisions(&self) -> [u64; 2] {
@@ -2972,6 +2981,26 @@ impl SceneRenderer {
             preview_shader_path,
             log,
         )?;
+        self.decals.clear();
+        let mut resolved = HashMap::new();
+        for instance in &frame.decals {
+            let path = instance.decal.material.as_str();
+            let result = resolved.entry(path).or_insert_with(|| {
+                materials
+                    .decal_material(path)
+                    .and_then(|asset| decal_material(&asset, &self.textures))
+            });
+            match result {
+                Ok(Some(material)) => self
+                    .decals
+                    .push(engine_scene_render::decal(instance, *material)),
+                Ok(None) => {} // Texture is still loading.
+                Err(error) => {
+                    let id = &world.object(instance.object).expect("live decal").id;
+                    self.report_material_error(log, format!("{id}: decal {path}: {error}"));
+                }
+            }
+        }
         self.preview_asset_material = preview_asset
             .filter(|path| path.to_ascii_lowercase().ends_with(".rvemat"))
             .and_then(|path| {
@@ -3203,6 +3232,7 @@ impl SceneRenderer {
                 }
             };
             self.scene_draws.push(DrawCommand {
+                layer: 0,
                 is_static: false,
                 wetness: None,
                 ripple_strength: None,
@@ -3456,6 +3486,7 @@ impl SceneRenderer {
             terrains,
             fog_volumes,
             reflection_probes,
+            decals: &self.decals,
             particle_step: if with_grid != self.playing {
                 self.particle_step
             } else {
@@ -3518,6 +3549,7 @@ impl SceneRenderer {
             material
         };
         let draw = DrawCommand {
+            layer: 0,
             is_static: false,
             wetness: None,
             ripple_strength: None,
@@ -4265,6 +4297,7 @@ fn append_object_draws(
         };
         let skin = resources.skin_binding(instance.object, level, mesh_index);
         draws.push(DrawCommand {
+            layer: instance.layer,
             is_static: world.is_static(instance.object).unwrap_or(false),
             wetness: instance.wetness,
             ripple_strength: instance.ripple_strength,
@@ -4304,6 +4337,7 @@ fn append_particle_parts(
             continue;
         };
         let model = MeshInstance {
+            layer: 0,
             object: instance.object,
             wetness: None,
             ripple_strength: None,
@@ -5021,6 +5055,32 @@ fn error_material() -> Material {
     }
 }
 
+fn decal_material(
+    asset: &ResolvedMaterialAsset,
+    textures: &HashMap<EditorTextureKey, Option<TextureId>>,
+) -> Result<Option<engine_scene_render::DecalMaterial>, String> {
+    let lit = asset.lit.as_ref().ok_or("expected built-in Lit")?;
+    let texture = if let Some((path, _)) = &asset.textures[0] {
+        let key = (
+            path.as_str().to_owned(),
+            TextureColorSpace::Srgb,
+            TextureRole::Color,
+        );
+        match textures.get(&key) {
+            Some(Some(id)) => Some(*id),
+            Some(None) => return Err(format!("{}: texture unavailable", path.as_str())),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    Ok(Some(engine_scene_render::DecalMaterial {
+        base_color: lit.base_color,
+        texture,
+        texture_scale: asset.texture_scales[0],
+    }))
+}
+
 fn resolved_asset_material(resolved: &ResolvedMaterialAsset, shader: Option<ShaderId>) -> Material {
     let mut material = Material {
         shader,
@@ -5461,6 +5521,13 @@ fn active_material_paths(world: &World, preview_asset: Option<&str>) -> HashSet<
         .flat_map(|mesh| mesh.materials.iter().flatten())
         .map(|path| path.as_str().to_owned())
         .collect::<HashSet<_>>();
+    paths.extend(
+        world
+            .objects()
+            .iter()
+            .filter_map(|o| o.decal.as_ref())
+            .map(|d| d.material.as_str().to_owned()),
+    );
     // Все объявленные `.rvemat` готовятся, а не только слоты: скрипт назначает их через set_material.
     paths.extend(
         world
@@ -5852,6 +5919,53 @@ mod tests {
         let referenced = HashSet::from([3_usize]);
         let retired = unused_surface_shaders(loaded, &referenced, Some("/s/preview.rveshader"));
         assert_eq!(retired, [("/s/unused.rveshader".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn decal_texture_loading_and_failure_never_become_solid_color() {
+        let mut textures = HashMap::new();
+        let mut resolved = MaterialAsset::default().resolve_decal().unwrap();
+        assert!(
+            decal_material(&resolved, &textures)
+                .unwrap()
+                .unwrap()
+                .texture
+                .is_none()
+        );
+        let path = VirtualPath::parse("stamp.png").unwrap();
+        resolved.textures[0] = Some((path, ShaderColorSpace::Srgb));
+        assert!(decal_material(&resolved, &textures).unwrap().is_none());
+        textures.insert(
+            (
+                "stamp.png".to_owned(),
+                TextureColorSpace::Srgb,
+                TextureRole::Color,
+            ),
+            None,
+        );
+        assert!(decal_material(&resolved, &textures).is_err());
+    }
+
+    #[test]
+    fn spawned_decal_only_prefab_is_active_for_play_rendering() {
+        let document = engine_scene::SceneDocument::parse(
+            "materials.rvescene",
+            "[[objects]]\nid='camera'\n[objects.camera]\n",
+        )
+        .unwrap();
+        let mut world = World::from_document(&document).unwrap();
+        let prefab = PrefabTemplate::load(&VirtualPath::parse("stamp.rveprefab").unwrap(), &mut |_| {
+            Ok("[[assets]]\npath='/stamp.rvemat'\n[[objects]]\nid='stamp'\n[objects.decal]\nsize=[1,1,1]\nmaterial='/stamp.rvemat'".to_owned())
+        }).unwrap();
+        world
+            .spawn(
+                vec![world.reserve_object()],
+                &prefab,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        assert!(active_material_paths(&world, None).contains("stamp.rvemat"));
+        assert_eq!(world.build_frame().0.decals.len(), 1);
     }
 
     #[test]
@@ -7263,6 +7377,7 @@ range = 10
         preview.insert(key, gpu);
         test.sync();
         let instances = [[20.0, 2.0, 30.0], [-30.0, 5.0, 100.0]].map(|origin| TerrainInstance {
+            layer: 31,
             object: ObjectHandle::from_abi(1).unwrap(),
             path: VirtualPath::parse("a.rveterrain").unwrap(),
             origin,
@@ -7283,8 +7398,8 @@ range = 10
         assert_eq!(
             scene,
             vec![
-                (99, [276.0, 2.0, -482.0], true),
-                (99, [226.0, 5.0, -412.0], true)
+                (99, [276.0, 2.0, -482.0], true, 31),
+                (99, [226.0, 5.0, -412.0], true, 31)
             ]
         );
     }
@@ -7815,6 +7930,7 @@ active = true
         test.sync();
         test.sync();
         let instance = TerrainInstance {
+            layer: 31,
             object: ObjectHandle::from_abi(1).unwrap(),
             path: VirtualPath::parse("b.rveterrain").unwrap(),
             origin: [0.; 3],
@@ -7841,6 +7957,7 @@ active = true
     fn renamed_terrain_keeps_both_draws_until_retry_succeeds() {
         let mut test = TerrainTest::new();
         let mut instances = [1, 2].map(|object| TerrainInstance {
+            layer: 31,
             object: ObjectHandle::from_abi(object).unwrap(),
             path: VirtualPath::parse("a.rveterrain").unwrap(),
             origin: [object as f32, 0., 0.],

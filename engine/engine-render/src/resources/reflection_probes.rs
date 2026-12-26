@@ -298,7 +298,9 @@ impl Renderer {
             [draws.as_slice()],
         )?;
         let instances = InstanceRange { buffer, first: 0 };
+        let decals = capture_decals(frame.decals);
         let mut capture = Frame {
+            decals: &decals,
             draws: &draws,
             view: ViewSettings {
                 anti_aliasing: AntiAliasing::None,
@@ -358,6 +360,7 @@ impl Renderer {
         cube: &DeviceImage,
         face: u32,
     ) -> Result<(), RenderError> {
+        let previous_decal_views = self.decals.slots[slot].len();
         let prepared = prepare_frame_with_temporal(frame, EXTENT, None, None)?;
         let terrain = self.prepare_terrain_geometry(
             &[TerrainFrameSource {
@@ -486,10 +489,16 @@ impl Renderer {
             );
             copy_face(device, cmd, target, cube, face);
         })?;
+        // submit_once waited for this face. Keep other views in the slot intact.
+        self.decals.slots[slot].truncate(previous_decal_views);
         self.shadow_layout = directional;
         self.local_shadow_layout = local;
         Ok(())
     }
+}
+
+fn capture_decals(decals: &[Decal]) -> Vec<Decal> {
+    decals.iter().copied().filter(|d| d.is_static).collect()
 }
 
 fn capture_draw(is_static: bool, skin: bool, tree: bool, alpha: AlphaMode) -> bool {
@@ -745,6 +754,26 @@ mod tests {
             assert_eq!(view, [u, v, -1.]);
             assert!(camera_cluster_bounds(camera.projection).is_ok());
         }
+    }
+
+    #[test]
+    fn static_decals_keep_input_order_across_capture_faces() {
+        let d = Decal {
+            model: IDENTITY_MATRIX,
+            size: [1.; 3],
+            base_color: [1.; 3],
+            texture: None,
+            texture_scale: 1.,
+            layer_mask: u32::MAX,
+            is_static: true,
+        };
+        let mut offscreen = d;
+        offscreen.model[3][0] = 500.;
+        let moving = Decal {
+            is_static: false,
+            ..d
+        };
+        assert_eq!(capture_decals(&[offscreen, moving, d]), [offscreen, d]);
     }
 
     #[test]

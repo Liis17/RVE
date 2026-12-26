@@ -46,6 +46,7 @@ fn camera(center: Vec3, radius: f32) -> Result<Camera, RenderError> {
 
 fn draw(mesh: MeshId, material: MaterialId) -> DrawCommand {
     DrawCommand {
+        layer: 0,
         mesh,
         material: Some(material),
         model: Mat4::IDENTITY.to_cols_array_2d(),
@@ -202,6 +203,7 @@ impl ThumbnailRenderer {
                 particles: &[],
                 terrains: &[],
                 fog_volumes: &[],
+                decals: &[],
                 reflection_probes: &[],
                 particle_step: 0.0,
                 ribbons: Default::default(),

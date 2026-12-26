@@ -9,6 +9,7 @@ pub mod audio_zone;
 pub mod camera;
 pub mod camera_settings;
 pub mod color_lut;
+pub mod decal;
 pub mod document;
 pub mod fog;
 pub mod reflection_probe;
@@ -69,6 +70,7 @@ pub use audio_zone::{
     MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
     MAX_AUDIO_ZONE_RULES, audio_zone_problem,
 };
+pub use decal::{DecalComponent, DecalInstance};
 pub use fog::{
     FogQuality, FogQualityMode, MAX_FOG_ANISOTROPY, MAX_FOG_EXTENT, MIN_FOG_EXTENT,
     VolumetricFogComponent, volumetric_fog_problem,

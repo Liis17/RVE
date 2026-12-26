@@ -217,6 +217,18 @@ pub fn fog(world: Mat4, size: [f32; 3]) -> Vec<Segment> {
     out
 }
 
+pub fn decal(world: Mat4, size: [f32; 3]) -> Vec<Segment> {
+    let mut edges = fog(world, size);
+    let point = |x, z| world.transform_point3(Vec3::new(x * size[0], 0.0, z * size[2]));
+    let tip = point(0.0, -0.75);
+    edges.extend([
+        [point(0.0, 0.0), tip],
+        [tip, point(-0.1, -0.6)],
+        [tip, point(0.1, -0.6)],
+    ]);
+    edges
+}
+
 /// Отрезок рождения частиц вдоль локальной X и направление вылета (+Y) из его центра.
 pub fn particle_segment(world: Mat4, length: f32) -> Vec<Segment> {
     let end = |side: f32| world.transform_point3(Vec3::X * (length * 0.5 * side));
@@ -278,6 +290,16 @@ mod tests {
             segments[1],
             [Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.5, 3.0)]
         );
+    }
+
+    #[test]
+    fn decal_box_and_arrow_follow_parent_scale_and_rotation() {
+        let world = Mat4::from_scale(Vec3::new(2., 1., 3.))
+            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let edges = decal(world, [2., 4., 6.]);
+        assert_eq!(edges.len(), 15);
+        assert!(edges[0][0].abs_diff_eq(Vec3::new(-6., -2., 3.), 0.001));
+        assert!(edges[12][1].abs_diff_eq(Vec3::new(-9., 0., 0.), 0.001));
     }
 
     #[test]

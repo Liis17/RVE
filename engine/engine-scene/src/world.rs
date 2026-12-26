@@ -290,6 +290,7 @@ pub struct WorldObject {
     pub particle_emitter: Option<ParticleEmitterComponent>,
     pub volumetric_fog: Option<VolumetricFogComponent>,
     pub reflection_probe: Option<ReflectionProbeComponent>,
+    pub decal: Option<crate::DecalComponent>,
     pub network_identity: Option<NetworkIdentityComponent>,
     pub network_transform: Option<NetworkTransformComponent>,
     pub ui_canvas: Option<UiCanvasComponent>,
@@ -383,6 +384,7 @@ struct LastValidLocalLights {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshInstance {
     pub object: ObjectHandle,
+    pub layer: u8,
     /// Live Lit wetness override. None inherits each part's material asset.
     pub wetness: Option<f32>,
     /// Live Lit ripple override. None inherits each part's material asset.
@@ -437,6 +439,8 @@ pub struct SceneFrame {
     /// Объёмы тумана активных объектов в порядке сцены.
     pub fog_volumes: Vec<FogVolumeInstance>,
     pub reflection_probes: Vec<ReflectionProbeInstance>,
+    /// Активные декали по возрастанию order, затем полного id объекта.
+    pub decals: Vec<crate::DecalInstance>,
     /// Active terrain objects in scene order.
     pub terrains: Vec<TerrainInstance>,
 }
@@ -1227,6 +1231,10 @@ impl World {
         self.probe_scene = previous.probe_scene;
     }
 
+    pub fn decal(&self, handle: ObjectHandle) -> Option<&crate::DecalComponent> {
+        self.object(handle)?.decal.as_ref()
+    }
+
     pub fn reflection_probe(&self, handle: ObjectHandle) -> Option<&ReflectionProbeComponent> {
         self.object(handle)?.reflection_probe.as_ref()
     }
@@ -1977,6 +1985,7 @@ impl World {
                     .and_then(|mesh| mesh.material.as_ref());
                 MeshInstance {
                     object: object.handle,
+                    layer: object.layer,
                     wetness: material.and_then(|m| m.wetness),
                     ripple_strength: material.and_then(|m| m.ripple_strength),
                     model: self.world_matrices[index],
@@ -2006,14 +2015,23 @@ impl World {
                 }),
             })
             .collect();
+        let mut decals = Vec::new();
         let mut reflection_probes = Vec::new();
         for (index, object) in self.objects.iter().enumerate() {
-            let Some(probe) = object.reflection_probe else {
-                continue;
-            };
             if !active[index] {
                 continue;
             }
+            if let Some(decal) = &object.decal {
+                decals.push(crate::DecalInstance {
+                    object: object.handle,
+                    model: self.world_matrices[index],
+                    decal: decal.clone(),
+                    is_static: object.is_static,
+                });
+            }
+            let Some(probe) = object.reflection_probe else {
+                continue;
+            };
             match probe.instance(object.handle, self.world_matrices[index]) {
                 Ok(mut instance) => {
                     instance.scene = self.probe_scene;
@@ -2029,6 +2047,10 @@ impl World {
                 Err(_) => (),
             }
         }
+        decals.sort_unstable_by_key(|instance| {
+            let object = self.object(instance.object).expect("active decal object");
+            (instance.decal.order, object.id.as_str())
+        });
         let fog_volumes = self
             .objects
             .iter()
@@ -2050,6 +2072,7 @@ impl World {
                 let component = object.terrain.as_ref()?;
                 active[index].then(|| TerrainInstance {
                     object: object.handle,
+                    layer: object.layer,
                     path: component.terrain.clone(),
                     origin: self.world_matrices[index].w_axis.truncate().to_array(),
                     casts_shadow: component.casts_shadow,
@@ -2102,6 +2125,7 @@ impl World {
                 particle_emitters,
                 fog_volumes,
                 reflection_probes,
+                decals,
                 terrains,
             },
             warnings,
@@ -2617,6 +2641,7 @@ fn world_object(
         particle_emitter: object.particle_emitter.clone(),
         volumetric_fog: object.volumetric_fog,
         reflection_probe: object.reflection_probe,
+        decal: object.decal.clone(),
         network_identity: object.network_identity,
         network_transform: object.network_transform,
         ui_canvas: object.ui_canvas.clone(),

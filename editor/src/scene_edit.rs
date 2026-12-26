@@ -84,6 +84,7 @@ pub enum NewObject {
     Empty,
     Camera,
     DirectionalLight,
+    Decal(VirtualPath),
     ReflectionProbe,
     PointLight,
     SpotLight,
@@ -106,6 +107,7 @@ pub enum ComponentKind {
     MeshRenderer,
     LodGroup,
     DirectionalLight,
+    Decal,
     ReflectionProbe,
     PointLight,
     SpotLight,
@@ -138,6 +140,7 @@ pub enum Component {
     MeshRenderer(MeshRenderer),
     LodGroup(LodGroup),
     DirectionalLight(DirectionalLightComponent),
+    Decal(engine_scene::DecalComponent),
     ReflectionProbe(engine_scene::ReflectionProbeComponent),
     PointLight(PointLightComponent),
     SpotLight(SpotLightComponent),
@@ -170,6 +173,7 @@ impl Component {
             Self::MeshRenderer(_) => ComponentKind::MeshRenderer,
             Self::LodGroup(_) => ComponentKind::LodGroup,
             Self::DirectionalLight(_) => ComponentKind::DirectionalLight,
+            Self::Decal(_) => ComponentKind::Decal,
             Self::ReflectionProbe(_) => ComponentKind::ReflectionProbe,
             Self::PointLight(_) => ComponentKind::PointLight,
             Self::SpotLight(_) => ComponentKind::SpotLight,
@@ -203,6 +207,7 @@ impl Component {
             ComponentKind::MeshRenderer => Self::MeshRenderer(object.mesh_renderer.clone()?),
             ComponentKind::LodGroup => Self::LodGroup(object.lod_group.clone()?),
             ComponentKind::DirectionalLight => Self::DirectionalLight(object.directional_light?),
+            ComponentKind::Decal => Self::Decal(object.decal.clone()?),
             ComponentKind::ReflectionProbe => Self::ReflectionProbe(object.reflection_probe?),
             ComponentKind::PointLight => Self::PointLight(object.point_light?),
             ComponentKind::SpotLight => Self::SpotLight(object.spot_light?),
@@ -246,6 +251,9 @@ impl Component {
             }),
             ComponentKind::LodGroup => return None,
             ComponentKind::DirectionalLight => Self::DirectionalLight(default_light()),
+            ComponentKind::Decal => {
+                Self::Decal(default_decal(object.decal.as_ref()?.material.clone()))
+            }
             ComponentKind::ReflectionProbe => Self::ReflectionProbe(default_probe()),
             ComponentKind::PointLight => Self::PointLight(PointLightComponent::default()),
             ComponentKind::SpotLight => Self::SpotLight(SpotLightComponent::default()),
@@ -317,6 +325,7 @@ impl Component {
             Self::MeshRenderer(value) => object.mesh_renderer = Some(value),
             Self::LodGroup(value) => object.lod_group = Some(value),
             Self::DirectionalLight(value) => object.directional_light = Some(value),
+            Self::Decal(value) => object.decal = Some(value),
             Self::ReflectionProbe(value) => object.reflection_probe = Some(value),
             Self::PointLight(value) => object.point_light = Some(value),
             Self::SpotLight(value) => object.spot_light = Some(value),
@@ -1397,6 +1406,7 @@ impl EditorScene {
             NewObject::Empty => ("object".to_owned(), "Empty".to_owned()),
             NewObject::Camera => ("camera".to_owned(), "Camera".to_owned()),
             NewObject::DirectionalLight => ("light".to_owned(), "Directional Light".to_owned()),
+            NewObject::Decal(_) => ("decal".to_owned(), "Decal".to_owned()),
             NewObject::ReflectionProbe => {
                 ("reflection_probe".to_owned(), "Reflection Probe".to_owned())
             }
@@ -1440,6 +1450,10 @@ impl EditorScene {
                 NewObject::DirectionalLight => {
                     object.transform.rotation = [50.0, 30.0, 0.0];
                     object.directional_light = Some(default_light());
+                }
+                NewObject::Decal(path) => {
+                    ensure_asset(document, path);
+                    object.decal = Some(default_decal(path.clone()));
                 }
                 NewObject::ReflectionProbe => object.reflection_probe = Some(default_probe()),
                 NewObject::PointLight => object.point_light = Some(PointLightComponent::default()),
@@ -3169,6 +3183,15 @@ pub fn objects_from_clipboard(text: &str) -> Option<Result<Vec<SceneObject>, Str
     )
 }
 
+pub fn default_decal(material: VirtualPath) -> engine_scene::DecalComponent {
+    engine_scene::DecalComponent {
+        size: [1.0; 3],
+        material,
+        order: 0,
+        layer_mask: u32::MAX,
+    }
+}
+
 pub fn default_probe() -> engine_scene::ReflectionProbeComponent {
     engine_scene::ReflectionProbeComponent::Box {
         size: [4.; 3],
@@ -3212,6 +3235,9 @@ fn register_object_assets(
     document: &mut SceneDocument,
     object: &SceneObject,
 ) -> Result<(), String> {
+    if let Some(decal) = &object.decal {
+        ensure_asset(document, &decal.material);
+    }
     if let Some(terrain) = &object.terrain {
         ensure_asset(document, &terrain.terrain);
         if let Some(material) = &terrain.physics_material {
@@ -3669,6 +3695,60 @@ mod tests {
             .unwrap();
         assert_ne!(copied_child.id, child);
         assert_eq!(scene.object(&child).unwrap().parent.as_ref(), Some(&parent));
+    }
+
+    #[test]
+    fn decal_history_groups_size_edits_and_reset_keeps_the_material() {
+        let mut scene = scene();
+        let path_a = path("/materials/a.rvemat");
+        let id = scene
+            .create_object(&NewObject::Decal(path_a.clone()), None)
+            .unwrap();
+        assert!(scene.undo());
+        assert!(scene.document().assets.is_empty());
+        assert!(scene.redo());
+        for size in [2., 3.] {
+            scene
+                .edit_object(&id, Some("decal_size"), |o| {
+                    o.decal.as_mut().unwrap().size = [size; 3];
+                    Ok(())
+                })
+                .unwrap();
+        }
+        scene.end_continuous_edit();
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object(&id).unwrap().decal,
+            Some(default_decal(path_a))
+        );
+        assert!(scene.redo());
+        let mut value = scene.object(&id).unwrap().decal.clone().unwrap();
+        assert_eq!(value.size, [3.; 3]);
+        value.size[0] = 0.;
+        assert!(scene.set_component(&id, Component::Decal(value)).is_err());
+        let mut edited = default_decal(path("/materials/b.rvemat"));
+        edited.order = -5;
+        edited.layer_mask = 0;
+        scene
+            .set_component(&id, Component::Decal(edited.clone()))
+            .unwrap();
+        let reset = Component::reset(scene.object(&id).unwrap(), ComponentKind::Decal).unwrap();
+        scene.set_component(&id, reset).unwrap();
+        assert_eq!(
+            scene.object(&id).unwrap().decal,
+            Some(default_decal(edited.material.clone()))
+        );
+        assert!(scene.undo());
+        scene
+            .edit_object(&id, None, |o| {
+                o.decal = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.undo());
+        assert_eq!(scene.object(&id).unwrap().decal, Some(edited));
+        assert!(scene.redo());
+        assert!(scene.object(&id).unwrap().decal.is_none());
     }
 
     #[test]

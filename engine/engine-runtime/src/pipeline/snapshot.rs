@@ -120,14 +120,16 @@ pub(crate) fn make_snapshot(
                 instance.path.as_str(),
                 instance.origin,
                 instance.casts_shadow,
+                instance.layer,
             )
         }),
         |path| gpu_scene.terrains.get(path).map(|(_, id)| *id),
-        |id, origin, casts_shadow| engine_render::TerrainFrame {
+        |id, origin, casts_shadow, layer| engine_render::TerrainFrame {
             compressed_preview: false,
             id,
             origin,
             casts_shadow,
+            layer,
         },
     );
     let mut leaf_collisions = terrains
@@ -198,6 +200,7 @@ pub(crate) fn make_snapshot(
                     .map(|&instance| SkinBinding { instance, palette })
             });
             draws.push(DrawCommand {
+                layer: instance.layer,
                 is_static: world.is_static(instance.object).unwrap_or(false),
                 wetness: instance.wetness,
                 ripple_strength: instance.ripple_strength,
@@ -257,6 +260,14 @@ pub(crate) fn make_snapshot(
         draws,
         particles,
         fog_volumes,
+        decals: scene
+            .decals
+            .iter()
+            .filter_map(|instance| {
+                let material = gpu_scene.decals.get(&instance.object)?;
+                Some(engine_scene_render::decal(instance, *material))
+            })
+            .collect(),
         reflection_probes: scene
             .reflection_probes
             .iter()
@@ -280,14 +291,14 @@ pub(crate) fn make_snapshot(
 }
 
 fn map_terrain_frames<'a, R: Copy, T>(
-    instances: impl IntoIterator<Item = (&'a str, [f32; 3], bool)>,
+    instances: impl IntoIterator<Item = (&'a str, [f32; 3], bool, u8)>,
     mut get_resource: impl FnMut(&str) -> Option<R>,
-    mut make_frame: impl FnMut(R, [f32; 3], bool) -> T,
+    mut make_frame: impl FnMut(R, [f32; 3], bool, u8) -> T,
 ) -> Vec<T> {
     instances
         .into_iter()
-        .filter_map(|(path, origin, casts_shadow)| {
-            get_resource(path).map(|id| make_frame(id, origin, casts_shadow))
+        .filter_map(|(path, origin, casts_shadow, layer)| {
+            get_resource(path).map(|id| make_frame(id, origin, casts_shadow, layer))
         })
         .collect()
 }
@@ -659,6 +670,7 @@ mod terrain_frame_tests {
         resource: usize,
         origin: [f32; 3],
         casts_shadow: bool,
+        layer: u8,
     }
 
     #[test]
@@ -666,14 +678,15 @@ mod terrain_frame_tests {
         let resources = HashMap::from([("terrain/shared.rveterrain", 7_usize)]);
         let frames = map_terrain_frames(
             [
-                ("terrain/shared.rveterrain", [1.0, 0.0, 2.0], true),
-                ("terrain/shared.rveterrain", [-3.0, 4.0, 5.0], false),
+                ("terrain/shared.rveterrain", [1.0, 0.0, 2.0], true, 0),
+                ("terrain/shared.rveterrain", [-3.0, 4.0, 5.0], false, 31),
             ],
             |path| resources.get(path).copied(),
-            |resource, origin, casts_shadow| TestFrame {
+            |resource, origin, casts_shadow, layer| TestFrame {
                 resource,
                 origin,
                 casts_shadow,
+                layer,
             },
         );
 
@@ -684,11 +697,13 @@ mod terrain_frame_tests {
                     resource: 7,
                     origin: [1.0, 0.0, 2.0],
                     casts_shadow: true,
+                    layer: 0,
                 },
                 TestFrame {
                     resource: 7,
                     origin: [-3.0, 4.0, 5.0],
                     casts_shadow: false,
+                    layer: 31,
                 },
             ]
         );
@@ -697,12 +712,13 @@ mod terrain_frame_tests {
     #[test]
     fn instances_without_a_gpu_resource_are_not_submitted() {
         let frames = map_terrain_frames(
-            [("terrain/empty.rveterrain", [0.0; 3], true)],
+            [("terrain/empty.rveterrain", [0.0; 3], true, 4)],
             |_| None::<usize>,
-            |resource, origin, casts_shadow| TestFrame {
+            |resource, origin, casts_shadow, layer| TestFrame {
                 resource,
                 origin,
                 casts_shadow,
+                layer,
             },
         );
         assert!(frames.is_empty());

@@ -2,15 +2,64 @@
 
 use super::*;
 
-/// Ресурсы эмиттеров тяжёлого префаба на render thread.
+/// Ресурсы декалей и эмиттеров тяжёлого префаба на render thread.
 #[derive(Default)]
-pub(crate) struct PrefabParticles {
+pub(crate) struct PrefabRenderResources {
     pub(crate) textures: Vec<TextureId>,
+    pub(crate) decals: Vec<(usize, engine_scene_render::DecalMaterial)>,
     /// Отдаются с `PrefabReady` и затем обнуляются.
     pub(crate) descs: Option<Vec<Option<ParticleEmitterDesc>>>,
 }
 
+/// Track only static capture inputs. LOD switches and moving projectors must not
+/// trigger a synchronous six-face bake. The console has a separate viewport.
+#[derive(Default)]
+pub(super) struct ProbeDecals {
+    projectors: Vec<engine_render::Decal>,
+    layers: HashMap<ObjectHandle, u8>,
+    terrains: Vec<TerrainFrame>,
+}
+
+impl ProbeDecals {
+    pub(super) fn changed(&mut self, snapshot: &FrameSnapshot) -> bool {
+        let projectors = snapshot.decals.iter().copied().filter(|d| d.is_static);
+        let changed = self.projectors.iter().copied().ne(projectors.clone());
+        if changed {
+            self.projectors.clear();
+            self.projectors.extend(projectors);
+        }
+        if self.projectors.is_empty() {
+            self.layers.clear();
+            self.terrains.clear();
+            return changed;
+        }
+        let receivers = snapshot
+            .object_motion
+            .iter()
+            .filter_map(|(&object, motion)| {
+                let draw = snapshot.draws.get(motion.draw_range.start)?;
+                (draw.is_static && draw.skin.is_none()).then_some((object, draw.layer))
+            });
+        let mut count = 0;
+        let mut dirty = changed || self.terrains != snapshot.terrains;
+        for (object, layer) in receivers.clone() {
+            count += 1;
+            dirty |= self.layers.get(&object) != Some(&layer);
+        }
+        if dirty || count != self.layers.len() {
+            self.layers.clear();
+            self.layers.extend(receivers);
+            self.terrains.clone_from(&snapshot.terrains);
+            return true;
+        }
+        false
+    }
+}
+
 pub(crate) struct VulkanBackend {
+    probe_decals: ProbeDecals,
+    #[cfg(feature = "dev-console")]
+    console_probe_decals: ProbeDecals,
     pub(crate) renderer: Renderer,
     /// GPU-ресурсы тяжёлых префабов; `Renderer` выполняет создание и освобождение.
     pub(crate) prefabs: PrefabGpu<Renderer>,
@@ -25,7 +74,7 @@ pub(crate) struct VulkanBackend {
     /// Объекты и материалы частиц-мешей, о пропуске которых уже сообщено.
     reported_particle_parts: HashSet<(ObjectHandle, MaterialId)>,
     /// Текстуры тяжёлых префабов: описания ждут готовности, текстуры живут до освобождения.
-    pub(crate) prefab_particles: HashMap<PrefabToken, PrefabParticles>,
+    pub(crate) prefab_render_resources: HashMap<PrefabToken, PrefabRenderResources>,
     #[cfg(feature = "dev-console")]
     pub(crate) console_ui: Option<Arc<ConsoleUiSlot>>,
     #[cfg(feature = "dev-console")]
@@ -67,6 +116,9 @@ impl VulkanBackend {
     ) -> Self {
         Self {
             renderer,
+            probe_decals: ProbeDecals::default(),
+            #[cfg(feature = "dev-console")]
+            console_probe_decals: ProbeDecals::default(),
             prefabs: PrefabGpu::default(),
             debug_view,
             current_environment: None,
@@ -75,7 +127,7 @@ impl VulkanBackend {
             last_submitted_sim_time: None,
             particle_emitters: HashMap::new(),
             reported_particle_parts: HashSet::new(),
-            prefab_particles: HashMap::new(),
+            prefab_render_resources: HashMap::new(),
             #[cfg(feature = "dev-console")]
             console_ui: None,
             #[cfg(feature = "dev-console")]
@@ -367,10 +419,11 @@ impl RenderBackend for VulkanBackend {
             });
         }
         let particles = std::mem::take(&mut prefab.particles);
-        let created = match create_prefab_particles(
+        let created = match create_prefab_render_resources(
             &mut self.renderer,
-            &prefab.material_assets.textures,
+            &prefab.material_assets,
             &particles,
+            &prefab.decals,
         ) {
             Ok(created) => created,
             Err(error) => {
@@ -383,10 +436,10 @@ impl RenderBackend for VulkanBackend {
         };
         let reply = self.prefabs.submit(prefab);
         if reply.is_some() {
-            release_prefab_particles(&mut self.renderer, created.textures);
+            release_prefab_render_resources(&mut self.renderer, created.textures);
             self.game_ui.detach(&mut self.renderer, &token);
         } else {
-            self.prefab_particles.insert(token.clone(), created);
+            self.prefab_render_resources.insert(token.clone(), created);
             self.prefab_material_assets.insert(token, material_assets);
         }
         reply
@@ -397,14 +450,15 @@ impl RenderBackend for VulkanBackend {
         for reply in &mut replies {
             match reply {
                 PrefabReply::Ready(ready) => {
-                    if let Some(entry) = self.prefab_particles.get_mut(&ready.token) {
+                    if let Some(entry) = self.prefab_render_resources.get_mut(&ready.token) {
                         ready.particles = entry.descs.take().unwrap_or_default();
+                        ready.decals = std::mem::take(&mut entry.decals);
                     }
                 }
                 PrefabReply::Failed { token, .. } => {
                     self.game_ui.detach(&mut self.renderer, token);
-                    if let Some(entry) = self.prefab_particles.remove(token) {
-                        release_prefab_particles(&mut self.renderer, entry.textures);
+                    if let Some(entry) = self.prefab_render_resources.remove(token) {
+                        release_prefab_render_resources(&mut self.renderer, entry.textures);
                     }
                     self.prefab_material_assets.remove(token);
                 }
@@ -421,8 +475,8 @@ impl RenderBackend for VulkanBackend {
         self.prefabs.release(&mut self.renderer, token);
         self.prefab_material_assets.remove(token);
         self.game_ui.detach(&mut self.renderer, token);
-        if let Some(entry) = self.prefab_particles.remove(token) {
-            release_prefab_particles(&mut self.renderer, entry.textures);
+        if let Some(entry) = self.prefab_render_resources.remove(token) {
+            release_prefab_render_resources(&mut self.renderer, entry.textures);
         }
         self.material_caches.prune_unowned(&mut self.renderer);
     }
@@ -572,6 +626,9 @@ impl RenderBackend for VulkanBackend {
         height: u32,
     ) -> Result<FrameOutcome, String> {
         self.queue_screenshots();
+        if !snapshot.reflection_probes.is_empty() && self.probe_decals.changed(snapshot) {
+            self.renderer.request_probe_bake(None);
+        }
         if let Some(output) = &snapshot.terrain_output {
             output.publish(&mut self.renderer, &self.scene_terrains)?;
         }
@@ -649,6 +706,7 @@ impl RenderBackend for VulkanBackend {
             particles: &particles,
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            decals: &snapshot.decals,
             reflection_probes: &snapshot.reflection_probes,
             particle_step,
             ribbons: snapshot.ribbons.frame(),
@@ -752,6 +810,9 @@ impl RenderBackend for VulkanBackend {
             }
         };
 
+        if !snapshot.reflection_probes.is_empty() && self.console_probe_decals.changed(snapshot) {
+            self.renderer.request_probe_bake(Some(viewport));
+        }
         let (light, shadow_cascades, environment) = self.frame_lighting(snapshot, width, height)?;
         let joint_palettes = palette_refs(snapshot);
         self.game_ui
@@ -798,6 +859,7 @@ impl RenderBackend for VulkanBackend {
             particles: &[],
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            decals: &snapshot.decals,
             reflection_probes: &snapshot.reflection_probes,
             particle_step: 0.0,
             ribbons: snapshot.ribbons.frame(),

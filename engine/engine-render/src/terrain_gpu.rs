@@ -47,6 +47,7 @@ pub(crate) struct TerrainIndexRange {
 
 #[derive(Clone, Copy)]
 pub(crate) struct TerrainDrawBatch {
+    pub(crate) decal_list: Option<usize>,
     pub(crate) descriptor_set: vk::DescriptorSet,
     pub(crate) first_index: u32,
     pub(crate) index_count: u32,
@@ -56,6 +57,7 @@ pub(crate) struct TerrainDrawBatch {
 }
 
 pub(crate) struct TerrainViewDraws {
+    pub(crate) decals: decals::View,
     pub(crate) foliage: Vec<terrain_foliage::card_gpu::Draw>,
     pub(crate) scatter: Vec<terrain_foliage::gpu::ScatterPass>,
     pub(crate) cull: Vec<terrain_foliage::cull_gpu::CullPass>,
@@ -80,6 +82,7 @@ pub(crate) struct TerrainFrameSource<'frame, 'data> {
 impl TerrainViewDraws {
     fn new(renderer: &Renderer) -> Result<Self, RenderError> {
         Ok(Self {
+            decals: Default::default(),
             foliage: Vec::new(),
             scatter: Vec::new(),
             cull: Vec::new(),
@@ -631,6 +634,7 @@ fn append_visible_terrain_batches(
         }
         if instance_count > 0 {
             draws.push(TerrainDrawBatch {
+                decal_list: None,
                 descriptor_set,
                 first_index: index_ranges[group_index].first_index,
                 index_count: index_ranges[group_index].index_count,
@@ -846,6 +850,7 @@ impl Renderer {
         let mut output = Vec::with_capacity(sources.len());
         for source in sources {
             let mut view_draws = TerrainViewDraws::new(self)?;
+            let mut plan = decals::Plan::new(self, source);
             view_draws
                 .directional_shadows
                 .resize_with(source.frame.shadow_cascades.len(), Vec::new);
@@ -1120,6 +1125,7 @@ impl Renderer {
                     visible_patches: &mut *visible_patches,
                     records: &mut patch_records[resource_index],
                 };
+                let start = view_draws.scene.len();
                 append_culled_terrain_batches(
                     &mut view_draws.scene,
                     pass(
@@ -1140,6 +1146,40 @@ impl Renderer {
                     &mut scratch,
                 )?;
 
+                if plan.active() {
+                    // Match the index-range grouping of the patch table without changing firstInstance.
+                    let batches = view_draws.scene.split_off(start);
+                    for batch in batches {
+                        let mut run = batch;
+                        run.instance_count = 0;
+                        for &patch in scratch.visible_patches.iter().filter(|p| {
+                            index_ranges[patch_range_index(**p)].first_index == batch.first_index
+                        }) {
+                            let bounds = resource.height_ranges(patch.coord).and_then(|ranges| {
+                                terrain::terrain_patch_bounds(
+                                    ranges,
+                                    patch.coord,
+                                    patch,
+                                    terrain_view,
+                                )
+                            });
+                            let list = plan
+                                .list(terrain_frame.layer, bounds.map(|b| (IDENTITY_MATRIX, b)));
+                            if run.instance_count > 0 && run.decal_list != list {
+                                view_draws.scene.push(run);
+                                run.first_instance += run.instance_count;
+                                run.instance_count = 0;
+                            }
+                            run.decal_list = list;
+                            run.instance_count += 1;
+                        }
+                        debug_assert_eq!(
+                            run.first_instance + run.instance_count,
+                            batch.first_instance + batch.instance_count
+                        );
+                        view_draws.scene.push(run);
+                    }
+                }
                 if terrain_frame.casts_shadow {
                     for (cascade, matrix) in source.frame.shadow_cascades.iter().enumerate() {
                         append_culled_terrain_batches(
@@ -1178,6 +1218,21 @@ impl Renderer {
                         )?;
                     }
                 }
+            }
+            if plan.active() {
+                let terrain = view_draws.scene.iter().any(|b| b.decal_list.is_some());
+                view_draws.decals =
+                    match self.prepare_decals(plan, terrain, frame_slot, source.frame) {
+                        Ok(view) => view,
+                        Err(e @ RenderError::Vulkan(vk::Result::ERROR_DEVICE_LOST)) => {
+                            return Err(e);
+                        }
+                        Err(e) if capture => return Err(e),
+                        Err(e) => {
+                            log::warn!("Skipping decals for this view: {e}");
+                            Default::default()
+                        }
+                    };
             }
             output.push(view_draws);
         }

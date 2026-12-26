@@ -646,7 +646,17 @@ fn main() {
             .into_iter()
             .take(1 + usize::from(mrt))
     });
-    for (((name, stage, defines, output), bindless), mrt) in variants {
+    let variants = variants.flat_map(|variant| {
+        let (((_, _, _, output), _), _) = variant;
+        let decals = matches!(
+            output,
+            "mesh.frag.opaque.spv" | "mesh.frag.tree.opaque.spv" | "mesh.frag.terrain.spv"
+        );
+        [(variant, false), (variant, true)]
+            .into_iter()
+            .take(1 + usize::from(decals))
+    });
+    for ((((name, stage, defines, output), bindless), mrt), decals) in variants {
         let path = PathBuf::from("shaders").join(name);
         println!("cargo::rerun-if-changed={}", path.display());
         let source = fs::read_to_string(&path)
@@ -703,6 +713,11 @@ fn main() {
             shader_options
                 .defines
                 .insert("BINDLESS".to_owned(), "1".to_owned());
+        }
+        if decals {
+            shader_options
+                .defines
+                .insert("rve_decals".into(), "1".into());
         }
         if mrt {
             shader_options
@@ -828,6 +843,11 @@ fn main() {
             output.replace(".spv", ".ssr.spv")
         } else {
             output.to_owned()
+        };
+        let output = if decals {
+            output.replace(".spv", ".decal.spv")
+        } else {
+            output
         };
         let output = if bindless {
             output.replace(".spv", ".bindless.spv")

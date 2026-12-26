@@ -20,28 +20,30 @@ impl Renderer {
                     "environment descriptor layout отсутствует",
                 ))?,
         ];
-        let push_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            .offset(0)
-            .size(32)];
+        let push_ranges = [super::scene_push_range(true)];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push_ranges);
         let layout = unsafe { device.create_pipeline_layout(&layout_info, None) }?;
         self.terrains.pipeline_layout = Some(layout);
 
-        self.build_terrain_pipelines(layout, false)
+        self.build_terrain_pipelines(layout, false, false)
     }
     pub(crate) fn build_terrain_pipelines(
         &mut self,
         layout: vk::PipelineLayout,
         mrt: bool,
+        projected: bool,
     ) -> Result<(), RenderError> {
         let device = self.device()?.clone();
         let main_vertex = ShaderModule::new(&device, TERRAIN_VERTEX_SHADER)?;
         let main_fragment = ShaderModule::new(
             &device,
-            if mrt {
+            if projected && mrt {
+                include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.ssr.decal.spv"))
+            } else if projected {
+                include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.decal.spv"))
+            } else if mrt {
                 include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.ssr.spv"))
             } else {
                 TERRAIN_FRAGMENT_SHADER
@@ -256,6 +258,13 @@ impl Renderer {
                 .layout(layout)
                 .push_next(&mut local_shadow_rendering),
         ];
+        if projected {
+            let pair = self.projected_pair(&infos[..2], mrt)?;
+            self.decals
+                .pipelines
+                .insert((decals::Kind::Terrain, mrt), pair);
+            return Ok(());
+        }
         if mrt {
             let original = self.terrains.pipelines.as_ref().unwrap();
             let variants = ssr::variants(&device, self.pipeline_cache()?, &infos[..2])?;
@@ -400,10 +409,7 @@ impl Renderer {
 
     pub(crate) fn create_mesh_pipeline(&mut self) -> Result<(), RenderError> {
         let device = self.device()?.clone();
-        let push_constant_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            .offset(0)
-            .size(PUSH_CONSTANTS_SIZE as u32)];
+        let push_constant_ranges = [super::scene_push_range(false)];
         let set_layouts = [
             self.frame_set_layout()?,
             self.material_set_layout()?,
@@ -427,6 +433,7 @@ impl Renderer {
                 second_stream_stride: size_of::<Vertex>(),
             },
             false,
+            None,
         )?;
         self.pipeline = Some(pipelines.opaque);
         self.mask_pipeline = Some(pipelines.mask);
@@ -459,6 +466,7 @@ impl Renderer {
                 second_stream_stride: size_of::<TreeVertex>(),
             },
             false,
+            None,
         )?;
         let shadow =
             |shader| create_shadow_graphics_pipeline(device, cache, layout, shader, true, bindless);
@@ -484,6 +492,7 @@ impl Renderer {
         &self,
         shaders: &MeshShaders<'_>,
         mrt: bool,
+        projected: Option<vk::PipelineLayout>,
     ) -> Result<MeshPipelines, RenderError> {
         let device = self.device()?;
         let vertex_module = ShaderModule::new(device, shaders.vertex)?;
@@ -658,8 +667,8 @@ impl Renderer {
             .depth_attachment_format(DEPTH_FORMAT);
         let mut prepass_rendering_info =
             vk::PipelineRenderingCreateInfo::default().depth_attachment_format(DEPTH_FORMAT);
-        let pipeline_layout = self
-            .pipeline_layout
+        let pipeline_layout = projected
+            .or(self.pipeline_layout)
             .ok_or(RenderError::InvalidState("pipeline layout отсутствует"))?;
         let pipeline_info = [
             vk::GraphicsPipelineCreateInfo::default()
@@ -735,6 +744,19 @@ impl Renderer {
                 .layout(pipeline_layout)
                 .push_next(&mut prepass_rendering_info),
         ];
+        if projected.is_some() {
+            let [opaque, opaque_equal] =
+                self.projected_pair(&[pipeline_info[0], pipeline_info[4]], mrt)?;
+            return Ok(MeshPipelines {
+                opaque,
+                opaque_equal,
+                mask: vk::Pipeline::null(),
+                prepass: vk::Pipeline::null(),
+                blend: vk::Pipeline::null(),
+                overdraw: vk::Pipeline::null(),
+                wireframe: None,
+            });
+        }
         if mrt {
             let v = ssr::variants(
                 device,
@@ -818,6 +840,74 @@ impl Renderer {
         Ok(created)
     }
 
+    fn projected_pair(
+        &self,
+        infos: &[vk::GraphicsPipelineCreateInfo<'_>],
+        mrt: bool,
+    ) -> Result<[vk::Pipeline; 2], RenderError> {
+        let device = self.device()?;
+        let cache = self.pipeline_cache()?;
+        let pair = if mrt {
+            ssr::variants(device, cache, infos)?
+        } else {
+            // SAFETY: both opaque pipeline descriptions and their modules live through creation.
+            unsafe { device.create_graphics_pipelines(cache, infos, None) }.map_err(
+                |(partial, error)| {
+                    for p in partial {
+                        unsafe { device.destroy_pipeline(p, None) };
+                    }
+                    RenderError::Vulkan(error)
+                },
+            )?
+        };
+        Ok([pair[0], pair[1]])
+    }
+
+    pub(crate) fn build_decal_pipelines(
+        &mut self,
+        kind: decals::Kind,
+        layout: vk::PipelineLayout,
+        mrt: bool,
+    ) -> Result<(), RenderError> {
+        use decals::Kind;
+        let bindless = self.bindless.is_some();
+        let custom;
+        let opaque: &[u8] = match kind {
+            Kind::Terrain => return self.build_terrain_pipelines(layout, mrt, true),
+            Kind::Mesh => if mrt { DECAL_SSR_OPAQUE } else { DECAL_OPAQUE }.select(bindless),
+            Kind::Tree => if mrt { DECAL_SSR_TREE } else { DECAL_TREE }.select(bindless),
+            Kind::Surface(id) => {
+                let shader = self.surface_shaders[id.0].as_ref().unwrap();
+                let compiled = surface_shader::compile_decal_surface(&shader.source, bindless, mrt)
+                    .map_err(|e| RenderError::InvalidShader(e.to_string()))?;
+                custom = spirv_bytes(&compiled);
+                &custom
+            }
+        };
+        let tree = kind == Kind::Tree;
+        let shaders = MeshShaders {
+            vertex: if tree {
+                TREE_VERTEX_SHADER
+            } else {
+                MESH_VERTEX_SHADER
+            }
+            .select(bindless),
+            opaque,
+            mask: opaque,
+            blend: opaque,
+            second_stream_stride: if tree {
+                size_of::<TreeVertex>()
+            } else {
+                size_of::<Vertex>()
+            },
+        };
+        let p = self.build_mesh_pipelines(&shaders, mrt, Some(layout))?;
+        self.decals
+            .pipelines
+            .insert((kind, mrt), [p.opaque, p.opaque_equal]);
+        Ok(())
+    }
+
     pub(crate) fn ensure_ssr_variants(&mut self) -> Result<(), RenderError> {
         let bindless = self.bindless.is_some();
         for tree in [false, true] {
@@ -852,7 +942,7 @@ impl Renderer {
                 )
             };
             if !self.ssr.variants.contains_key(&original[0]) {
-                let p = self.build_mesh_pipelines(&shaders, true)?;
+                let p = self.build_mesh_pipelines(&shaders, true, None)?;
                 self.ssr.variants.extend(original.into_iter().zip([
                     p.opaque,
                     p.mask,
@@ -863,7 +953,7 @@ impl Renderer {
         if let Some(t) = &self.terrains.pipelines
             && !self.ssr.variants.contains_key(&t.opaque)
         {
-            self.build_terrain_pipelines(self.terrains.pipeline_layout.unwrap(), true)?;
+            self.build_terrain_pipelines(self.terrains.pipeline_layout.unwrap(), true, false)?;
         }
         if let Some(layout) = self.terrains.cards.layout
             && !self

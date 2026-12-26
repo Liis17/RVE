@@ -62,7 +62,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -82,7 +82,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -453,6 +453,7 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         _ => scene.edit_object(id, None, |object| {
             match kind {
                 ComponentKind::DirectionalLight => object.directional_light = None,
+                ComponentKind::Decal => object.decal = None,
                 ComponentKind::ReflectionProbe => object.reflection_probe = None,
                 ComponentKind::PointLight => object.point_light = None,
                 ComponentKind::SpotLight => object.spot_light = None,
@@ -619,6 +620,7 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::MeshRenderer => parse!(MeshRenderer, MeshRenderer),
         ComponentKind::LodGroup => parse!(LodGroup, LodGroup),
         ComponentKind::DirectionalLight => parse!(DirectionalLightComponent, DirectionalLight),
+        ComponentKind::Decal => parse!(engine_scene::DecalComponent, Decal),
         ComponentKind::ReflectionProbe => {
             parse!(engine_scene::ReflectionProbeComponent, ReflectionProbe)
         }

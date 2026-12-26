@@ -9,6 +9,7 @@ use crate::animation::{AnimatorComponent, validate_animator};
 use crate::asset_kind::AssetKind;
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
+use crate::decal::{DecalComponent, validate_decal};
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
 use crate::joint::{JointBody, JointComponent, joint_bodies_problem, joint_problem};
 use crate::material_slots_serde;
@@ -516,6 +517,9 @@ impl SceneDocument {
             if let Some(fog) = &object.volumetric_fog {
                 validate_volumetric_fog(source, &object.id, fog)?;
             }
+            if let Some(decal) = &object.decal {
+                validate_decal(source, &object.id, &asset_paths, decal)?;
+            }
             if let Some(probe) = &object.reflection_probe {
                 validate_reflection_probe(source, &object.id, probe)?;
             }
@@ -859,6 +863,8 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_probe: Option<ReflectionProbeComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decal: Option<DecalComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_transform: Option<NetworkTransformComponent>,
@@ -909,6 +915,7 @@ impl Default for SceneObject {
             particle_emitter: None,
             volumetric_fog: None,
             reflection_probe: None,
+            decal: None,
             network_identity: None,
             network_transform: None,
             ui_canvas: None,

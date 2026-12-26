@@ -1074,6 +1074,7 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             || object.directional_light.is_some()
             || object.point_light.is_some()
             || object.spot_light.is_some()
+            || object.decal.is_some()
             || object.reflection_probe.is_some()
             || object.volumetric_fog.is_some()
             || object.particle_emitter.is_some()
@@ -1105,6 +1106,12 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             draw(
                 wires::camera(matrix, settings.projection, aspect, is_selected),
                 Color32::from_rgb(107, 221, 255),
+            );
+        }
+        if let Some(decal) = &object.decal {
+            draw(
+                wires::decal(matrix, decal.size),
+                Color32::from_rgb(255, 182, 82),
             );
         }
         if let Some(probe) = object.reflection_probe {

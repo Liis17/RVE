@@ -410,6 +410,8 @@ fn terrain_frame_contains_only_active_objects_and_uses_world_origins() {
     assert_eq!(frame.terrains[0].path.as_str(), "terrain/island.rveterrain");
     assert_eq!(frame.terrains[0].origin, [4.0, 0.0, -2.0]);
     assert!(!frame.terrains[0].casts_shadow);
+    world.set_layer(frame.terrains[0].object, 31).unwrap();
+    assert_eq!(world.build_frame().0.terrains[0].layer, 31);
 }
 
 const MATERIAL_SCENE: &str = "[[assets]]\npath = \"/models/crate.fbx\"\n[[assets]]\npath = \"/materials/gold.rvemat\"\n[[assets]]\npath = \"/materials/gold.toml\"\n\

@@ -91,6 +91,14 @@ pub(crate) fn record_draws(
             scene.depth_prepass,
         )?;
         let pipeline = ssr::select(scene.ssr, scene_pipeline(scene, pipeline_choice)?);
+        let decal = if matches!(pass, DrawPass::OpaqueAndMask) {
+            scene.terrain.decals.meshes.get(index).copied().flatten()
+        } else {
+            None
+        };
+        let pipeline = decal.map_or(pipeline, |binding| {
+            binding.pipeline(scene.ssr.is_some(), scene.depth_prepass)
+        });
         // Skinned draw'ы не отсекаются по bind-pose AABB: поза меняется каждый кадр.
         if draw.skin.is_none()
             && mesh
@@ -110,6 +118,7 @@ pub(crate) fn record_draws(
         Some((
             index,
             SceneDrawKey {
+                decal: decal.map(|binding| (binding.layout, binding.set)),
                 pipeline,
                 material_set: material.set(),
                 vertex_buffers,
@@ -157,6 +166,19 @@ pub(crate) fn record_draws(
                 key.material_set,
             );
             bound_material_set = Some(key.material_set);
+        }
+        if let Some((layout, set)) = key.decal {
+            // SAFETY: sets 0..2 and push ranges are compatible with the active mesh layout.
+            unsafe {
+                device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    3,
+                    &[set],
+                    &[],
+                )
+            };
         }
         let push_constants = push_constant_bytes(key.lod_level, 0);
         // SAFETY: mesh buffers stay alive until this frame's fence completes.
@@ -215,6 +237,7 @@ fn bind_material_set(
 /// Состояние, общее для экземпляров одного instanced-вызова сцены.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SceneDrawKey {
+    pub(crate) decal: Option<(vk::PipelineLayout, vk::DescriptorSet)>,
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) material_set: vk::DescriptorSet,
     /// Текущие и прошлые вершины: у skinned draw'а — выходные копии его экземпляра. У дерева
@@ -395,6 +418,8 @@ fn record_terrain_scene_draws(
         scene.frame_set,
         scene.environment_set,
         scene.terrain,
+        matches!(pass, DrawPass::OpaqueAndMask)
+            .then_some((scene.ssr.is_some(), scene.depth_prepass)),
         batches,
         scene.stats,
     );
@@ -434,6 +459,7 @@ fn record_terrain_shadow_draws(
         shadow.frame_set,
         shadow.environment_set,
         shadow.terrain,
+        None,
         draws,
         shadow.stats,
     );
@@ -450,6 +476,7 @@ fn record_terrain_batches(
     frame_set: vk::DescriptorSet,
     environment_set: vk::DescriptorSet,
     terrain: &TerrainViewDraws,
+    opaque: Option<(bool, bool)>,
     batches: &[TerrainDrawBatch],
     stats: &Cell<DrawStats>,
 ) {
@@ -476,7 +503,13 @@ fn record_terrain_batches(
             vk::IndexType::UINT16,
         );
     }
+    let mut bound = pipeline;
     for batch in batches {
+        let decal = opaque.and_then(|(mrt, equal)| {
+            let binding = terrain.decals.terrain.get(batch.decal_list?)?;
+            Some((binding, binding.pipeline(mrt, equal)))
+        });
+        let selected = decal.map_or(pipeline, |(_, p)| p);
         let descriptor_sets = [frame_set, batch.descriptor_set, environment_set];
         // SAFETY: each set matches the terrain pipeline's set 0-2 layout and the 32-byte push range.
         unsafe {
@@ -488,6 +521,20 @@ fn record_terrain_batches(
                 &descriptor_sets,
                 &[],
             );
+            if bound != selected {
+                device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, selected);
+                bound = selected;
+            }
+            if let Some((binding, _)) = decal {
+                device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    binding.layout,
+                    3,
+                    &[binding.set],
+                    &[],
+                );
+            }
             device.cmd_push_constants(
                 command_buffer,
                 pipeline_layout,

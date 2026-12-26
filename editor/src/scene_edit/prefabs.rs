@@ -415,6 +415,7 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
     };
     let mut collected = Vec::new();
     for object in &document.objects {
+        collected.extend(object.decal.iter().map(|d| d.material.clone()));
         if let Some(mesh) = &object.mesh_renderer {
             collected.push(mesh.model.clone());
             collected.extend(mesh.texture.clone());
@@ -447,6 +448,7 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
     for instance in &document.instances {
         collected.push(instance.prefab.clone());
         for change in &instance.overrides {
+            collected.extend(change.decal.iter().map(|d| d.material.clone()));
             if let Some(mesh) = &change.mesh_renderer {
                 collected.extend(mesh.model.clone());
                 collected.extend(mesh.texture.clone());
@@ -594,6 +596,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.volumetric_fog.is_some() {
         base.volumetric_fog = outer.volumetric_fog;
     }
+    if outer.decal.is_some() {
+        base.decal = outer.decal.clone();
+    }
     if outer.reflection_probe.is_some() {
         base.reflection_probe = outer.reflection_probe;
     }
@@ -657,6 +662,7 @@ pub(super) fn is_empty(change: &PrefabOverride) -> bool {
         && change.animator.is_none()
         && change.particle_emitter.is_none()
         && change.volumetric_fog.is_none()
+        && change.decal.is_none()
         && change.reflection_probe.is_none()
         && change.network_identity.is_none()
         && change.network_transform.is_none()
@@ -807,6 +813,11 @@ pub(crate) fn object_override(
     match (base.volumetric_fog, edited.volumetric_fog) {
         (None, None) => {}
         (Some(from), Some(to)) => change.volumetric_fog = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.decal, &edited.decal) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.decal = (to != from).then(|| to.clone()),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (base.reflection_probe, edited.reflection_probe) {
@@ -986,6 +997,7 @@ pub enum OverrideField {
     Mesh,
     Camera,
     Light,
+    Decal,
     ReflectionProbe,
     PointLight,
     SpotLight,
@@ -1031,6 +1043,7 @@ impl EditorScene {
             OverrideField::Mesh => change.mesh_renderer.is_some(),
             OverrideField::Camera => change.camera.is_some(),
             OverrideField::Light => change.directional_light.is_some(),
+            OverrideField::Decal => change.decal.is_some(),
             OverrideField::ReflectionProbe => change.reflection_probe.is_some(),
             OverrideField::PointLight => change.point_light.is_some(),
             OverrideField::SpotLight => change.spot_light.is_some(),
@@ -1088,6 +1101,7 @@ impl EditorScene {
                     OverrideField::Mesh => change.mesh_renderer = None,
                     OverrideField::Camera => change.camera = None,
                     OverrideField::Light => change.directional_light = None,
+                    OverrideField::Decal => change.decal = None,
                     OverrideField::ReflectionProbe => change.reflection_probe = None,
                     OverrideField::PointLight => change.point_light = None,
                     OverrideField::SpotLight => change.spot_light = None,
@@ -1235,6 +1249,7 @@ impl EditorScene {
 /// Ресурсы, которые вводит override.
 fn override_paths(change: &PrefabOverride) -> Vec<VirtualPath> {
     let mut paths = Vec::new();
+    paths.extend(change.decal.iter().map(|d| d.material.clone()));
     if let Some(mesh) = &change.mesh_renderer {
         paths.extend(mesh.model.clone());
         paths.extend(mesh.texture.clone());
@@ -2154,6 +2169,46 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let animator = scene.object("hero").unwrap().animator.clone().unwrap();
         assert_eq!(animator.speed, 1.0);
         assert_eq!(animator.clips, vec![path("/anim/walk.fbx")]);
+    }
+
+    #[test]
+    fn decal_prefab_override_registers_material_and_reverts_independently() {
+        let files = Files::with(&[(
+            "prefabs/stamp.rveprefab",
+            "[[assets]]\npath='/a.rvemat'\n[[objects]]\nid='stamp'\n[objects.decal]\nsize=[1,1,1]\nmaterial='/a.rvemat'\n[objects.reflection_probe]\nshape='sphere'\nradius=2.0",
+        )]);
+        let mut scene = scene_with(&files);
+        let id = scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/stamp.rveprefab"), [0.; 3]),
+                None,
+            )
+            .unwrap();
+        let mut replacement = crate::scene_edit::default_decal(path("/b.rvemat"));
+        replacement.order = -3;
+        replacement.layer_mask = 1 << 31;
+        scene
+            .edit_object(&id, None, |o| {
+                o.decal = Some(replacement.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.is_overridden(&id, &OverrideField::Decal));
+        let saved = scene.document().to_toml().unwrap();
+        let mut scene =
+            EditorScene::parse(path("scenes/test.rvescene"), &saved, files.loader()).unwrap();
+        assert_eq!(
+            scene.object(&id).unwrap().decal.as_ref(),
+            Some(&replacement)
+        );
+        scene.revert_field(&id, &OverrideField::Decal).unwrap();
+        assert!(!scene.is_overridden(&id, &OverrideField::Decal));
+        assert!(scene.object(&id).unwrap().reflection_probe.is_some());
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object(&id).unwrap().decal.as_ref(),
+            Some(&replacement)
+        );
     }
 
     #[test]

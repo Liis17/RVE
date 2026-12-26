@@ -555,6 +555,7 @@ mod foliage_history_tests {
             let terrains: Vec<_> = ids
                 .iter()
                 .map(|id| TerrainFrame {
+                    layer: 0,
                     compressed_preview: false,
                     id: TerrainId(*id),
                     origin: [*id as f32; 3],

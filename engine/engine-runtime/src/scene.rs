@@ -1,7 +1,9 @@
+mod decals;
 mod foliage;
 use crate::game_ui::{PreparedUi, UiImageData, load_ui};
 use crate::pipeline::{GpuSceneTable, SkinLevel, TerrainResourceKey};
 use crate::prefabs::LoadError;
+pub(crate) use decals::DecalSource;
 use engine_animation::PaletteRemap;
 use engine_assets::lit::{LitMap, LitTexture, SLOTS};
 use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, TextureData};
@@ -80,6 +82,8 @@ pub(crate) struct PreparedRenderAssets {
     pub particles: Vec<(ObjectHandle, ParticleSource)>,
     /// Эмиттеры быстрых префабов по пути. Элемент `i` относится к объекту шаблона `i`.
     pub prefab_particles: BTreeMap<String, Vec<Option<ParticleSource>>>,
+    pub decals: Vec<(ObjectHandle, DecalSource)>,
+    pub prefab_decals: BTreeMap<String, Vec<(usize, DecalSource)>>,
     /// Материалы лент объектов сцены.
     pub ribbons: Vec<(ObjectHandle, RibbonPaths)>,
     /// Материалы лент быстрых префабов по пути, см. [`template_ribbon_paths`].
@@ -873,6 +877,27 @@ fn prepare_scene_with_loaders_interruptible(
         interrupted,
         &mut load_texture,
     )?;
+    let mut decals = Vec::new();
+    if graphical {
+        for object in world.objects() {
+            if let Some(decal) = &object.decal {
+                check_scene_interrupted(interrupted)?;
+                decals.push((
+                    object.handle,
+                    set.decal_source(&object.id, decal)
+                        .map_err(LoadError::Failed)?,
+                ));
+            }
+        }
+    }
+    let mut prefab_decals = BTreeMap::new();
+    for (path, template) in &prefabs.templates {
+        check_scene_interrupted(interrupted)?;
+        prefab_decals.insert(
+            path.clone(),
+            set.template_decals(template).map_err(LoadError::Failed)?,
+        );
+    }
     let mut terrains = prepare_terrain_assets(
         resources,
         &mut world,
@@ -967,6 +992,8 @@ fn prepare_scene_with_loaders_interruptible(
             prefabs: prefab_objects,
             particles,
             prefab_particles,
+            decals,
+            prefab_decals,
             ribbons,
             prefab_ribbons,
             ui_images: BTreeMap::new(),
@@ -2022,7 +2049,7 @@ impl<T> GpuTextureCache<T>
 where
     T: Copy + Eq + Hash,
 {
-    fn ids(&self) -> HashSet<T> {
+    pub(crate) fn ids(&self) -> HashSet<T> {
         self.model
             .values()
             .chain(self.scene.values())
@@ -2509,6 +2536,7 @@ pub(crate) struct PreparedTemplate {
     pub levels: Vec<Option<ObjectModel>>,
     /// Эмиттеры объектов шаблона; элемент `i` относится к объекту `i`.
     pub particles: Vec<Option<ParticleSource>>,
+    pub decals: Vec<(usize, DecalSource)>,
     pub sources: BTreeMap<String, String>,
     /// `.rveui` шаблона и их ассеты: регистрируются в скриптах и загружаются в GPU при `PrefabReady`.
     pub ui: PreparedUi,
@@ -2600,6 +2628,7 @@ pub(crate) fn prepare_template(
     }
     set.load_surface_assets_interruptible(assets, resources, label, stop, &mut load_texture)
         .map_err(prefab_error)?;
+    let decals = set.template_decals(template)?;
     set.normal_scene_paths.retain(|path| {
         !set.cooked
             .scene
@@ -2647,6 +2676,7 @@ pub(crate) fn prepare_template(
         shader_assets,
         levels,
         particles,
+        decals,
         sources,
         ui,
         normal_chains,
@@ -3028,7 +3058,7 @@ pub(crate) fn upload_scene(
     let mut error_material = caches.error_material.take();
     let mut created = SceneUploadResources::<Renderer>::default();
     let mut material_dependencies = MaterialDependencyMap::new();
-    let mut particle_texture_dependencies = HashSet::new();
+    let mut scene_texture_dependencies = HashSet::new();
     let material_assets = MaterialAssetView::from_scene(assets);
     // Модели уровней объектов с `animator` загружаются со скином; мосту нужны только модели уровня 0.
     let animated = animated_model_paths(assets);
@@ -3088,7 +3118,7 @@ pub(crate) fn upload_scene(
             &mut material_dependencies,
             &mut table.terrain_streams,
             &mut table.terrain_meshes,
-            &mut particle_texture_dependencies,
+            &mut scene_texture_dependencies,
         )?;
         for (path, levels) in &table.terrain_meshes {
             if levels.iter().flatten().any(|(mesh, _)| {
@@ -3205,11 +3235,33 @@ pub(crate) fn upload_scene(
             }
             table.prefabs.insert(path.clone(), templates);
         }
+        for (object, source) in &assets.decals {
+            let material = source.upload(renderer, material_assets, &mut texture_cache)?;
+            if let Some(texture) = material.texture {
+                scene_texture_dependencies.insert(texture);
+                table.texture_owners.insert(*object, cache_owner);
+            }
+            table.decals.insert(*object, material);
+        }
+        for (path, sources) in &assets.prefab_decals {
+            let mut decals = Vec::with_capacity(sources.len());
+            for (index, source) in sources {
+                let material = source.upload(renderer, material_assets, &mut texture_cache)?;
+                if let Some(texture) = material.texture {
+                    scene_texture_dependencies.insert(texture);
+                    table
+                        .template_texture_owners
+                        .insert(path.clone(), cache_owner);
+                }
+                decals.push((*index, material));
+            }
+            table.decal_templates.insert(path.clone(), decals);
+        }
         for (handle, source) in &assets.particles {
-            let desc = particle_desc(renderer, assets, &mut texture_cache, source)?;
+            let desc = particle_desc(renderer, material_assets, &mut texture_cache, source)?;
             if let Some(texture) = desc.texture {
-                particle_texture_dependencies.insert(texture);
-                table.particle_texture_owners.insert(*handle, cache_owner);
+                scene_texture_dependencies.insert(texture);
+                table.texture_owners.insert(*handle, cache_owner);
             }
             match particles {
                 SceneParticles::Emitters => {
@@ -3226,15 +3278,18 @@ pub(crate) fn upload_scene(
             let mut descs = Vec::with_capacity(sources.len());
             for source in sources {
                 let desc = match source {
-                    Some(source) => {
-                        Some(particle_desc(renderer, assets, &mut texture_cache, source)?)
-                    }
+                    Some(source) => Some(particle_desc(
+                        renderer,
+                        material_assets,
+                        &mut texture_cache,
+                        source,
+                    )?),
                     None => None,
                 };
                 if let Some(texture) = desc.as_ref().and_then(|desc| desc.texture) {
-                    particle_texture_dependencies.insert(texture);
+                    scene_texture_dependencies.insert(texture);
                     table
-                        .particle_template_owners
+                        .template_texture_owners
                         .insert(path.clone(), cache_owner);
                 }
                 descs.push(desc);
@@ -3280,7 +3335,7 @@ pub(crate) fn upload_scene(
             caches.shaders = shader_cache;
             caches.error_material = error_material;
             caches.retain_materials(material_dependencies);
-            caches.retain_scene_textures(cache_owner, particle_texture_dependencies);
+            caches.retain_scene_textures(cache_owner, scene_texture_dependencies);
             Ok(table)
         }
         Err(error) => {
@@ -3421,9 +3476,9 @@ fn animated_model_paths(assets: &PreparedRenderAssets) -> HashSet<&str> {
 }
 
 /// Описание эмиттера с GPU-текстурой; текстура кэшируется вместе с текстурами сцены.
-fn particle_desc(
+pub(crate) fn particle_desc(
     renderer: &mut Renderer,
-    assets: &PreparedRenderAssets,
+    assets: MaterialAssetView<'_>,
     texture_cache: &mut GpuTextureCache<TextureId>,
     source: &ParticleSource,
 ) -> Result<ParticleEmitterDesc, RenderError> {
@@ -5364,6 +5419,43 @@ distance = 10.0
     }
 
     #[test]
+    fn decal_without_mesh_prepares_the_lit_texture_and_uv_scale() {
+        let project = TempProject::new();
+        project.write(
+            "paint.rvemat",
+            br#"
+            [properties]
+            base_color = [0.25, 0.5, 1.0]
+            base_color_texture = "/paint.png"
+            [texture_scales]
+            base_color_texture = 2.0
+        "#,
+        );
+        project.write("paint.png", PNG_1X1);
+        let scene_text = format!(
+            r#"
+            [[assets]]
+            path = "/paint.rvemat"
+            {CAMERA_SCENE}
+            [[objects]]
+            id = "paint"
+            [objects.decal]
+            material = "/paint.rvemat"
+            size = [1.0, 2.0, 3.0]
+        "#
+        );
+        let prepared = prepare_candidate_scene(&project, &scene_text);
+        let [(handle, material)] = prepared.render_assets.decals.as_slice() else {
+            panic!("expected one decal");
+        };
+        assert_eq!(Some(*handle), prepared.world.handle("paint"));
+        assert_eq!(material.base_color, [0.25, 0.5, 1.0]);
+        assert_eq!(material.texture_scale, 2.0);
+        assert_eq!(material.texture.as_deref(), Some("paint.png"));
+        assert!(prepared.render_assets.textures.contains_key("paint.png"));
+    }
+
+    #[test]
     fn rvemat_without_shader_puts_its_normal_slot_among_the_chain_candidates() {
         let project = TempProject::new();
         project.write(
@@ -6243,6 +6335,56 @@ distance = 10.0
                 .environment
                 .is_some()
         );
+    }
+
+    #[test]
+    fn prefab_decal_requires_its_texture_and_keeps_the_child_index() {
+        let project = TempProject::new();
+        project.write(
+            "mark.rvemat",
+            b"[properties]\nbase_color_texture = '/mark.png'\n",
+        );
+        let template =
+            PrefabTemplate::load(&VirtualPath::parse("mark.rveprefab").unwrap(), &mut |_| {
+                Ok(r#"
+                [[assets]]
+                path = "mark.rvemat"
+                [[objects]]
+                id = "root"
+                [[objects]]
+                id = "child"
+                parent = "root"
+                [objects.decal]
+                material = "mark.rvemat"
+                size = [1.0, 1.0, 1.0]
+            "#
+                .into())
+            })
+            .unwrap();
+        let prepare = |graphical| {
+            let resources = LooseResources::new(project.root());
+            super::prepare_template(
+                &resources.system.handle(),
+                &resources.assets,
+                "mark",
+                &template,
+                graphical,
+                &|| false,
+            )
+        };
+        let error = prepare(true).err().unwrap();
+        assert!(
+            error.contains("mark.png") && error.contains("mark.rvemat") && error.contains("child"),
+            "{error}"
+        );
+        assert!(prepare(false).unwrap().decals.is_empty());
+        project.write("mark.png", PNG_1X1);
+        let prepared = prepare(true).unwrap();
+        let [(index, source)] = prepared.decals.as_slice() else {
+            panic!("expected the child decal");
+        };
+        assert_eq!(*index, 1);
+        assert_eq!(source.texture.as_deref(), Some("mark.png"));
     }
 
     #[test]

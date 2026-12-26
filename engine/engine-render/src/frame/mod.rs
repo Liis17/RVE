@@ -463,6 +463,7 @@ impl Renderer {
     }
 
     pub(crate) fn complete_frame_slot(&mut self, frame_slot: usize) {
+        self.decals.slots[frame_slot].clear();
         let frame = &mut self.frames[frame_slot];
         frame.completed_generation = frame.submission_generation;
         let safe_generation = self

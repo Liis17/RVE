@@ -35,6 +35,7 @@ pub(crate) fn drain_prefab_replies(
                     token,
                     gpu,
                     particles,
+                    decals,
                     ribbons,
                     cpu,
                 } = *ready;
@@ -74,6 +75,7 @@ pub(crate) fn drain_prefab_replies(
                 let geometry_paths = geometry.iter().map(|model| model.path.clone()).collect();
                 spawn_physics.add_heavy_geometry(geometry);
                 gpu_scene.prefabs.insert(token.path.clone(), gpu);
+                gpu_scene.decal_templates.insert(token.path.clone(), decals);
                 gpu_scene
                     .particle_templates
                     .insert(token.path.clone(), particles);
@@ -117,6 +119,13 @@ pub(crate) fn attach_prefab_material_sources(
     gpu_scene: &mut GpuSceneTable,
     spawned: &SpawnedObject,
 ) {
+    if let Some(decals) = gpu_scene.decal_templates.get(&spawned.prefab) {
+        for &(index, material) in decals {
+            if let Some(&handle) = spawned.objects.get(index) {
+                gpu_scene.decals.insert(handle, material);
+            }
+        }
+    }
     let Some(templates) = gpu_scene.material_templates.get(&spawned.prefab) else {
         return;
     };
@@ -158,7 +167,8 @@ pub(crate) fn detach_object_render_data(gpu_scene: &mut GpuSceneTable, handles: 
     detach_objects(&mut gpu_scene.by_object, handles);
     detach_material_sources(gpu_scene, handles);
     for handle in handles {
-        gpu_scene.particle_texture_owners.remove(handle);
+        gpu_scene.texture_owners.remove(handle);
+        gpu_scene.decals.remove(handle);
         gpu_scene.ribbons.remove(handle);
     }
 }

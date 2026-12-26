@@ -146,6 +146,23 @@ impl MaterialAsset {
         paths.into_iter().collect()
     }
 
+    /// Декаль использует только цвет Lit и первую карту с её масштабом UV.
+    pub fn resolve_decal(&self) -> Result<ResolvedMaterialAsset, String> {
+        if self.shader.is_some() {
+            return Err("декали поддерживают только встроенный Lit, без custom shader".into());
+        }
+        if let Some(color) = self.properties.get("base_color")
+            && numeric_values(color, ShaderPropertyKind::Color).is_none()
+        {
+            return Err("properties.base_color должен содержать три конечных числа".into());
+        }
+        let resolved = self.resolve(&ShaderSchema::lit());
+        if self.properties.contains_key("base_color_texture") && resolved.textures[0].is_none() {
+            return Err("properties.base_color_texture должен быть путём текстуры".into());
+        }
+        Ok(resolved)
+    }
+
     /// Resolves known properties against defaults; incompatible/missing values are warned about.
     /// Unknown keys remain in the source document but do not affect the resolved result.
     pub fn resolve(&self, schema: &ShaderSchema) -> ResolvedMaterialAsset {
@@ -407,6 +424,26 @@ impl Error for MaterialAssetError {}
 mod tests {
     use super::*;
     use crate::shader_asset::ShaderSchema;
+
+    #[test]
+    fn decal_resolves_lit_maps_and_rejects_incompatible_inputs() {
+        let material = MaterialAsset::parse(
+            "stamp.rvemat",
+            "[properties]\nbase_color=[1,0.5,0]\nbase_color_texture='/a.png'\n[texture_scales]\nbase_color_texture=2.0",
+        ).unwrap().resolve_decal().unwrap();
+        assert_eq!(material.lit.unwrap().base_color, [1.0, 0.5, 0.0]);
+        assert_eq!(material.textures[0].as_ref().unwrap().0.as_str(), "a.png");
+        assert_eq!(material.texture_scales[0], 2.0);
+        assert!(MaterialAsset::default().resolve_decal().unwrap().textures[0].is_none());
+        for source in [
+            "shader='/custom.rveshader'",
+            "[properties]\nbase_color=[1,2]",
+            "[properties]\nbase_color_texture=1",
+        ] {
+            let asset = MaterialAsset::parse("stamp.rvemat", source).unwrap();
+            assert!(asset.resolve_decal().is_err());
+        }
+    }
 
     #[test]
     fn defaults_serialize_and_round_trip() {

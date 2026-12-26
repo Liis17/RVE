@@ -3,62 +3,48 @@
 use super::*;
 use engine_scene::world::ParticleCommand;
 
-/// Создаёт текстуры эмиттеров тяжёлого префаба и их описания. Объекты с одним путём текстуры
+/// Создаёт текстуры эмиттеров и декалей тяжёлого префаба и их описания. Объекты с одним путём текстуры
 /// делят её. При ошибке созданные текстуры уничтожаются.
-pub(crate) fn create_prefab_particles(
+pub(crate) fn create_prefab_render_resources(
     renderer: &mut Renderer,
-    textures: &HashMap<String, TextureData>,
+    assets: &PreparedMaterialAssets,
     particles: &[Option<ParticleSource>],
-) -> Result<PrefabParticles, RenderError> {
-    let mut out = PrefabParticles::default();
-    let mut by_path = HashMap::<String, TextureId>::new();
-    let mut descs = Vec::with_capacity(particles.len());
+    decals: &[(usize, crate::scene::DecalSource)],
+) -> Result<PrefabRenderResources, RenderError> {
+    let mut out = PrefabRenderResources::default();
+    let mut cache = crate::scene::GpuTextureCache::default();
+    let view = MaterialAssetView::from_prefab(assets, None);
     let built = (|| -> Result<(), RenderError> {
-        for source in particles {
-            let Some(source) = source else {
-                descs.push(None);
-                continue;
-            };
-            let texture = match &source.texture {
-                Some(path) => match by_path.get(path) {
-                    Some(id) => Some(*id),
-                    None => {
-                        let data = textures.get(path).ok_or(RenderError::InvalidState(
-                            "CPU-текстура частиц отсутствует в таблице подготовленных ресурсов",
-                        ))?;
-                        let id = renderer.create_texture_with_color_space(
-                            data.width,
-                            data.height,
-                            &data.rgba,
-                            TextureColorSpace::Srgb,
-                        )?;
-                        out.textures.push(id);
-                        by_path.insert(path.clone(), id);
-                        Some(id)
-                    }
-                },
-                None => None,
-            };
-            descs.push(Some(particle_emitter_desc(&source.emitter, texture)));
+        let descs = particles
+            .iter()
+            .map(|source| {
+                source
+                    .as_ref()
+                    .map(|source| crate::scene::particle_desc(renderer, view, &mut cache, source))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        out.descs = Some(descs);
+        for (index, source) in decals {
+            out.decals
+                .push((*index, source.upload(renderer, view, &mut cache)?));
         }
         Ok(())
     })();
+    out.textures.extend(cache.ids());
     match built {
-        Ok(()) => {
-            out.descs = Some(descs);
-            Ok(out)
-        }
+        Ok(()) => Ok(out),
         Err(error) => {
-            release_prefab_particles(renderer, out.textures);
+            release_prefab_render_resources(renderer, out.textures);
             Err(error)
         }
     }
 }
 
-pub(crate) fn release_prefab_particles(renderer: &mut Renderer, textures: Vec<TextureId>) {
+pub(crate) fn release_prefab_render_resources(renderer: &mut Renderer, textures: Vec<TextureId>) {
     for texture in textures {
         if let Err(error) = renderer.destroy_texture(texture) {
-            log::error!("текстура эмиттера частиц не освобождена: {error}");
+            log::error!("текстура префаба не освобождена: {error}");
         }
     }
 }

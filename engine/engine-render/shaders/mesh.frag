@@ -1327,7 +1327,57 @@ void surface(inout Surface s) { }
 
 // Depth variants keep the surface above and define their own main.
 #ifndef DEPTH_ONLY
+#ifdef rve_decals
+struct RveProjector {
+    vec4 row_x;
+    vec4 row_y;
+    vec4 row_z;
+    vec4 tint_scale;
+    vec4 texture_slot;
+};
+layout(set = 3, binding = 0, std140) uniform RveDecalList {
+    vec4 counts;
+    RveProjector projectors[16];
+} rve_decal_list;
+layout(set = 3, binding = 1) uniform texture2D rve_decal_0;
+layout(set = 3, binding = 2) uniform texture2D rve_decal_1;
+layout(set = 3, binding = 3) uniform texture2D rve_decal_2;
+layout(set = 3, binding = 4) uniform texture2D rve_decal_3;
+#ifdef TERRAIN
+#define RVE_DECAL_SAMPLER terrain_material_sampler
+#elif defined(BINDLESS)
+#define RVE_DECAL_SAMPLER rve_bindless_sampler
+#else
+#define RVE_DECAL_SAMPLER material_sampler
+#endif
+
+vec3 rve_project_decals(vec3 albedo, vec3 world_dx, vec3 world_dy) {
+    vec4 point = vec4(in_world_position, 1.0);
+    for (int i = 0; i < int(rve_decal_list.counts.x); ++i) {
+        RveProjector p = rve_decal_list.projectors[i];
+        vec3 local = vec3(dot(p.row_x, point), dot(p.row_y, point), dot(p.row_z, point));
+        if (any(greaterThan(abs(local), vec3(0.5)))) continue;
+        vec2 scale = vec2(1.0, -1.0) * p.tint_scale.w;
+        vec2 uv = (local.xy + vec2(0.5, -0.5)) * scale;
+        vec2 dx = vec2(dot(p.row_x.xyz, world_dx), dot(p.row_y.xyz, world_dx)) * scale;
+        vec2 dy = vec2(dot(p.row_x.xyz, world_dy), dot(p.row_y.xyz, world_dy)) * scale;
+        vec4 texel = vec4(1.0);
+        int slot = int(p.texture_slot.x);
+        if (slot == 0) texel = textureGrad(sampler2D(rve_decal_0, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 1) texel = textureGrad(sampler2D(rve_decal_1, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 2) texel = textureGrad(sampler2D(rve_decal_2, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 3) texel = textureGrad(sampler2D(rve_decal_3, RVE_DECAL_SAMPLER), uv, dx, dy);
+        albedo = mix(albedo, p.tint_scale.rgb * texel.rgb, texel.a);
+    }
+    return albedo;
+}
+#endif
+
 void main() {
+#ifdef rve_decals
+    vec3 decal_dx = dFdx(in_world_position);
+    vec3 decal_dy = dFdy(in_world_position);
+#endif
 #ifdef rve_ssr_mrt
     ssr_normal = vec4(0.0);
     ssr_factor = vec4(0.0);
@@ -1352,6 +1402,9 @@ void main() {
 #endif
     Surface surface_data = rve_default_surface();
     surface(surface_data);
+#ifdef rve_decals
+    surface_data.albedo = rve_project_decals(surface_data.albedo, decal_dx, decal_dy);
+#endif
 #ifdef FOLIAGE_CARD
     surface_data.normal = normalize(in_normal);
     surface_data.geometric_normal = surface_data.normal;

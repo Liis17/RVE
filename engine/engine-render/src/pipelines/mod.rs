@@ -5,6 +5,17 @@ use crate::*;
 mod scene;
 mod screen;
 
+/// The optional projector descriptor set must preserve the base push range.
+pub(crate) fn scene_push_range(terrain: bool) -> vk::PushConstantRange {
+    vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .size(if terrain {
+            32
+        } else {
+            PUSH_CONSTANTS_SIZE as u32
+        })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PipelineCacheIdentity {
     pub(crate) vendor_id: u32,

@@ -45,7 +45,7 @@ pub(crate) fn variants(
 pub(crate) struct State {
     pub(crate) variants: HashMap<vk::Pipeline, vk::Pipeline>,
     disabled: bool,
-    variants_ready: bool,
+    pub(crate) variants_ready: bool,
     allocation_warned: bool,
     hiz: Option<OcclusionPipelines>,
     trace: Pass,

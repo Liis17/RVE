@@ -53,6 +53,67 @@ fn ids(world: &World) -> Vec<String> {
 }
 
 #[test]
+fn decals_follow_hierarchy_and_sort_by_expanded_id_across_slot_reuse() {
+    let mut world = world(CAMERA_SCENE);
+    let stamp = template(
+        r#"
+[[assets]]
+path = "/stamp.rvemat"
+[[assets]]
+path = "/wall.fbx"
+[[objects]]
+id = "root"
+layer = 31
+[objects.mesh_renderer]
+model = "/wall.fbx"
+[objects.transform]
+position = [1, 2, 3]
+[objects.decal]
+size = [2, 2, 2]
+material = "/stamp.rvemat"
+[[objects]]
+id = "child"
+parent = "root"
+[objects.decal]
+size = [1, 1, 1]
+material = "/stamp.rvemat"
+order = -1
+"#,
+    );
+    let add = |world: &mut World, id: &str| {
+        spawn(
+            world,
+            &stamp,
+            SpawnOptions {
+                id: Some(id.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let z = add(&mut world, "z");
+    let a = add(&mut world, "a");
+    let frame = world.build_frame().0;
+    assert_eq!(
+        frame.decals.iter().map(|d| d.object).collect::<Vec<_>>(),
+        [a[1], z[1], a[0], z[0]]
+    );
+    assert_eq!(
+        frame.decals[0].model.w_axis.truncate(),
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    assert_eq!(frame.meshes[0].layer, 31);
+    world.set_layer(z[0], 0).unwrap();
+    world.set_active(a[0], false).unwrap();
+    let frame = world.build_frame().0;
+    assert_eq!(frame.meshes[0].layer, 0);
+    assert_eq!(frame.decals.len(), 2);
+    world.despawn_many(&[a[0]]).unwrap();
+    let b = add(&mut world, "b");
+    assert_eq!(world.build_frame().0.decals[0].object, b[1]);
+}
+
+#[test]
 fn spawn_appends_subtrees_and_despawn_removes_them_children_first() {
     let mut world = world(CAMERA_SCENE);
     let bullet = template(BULLET);

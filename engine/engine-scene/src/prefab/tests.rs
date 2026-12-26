@@ -241,6 +241,51 @@ parent = "root"
 }
 
 #[test]
+fn decal_override_replaces_the_component_and_checks_scene_assets() {
+    let library = Library::new(&[(
+        "stamp.rveprefab",
+        r#"
+[[assets]]
+path = "/original.rvemat"
+[[objects]]
+id = "root"
+[objects.decal]
+size = [1, 1, 1]
+material = "/original.rvemat"
+order = 5
+"#,
+    )]);
+    let input = format!(
+        r#"
+[[assets]]
+path = "/stamp.rveprefab"
+[[assets]]
+path = "/other.rvemat"
+{CAMERA}
+[[instances]]
+id = "stamp"
+prefab = "/stamp.rveprefab"
+[[instances.overrides]]
+target = "root"
+[instances.overrides.decal]
+size = [3, 2, 1]
+material = "/other.rvemat"
+layer_mask = 0
+"#
+    );
+    let saved = scene(&input).to_toml().unwrap();
+    let expanded = library.expand(&scene(&saved)).unwrap();
+    let mut world = World::from_document(&expanded.document).unwrap();
+    let frame = world.build_frame().0;
+    let decal = &frame.decals[0].decal;
+    assert_eq!(decal.material.as_str(), "other.rvemat");
+    assert_eq!(decal.size, [3.0, 2.0, 1.0]);
+    assert_eq!((decal.order, decal.layer_mask), (0, 0));
+    let missing = input.replace("material = \"/other", "material = \"/missing");
+    assert!(SceneDocument::parse("scene", &missing).is_err());
+}
+
+#[test]
 fn nested_prefabs_produce_dotted_ids_and_outer_overrides_win() {
     let lock = "[[assets]]\npath = \"/models/door.fbx\"\n[[objects]]\nid = \"body\"\n[[objects]]\nid = \"bolt\"\nparent = \"body\"\nname = \"Bolt\"\n[objects.mesh_renderer]\nmodel = \"/models/door.fbx\"\n";
     let door = "[[assets]]\npath = \"/prefabs/lock.rveprefab\"\n[[objects]]\nid = \"frame\"\n[[instances]]\nid = \"lock\"\nparent = \"frame\"\nprefab = \"/prefabs/lock.rveprefab\"\n[[instances.overrides]]\ntarget = \"bolt\"\nname = \"Inner\"\ntransform = { position = [1.0, 2.0, 3.0] }\n";

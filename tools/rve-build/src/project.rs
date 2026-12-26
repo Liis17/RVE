@@ -401,6 +401,8 @@ fn prepare_with_resources(
         // приносят свои `[[assets]]` и объекты.
         let expansion = expand(&document, &mut |prefab: &VirtualPath| {
             let loaded = load_prefab(&handle, prefab)?;
+            // The original projector can still spawn after a scene material override.
+            preparers.lit.decals(prefab, &loaded.objects);
             if let Some(trace) = trace.as_deref_mut() {
                 trace.record_document(&owner, prefab, &loaded);
             }
@@ -1181,21 +1183,21 @@ fn record_asset_recursive(
         let source = read_asset_text(sources, path, "материал")?;
         let material = MaterialAsset::parse(format!("/{path}"), &source)
             .map_err(|error| BuildError::input(error.to_string()))?;
-        if material.shader.is_none() {
-            for (v, map) in material
-                .resolve(&engine_scene::ShaderSchema::lit())
-                .textures
-                .into_iter()
-                .zip(engine_assets::lit::SLOTS)
-            {
+        let lit = &mut walk.preparers.lit;
+        let resolved = if let Some(owner) = lit.decal_materials.get(path) {
+            Some(material.resolve_decal().map_err(|error| {
+                BuildError::input(format!("{owner}, decal.material /{path}: {error}"))
+            })?)
+        } else if material.shader.is_none() {
+            Some(material.resolve(&engine_scene::ShaderSchema::lit()))
+        } else {
+            None
+        };
+        if let Some(resolved) = resolved {
+            for (v, map) in resolved.textures.into_iter().zip(engine_assets::lit::SLOTS) {
                 if let Some((texture, _)) = v {
-                    walk.preparers.lit.dependency(path, &texture);
-                    walk.preparers
-                        .lit
-                        .roles
-                        .entry(texture)
-                        .or_default()
-                        .insert(map);
+                    lit.dependency(path, &texture);
+                    lit.roles.entry(texture).or_default().insert(map);
                 }
             }
         }
@@ -2922,6 +2924,51 @@ mod heavy_prefab_tests {
         assert_eq!(error.exit_code(), 2, "{error}");
         assert!(error.to_string().contains("ghost"), "{error}");
         assert!(error.to_string().contains("пределы префаба"), "{error}");
+    }
+
+    #[test]
+    fn fast_and_heavy_decal_prefabs_validate_and_pack_material_dependencies() {
+        for heavy in [false, true] {
+            let root = TempDir::create(&std::env::temp_dir(), "rve-build-decal").unwrap();
+            let prefab = "path = '/prefabs/stamp.rveprefab'\n";
+            let scene = if heavy {
+                String::new()
+            } else {
+                format!("[[assets]]\n{prefab}")
+            };
+            let list = format!("[[prefabs]]\n{prefab}archive = 'stamps'\nmax_instances = 3\n");
+            project(root.path(), &scene, heavy.then_some(list.as_str()));
+            write(
+                root.path(),
+                "prefabs/stamp.rveprefab",
+                r#"
+[[assets]]
+path = "/stamp.rvemat"
+[[objects]]
+id = "projector"
+[objects.decal]
+size = [1.0, 1.0, 1.0]
+material = "/stamp.rvemat"
+"#,
+            );
+            write(root.path(), "stamp.rvemat", "shader = '/custom.rveshader'");
+            let error = prepare_project(root.path()).unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains("decal.material"), "{error}");
+            write(
+                root.path(),
+                "stamp.rvemat",
+                "[properties]\nbase_color_texture='/stamp.png'",
+            );
+            let missing = prepare_project(root.path()).unwrap_err();
+            assert!(missing.to_string().contains("stamp.png"), "{missing}");
+            write(root.path(), "stamp.png", "packed texture bytes");
+            let build = prepare_project(root.path()).unwrap();
+            let archive = if heavy { "stamps" } else { "scene-main" };
+            for asset in ["/stamp.rvemat", "/stamp.png"] {
+                assert_eq!(build.assignments[&path(asset)], archive);
+            }
+        }
     }
 
     #[test]
