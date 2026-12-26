@@ -24,7 +24,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "create_object",
         "Create one scene object. Mesh and prefab kinds require their respective asset path.",
-        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","spot_light","environment","volumetric_fog","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","reflection_probe","spot_light","environment","volumetric_fog","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -62,7 +62,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -82,7 +82,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -178,6 +178,7 @@ fn create_object(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         "empty" => NewObject::Empty,
         "camera" => NewObject::Camera,
         "directional_light" => NewObject::DirectionalLight,
+        "reflection_probe" => NewObject::ReflectionProbe,
         "point_light" => NewObject::PointLight,
         "spot_light" => NewObject::SpotLight,
         "environment" => NewObject::Environment,
@@ -446,6 +447,7 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         _ => scene.edit_object(id, None, |object| {
             match kind {
                 ComponentKind::DirectionalLight => object.directional_light = None,
+                ComponentKind::ReflectionProbe => object.reflection_probe = None,
                 ComponentKind::PointLight => object.point_light = None,
                 ComponentKind::SpotLight => object.spot_light = None,
                 ComponentKind::Environment => object.environment = None,
@@ -611,6 +613,9 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::MeshRenderer => parse!(MeshRenderer, MeshRenderer),
         ComponentKind::LodGroup => parse!(LodGroup, LodGroup),
         ComponentKind::DirectionalLight => parse!(DirectionalLightComponent, DirectionalLight),
+        ComponentKind::ReflectionProbe => {
+            parse!(engine_scene::ReflectionProbeComponent, ReflectionProbe)
+        }
         ComponentKind::PointLight => parse!(PointLightComponent, PointLight),
         ComponentKind::SpotLight => parse!(SpotLightComponent, SpotLight),
         ComponentKind::Environment => parse!(EnvironmentComponent, Environment),

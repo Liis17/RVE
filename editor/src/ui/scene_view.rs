@@ -1053,6 +1053,7 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             || object.directional_light.is_some()
             || object.point_light.is_some()
             || object.spot_light.is_some()
+            || object.reflection_probe.is_some()
             || object.volumetric_fog.is_some()
     }) {
         if world.active_in_hierarchy(object.handle) != Some(true) {
@@ -1079,6 +1080,20 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
                 wires::camera(matrix, settings.projection, aspect, is_selected),
                 Color32::from_rgb(107, 221, 255),
             );
+        }
+        if let Some(probe) = object.reflection_probe {
+            use engine_scene::ReflectionProbeComponent::{Box, Sphere};
+            draw(
+                wires::probe(matrix, probe, false),
+                Color32::from_rgb(75, 205, 255),
+            );
+            let (Box { blend_distance, .. } | Sphere { blend_distance, .. }) = probe;
+            if blend_distance > 0.0 {
+                draw(
+                    wires::probe(matrix, probe, true),
+                    Color32::from_rgb(90, 240, 160),
+                );
+            }
         }
         if let Some(fog) = object.volumetric_fog {
             draw(
