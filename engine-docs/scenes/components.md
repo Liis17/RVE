@@ -578,6 +578,60 @@ in_tangent = [0.0, 0.0, -1.5]
 out_tangent = [0.0, 0.0, 1.5]
 ```
 
+### `spline_mesh`
+
+Draw a flat strip along the `spline` of the same object, which is required. See [ribbons and trails](ribbons.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `material` | path | absent | Declared `.rvemat`. Absent gives white Lit |
+| `visible` | bool | true | Draw the strip |
+| `width` | number | 1.0 | Above 0, world metres |
+| `segment_length` | number | 0.25 | 0.02–10 metres between cross-sections |
+| `tile_length` | number | 1.0 | Metres per texture repeat, 0 stretches |
+| `color` | vec4 | [1,1,1,1] | Linear RGBA multiplier |
+
+```toml
+[objects.spline]
+points = [{ position = [0.0, 0.0, 0.0] }, { position = [4.0, 0.0, 0.0] }]
+[objects.spline_mesh]
+width = 2.0
+```
+
+### `trail_renderer`
+
+Draw a trail through contact points from a script or between two points of a blade. See [ribbons and trails](ribbons.md#trail-renderer-component) for every limit.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `source` | string | points | points or blade |
+| `blade_start`, `blade_end` | vec3 | [0,0,0], [0,1,0] | Local ends of the blade |
+| `material` | path | absent | Declared `.rvemat`. Absent gives white Lit |
+| `emitting` | bool | true | Accept new points |
+| `width` | number | 0.05 | Metres, for points |
+| `surface_offset` | number | 0.005 | Lift along the normal, for points |
+| `min_distance` | number | 0.05 | 0.001–10 metres between points |
+| `break_distance` | number | 2.0 | Longer jumps start a new section |
+| `lifetime` | number | 8.0 | Seconds |
+| `fade_time` | number | 2.0 | 0 to `lifetime` seconds |
+| `max_points` | integer | 256 | 2–1024 |
+| `tile_length` | number | 0.5 | Metres per texture repeat, 0 stretches |
+| `color` | vec4 | [1,1,1,1] | Linear RGBA multiplier |
+
+```toml
+[objects.trail_renderer]
+width = 0.04
+min_distance = 0.03
+```
+
+```toml
+[objects.trail_renderer]
+source = "blade"
+blade_end = [0.0, 1.2, 0.0]
+lifetime = 0.12
+fade_time = 0.1
+```
+
 ### `character_controller`
 
 Use on a non-static object without a collider or rigid body. See [physics](../physics/README.md).

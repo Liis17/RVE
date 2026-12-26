@@ -230,6 +230,7 @@ fn draw(renderer: &mut Renderer, ui: &[UiPrimitive<'_>]) -> Result<(), String> {
         reset_history: false,
         particles: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         terrains: &[],
         fog_volumes: &[],
         reflection_probes: &[],

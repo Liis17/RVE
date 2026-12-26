@@ -59,6 +59,7 @@ use engine_scene::{
     LodSelector, LodSphere, NetMode, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper,
     VoiceId, World, activity_audio_requests,
 };
+use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
 use engine_scene_render::{ParticleCommandQueue, fog_volume, particle_emitter_desc};
 #[cfg(feature = "dev-console")]
 use engine_script::CommandError;
@@ -146,6 +147,8 @@ pub(crate) struct FrameSnapshot {
     pub wind: engine_render::terrain_foliage::Wind,
     /// Игровой UI кадра: draw list и атлас, как их выдал `engine-gui` на этом тике.
     pub ui: UiPaint,
+    /// Ленты сплайнов и следы кадра.
+    pub ribbons: Arc<RibbonGeometry>,
     /// Экранные шейдеры вида: включённые проходы камеры и время сцены.
     pub screen_shaders: engine_render::ScreenShaders,
     object_motion: HashMap<ObjectHandle, ObjectMotion>,
@@ -229,6 +232,10 @@ pub(crate) struct GpuSceneTable {
     pub particle_templates: HashMap<String, Vec<Option<ParticleEmitterDesc>>>,
     /// Scene cache owners for particle textures retained by active scene objects.
     pub particle_texture_owners: HashMap<ObjectHandle, u64>,
+    /// Материалы лент объектов сцены и spawn-объектов.
+    pub ribbons: HashMap<ObjectHandle, RibbonMaterials>,
+    /// Материалы лент префабов по пути. Элемент `i` относится к объекту шаблона `i`.
+    pub ribbon_templates: HashMap<String, Vec<Option<RibbonMaterials>>>,
     /// Scene cache owners for particle textures retained by resident fast-prefab templates.
     pub particle_template_owners: HashMap<String, u64>,
     /// Описания эмиттеров объектов загруженной при замене сцены: эмиттер создаёт render thread
@@ -267,6 +274,15 @@ impl GpuSceneTable {
             .map(|(key, seed)| (key.path.clone(), seed.snapshot()))
             .chain(self.full_terrains.clone())
             .collect()
+    }
+
+    /// Материалы лент объектов и шаблонов префабов.
+    pub(crate) fn ribbon_material_ids(&self) -> impl Iterator<Item = MaterialId> {
+        self.ribbons
+            .values()
+            .chain(self.ribbon_templates.values().flatten().flatten())
+            .flat_map(|materials| [materials.spline_mesh, materials.trail])
+            .flatten()
     }
 
     /// Все экземпляры skinning сцены; рендер освобождает их при завершении.

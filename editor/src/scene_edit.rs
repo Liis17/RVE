@@ -125,6 +125,8 @@ pub enum ComponentKind {
     NetworkTransform,
     UiCanvas,
     Spline,
+    SplineMesh,
+    TrailRenderer,
 }
 
 /// Значение компонента объекта: копируется в буфер Inspector и вставляется в объект.
@@ -155,6 +157,8 @@ pub enum Component {
     NetworkTransform(NetworkTransformComponent),
     UiCanvas(engine_scene::UiCanvasComponent),
     Spline(engine_scene::SplineComponent),
+    SplineMesh(engine_scene::SplineMeshComponent),
+    TrailRenderer(engine_scene::TrailRendererComponent),
 }
 
 impl Component {
@@ -185,6 +189,8 @@ impl Component {
             Self::NetworkTransform(_) => ComponentKind::NetworkTransform,
             Self::UiCanvas(_) => ComponentKind::UiCanvas,
             Self::Spline(_) => ComponentKind::Spline,
+            Self::SplineMesh(_) => ComponentKind::SplineMesh,
+            Self::TrailRenderer(_) => ComponentKind::TrailRenderer,
         }
     }
 
@@ -220,6 +226,8 @@ impl Component {
             ComponentKind::NetworkTransform => Self::NetworkTransform(object.network_transform?),
             ComponentKind::UiCanvas => Self::UiCanvas(object.ui_canvas.clone()?),
             ComponentKind::Spline => Self::Spline(object.spline.clone()?),
+            ComponentKind::SplineMesh => Self::SplineMesh(object.spline_mesh.clone()?),
+            ComponentKind::TrailRenderer => Self::TrailRenderer(object.trail_renderer.clone()?),
         })
     }
 
@@ -283,6 +291,17 @@ impl Component {
             }
             ComponentKind::UiCanvas => Self::UiCanvas(object.ui_canvas.clone()?),
             ComponentKind::Spline => Self::Spline(default_spline()),
+            // Материалы лент сохраняются, как текстура частиц.
+            ComponentKind::SplineMesh => Self::SplineMesh(engine_scene::SplineMeshComponent {
+                material: object.spline_mesh.as_ref()?.material.clone(),
+                ..Default::default()
+            }),
+            ComponentKind::TrailRenderer => {
+                Self::TrailRenderer(engine_scene::TrailRendererComponent {
+                    material: object.trail_renderer.as_ref()?.material.clone(),
+                    ..Default::default()
+                })
+            }
         })
     }
 
@@ -317,6 +336,12 @@ impl Component {
             Self::NetworkTransform(value) => object.network_transform = Some(value),
             Self::UiCanvas(value) => object.ui_canvas = Some(value),
             Self::Spline(value) => object.spline = Some(value),
+            Self::SplineMesh(value) => {
+                // Лента без сплайна невалидна, поэтому недостающий сплайн входит в ту же правку.
+                object.spline.get_or_insert_with(default_spline);
+                object.spline_mesh = Some(value);
+            }
+            Self::TrailRenderer(value) => object.trail_renderer = Some(value),
         }
     }
 }
@@ -2537,10 +2562,27 @@ impl EditorScene {
         })
     }
 
-    /// Удаляет сплайн объекта.
+    /// Удаляет сплайн объекта вместе с его лентой: без сплайна она невалидна.
     pub fn remove_spline(&mut self, id: &str) -> Result<(), String> {
         self.edit_object(id, None, |object| {
             object.spline = None;
+            object.spline_mesh = None;
+            Ok(())
+        })
+    }
+
+    /// Удаляет ленту сплайна; сам сплайн остаётся.
+    pub fn remove_spline_mesh(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.spline_mesh = None;
+            Ok(())
+        })
+    }
+
+    /// Удаляет след объекта.
+    pub fn remove_trail_renderer(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.trail_renderer = None;
             Ok(())
         })
     }
@@ -3110,6 +3152,16 @@ pub fn default_environment() -> EnvironmentComponent {
     }
 }
 
+/// Материалы ленты сплайна и следа.
+fn ribbon_materials<'a>(
+    mesh: &'a Option<engine_scene::SplineMeshComponent>,
+    trail: &'a Option<engine_scene::TrailRendererComponent>,
+) -> impl Iterator<Item = &'a VirtualPath> {
+    let mesh = mesh.as_ref().and_then(|mesh| mesh.material.as_ref());
+    let trail = trail.as_ref().and_then(|trail| trail.material.as_ref());
+    mesh.into_iter().chain(trail)
+}
+
 /// Добавляет в список ресурсов сцены все пути, на которые ссылаются компоненты объекта.
 fn register_object_assets(
     document: &mut SceneDocument,
@@ -3179,6 +3231,9 @@ fn register_object_assets(
         .and_then(|emitter| emitter.texture.as_ref())
     {
         ensure_asset(document, texture);
+    }
+    for material in ribbon_materials(&object.spline_mesh, &object.trail_renderer) {
+        ensure_asset(document, material);
     }
     for script in &object.lite_scripts {
         ensure_asset(document, &script.path);
@@ -5121,6 +5176,95 @@ mod tests {
         assert_eq!(spline(&scene, &id), Some(edited));
         assert!(scene.redo());
         assert_eq!(spline(&scene, &id), Some(default_spline()));
+    }
+
+    #[test]
+    fn ribbons_are_added_copied_reset_removed_and_undone() {
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let material = VirtualPath::parse("/materials/road.rvemat").unwrap();
+        let mesh = engine_scene::SplineMeshComponent {
+            material: Some(material.clone()),
+            width: 3.0,
+            ..Default::default()
+        };
+        // Недостающий сплайн появляется и отменяется той же правкой, материал попадает в assets.
+        scene
+            .set_component(&id, Component::SplineMesh(mesh.clone()))
+            .unwrap();
+        let object = scene.object(&id).unwrap();
+        assert_eq!(object.spline, Some(default_spline()));
+        assert_eq!(object.spline_mesh, Some(mesh.clone()));
+        assert_eq!(scene.document().assets.len(), 1);
+        assert_eq!(scene.document().assets[0].path, material);
+        assert!(scene.undo());
+        assert!(scene.object(&id).unwrap().spline.is_none());
+        assert!(scene.object(&id).unwrap().spline_mesh.is_none());
+        assert!(scene.redo());
+
+        // Удаление ленты оставляет сплайн, удаление сплайна забирает и ленту.
+        scene.remove_spline_mesh(&id).unwrap();
+        assert!(scene.object(&id).unwrap().spline.is_some());
+        assert!(scene.object(&id).unwrap().spline_mesh.is_none());
+        assert!(scene.undo());
+        scene.remove_spline(&id).unwrap();
+        assert!(scene.object(&id).unwrap().spline.is_none());
+        assert!(scene.object(&id).unwrap().spline_mesh.is_none());
+        assert!(scene.undo());
+        assert_eq!(scene.object(&id).unwrap().spline_mesh, Some(mesh));
+
+        let trail = engine_scene::TrailRendererComponent {
+            source: engine_scene::TrailSource::Blade,
+            material: Some(material.clone()),
+            lifetime: 0.3,
+            fade_time: 0.1,
+            ..Default::default()
+        };
+        scene
+            .set_component(&id, Component::TrailRenderer(trail.clone()))
+            .unwrap();
+        let mut invalid = trail.clone();
+        invalid.fade_time = 1.0;
+        let error = scene
+            .set_component(&id, Component::TrailRenderer(invalid))
+            .unwrap_err();
+        assert!(error.contains("trail_renderer.fade_time"), "{error}");
+
+        let other = scene.create_object(&NewObject::Empty, None).unwrap();
+        let copied =
+            Component::read(scene.object(&id).unwrap(), ComponentKind::TrailRenderer).unwrap();
+        scene.set_component(&other, copied).unwrap();
+        assert_eq!(
+            scene.object(&other).unwrap().trail_renderer,
+            Some(trail.clone())
+        );
+
+        // Сброс возвращает значения по умолчанию и сохраняет материал.
+        for kind in [ComponentKind::SplineMesh, ComponentKind::TrailRenderer] {
+            let reset = Component::reset(scene.object(&id).unwrap(), kind).unwrap();
+            scene.set_component(&id, reset).unwrap();
+        }
+        let object = scene.object(&id).unwrap();
+        assert_eq!(
+            object.spline_mesh,
+            Some(engine_scene::SplineMeshComponent {
+                material: Some(material.clone()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            object.trail_renderer,
+            Some(engine_scene::TrailRendererComponent {
+                material: Some(material),
+                ..Default::default()
+            })
+        );
+        scene.remove_trail_renderer(&id).unwrap();
+        assert!(scene.object(&id).unwrap().trail_renderer.is_none());
+        assert!(scene.undo());
+        assert!(scene.undo());
+        assert!(scene.undo());
+        assert_eq!(scene.object(&id).unwrap().trail_renderer, Some(trail));
     }
 
     #[test]

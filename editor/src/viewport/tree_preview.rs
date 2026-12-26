@@ -289,6 +289,7 @@ impl TreePreviewFrame {
             particle_step: 0.0,
             terrains: &[],
             fog_volumes: &[],
+            ribbons: Default::default(),
             reflection_probes: &[],
         }
     }

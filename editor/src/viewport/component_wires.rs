@@ -228,6 +228,11 @@ pub fn particle_segment(world: Mat4, length: f32) -> Vec<Segment> {
     out
 }
 
+/// Линия между точками клинка следа.
+pub fn blade(world: Mat4, start: [f32; 3], end: [f32; 3]) -> Vec<Segment> {
+    vec![[start, end].map(|point| world.transform_point3(Vec3::from_array(point)))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

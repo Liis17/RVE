@@ -465,6 +465,7 @@ impl Renderer {
             projection_scale: [1.; 2],
             particles: None,
             mesh_particles: None,
+            ribbons: None,
             terrain: &terrain[0],
             stats: &stats,
         };

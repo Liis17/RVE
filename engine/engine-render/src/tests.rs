@@ -1787,6 +1787,7 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
             fog_volumes: &[],
             reflection_probes: &[],
             particle_step: 0.0,
+            ribbons: Default::default(),
             clear_color: [0.0; 4],
             camera: FrameCamera {
                 view: IDENTITY_MATRIX,
@@ -3487,6 +3488,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         fog_volumes: &[],
         reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,
@@ -3599,6 +3601,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
         fog_volumes: &[],
         reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,
@@ -3672,6 +3675,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
                     fog_volumes: &[],
                     reflection_probes: &[],
                     particle_step: 0.0,
+                    ribbons: Default::default(),
                     clear_color: [0.0; 4],
                     camera: FrameCamera {
                         view: IDENTITY,
@@ -3709,6 +3713,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
         fog_volumes: &[],
         reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,
@@ -3746,6 +3751,7 @@ fn frame_uniforms_reject_more_than_four_shadow_cascades() {
         fog_volumes: &[],
         reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,

@@ -432,6 +432,7 @@ impl SceneGpuIds {
                 }
             }
         }
+        ids.materials.extend(table.ribbon_material_ids());
         for levels in table.skin_instances.values() {
             ids.skins.extend(
                 levels
@@ -791,6 +792,7 @@ impl SceneSwitch {
             .extend(rekey(&mut table.particle_texture_owners, &handles));
         gpu.joint_counts
             .extend(rekey(&mut table.joint_counts, &handles));
+        gpu.ribbons.extend(rekey(&mut table.ribbons, &handles));
         for (scene_object, desc) in table.particle_descs.drain() {
             if let Some(&object) = handles.get(&scene_object) {
                 ctx.prefabs.send_particles(ParticleRequest::Create {
@@ -810,6 +812,7 @@ impl SceneSwitch {
             &mut table.particle_template_owners,
         );
         retain_resident(&mut gpu.material_templates, &mut table.material_templates);
+        retain_resident(&mut gpu.ribbon_templates, &mut table.ribbon_templates);
         gpu.environments.extend(table.environments);
         gpu.animation_models.extend(table.animation_models);
         gpu.animation_clips.extend(table.animation_clips);
@@ -2060,6 +2063,64 @@ return Script
                 "{scene_path}: no duplicate release"
             );
         }
+    }
+
+    fn ribbon_materials(value: usize) -> engine_scene_render::ribbon::RibbonMaterials {
+        engine_scene_render::ribbon::RibbonMaterials {
+            spline_mesh: Some(fake_material(value)),
+            trail: Some(fake_material(value + 1)),
+        }
+    }
+
+    #[test]
+    fn ribbon_materials_follow_their_objects_and_are_released_once() {
+        let mut rig = Rig::new();
+        let player = rig.world.handle("player").unwrap();
+        let enemy = rig.world.handle("enemy").unwrap();
+        let mut gpu = GpuSceneTable::default();
+        gpu.ribbons.insert(player, ribbon_materials(1));
+        gpu.ribbons.insert(enemy, ribbon_materials(3));
+        gpu.ribbon_templates.insert(
+            "prefabs/x.rveprefab".to_owned(),
+            vec![None, Some(ribbon_materials(5))],
+        );
+        rig.adopt_gpu(gpu);
+
+        // Отказ замены освобождает только материалы новой загрузки.
+        let mut rejected = GpuSceneTable::default();
+        rejected.ribbon_templates.insert(
+            "prefabs/y.rveprefab".to_owned(),
+            vec![Some(ribbon_materials(7))],
+        );
+        rig.load_with_table("levels/clash.rvescene", rejected)
+            .unwrap();
+        assert_eq!(rig.commit().len(), 1);
+        let released = rig.released();
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(
+            released[0].materials,
+            HashSet::from([fake_material(7), fake_material(8)])
+        );
+        assert_eq!(rig.gpu.ribbons.len(), 2);
+
+        rig.load("levels/b.rvescene").unwrap();
+        assert!(rig.commit().is_empty());
+        assert_eq!(
+            rig.gpu.ribbons,
+            HashMap::from([(player, ribbon_materials(1))]),
+            "лента сохраняемого объекта остаётся"
+        );
+        let released = rig
+            .released()
+            .into_iter()
+            .flat_map(|ids| ids.materials)
+            .collect::<Vec<_>>();
+        assert_eq!(released.len(), 2, "{released:?}");
+        assert_eq!(
+            HashSet::from_iter(released),
+            HashSet::from([fake_material(3), fake_material(4)]),
+            "резидентный шаблон и сохраняемый объект держат свои материалы"
+        );
     }
 
     #[test]

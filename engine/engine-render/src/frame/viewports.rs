@@ -33,6 +33,7 @@ impl Renderer {
             validate_debug_view(frame.debug_view, self.capabilities.wireframe)?;
             validate_draws(frame.draws, &self.meshes, &self.materials)?;
             validate_particle_meshes(frame.particles, &self.meshes, &self.materials)?;
+            validate_ribbons(frame.ribbons, &self.materials)?;
             terrain::validate_terrain_frames(frame.terrains, |id| {
                 self.terrains
                     .resources
@@ -719,6 +720,7 @@ impl Renderer {
             .map(|entry| (entry.0, self.foliage_snapshot(entry.1)))
             .collect();
         let terrain_draws = self.prepare_terrain_views(&terrain_sources, frame_slot)?;
+        self.prepare_ribbons(rendered.iter().map(|entry| entry.1.ribbons))?;
 
         let acquire_started = Instant::now();
         let acquired = match acquire_image(
@@ -798,6 +800,13 @@ impl Renderer {
             &self.materials,
             rendered.iter().map(|entry| entry.1.draws),
         )?;
+        let ribbons = self.frames[frame_slot].write_ribbons(
+            &instance,
+            &device,
+            self.physical_device,
+            rendered.iter().map(|entry| entry.1.ribbons),
+        )?;
+        let ribbon_pipeline = self.ribbon_pipeline;
         let shadow_image = self
             .shadow_image
             .as_ref()
@@ -965,6 +974,7 @@ impl Renderer {
                             terrain: &terrain_draws[index],
                             particles,
                             mesh_particles,
+                            ribbons: ribbons.pass(index, frame.ribbons, ribbon_pipeline),
                             stats: &draw_stats,
                         },
                         *tonemap_set,
