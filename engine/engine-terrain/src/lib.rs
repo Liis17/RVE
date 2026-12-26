@@ -26,7 +26,7 @@ pub use manifest::{
     TerrainDesc, TerrainLayer, TerrainRenderSettings, TerrainTileVariation,
     TerrainVariationProjections, minimum_lod_base_distance,
 };
-pub use terrain::{LayerWeight, Terrain, quantize_height};
+pub use terrain::{LayerWeight, SurfacePoint, Terrain, TerrainSurface, quantize_height};
 
 /// Version of this crate, set in `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -418,7 +418,7 @@ fn sdk_module() -> &'static RveModule {
 
 #[test]
 fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
-    assert_eq!(sdk_module().header.abi_version, 39);
+    assert_eq!(sdk_module().header.abi_version, 40);
     let mut scene_loop = guest_loop(sdk_module());
     let mut messages = Vec::new();
     for _ in 0..4 {
@@ -437,7 +437,7 @@ fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
     assert!(scene_loop.world.joint(base).is_none());
 }
 
-/// Дескриптор ABI v39 тот же, что у v38: гость прошлой версии загружается и получает разрыв.
+/// Дескриптор ABI v40 сохраняет формат v38. Старый гость получает событие разрыва.
 #[test]
 fn abi38_guest_still_receives_the_joint_break() {
     let current = sdk_module();

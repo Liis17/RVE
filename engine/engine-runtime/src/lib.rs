@@ -667,7 +667,10 @@ fn run_from_args(
             if headless {
                 // Сервер без render thread работает фоновыми тиками с пустой GPU-таблицей.
                 let _ = script_tx.send(ScriptControl::Background(true));
-                let _ = script_tx.send(ScriptControl::Go(Box::default()));
+                let _ = script_tx.send(ScriptControl::Go(Box::new(pipeline::GpuSceneTable {
+                    full_terrains: render_assets.full_terrains(),
+                    ..Default::default()
+                })));
             }
             let script_thread = match start_scripts(
                 &mut modules,
@@ -817,6 +820,7 @@ fn run_from_args(
             }
         };
         modules.absorb(std::mem::take(&mut ready.modules));
+        drop(ready.render_assets);
         run_headless(
             &mut modules,
             &status,

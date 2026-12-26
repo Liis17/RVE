@@ -6,6 +6,8 @@ A `.rveterrain` TOML manifest describes a grid of binary `.rvetchunk` files. The
 
 Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so neighbors share a boundary. Match heights and layer weights along that edge. A cell's surface consists of two triangles split from (0,0) to (1,1). Height sampling interpolates within the triangle containing the sample. Missing chunks leave gaps.
 
+For read-only surface queries in world space, see [Lua](../scripting/lua/terrain.md) and [Rust](../scripting/rust/terrain.md).
+
 ### Chunk streaming
 
 The player and separate-process Play load full chunks around the active camera. At greater distances the surface uses a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor, embedded Play and dedicated server keep the whole terrain loaded.

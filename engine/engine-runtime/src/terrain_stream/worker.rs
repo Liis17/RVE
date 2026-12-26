@@ -143,7 +143,7 @@ impl Worker {
             if let Some(owner) = owner {
                 let mut active = HashMap::new();
                 for (key, seed) in &scene.terrain_streams {
-                    if let Some(value) = seed.0.lock().unwrap().take() {
+                    if let Some(value) = seed.active.lock().unwrap().take() {
                         active.insert(key.clone(), value);
                     }
                 }
@@ -324,6 +324,12 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
                     can_publish = false;
                 }
             }
+            // Only swap Arc handles under the lock. Reads, decoding and preparation run outside it.
+            let previous = std::mem::replace(
+                &mut *item.snapshot.lock().unwrap(),
+                state.snapshot(&item.far),
+            );
+            drop(previous);
             if prepared {
                 prepare.push(begin.elapsed());
             }

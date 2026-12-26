@@ -49,6 +49,20 @@ pub struct TerrainFarChunk {
     weights: Vec<[u8; TERRAIN_PALETTE_SIZE]>,
 }
 
+impl crate::SurfacePoint {
+    pub fn approximate(&self, chunk: &TerrainFarChunk) -> Option<crate::TerrainSurface> {
+        (chunk.coord() == self.coord()).then(|| {
+            self.interpolate(
+                FAR_VERTEX_STEP,
+                chunk.base(),
+                chunk.height_offsets(),
+                chunk.palette(),
+                chunk.vertex_weights(),
+            )
+        })
+    }
+}
+
 impl TerrainFarChunk {
     pub fn coord(&self) -> ChunkCoord {
         self.coord

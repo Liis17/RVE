@@ -952,8 +952,28 @@ mod abi_compat_tests {
     }
 
     #[test]
+    fn abi37_through_abi39_share_the_current_descriptor_stride() {
+        let current = rve_sdk::script_module! {"Probe"=>probe, "SecondProbe"=>second_probe};
+        for abi_version in 37..=39 {
+            let module = Box::leak(Box::new(RveModule {
+                header: RveHeader {
+                    abi_version,
+                    header_size: std::mem::size_of::<RveHeader>() as u32,
+                },
+                scripts: current.scripts,
+                script_count: current.script_count,
+            }));
+            // SAFETY: all three versions use the current process-lifetime descriptor table.
+            let library =
+                unsafe { ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
+            assert_eq!(library.abi_version(), abi_version);
+            assert!(library.script("SecondProbe").is_some());
+        }
+    }
+
+    #[test]
     fn abi20_and_abi21_descriptor_tables_use_the_historical_stride_on_the_current_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1008,7 +1028,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi22_and_abi27_guest_descriptor_tables_use_the_historical_layout() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
