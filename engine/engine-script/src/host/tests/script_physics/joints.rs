@@ -418,7 +418,7 @@ fn sdk_module() -> &'static RveModule {
 
 #[test]
 fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
-    assert_eq!(sdk_module().header.abi_version, 40);
+    assert_eq!(sdk_module().header.abi_version, 41);
     let mut scene_loop = guest_loop(sdk_module());
     let mut messages = Vec::new();
     for _ in 0..4 {
