@@ -2319,6 +2319,10 @@ impl SceneRenderer {
         }
     }
 
+    pub fn probe_asset_revisions(&self) -> [u64; 2] {
+        [self.model_generation, self.next_texture_revision]
+    }
+
     /// Images and staged terrain publication need another frame, including GPU retirement waits.
     pub fn images_pending(&self) -> bool {
         self.images.has_pending()

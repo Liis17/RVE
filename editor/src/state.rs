@@ -206,6 +206,7 @@ pub struct FrameParts<'a> {
     pub project: &'a OpenProject,
     pub materials: &'a MaterialLibrary,
     pub models: &'a mut HashMap<String, Arc<Model>>,
+    pub probes: &'a mut ProbeBakes,
     pub loader: &'a mut ModelLoader,
     pub log: &'a mut ConsoleLog,
     /// Мост аниматоров Play; `None` в режиме редактирования.
@@ -259,7 +260,27 @@ impl Default for PadTestSettings {
     }
 }
 
+#[derive(Default)]
+pub struct ProbeBakes {
+    scene: Option<(bool, u64)>,
+    pub inputs: Option<[u64; 4]>,
+    pub requested: [bool; 2],
+    pub status: [engine_render::ProbeStatus; 2],
+}
+
+impl ProbeBakes {
+    // World IDs change on every edit. Keep one ID per open scene to avoid
+    // triggering an automatic bake on each drag update.
+    pub fn scene_id(&mut self, playing: bool, source: Option<u64>) -> Option<u64> {
+        if source.is_none() || self.scene.is_some_and(|(previous, _)| previous != playing) {
+            *self = Self::default();
+        }
+        source.map(|id| self.scene.get_or_insert((playing, id)).1)
+    }
+}
+
 pub struct EditorState {
+    pub probes: ProbeBakes,
     pub dock_pins: crate::layout::DockPins,
     /// Native alpha is effective and this frame has an open, split main dock.
     pub(crate) backdrop_dock_gaps: bool,
@@ -489,6 +510,7 @@ impl EditorState {
             ui_editor_active: false,
             ui_authoring: false,
             ui_editor_rect: None,
+            probes: ProbeBakes::default(),
             mcp_generation: 0,
             mcp_capture: None,
             png_encoder: crate::mcp::capture::PngEncoder::new(),
@@ -880,6 +902,7 @@ impl EditorState {
             project: self.project.as_ref()?,
             materials: &self.materials,
             models: &mut self.models,
+            probes: &mut self.probes,
             loader: &mut self.model_loader,
             log: &mut self.log,
             animation,
@@ -1010,6 +1033,7 @@ impl EditorState {
 
     /// Сбрасывает данные, связанные с прежней сценой.
     pub fn scene_replaced(&mut self) {
+        self.probes = ProbeBakes::default();
         self.edit_world = None;
         self.camera_settings_error_revision = None;
         self.gizmo_drag = None;
@@ -1054,6 +1078,7 @@ impl EditorState {
         }
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
+                self.probes = ProbeBakes::default();
                 self.log.info(format!(
                     "/{}: перечитана после изменения на диске",
                     path.as_str()
@@ -1096,6 +1121,7 @@ impl EditorState {
         }
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
+                self.probes = ProbeBakes::default();
                 for warning in warnings {
                     self.log.push(crate::console::LogLevel::Warn, warning);
                 }
@@ -1510,6 +1536,20 @@ settings = "/cameras/problem.camerasettings"
             .unwrap(),
         );
         state
+    }
+
+    #[test]
+    fn probe_capture_identity_survives_edits_and_resets_on_scene_changes() {
+        let mut state = state_with_scene();
+        assert_eq!(state.probes.scene_id(false, Some(10)), Some(10));
+        state.probes.requested = [true, false];
+        assert_eq!(state.probes.scene_id(false, Some(11)), Some(10));
+        assert!(state.probes.requested[0]);
+        assert_eq!(state.probes.scene_id(true, Some(12)), Some(12));
+        assert!(!state.probes.requested[0]);
+        state.scene_replaced();
+        assert_eq!(state.probes.scene_id(true, Some(13)), Some(13));
+        assert_eq!(state.probes.scene_id(true, None), None);
     }
 
     fn state_with_scene() -> EditorState {

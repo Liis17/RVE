@@ -396,6 +396,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if object.directional_light.is_some() {
         show_light(ui, state, object);
     }
+    if let Some(probe) = object.reflection_probe {
+        show_reflection_probe(ui, state, id, probe);
+    }
     if let Some(light) = object.point_light {
         show_point_light(ui, state, id, light);
     }
@@ -1722,6 +1725,99 @@ fn show_light(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) 
         });
     }
     run_menu_action(state, id, ComponentKind::DirectionalLight, action);
+}
+
+fn show_reflection_probe(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    probe: engine_scene::ReflectionProbeComponent,
+) {
+    let field = OverrideField::ReflectionProbe;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Reflection Probe",
+            icon: component_icon(state, ComponentKind::ReflectionProbe),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::ReflectionProbe)),
+        true,
+        |ui| {
+            egui::Grid::new("reflection_probe")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    use engine_scene::ReflectionProbeComponent::{Box, Sphere};
+                    let sphere = matches!(probe, Sphere { .. });
+                    choice_row(
+                        ui,
+                        state,
+                        id,
+                        "Shape",
+                        sphere,
+                        &[(false, "Box"), (true, "Sphere")],
+                        |object, _| {
+                            object.reflection_probe = Some(match probe {
+                                Box {
+                                    size,
+                                    blend_distance,
+                                } => Sphere {
+                                    radius: size.into_iter().fold(f32::MAX, f32::min) * 0.5,
+                                    blend_distance,
+                                },
+                                Sphere {
+                                    radius,
+                                    blend_distance,
+                                } => Box {
+                                    size: [radius * 2.; 3],
+                                    blend_distance,
+                                },
+                            });
+                        },
+                    );
+                    let mut value = probe;
+                    let (size, blend) = match &mut value {
+                        Box {
+                            size,
+                            blend_distance,
+                        } => (size_row(ui, "Size", size), blend_distance),
+                        Sphere {
+                            radius,
+                            blend_distance,
+                        } => (
+                            drag_row(
+                                ui,
+                                "Radius",
+                                radius,
+                                0.02,
+                                f32::MIN_POSITIVE..=f32::MAX,
+                                " m",
+                            ),
+                            blend_distance,
+                        ),
+                    };
+                    let response =
+                        size | drag_row(ui, "Blend (world)", blend, 0.02, 0.0..=f32::MAX, " m");
+                    commit(state, id, "reflection_probe", &response, |object| {
+                        object.reflection_probe = Some(value)
+                    });
+                });
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| {
+            scene.edit_object(id, None, |object| {
+                object.reflection_probe = None;
+                Ok(())
+            })
+        });
+    }
+    run_menu_action(state, id, ComponentKind::ReflectionProbe, action);
 }
 
 fn show_point_light(
@@ -6072,6 +6168,14 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                 )
             });
         }
+        if object.reflection_probe.is_none() && ui.button("Reflection Probe").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::ReflectionProbe(crate::scene_edit::default_probe()),
+                )
+            });
+        }
         if object.point_light.is_none() && ui.button("Point Light").clicked() {
             state.edit_scene(|scene| {
                 scene.set_component(id, Component::PointLight(PointLightComponent::default()))
@@ -6558,6 +6662,41 @@ pub(super) fn post_process_sections(
     lut_options: &[String],
 ) {
     use engine_scene::{AmbientOcclusionQuality, ExposureMode, Tonemapper};
+    effect_section(
+        ui,
+        "Screen Space Reflections (SSR)",
+        "pp_ssr",
+        &mut post.ssr.enabled,
+        |ui| {
+            drag_row(
+                ui,
+                "Max distance",
+                &mut post.ssr.max_distance,
+                0.1,
+                f32::MIN_POSITIVE..=f32::MAX,
+                " m",
+            );
+            drag_row(
+                ui,
+                "Thickness",
+                &mut post.ssr.thickness,
+                0.001,
+                f32::MIN_POSITIVE..=f32::MAX,
+                " m",
+            );
+            ui.label("Max steps");
+            ui.add(egui::DragValue::new(&mut post.ssr.max_steps).range(1..=256));
+            ui.end_row();
+            drag_row(
+                ui,
+                "Roughness cutoff",
+                &mut post.ssr.roughness_cutoff,
+                0.01,
+                f32::MIN_POSITIVE..=1.0,
+                "",
+            );
+        },
+    );
     effect_section(
         ui,
         "Exposure",
