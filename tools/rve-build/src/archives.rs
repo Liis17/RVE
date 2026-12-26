@@ -611,6 +611,25 @@ clips = ["/bend.fbx"]
     }
 
     #[test]
+    fn auto_character_cannot_exclude_an_attached_lua_script() {
+        let root = character_project();
+        let assets = root.path().join("Assets");
+        let scene = assets.join("main.rvescene");
+        fs::write(assets.join("ref.lua"), "return {}").unwrap();
+        let text = format!(
+            "[[assets]]\npath = '/ref.lua'\nauto_character = true\n{CAMERA}[[objects.lite_scripts]]\npath = '/ref.lua'\n"
+        );
+        fs::write(&scene, &text).unwrap();
+        let error = prepare_project(root.path()).err().unwrap().to_string();
+        assert!(error.contains("auto_character") && error.contains("/ref.lua"));
+
+        fs::write(&scene, text.replace("true", "false")).unwrap();
+        let project = prepare_project(root.path()).unwrap();
+        let script = VirtualPath::parse("ref.lua").unwrap();
+        assert!(project.files.contains_key(&script));
+    }
+
+    #[test]
     fn auto_character_lua_defaults_and_asset_arrays_are_owner_specific() {
         use crate::project::{Owner, prepare_project_traced};
         let root = character_project();

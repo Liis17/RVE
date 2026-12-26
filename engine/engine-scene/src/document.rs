@@ -219,6 +219,16 @@ impl SceneDocument {
                     format!("некорректное имя архива {archive:?}"),
                 ));
             }
+            if asset.auto_character && AssetKind::of(asset.path.as_str()) != AssetKind::Model {
+                return Err(SceneError::new(
+                    source,
+                    None,
+                    format!(
+                        "ресурс /{}: auto_character = true допускается только для моделей и клипов персонажа",
+                        asset.path.as_str()
+                    ),
+                ));
+            }
             if let Some(max_instances) = asset.max_instances {
                 let is_prefab = Path::new(asset.path.as_str())
                     .extension()

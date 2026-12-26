@@ -125,6 +125,21 @@ fn replacement_rig_and_optional_brace_survive_round_trip() {
 }
 
 #[test]
+fn auto_character_rejects_non_models_before_and_after_expansion() {
+    for path in ["/logic.lua", "/skin.png", "/actor.rveprefab", "/unknown"] {
+        let text = format!("[[assets]]\npath = '{path}'\nauto_character = true\n{PLAYER}");
+        let error = SceneDocument::parse_prefab("actor", &text).unwrap_err();
+        assert!(error.message.contains("auto_character") && error.message.contains(path));
+
+        let scene = SceneDocument::parse("level", &text.replacen("true", "false", 1)).unwrap();
+        let mut expanded = expand(&scene, &mut |_| unreachable!()).unwrap().document;
+        expanded.assets[0].auto_character = true;
+        let error = expanded.validate().unwrap_err();
+        assert!(error.message.contains("auto_character") && error.message.contains(path));
+    }
+}
+
+#[test]
 fn explicit_asset_registration_wins_even_with_own_archive() {
     for (own, nested, expected) in [
         (false, true, false),
