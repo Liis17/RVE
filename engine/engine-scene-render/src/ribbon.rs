@@ -260,6 +260,7 @@ fn spline_strip(spline: &SplineComponent, mesh: &SplineMeshComponent, matrix: Ma
     }
     let closed = spline.is_closed();
     // Замкнутая лента получает целое число повторов: на стыке нет скачка.
+    let stretched = mesh.tile_length == 0.0 && !closed;
     let repeats = match f64::from(mesh.tile_length) {
         0.0 => 1.0,
         tile if closed => (total / tile).round().max(1.0),
@@ -271,7 +272,11 @@ fn spline_strip(spline: &SplineComponent, mesh: &SplineMeshComponent, matrix: Ma
         .map(|section| PathPoint {
             position: section.position,
             normal: up,
-            u: (section.distance / total * repeats) as f32,
+            u: if stretched {
+                stretched_u(section.distance / total)
+            } else {
+                (section.distance / total * repeats) as f32
+            },
             alpha: 1.0,
         })
         .collect::<Vec<_>>();
@@ -307,6 +312,13 @@ fn trail_strip(
     strip
 }
 
+/// U растянутой текстуры для доли длины `part`. Отступ от краёв не даёт фильтрации с повтором
+/// подмешать противоположный край.
+fn stretched_u(part: f64) -> f32 {
+    const INSET: f64 = 1.0 / 64.0;
+    (INSET + part * (1.0 - 2.0 * INSET)) as f32
+}
+
 /// U точки на пройденном пути `distance`. При `tile_length = 0` текстура растянута на участок от
 /// старого конца к новому.
 fn trail_u(settings: &TrailRendererComponent, points: &[TrailPoint], distance: f64) -> f32 {
@@ -321,7 +333,7 @@ fn trail_u(settings: &TrailRendererComponent, points: &[TrailPoint], distance: f
     } else {
         let length = last.distance - first.distance;
         if length > 0.0 {
-            ((distance - first.distance) / length) as f32
+            stretched_u((distance - first.distance) / length)
         } else {
             0.0
         }

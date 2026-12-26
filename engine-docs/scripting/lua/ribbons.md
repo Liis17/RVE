@@ -105,7 +105,7 @@ function Groove:on_update()
   for i = 1, rays do
     local k = i / rays
     local origin = { x = from.x + dx * k, y = from.y + dy * k + REACH, z = from.z + dz * k }
-    local hit = rve.physics.raycast(origin, { x = 0, y = -1, z = 0 }, 2 * REACH, { ignore = self.object })
+    local hit = rve.physics.raycast(origin, { x = 0, y = -1, z = 0 }, 2 * REACH)
     if hit then
       groove:trail_add_point(hit.point, hit.normal)
     else
@@ -145,6 +145,7 @@ The same calls in [Rust](../rust/ribbons.md).
 
 - Lowering `lifetime` below the current `fade_time` is an error. Pass both in one call.
 - Without `trail_break` a lost contact is joined to the next one when they are closer than `break_distance`.
+- A sword with a collider can be hit by its own rays. Pass `{ ignore = self.object }` as the last argument of `raycast`. Without a collider this option is an error.
 - Keep the groove on its own object. Removing an object removes its trail at once.
 
 ## See also

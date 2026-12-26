@@ -146,12 +146,10 @@ impl Script for Groove {
         let rays = (delta.length() / STEP).ceil().clamp(1.0, MAX_RAYS) as u32;
         for ray in 1..=rays {
             let origin = from + delta * (ray as f32 / rays as f32);
-            let hit = ctx.physics().raycast_with_options(
+            let hit = ctx.physics().raycast(
                 [origin.x, origin.y + REACH, origin.z],
                 [0.0, -1.0, 0.0],
                 2.0 * REACH,
-                false,
-                Some(ctx.object()),
             );
             let result = match hit {
                 Ok(Some(hit)) => {
@@ -195,6 +193,7 @@ The same calls in [Lua](../lua/ribbons.md).
 ## Pitfalls
 
 - Without `break_trail` a lost contact is joined to the next one when they are closer than `break_distance`.
+- A sword with a collider can be hit by its own rays. Use `raycast_with_options` and pass the sword as `ignore`. Without a collider this option is an error.
 - Keep the groove on its own object. Removing an object removes its trail at once.
 
 ## See also

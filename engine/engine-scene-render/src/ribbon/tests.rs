@@ -366,6 +366,21 @@ fn closed_spline_has_a_seamless_joint_with_whole_repeats() {
 }
 
 #[test]
+fn stretched_texture_stops_before_its_edges() {
+    let (road, _) = world(&format!("{ROAD}[objects.spline_mesh]\ntile_length = 0.0\n"));
+    let (mut trail, a) = world("[objects.trail_renderer]\ntile_length = 0.0\n");
+    for step in 0..4 {
+        contact(&mut trail, a, Vec3::X * step as f32, Vec3::Y);
+    }
+    for world in [road, trail] {
+        let vertices = build(&world).vertices;
+        let (first, last) = (vertices[0].uv[0], vertices.last().unwrap().uv[0]);
+        assert!(first > 0.0 && first < 0.02, "{first}");
+        assert!(last > 0.98 && last < 1.0, "{last}");
+    }
+}
+
+#[test]
 fn ribbons_wait_for_their_material_and_the_view_limit_drops_whole_ribbons() {
     let text = format!(
         "[[assets]]\npath = \"/m.rvemat\"\n{CAMERA}{ROAD}[objects.spline_mesh]\nmaterial = \"/m.rvemat\"\n"
