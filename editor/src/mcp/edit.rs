@@ -1122,6 +1122,15 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("position_parts"), "{error}");
         assert_eq!(read(&fixture), before);
+        for field in ["position", "position_parts", "rotation", "scale"] {
+            for tool in ["set_transform", "set_component"] {
+                assert!(
+                    write(&mut fixture, tool, json!({field: null})).is_err(),
+                    "{tool} {field}"
+                );
+                assert_eq!(read(&fixture), before, "{tool} {field}");
+            }
+        }
 
         // Все оси новые: позиция снова помещается в f32.
         write(
