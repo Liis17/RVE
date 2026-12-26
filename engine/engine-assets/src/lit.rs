@@ -76,14 +76,22 @@ impl LitTexture {
         }
         Ok(t)
     }
-    fn block_bytes(&self) -> Result<usize, String> {
-        if self.width == 0
-            || self.height == 0
-            || u64::from(self.width) * u64::from(self.height) > super::PNG_DECODE_LIMIT as u64 / 4
-            || self.levels().map(|(w, h, _)| w * h * 4).sum::<usize>() > super::PNG_DECODE_LIMIT
-        {
+    /// Bound the complete RGBA8 fallback chain before reading or encoding pixels.
+    pub fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
+        if width == 0 || height == 0 {
             return Err("invalid Lit texture dimensions".into());
         }
+        let mut remaining = super::PNG_DECODE_LIMIT as u64 / 4;
+        for n in 0..=width.max(height).ilog2() {
+            let pixels = u64::from((width >> n).max(1)) * u64::from((height >> n).max(1));
+            remaining = remaining
+                .checked_sub(pixels)
+                .ok_or("Lit RGBA8 mip chain exceeds 512 MiB")?;
+        }
+        Ok(())
+    }
+    fn block_bytes(&self) -> Result<usize, String> {
+        Self::validate_dimensions(self.width, self.height)?;
         Ok(self.levels().map(|(_, _, len)| len).sum())
     }
     // Exact header comparison also excludes aliases, overlapping ranges and unsupported metadata.
@@ -346,14 +354,13 @@ pub fn terrain_map_bytes(
     {
         return Err("invalid terrain map dimensions or layer count".into());
     }
+    LitTexture::validate_dimensions(w, h)?;
     let mut total = 0u64;
-    let mut pixels = 0;
     for level in 0..=w.max(h).ilog2() {
         let (x, y) = (
             u64::from((w >> level).max(1)),
             u64::from((h >> level).max(1)),
         );
-        pixels += x * y;
         for ((bc, block), bpp) in direct.into_iter().zip([16, 16, 8]).zip([4, 4, 1]) {
             total += if bc {
                 x.div_ceil(4) * y.div_ceil(4) * block
@@ -363,7 +370,7 @@ pub fn terrain_map_bytes(
         }
     }
     total *= count as u64;
-    if pixels * 4 > MAX_LIT_BYTES as u64 || total > MAX_LIT_BYTES as u64 {
+    if total > MAX_LIT_BYTES as u64 {
         return Err(format!("terrain arrays exceed 512 MiB ({total} bytes)"));
     }
     Ok(total as usize)
@@ -586,6 +593,10 @@ mod tests {
         assert_eq!(
             terrain_map_bytes([3, 5], 2, [true, false, true]).unwrap(),
             2 * (4 * 24 + 18 * 4)
+        );
+        assert_eq!(
+            terrain_map_bytes([2048; 2], 8, [false; 3]).unwrap(),
+            5_592_405 * 9 * 8
         );
         assert!(terrain_map_bytes([4096; 2], 32, [false; 3]).is_err());
         assert!(terrain_map_bytes([4096; 2], 8, [true; 3]).is_ok());

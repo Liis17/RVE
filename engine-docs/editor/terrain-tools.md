@@ -18,6 +18,8 @@ Select a terrain object or its manifest in Inspector. Under **Scene textures**, 
 
 The choice applies to instances of this manifest in the current scene session. It creates no edit or Undo entry. Game, Play and generator previews keep the original textures. During comparison both material sets occupy GPU memory and share the same chunks. Identical grass cards share one preview texture. On hardware without a required BC format, a background worker prepares one fallback mip chain at a time. Hiding Scene cancels pending work and releases the comparison materials. Reopening Scene resumes the selected preview.
 
+The editor checks [original layer dimensions and memory](../scenes/terrain.md#layer-and-grass-textures) before loading the maps, including unsaved images. If a texture reload fails, Scene can keep drawing the previous original. Fix the source and retry the terrain upload. Compression resumes after the replacement succeeds.
+
 ### Terrain Generator
 
 Select a terrain outside Play and choose **Terrain Tools → Generate…** for noise, heightmap or real-world generation, preview and ordered layer/foliage rules. See [Terrain generation](terrain-generation.md) for all settings, application, Save, Undo and MCP workflows, and [Real-world terrain](real-world-terrain.md) for importing GeoTIFF heights and OpenStreetMap data. Brushes and Edit Chunks are blocked while preview is active. Cancel/Esc stops preview while keeping its settings window; Generate All overwrites brush edits in replaced data.

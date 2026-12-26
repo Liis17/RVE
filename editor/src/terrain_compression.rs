@@ -109,6 +109,20 @@ pub(crate) fn sources(desc: &TerrainDesc) -> impl Iterator<Item = &str> {
     })
 }
 
+pub(crate) fn dimensions(
+    assets: &Assets,
+    path: &str,
+    created: Option<&[u8]>,
+) -> Result<[u32; 2], String> {
+    if let Some(bytes) = created {
+        engine_assets::png_dimensions(bytes).map_err(|e| format!("{path}: {e}"))
+    } else {
+        assets
+            .texture_dimensions(path)
+            .map_err(|e| format!("{path}: {e}"))
+    }
+}
+
 impl Input {
     fn capture(entry: &EditorTerrain) -> Result<Self, String> {
         let desc = entry.terrain().desc().clone();
@@ -153,16 +167,11 @@ impl Input {
                 assets.load_texture(p).map_err(|e| format!("{p}: {e}"))
             }
         };
+        let probe = |p: &str| dimensions(assets, p, self.created.get(p).map(Vec::as_slice));
         let mut size = [0; 2];
         for path in sources(&self.desc) {
             check()?;
-            let [w, h] = if let Some(bytes) = self.created.get(path) {
-                engine_assets::png_dimensions(bytes).map_err(|e| format!("{path}: {e}"))?
-            } else {
-                assets
-                    .texture_dimensions(path)
-                    .map_err(|e| format!("{path}: {e}"))?
-            };
+            let [w, h] = probe(path)?;
             size = [size[0].max(w), size[1].max(h)];
         }
         let mut used = Encoded::new(MAX_LIT_BYTES);
@@ -202,6 +211,8 @@ impl Input {
                 let hash = match paths.get(p) {
                     Some(&hash) => hash,
                     None => {
+                        let [w, h] = probe(p)?;
+                        LitTexture::validate_dimensions(w, h).map_err(|e| format!("{p}: {e}"))?;
                         let hash = used.encode(cache, LitMap::Base, &load(p)?)?;
                         paths.insert(p, hash);
                         hash
@@ -253,7 +264,7 @@ struct Prepared {
 impl Prepared {
     fn decode(mut self, step: TerrainPreviewStep) -> Result<Self, String> {
         self.decoded = Some(match step {
-            TerrainPreviewStep::DecodeLayer(index, role) => {
+            TerrainPreviewStep::DecodeLayer { layer: index, role } => {
                 let layer = &self.maps.layers[index];
                 layer
                     .cooked
@@ -534,6 +545,7 @@ impl<Id> Drop for Preview<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_render::TerrainArrayRole;
     use engine_terrain::{Terrain, TerrainLayer};
 
     #[test]
@@ -554,6 +566,36 @@ mod tests {
         assert_eq!(used.remaining, 0);
         assert_eq!(used.unique.len(), 2);
         assert_eq!(used.recipes.len(), 3);
+    }
+
+    #[test]
+    fn oversized_unsaved_card_is_rejected_by_header_before_png_decode() {
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "earth", "/ground.png")]);
+        let mut card = engine_terrain::TerrainFoliageType::new(1, "grass");
+        card.kind = Some(TerrainFoliageKind::Card);
+        card.texture = Some("/grass.png".into());
+        desc.foliage_types.push(card);
+        let mut header = Vec::new();
+        drop(
+            png::Encoder::new(&mut header, 10240, 10240)
+                .write_header()
+                .unwrap(),
+        );
+        header.truncate(33);
+        let created = [
+            (
+                "/ground.png".into(),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+            ),
+            ("/grass.png".into(), header),
+        ]
+        .into();
+        let result = Input { desc, created }.run(
+            &Assets::new("unused"),
+            &mut Cache::new(),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, Err(e) if e.contains("/grass.png") && e.contains("mip chain")));
     }
 
     #[test]
@@ -582,9 +624,18 @@ mod tests {
         let c = data.maps.layers[0].cooked.clone().unwrap();
         assert!(data.decoded.is_none());
         for (step, expected) in [
-            (TerrainPreviewStep::DecodeLayer(0, 0), c.albedo.rgba()),
             (
-                TerrainPreviewStep::DecodeLayer(0, 2),
+                TerrainPreviewStep::DecodeLayer {
+                    layer: 0,
+                    role: TerrainArrayRole::Albedo,
+                },
+                c.albedo.rgba(),
+            ),
+            (
+                TerrainPreviewStep::DecodeLayer {
+                    layer: 0,
+                    role: TerrainArrayRole::Height,
+                },
                 c.height.red().unwrap(),
             ),
             (TerrainPreviewStep::DecodeCard(0), c.albedo.rgba()),
@@ -605,7 +656,12 @@ mod tests {
         let pixels = [128, 128, 0, 255].repeat(256 * 256);
         let chain = engine_render::NormalMipChain::build(256, 256, &pixels).unwrap();
         data.maps.layers[0].normal = Some(pixels);
-        data = data.decode(TerrainPreviewStep::DecodeLayer(0, 1)).unwrap();
+        data = data
+            .decode(TerrainPreviewStep::DecodeLayer {
+                layer: 0,
+                role: TerrainArrayRole::Normal,
+            })
+            .unwrap();
         assert_eq!(data.decoded.unwrap(), chain.data());
     }
 

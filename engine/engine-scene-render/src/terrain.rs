@@ -390,6 +390,7 @@ pub fn terrain_layer_maps(layers: &[TerrainLayerImages<'_>]) -> Result<TerrainLa
         }
     }
 
+    engine_assets::lit::terrain_map_bytes(size, layers.len(), [false; 3])?;
     let mismatched = layers.iter().any(|layer| {
         [Some(layer.albedo), layer.normal, layer.height]
             .into_iter()
@@ -907,6 +908,23 @@ mod tests {
         assert_eq!(group[0], ChunkCoord::new(-1, -1));
         assert_eq!(group[8], ChunkCoord::new(1, 1));
         assert!(terrain_publish_group(&terrain, &[ChunkCoord::new(4, 4)]).is_empty());
+    }
+
+    #[test]
+    fn original_arrays_reject_crossed_extents_and_count_repeated_layers() {
+        let strip = vec![0; 65536 * 4];
+        let layer = |n| TerrainLayerImages {
+            albedo: image([n, 1], &strip[..n as usize * 4]),
+            normal: Some(image([1, n], &strip[..n as usize * 4])),
+            height: None,
+        };
+        assert!(terrain_layer_maps(&[layer(65536)]).is_err());
+        assert!(
+            terrain_layer_maps(&[layer(4096), layer(4096), layer(4096)])
+                .unwrap_err()
+                .contains("512 MiB")
+        );
+        assert_eq!(terrain_layer_maps(&[layer(2)]).unwrap().size, [2, 2]);
     }
 
     #[test]

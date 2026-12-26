@@ -1059,6 +1059,7 @@ fn prepare_terrain_assets(
                     .flatten()
                 })
                 .collect::<BTreeSet<_>>();
+            let mut size = [0; 2];
             for texture_path in layer_paths {
                 check_scene_interrupted(interrupted)?;
                 if !set.textures.contains_key(texture_path) {
@@ -1071,6 +1072,11 @@ fn prepare_terrain_assets(
                         })?;
                     set.textures.insert(texture_path.to_owned(), texture);
                 }
+                // Reject impossible original arrays before retaining more distinct sources.
+                let t = &set.textures[texture_path];
+                size = [size[0].max(t.width), size[1].max(t.height)];
+                engine_assets::lit::terrain_map_bytes(size, desc.layers.len(), [false; 3])
+                    .map_err(|e| LoadError::Failed(format!("{label}: {e}")))?;
             }
 
             let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {

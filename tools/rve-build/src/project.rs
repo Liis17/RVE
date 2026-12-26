@@ -1530,10 +1530,8 @@ fn record_terrain_dependencies(
                     walk.preparers.lit.dependency(path, &dependency);
                     walk.preparers
                         .lit
-                        .roles
-                        .entry(dependency.clone())
-                        .or_default()
-                        .insert(engine_assets::lit::LitMap::Base);
+                        .card(sources.assets, &dependency)
+                        .map_err(|e| e.context(format!("растительность /{path}")))?;
                 }
                 sources
                     .assets

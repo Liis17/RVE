@@ -281,6 +281,21 @@ impl Cooker {
         Ok(())
     }
 
+    pub fn card(&mut self, assets: &Assets, path: &VirtualPath) -> Result<(), BuildError> {
+        if self.mode != ModelPreparationMode::Direct {
+            let [w, h] = assets
+                .texture_dimensions(&format!("/{path}"))
+                .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
+            LitTexture::validate_dimensions(w, h)
+                .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
+            self.roles
+                .entry(path.clone())
+                .or_default()
+                .insert(LitMap::Base);
+        }
+        Ok(())
+    }
+
     pub fn layer_dimensions(
         &self,
         assets: &Assets,

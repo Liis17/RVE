@@ -95,6 +95,7 @@ pub fn prepare(
 }
 
 pub fn compress(map: LitMap, t: &TextureData) -> Result<Option<LitTexture>, String> {
+    LitTexture::validate_dimensions(t.width, t.height)?;
     let format = match map {
         LitMap::Normal => Format::Bc5,
         LitMap::Occlusion => Format::Bc4,
@@ -184,6 +185,25 @@ fn downsample(src: &[u8], w: usize, h: usize, srgb: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_card_fails_before_touching_pixels_or_encoding() {
+        let card = TextureData {
+            width: 10240,
+            height: 10240,
+            rgba: Vec::new(),
+        };
+        let error = compress(LitMap::Base, &card).unwrap_err();
+        assert!(error.contains("mip chain"));
+        assert_eq!(
+            LitTexture::new(LitMap::Base, 10240, 10240, vec![]).unwrap_err(),
+            error
+        );
+        let mut header = [0; 80];
+        header[20..24].copy_from_slice(&10240u32.to_le_bytes());
+        header[24..28].copy_from_slice(&10240u32.to_le_bytes());
+        assert_eq!(LitTexture::parse(LitMap::Base, &header).unwrap_err(), error);
+    }
+
     #[test]
     fn negative_z_still_validates_the_following_original_normals() {
         let mut layers = [

@@ -706,7 +706,10 @@ fn terrain_push_constants(
 }
 
 fn preview_layer_fallback(direct: [bool; 3], step: usize) -> Option<TerrainPreviewStep> {
-    (!direct[step % 3]).then_some(TerrainPreviewStep::DecodeLayer(step / 3, step % 3))
+    (!direct[step % 3]).then_some(TerrainPreviewStep::DecodeLayer {
+        layer: step / 3,
+        role: TerrainArrayRole::ALL[step % 3],
+    })
 }
 
 // Growth replaces the buffer for one frame slot. Even the hidden or still uploading
@@ -1409,8 +1412,8 @@ impl Renderer {
         let mut max_upload_serial = 0;
         for (index, layer) in desc.layers.iter().enumerate() {
             if let Some(cooked) = layer.cooked {
-                for role in 0..3 {
-                    let fallback = (!arrays.direct[role])
+                for role in TerrainArrayRole::ALL {
+                    let fallback = (!arrays.direct[role as usize])
                         .then(|| cooked.decode_slice(role, layer.normal))
                         .transpose()?;
                     max_upload_serial = self.upload_layer_slice(
@@ -1444,14 +1447,14 @@ impl Renderer {
                 index as u32,
                 layer_size,
                 layer.albedo,
-                TerrainArrayRole::Color,
+                TerrainArrayRole::Albedo,
             )?;
             self.upload_terrain_layer(
                 &arrays.images[1],
                 index as u32,
                 layer_size,
                 normal_chain.data(),
-                TerrainArrayRole::MipChain,
+                TerrainArrayRole::Normal,
             )?;
             self.upload_terrain_layer(
                 &arrays.images[2],
@@ -1588,9 +1591,9 @@ impl Renderer {
                     )));
                 }
             }
-            engine_assets::lit::terrain_map_bytes(layer_size, desc.layers.len(), direct)
-                .map_err(RenderError::InvalidTerrain)?;
         }
+        engine_assets::lit::terrain_map_bytes(layer_size, desc.layers.len(), direct)
+            .map_err(RenderError::InvalidTerrain)?;
         let create = |i: usize| {
             let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
             if cooked.is_none() && i != 1 {
@@ -1684,13 +1687,13 @@ impl Renderer {
         arrays: &LayerArrays,
         layer: &TerrainLayerDesc<'_>,
         index: u32,
-        role: usize,
+        role: TerrainArrayRole,
         decoded: Option<&[u8]>,
     ) -> Result<u64, RenderError> {
         let c = layer
             .cooked
             .ok_or_else(|| RenderError::InvalidTerrain("missing terrain chains".into()))?;
-        let bytes = if arrays.direct[role] {
+        let bytes = if arrays.direct[role as usize] {
             c.chain(role)
                 .ok_or_else(|| RenderError::InvalidTerrain("missing compressed layer".into()))?
                 .blocks()
@@ -1698,9 +1701,9 @@ impl Renderer {
             decoded.ok_or_else(|| RenderError::InvalidTerrain("missing fallback chain".into()))?
         };
         self.upload_array_mips(
-            &arrays.images[role],
+            &arrays.images[role as usize],
             index,
-            arrays.formats[role],
+            arrays.formats[role as usize],
             arrays.size,
             bytes,
         )
@@ -1865,7 +1868,7 @@ impl Renderer {
                     &preview.arrays,
                     &desc.layers[n / 3],
                     (n / 3) as u32,
-                    n % 3,
+                    TerrainArrayRole::ALL[n % 3],
                     decoded,
                 )?;
                 self.terrain_resource_mut(id)?.max_upload_serial = serial;
@@ -2375,7 +2378,7 @@ impl Renderer {
                 ),
             );
             let regions = match role {
-                TerrainArrayRole::MipChain => mip_chain_layout(size[0], size[1], mip_levels)
+                TerrainArrayRole::Normal => mip_chain_layout(size[0], size[1], mip_levels)
                     .into_iter()
                     .map(|(level, offset, extent)| {
                         vk::BufferImageCopy::default()
@@ -2392,7 +2395,7 @@ impl Renderer {
                             })
                     })
                     .collect::<Vec<_>>(),
-                TerrainArrayRole::Color | TerrainArrayRole::Height => vec![
+                TerrainArrayRole::Albedo | TerrainArrayRole::Height => vec![
                     vk::BufferImageCopy::default()
                         .image_subresource(color_subresource_layers().base_array_layer(layer))
                         .image_extent(vk::Extent3D {
@@ -2411,7 +2414,7 @@ impl Renderer {
                     &regions,
                 )
             };
-            if matches!(role, TerrainArrayRole::Color | TerrainArrayRole::Height) {
+            if matches!(role, TerrainArrayRole::Albedo | TerrainArrayRole::Height) {
                 let mut source_extent = vk::Extent2D {
                     width: size[0],
                     height: size[1],
@@ -2552,13 +2555,6 @@ impl Renderer {
         unsafe { device.update_descriptor_sets(&all, &[]) };
         Ok(())
     }
-}
-
-#[derive(Clone, Copy)]
-enum TerrainArrayRole {
-    Color,
-    MipChain,
-    Height,
 }
 
 fn terrain_image_binding(binding: u32) -> vk::DescriptorSetLayoutBinding<'static> {
@@ -3147,15 +3143,30 @@ mod tests {
         assert_eq!(
             requests,
             [
-                TerrainPreviewStep::DecodeLayer(0, 0),
-                TerrainPreviewStep::DecodeLayer(0, 2),
-                TerrainPreviewStep::DecodeLayer(1, 0),
-                TerrainPreviewStep::DecodeLayer(1, 2),
+                TerrainPreviewStep::DecodeLayer {
+                    layer: 0,
+                    role: TerrainArrayRole::Albedo
+                },
+                TerrainPreviewStep::DecodeLayer {
+                    layer: 0,
+                    role: TerrainArrayRole::Height
+                },
+                TerrainPreviewStep::DecodeLayer {
+                    layer: 1,
+                    role: TerrainArrayRole::Albedo
+                },
+                TerrainPreviewStep::DecodeLayer {
+                    layer: 1,
+                    role: TerrainArrayRole::Height
+                },
             ]
         );
         assert_eq!(
             preview_layer_fallback([true, false, true], 4),
-            Some(TerrainPreviewStep::DecodeLayer(1, 1))
+            Some(TerrainPreviewStep::DecodeLayer {
+                layer: 1,
+                role: TerrainArrayRole::Normal
+            })
         );
     }
 

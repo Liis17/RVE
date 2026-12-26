@@ -105,29 +105,43 @@ pub struct CookedLayer {
     pub mean: [f32; 4],
 }
 
+/// Index order matches the three material arrays in a terrain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainArrayRole {
+    Albedo,
+    Normal,
+    Height,
+}
+impl TerrainArrayRole {
+    pub(crate) const ALL: [Self; 3] = [Self::Albedo, Self::Normal, Self::Height];
+}
+
 /// A fallback request leaves the preview cursor on the same slice until its worker replies.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TerrainPreviewStep {
     Uploaded,
     Complete,
-    DecodeLayer(usize, usize),
+    DecodeLayer {
+        layer: usize,
+        role: TerrainArrayRole,
+    },
     DecodeCard(usize),
 }
 
 impl CookedLayer {
-    pub(crate) fn chain(&self, role: usize) -> Option<&engine_assets::lit::LitTexture> {
-        [Some(&self.albedo), self.normal.as_ref(), Some(&self.height)][role]
+    pub(crate) fn chain(&self, role: TerrainArrayRole) -> Option<&engine_assets::lit::LitTexture> {
+        [Some(&self.albedo), self.normal.as_ref(), Some(&self.height)][role as usize]
     }
 
     /// Build the same fallback chain for runtime uploads and background preview jobs.
     pub fn decode_slice(
         &self,
-        role: usize,
+        role: TerrainArrayRole,
         normal: Option<&[u8]>,
     ) -> Result<Vec<u8>, crate::RenderError> {
         match role {
-            0 => Ok(self.albedo.rgba()),
-            1 => {
+            TerrainArrayRole::Albedo => Ok(self.albedo.rgba()),
+            TerrainArrayRole::Normal => {
                 if let Some(t) = &self.normal {
                     return Ok(t.rgba());
                 }
@@ -141,11 +155,10 @@ impl CookedLayer {
                 };
                 Ok(crate::NormalMipChain::build(w, h, pixels)?.into_data())
             }
-            2 => self
+            TerrainArrayRole::Height => self
                 .height
                 .red()
                 .ok_or_else(|| invalid_terrain("expected BC4 height chain")),
-            _ => Err(invalid_terrain("invalid terrain map role")),
         }
     }
 }

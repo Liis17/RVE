@@ -12,6 +12,8 @@ For read-only surface queries in world space, see [Lua](../scripting/lua/terrain
 
 The largest width and largest height across all layer maps determine the shared array dimensions. The builder uses bilinear resampling, normalizes normals and reads the red channel for blend height. Albedo variation uses the mean linear color measured before compression. Missing normal and height maps use neutral values. A missing height map keeps height blending disabled for that layer.
 
+Each terrain has a 512 MiB budget for its three layer arrays combined. The budget includes repeated layers, neutral defaults and every mip at the shared dimensions. Original textures in the editor, loose projects and older archives use RGBA8 for albedo and normals and R8 for blend height. Eight complete 2048×2048 layers fit in about 384 MiB. If the original arrays exceed the budget or the editor reports a GPU size limit, reduce the largest source dimensions or the layer count. Check both axes because different images can supply the largest width and height.
+
 [Player archives](../build/archives.md#terrain-data) store albedo and grass cards as BC7 sRGB with linear alpha, blend heights as BC4 and tangent normals as BC5 XY. The shader reconstructs positive Z before rotation. A negative Z after resampling keeps the whole terrain normal array on the original RGBA path. Every compressed texture includes mips down to 1×1. Terrain geometry, elevation, weights, foliage placement, far data and mesh billboards are unchanged.
 
 ### Chunk streaming
