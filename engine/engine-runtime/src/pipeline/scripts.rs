@@ -341,6 +341,7 @@ pub(crate) fn scripts_thread(
     let mut animation = build_animation(&world, &gpu_scene);
     // История выбора LOD активной камеры для гистерезиса между кадрами.
     let mut lod_selector = LodSelector::default();
+    let mut ribbons = RibbonBuilder::default();
     drop_mismatched_skins(&world, &mut gpu_scene, &animation);
     animation.apply(scripts.drain_animation_requests());
     let mut spawned_roots = apply_world_changes(
@@ -757,6 +758,7 @@ pub(crate) fn scripts_thread(
         );
         if background {
             world.recalculate_world_matrices();
+            world.advance_trails(dt);
             particle_queue.push_tick(&world, particle_commands.drain(..));
             next_background_tick = now.saturating_add(interval);
             continue;
@@ -773,6 +775,7 @@ pub(crate) fn scripts_thread(
             break;
         }
         let (scene_frame, warnings) = world.build_frame();
+        world.advance_trails(dt);
         particle_queue.push_tick(&world, particle_commands.drain(..));
         timings.record(
             script_phase::LOOP,
@@ -811,6 +814,9 @@ pub(crate) fn scripts_thread(
             snapshot.sim_time = sim_time;
             snapshot.particle_commands = std::mem::take(&mut particle_queue);
             snapshot.ui = ui_paint;
+            snapshot.ribbons = Arc::new(ribbons.build(&world, |object| {
+                gpu_scene.ribbons.get(&object).copied().unwrap_or_default()
+            }));
             snapshot.screen_shaders.time = screen_shader_time(sim_time);
             snapshot
         });

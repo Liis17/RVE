@@ -1476,6 +1476,7 @@ impl WindowHandler for Sandbox {
             terrains: &terrain_frames,
             fog_volumes: fog_volumes.as_slice(),
             particle_step,
+            ribbons: Default::default(),
         };
         renderer.set_latency_frame(frame_id);
         let status = renderer.render_frame(&frame);

@@ -636,6 +636,7 @@ impl RenderBackend for FakeBackend {
                     token: prefab.token,
                     gpu: Vec::new(),
                     particles: Vec::new(),
+                    ribbons: Vec::new(),
                     cpu: prefab.cpu,
                 }))
             })
@@ -873,6 +874,7 @@ fn empty_snapshot() -> FrameSnapshot {
     FrameSnapshot {
         color_lut: None,
         ui: crate::game_ui::empty_paint(),
+        ribbons: Arc::default(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
         leaf_obstacles: Vec::new(),
@@ -927,6 +929,7 @@ fn motion_snapshot(
     FrameSnapshot {
         color_lut: None,
         ui: crate::game_ui::empty_paint(),
+        ribbons: Arc::default(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
         leaf_obstacles: Vec::new(),
@@ -1266,6 +1269,73 @@ fn background_burst_keeps_the_place_of_its_tick() {
         .collect::<Vec<_>>();
     assert_eq!(places, [1.0, 2.0]);
     shutdown_test_scripts(scripts);
+}
+
+#[test]
+fn background_ticks_collect_trail_points_and_age_them_without_snapshots() {
+    // Долгий след хранит точки фоновых тиков, короткий теряет их в тех же тиках без снимков.
+    for (lifetime, visible) in [(100.0, true), (0.01, false)] {
+        let world = World::from_document(
+            &SceneDocument::parse(
+                "trail.rvescene",
+                &format!("[[assets]]\npath=\"/groove.lua\"\n[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"groove\"\n[objects.trail_renderer]\nlifetime={lifetime:?}\nfade_time=0.0\n[[objects.lite_scripts]]\npath=\"/groove.lua\"\n"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let waiting = clock.observe_waits();
+        let scripts = start_test_scripts_with_clock(
+            world,
+            &[(
+                "groove.lua",
+                "local S = {}\nfunction S:on_update()\n  self.x = (self.x or 0) + 1\n  if self.x <= 3 then\n    self.object:trail_add_point({x = self.x, y = 0, z = 0}, {x = 0, y = 1, z = 0})\n  end\nend\nreturn S\n",
+            )],
+            PreparedPrefabs::default(),
+            None,
+            Arc::clone(&clock),
+        );
+        scripts
+            .control
+            .send(ScriptControl::Background(true))
+            .unwrap();
+        scripts
+            .control
+            .send(ScriptControl::Go(Box::default()))
+            .unwrap();
+        for _ in 0..5 {
+            waiting
+                .recv_timeout(Duration::from_secs(2))
+                .expect("фоновое ожидание тика");
+            clock.advance(Duration::from_secs(1));
+            scripts
+                .control
+                .send(ScriptControl::Go(Box::default()))
+                .unwrap();
+        }
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ожидание после фоновых тиков");
+        scripts
+            .control
+            .send(ScriptControl::Background(false))
+            .unwrap();
+        let frame = scripts
+            .frames
+            .recv_timeout(Duration::from_secs(2))
+            .expect("кадр после выхода из фона");
+        assert_eq!(frame.ribbons.draws.len(), usize::from(visible));
+        if visible {
+            let xs = frame
+                .ribbons
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position[0])
+                .collect::<Vec<_>>();
+            assert!(xs.contains(&1.0) && xs.contains(&3.0), "{xs:?}");
+        }
+        shutdown_test_scripts(scripts);
+    }
 }
 
 #[test]
@@ -5749,6 +5819,7 @@ fn heavy_ready(token: PrefabToken) -> PrefabReply {
         token,
         gpu: Vec::new(),
         particles: Vec::new(),
+        ribbons: Vec::new(),
         cpu: PrefabCpu {
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
@@ -5943,6 +6014,28 @@ fn unload_then_respawn_uses_a_new_load_and_releases_only_the_old_token() {
     harness.reply(heavy_ready(second));
     harness.update();
     assert!(harness.ball_alive());
+}
+
+#[test]
+fn heavy_prefab_ribbon_materials_live_with_the_object_and_the_template() {
+    let mut harness = HeavyHarness::new(SPAWN_AND_RESPAWN);
+    harness.start();
+    let PrefabReply::Ready(mut ready) = heavy_ready(harness.next_load()) else {
+        unreachable!("heavy_ready отвечает готовым префабом");
+    };
+    ready.ribbons = vec![Some([None, Some(fake_material_id(9))])];
+    harness.reply(PrefabReply::Ready(ready));
+    harness.update();
+    let ball = harness.world.handle("ball").unwrap();
+    assert_eq!(harness.gpu.ribbons[&ball].trail, Some(fake_material_id(9)));
+    assert_eq!(harness.gpu.ribbons[&ball].spline_mesh, None);
+    assert_eq!(harness.gpu.ribbon_material_ids().count(), 2);
+
+    harness.update();
+    assert!(harness.gpu.ribbons.is_empty(), "объект удалён");
+    assert_eq!(harness.gpu.ribbon_material_ids().count(), 1);
+    harness.update();
+    assert!(harness.gpu.ribbon_templates.is_empty(), "префаб выгружен");
 }
 
 #[test]

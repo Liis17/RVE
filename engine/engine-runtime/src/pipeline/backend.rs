@@ -650,6 +650,7 @@ impl RenderBackend for VulkanBackend {
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
             particle_step,
+            ribbons: snapshot.ribbons.frame(),
         };
         let outcome = self
             .renderer
@@ -797,6 +798,7 @@ impl RenderBackend for VulkanBackend {
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
             particle_step: 0.0,
+            ribbons: snapshot.ribbons.frame(),
         };
         let vertices = [
             UiVertex {
