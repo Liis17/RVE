@@ -15,8 +15,20 @@ Parent: [[Index]]
 | `engine/engine-scene-render/src/lib.rs` | реэкспорты публичного API, `fog_volume` | Общие функции-конвертеры между компонентами сцены и renderer; `fog_volume` переводит экземпляр объёмного тумана и общее `FogQuality` устройства в `FogVolume` или возвращает `None` при `Off` |
 | `engine/engine-scene-render/src/lib.rs` | `particle_emitter_desc` | Перевод эмиттера сцены в renderer descriptor |
 | `engine/engine-scene-render/src/particle_commands.rs` | `ParticleCommandQueue`, `PlacedParticleCommand` | Очередь команд эмиттеров с матрицей тика; общая для runtime и редактора |
+| `engine/engine-scene-render/src/ribbon.rs` | `RibbonBuilder`, `RibbonGeometry`, `RibbonMaterials` | Геометрия лент сплайнов и следов одного кадра |
 | `engine/engine-scene-render/src/terrain.rs` | `terrain_chunk_data`, `terrain_publish_group`, `terrain_layer_maps`, `terrain_render_desc` | Подготовка чанков, групп публикации, карт слоёв и descriptor тирейна |
 | `engine/engine-scene-render/Cargo.toml` | зависимости `engine-scene`, `engine-render`, `engine-terrain`, `engine-assets`, `engine-files`, `engine-physics`, `glam` | CPU-мост между описаниями сцены, тирейна и renderer |
+
+## Ленты
+
+`RibbonBuilder::build` строит вершины всех активных лент мира в мировых координатах; сборка не меняет мир, поэтому повтор снимка не добавляет точек. Один путь обслуживает runtime, Scene, Game и захват редактора.
+
+- Лента сплайна кэшируется, пока не изменились сплайн, настройки и матрица. Сечений не больше 4096: на более длинной кривой растёт шаг.
+- Плоская лента лежит поперёк нормали: у сплайна это локальная Y объекта, у следа `points` — нормаль контакта. Кромки сходятся под скос; поворот круче 120° режет ленту на две с прямыми торцами, иначе скос уходил бы далеко за ширину.
+- Точки контакта соединены прямыми, клинок — centripetal Catmull-Rom по каждой кромке: быстрый взмах при 30 FPS остаётся дугой. На интервал не больше восьми частей.
+- Совпавшие точки и путь вдоль нормали берут прежнее направление, поэтому неконечных вершин нет.
+- U считается по сохранённому пути и не ползёт при удалении старых точек. Из U вычитаются блоки по 1000 повторов ради точности `f32`.
+- Лента, которая не помещается в `MAX_RIBBON_VERTICES`, пропускается целиком с одним предупреждением.
 
 ## Тирейн
 

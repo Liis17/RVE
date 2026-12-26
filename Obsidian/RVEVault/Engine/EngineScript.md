@@ -61,7 +61,7 @@ Lua: `rve.input.gamepad_down/pressed/released(button[, pad])`, `gamepad_axis(axi
 
 ## Rust ABI
 
-`ScriptLibrary::load` и `ScriptLibrary::from_module` — `unsafe`: загрузка исполняет native-инициализаторы, а `from_module` требует корректную неизменяемую таблицу со временем жизни процесса. Загрузчик принимает ABI v3–v39, проверяет header до чтения таблицы, затем проверяет имена descriptor, UTF-8 и дубликаты. ABI v20 и v21 модули сохраняют прежний layout descriptor и host и загружаются на текущем host по префиксу; их descriptor читается как сохранённый `RveScriptDescV20` и нормализуется с пустым `set_property`. ABI v22–v27 используют исторический layout `RveScriptDescV22`; ABI v28–v36 — `RveScriptDescV28`; ABI v37–v39 читают текущий `RveScriptDesc` с `joint_break`. Успешная динамическая загрузка остаётся загруженной, пока живы `ScriptLibrary` и использующие её host; отклонённая библиотека не сохраняется.
+`ScriptLibrary::load` и `ScriptLibrary::from_module` — `unsafe`: загрузка исполняет native-инициализаторы, а `from_module` требует корректную неизменяемую таблицу со временем жизни процесса. Загрузчик принимает ABI v3–v40, проверяет header до чтения таблицы, затем проверяет имена descriptor, UTF-8 и дубликаты. ABI v20 и v21 модули сохраняют прежний layout descriptor и host и загружаются на текущем host по префиксу; их descriptor читается как сохранённый `RveScriptDescV20` и нормализуется с пустым `set_property`. ABI v22–v27 используют исторический layout `RveScriptDescV22`; ABI v28–v36 — `RveScriptDescV28`; ABI v37–v39 читают текущий `RveScriptDesc` с `joint_break`. Успешная динамическая загрузка остаётся загруженной, пока живы `ScriptLibrary` и использующие её host; отклонённая библиотека не сохраняется.
 
 ABI v15 добавляет object/asset values и типизированные параметры с `argument`. Эта версия независимо использовалась в ветках references и UI; загрузчик распознаёт обе схемы параметров и оба descriptor stride. ABI v16 добавляет UI callbacks в host и `ui_event` в descriptor. ABI v17 добавляет hierarchy/activity/tag/layer/component/script-enable callbacks и lifecycle callbacks. ABI v18 добавляет physics callbacks и `on_trigger_stay`, сохраняя layout descriptor ABI v17. ABI v19 дописывает scene component callbacks после physics host хвоста; `RveAudioParams` ABI v7 и descriptor layout ABI v17 остаются прежними. ABI v20 дописывает time/timer host-хвост и nullable descriptor callbacks, не меняя layout ABI v3–v19. ABI v21 добавляет после timer-хвоста save callbacks и root-only `keep_on_load` callbacks; descriptor не меняется. ABI v22 добавляет ссылки на экземпляры и scene callbacks в хвост host и `set_property` в descriptor; ABI v23 дописывает `app_quit` после scene callbacks без изменения descriptor.
 
@@ -160,7 +160,7 @@ Lua `rve.physics.raycast(origin, direction, max_distance, options?)` возвр�
 - `get_overlaps()` возвращает объекты, чьи тела образуют с этим объектом активную trigger-пару в последнем снимке.
 - `rve.physics.overlap_sphere`, `overlap_box`, `overlap_capsule`, `sphere_cast`, `box_cast`, `capsule_cast` и `raycast_all` принимают `options`: `layer_mask` (целое `0..2^32-1`), `include_triggers`, `ignore` (объект или список) и для кастов `skin` (по умолчанию `0.02`). Запросы читают последний снимок. `raycast_all` возвращает все попадания по возрастанию расстояния.
 - `on_trigger_stay(self, other)` вызывается в каждом кадре update для каждой активной trigger-пары снимка: в кадре входа (после `on_trigger_enter`) и во всех кадрах, пока пара жива; в кадре выхода не вызывается. Это по кадру update, а не по подшагу физики, в отличие от Unity. Партнёр, удалённый или неактивный в иерархии, не даёт stay, даже если снимок ещё держит пару. Модули ABI старше v18 stay не получают: их SDK отвергает неизвестный вид события ошибкой, и экземпляр падал бы. Lua-экземпляры получают stay всегда.
-- Lua и ABI вызывают одни методы `ScriptTransaction`; `host/tests/parity.rs` сверяет наличие каждой функции в обоих путях. Модули ABI v16–v27 загружаются на текущем host через сохранённые descriptor layouts; ABI v22–v27 используют `RveScriptDescV22` с полем `set_property`, ABI v28–v36 — `RveScriptDescV28`, ABI v37–v39 — текущий `RveScriptDesc`. Более новые модули старый host отвергает загрузчиком.
+- Lua и ABI вызывают одни методы `ScriptTransaction`; `host/tests/parity.rs` сверяет наличие каждой функции в обоих путях. Модули ABI v16–v27 загружаются на текущем host через сохранённые descriptor layouts; ABI v22–v27 используют `RveScriptDescV22` с полем `set_property`, ABI v28–v36 — `RveScriptDescV28`, ABI v37–v40 — текущий `RveScriptDesc`. Более новые модули старый host отвергает загрузчиком.
 
 ### Соединения (ABI v37)
 
@@ -250,6 +250,14 @@ Lua-методы объекта (`lite/spline_api.rs`) и callbacks `spline_*` (
 - Запросы считаются по `World::current_world_matrix` — последнему коммиту мира, как `get_world_position`. Своё незакоммиченное движение объекта в них не входит.
 - Индексы точек в Lua с единицы, в ABI с нуля. Нечисловые значения — ошибка вызова; нет сплайна или точек — `nil`/`RVE_SPLINE_EMPTY`.
 - Callbacks не зависят от физики и работают в headless-сервере. Изменения не сохраняются в файл сцены и не реплицируются.
+
+## Ленты и следы (ABI v40)
+
+Lua (`lite/ribbon_api.rs`) и callbacks `spline_mesh_*`, `trail_*` (`abi_host/ribbons.rs`) вызывают одни методы `ScriptTransaction`. Lua меняет только переданные поля, Rust пишет структуру целиком. Создать или убрать компонент скрипт не может; материал, источник и дистанции задаёт сцена.
+
+- Настройки применяются раньше команд, команды `add_point`, `break`, `clear` — в порядке вызовов. Выключение `emitting` ставит в очередь разрыв, поэтому «выключить и включить» в одном вызове не соединяет участки.
+- На вызов не больше `MAX_TRAIL_COMMANDS_PER_CALL` (256) команд. Ошибка callback отбрасывает и настройки, и команды.
+- Точка принимается только у активного объекта с `source = "points"`; у выключенного следа она молча пропускается.
 
 ## Навигация
 

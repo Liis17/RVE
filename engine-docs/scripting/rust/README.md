@@ -17,6 +17,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [Audio playback and mixing](audio.md) — Attach an audio source for object playback.
 - [Navigation](navigation.md) — Find paths over the baked navigation mesh.
 - [Splines](splines.md) — Edit curves of objects and move along them.
+- [Ribbons and trails](ribbons.md) — Draw trails and change the strip of a spline.
 - [Physics queries and bodies](physics.md) — A ray uses a world origin, a nonzero direction and a distance.
 - [Input and actions](input.md) — Read pressed and released for transitions and down for held controls.
 - [User interface](ui.md) — Resolve element IDs within a canvas.
@@ -222,11 +223,14 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Object::active_in_hierarchy`](world-and-objects.md#objectactive_in_hierarchy)
 - [`Object::add_force`](physics.md#objectadd_force)
 - [`Object::add_impulse`](physics.md#objectadd_impulse)
+- [`Object::add_trail_point`](ribbons.md#objectadd_trail_point)
 - [`Object::audio_playback`](audio.md#objectaudio_playback)
 - [`Object::audio_source`](audio.md#objectaudio_source)
 - [`Object::audio_source_params`](audio.md#objectaudio_source_params)
+- [`Object::break_trail`](ribbons.md#objectbreak_trail)
 - [`Object::camera_settings`](components.md#objectcamera_settings)
 - [`Object::children`](world-and-objects.md#objectchildren)
+- [`Object::clear_trail`](ribbons.md#objectclear_trail)
 - [`Object::collider`](physics.md#objectcollider)
 - [`Object::components`](world-and-objects.md#objectcomponents)
 - [`Object::controller`](physics.md#objectcontroller)
@@ -311,8 +315,10 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Object::set_sound_param`](audio.md#objectset_sound_param)
 - [`Object::set_sound_volume`](audio.md#objectset_sound_volume)
 - [`Object::set_spline`](splines.md#objectset_spline)
+- [`Object::set_spline_mesh`](ribbons.md#objectset_spline_mesh)
 - [`Object::set_spline_point`](splines.md#objectset_spline_point)
 - [`Object::set_tag`](world-and-objects.md#objectset_tag)
+- [`Object::set_trail`](ribbons.md#objectset_trail)
 - [`Object::set_transform`](world-and-objects.md#objectset_transform)
 - [`Object::set_velocity`](physics.md#objectset_velocity)
 - [`Object::set_world_position`](world-and-objects.md#objectset_world_position)
@@ -320,10 +326,12 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Object::simple_move`](physics.md#objectsimple_move)
 - [`Object::spline`](splines.md#objectspline)
 - [`Object::spline_length`](splines.md#objectspline_length)
+- [`Object::spline_mesh`](ribbons.md#objectspline_mesh)
 - [`Object::stop_animation`](components.md#objectstop_animation)
 - [`Object::stop_sound`](audio.md#objectstop_sound)
 - [`Object::stop_sound_fade`](audio.md#objectstop_sound_fade)
 - [`Object::tag`](world-and-objects.md#objecttag)
+- [`Object::trail`](ribbons.md#objecttrail)
 - [`Object::transform`](world-and-objects.md#objecttransform)
 - [`Object::vertical_velocity`](physics.md#objectvertical_velocity)
 - [`Object::world_matrix`](world-and-objects.md#objectworld_matrix)
@@ -367,6 +375,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Quat::to_euler`](math.md#quatto_euler)
 - [`QueryOptions`](physics.md#queryoptions)
 - [`QueryShape`](physics.md#queryshape)
+- [`RibbonError`](ribbons.md#ribbonerror)
 - [`RigidBody`](physics.md#rigidbody)
 - [`Save`](saves.md#save)
 - [`Save::delete`](saves.md#savedelete)
@@ -420,6 +429,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Spline`](splines.md#spline)
 - [`SplineError`](splines.md#splineerror)
 - [`SplineKind`](splines.md#splinekind)
+- [`SplineMesh`](ribbons.md#splinemesh)
 - [`SplinePoint`](splines.md#splinepoint)
 - [`SplinePoint::new`](splines.md#splinepointnew)
 - [`SplineSample`](splines.md#splinesample)
@@ -428,6 +438,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Tonemapper`](components.md#tonemapper)
 - [`Tonemapper::code`](components.md#tonemappercode)
 - [`Tonemapper::from_code`](components.md#tonemapperfrom_code)
+- [`Trail`](ribbons.md#trail)
 - [`Transform`](world-and-objects.md#transform)
 - [`Ui`](ui.md#ui)
 - [`Ui::canvas_layer`](ui.md#uicanvas_layer)

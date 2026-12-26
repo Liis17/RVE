@@ -23,6 +23,7 @@ Parent: [[Index]]
 | engine/engine-scene/src/material_asset.rs | MaterialAsset, ResolvedMaterialAsset | Формат .rvemat, shader/texture dependencies и schema-resolved значения; детали в [[Engine/EngineMaterials]] |
 | engine/engine-scene/src/shader_asset.rs | ShaderAsset, ShaderSchema | Формат .rveshader, проверка GLSL property declarations и slot layout; детали в [[Engine/EngineMaterials]] |
 | `engine/engine-scene/src/prefab.rs` | `PrefabInstance`, `PrefabOverride`, `expand`, `Expansion`, `PrefabTemplate` | Экземпляры префабов, component overrides, раскрытие в плоский документ и шаблон spawn-префаба |
+| `engine/engine-scene/src/ribbon.rs`, `engine/engine-scene/src/trail.rs` | `SplineMeshComponent`, `TrailRendererComponent`, `TrailState`, `TrailCommand`, `trail_alpha` | Настройки лент и состояние следа без GPU |
 | `engine/engine-scene/src/spline.rs` | `SplineComponent`, `SplineSample`, `spline_problem`, `segment_point` | Компонент сплайна, проверка и математика кривой без GPU |
 | `engine/engine-scene/src/params.rs` | `ParamSchema`, `ParamSpec`, `ParamKind` | Схема параметров скрипта и разрешение значений экземпляра |
 | `engine/engine-scene/src/world.rs` | `ObjectHandle`, `World`, `WorldObject`, `SpawnOptions`, `SceneFrame`, `EnvironmentState`, `SceneWarning` | Хендлы с поколениями, runtime-объекты, spawn/despawn, перенос persistent roots, топологический порядок, мировые матрицы и данные кадра |
@@ -84,7 +85,7 @@ Parent: [[Index]]
 - `name` — заменяется; пустая строка явно очищает унаследованное имя;
 - `transform` — частично, по заданным полям;
 - mesh_renderer — model/texture заменяются, materials заменяет весь список per-part слотов, а поля material (факторы, alpha mode/cutoff, двусторонность и карты) сливаются по отдельности;
-- `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `joint`, `spline` — заменяются целиком;
+- `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `joint`, `spline`, `spline_mesh`, `trail_renderer` — заменяются целиком;
 - `lite_params` по пути скрипта и `heavy_params` по имени — слияние ключей.
 
 Ссылки `ParamValue::Object` внутри префаба указывают только на объекты этого префаба; ссылка на внешний объект отклоняется. При раскрытии ссылки из самого префаба получают итоговый id экземпляра. Ссылки, заданные в overrides, остаются в контексте документа экземпляра: они могут адресовать внешний объект или полный id вроде `inst.child`. При `World::spawn` ссылки на объекты шаблона переназначаются на созданные id. `joint.connected` подчиняется тем же правилам: внутри префаба — только его объекты, в override экземпляра — контекст документа экземпляра.
@@ -248,9 +249,19 @@ Parent: [[Index]]
 - `sample` берёт параметр `t` (`0..1` поровну на сегмент), `sample_distance` — метры мировой кривой от первой точки, `length` — её длину. Открытая кривая ограничивает значение, замкнутая заворачивает; `closed` при числе точек меньше двух не действует. Без точек результат `None`, нечисловой вход или неконечный результат — `SplineError`. Касательная единичная, у вырожденного участка берётся направление к ближайшей отличной точке, а если такой нет — ноль.
 - Вычисления идут в `f64`: квадратура Гаусса и обратный поиск Ньютоном с делением пополам. Кеша нет: запрос по расстоянию на 1024 точках занимает доли миллисекунды в release (`worst_case_distance_query_cost`).
 - `convert_kind` при первом переходе на Bézier заполняет пустые ручки по текущей форме, `split_segment` вставляет точку; у Bézier форма не меняется.
-- `World::set_spline` создаёт, заменяет или удаляет компонент, `World::current_world_matrix` считает матрицу по текущей иерархии, не дожидаясь пересчёта кеша. В данные кадра сплайн не входит: игра его не рисует.
+- `World::set_spline` создаёт, заменяет или удаляет компонент, `World::current_world_matrix` считает матрицу по текущей иерархии, не дожидаясь пересчёта кеша. В данные кадра сплайн не входит: игра рисует только ленту `spline_mesh`.
 
 Крейт отдельно не выделен: функции берут и редактор, и script host, и будущие потребители. Нормалей, ширины и времени жизни точек в сплайне нет намеренно, это данные потребителя.
+
+## Ленты и следы
+
+`[objects.spline_mesh]` — плоская лента вдоль [[#Сплайн|сплайна]] того же объекта, `[objects.trail_renderer]` — след. Поля и границы — `engine-scene/src/ribbon.rs`; `spline_mesh` без `spline` — ошибка документа, но удаление сплайна скриптом во время игры допустимо: лента исчезает и возвращается вместе с ним. Путь материала объявляется в `[[assets]]`.
+
+- Источник следа: `points` — точки контакта с нормалью даёт скрипт, движок лучей не пускает; `blade` — две локальные точки объекта, их берёт `World::advance_trails` по последнему пересчёту матриц.
+- `TrailState` живёт в `WorldObject` отдельно от настроек и умирает вместе с объектом. Точки лежат в мировых координатах. Последняя точка временная: пока источник не прошёл `min_distance`, новая заменяет её, поэтому лента не отстаёт от источника и число точек не зависит от частоты кадров.
+- Участок рвут `break`, выключение `emitting`, неактивный объект и скачок дальше `break_distance`. Между участками ленты нет.
+- Возраст считают часы `World::trail_time` масштабированным шагом игры: пауза и нулевой масштаб времени останавливают след. Первая точка удаляется, когда истекла и следующая, иначе конец ленты прыгал бы.
+- `advance_trails` вызывают цикл скриптов runtime (в том числе фоновые тики без снимка) и Play редактора. Кадр лент строит [[Engine/EngineSceneRender#Ленты]].
 
 ## Навигация сцены
 

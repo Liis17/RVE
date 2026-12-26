@@ -16,6 +16,7 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [Rendering](rendering.md) — Control lights, cameras, environment, volumetric fog, post-processing, screen shaders, LOD, particles and materials.
 - [Navigation](navigation.md) — Find paths over the baked navigation mesh.
 - [Splines](splines.md) — Edit curves of objects and move along them.
+- [Ribbons and trails](ribbons.md) — Draw trails and change the strip of a spline.
 - [Physics](physics.md) — Move bodies and character controllers, inspect overlaps and cast shapes.
 - [UI canvases and elements](ui.md) — Find controls, change their state and receive UI events.
 - [Input and gamepads](input.md) — Read one input snapshot and request bindings, cursor changes or device feedback.
@@ -116,7 +117,9 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`object:get_rigid_body`](physics.md)
 - [`rve.audio.get_spatializer`](audio.md)
 - [`object:get_spline`](splines.md)
+- [`object:get_spline_mesh`](ribbons.md)
 - [`element:get_text`](ui.md)
+- [`object:get_trail`](ribbons.md)
 - [`object:get_transform`](world-and-objects.md)
 - [`element:get_value`](ui.md)
 - [`object:get_velocity`](physics.md)
@@ -281,8 +284,10 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`object:set_sound_volume`](audio.md)
 - [`rve.audio.set_spatializer`](audio.md)
 - [`object:set_spline`](splines.md)
+- [`object:set_spline_mesh`](ribbons.md)
 - [`object:set_tag`](world-and-objects.md)
 - [`element:set_text`](ui.md)
+- [`object:set_trail`](ribbons.md)
 - [`object:set_transform`](world-and-objects.md)
 - [`element:set_value`](ui.md)
 - [`object:set_velocity`](physics.md)
@@ -308,6 +313,9 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`object:stop_animation`](animation.md)
 - [`object:stop_sound`](audio.md)
 - [`object:tag`](world-and-objects.md)
+- [`object:trail_add_point`](ribbons.md)
+- [`object:trail_break`](ribbons.md)
+- [`object:trail_clear`](ribbons.md)
 - [`rve.prefabs.unload`](world-and-objects.md)
 - [`rve.console.unregister`](time-and-console.md)
 - [`rve.vec3`](math.md)
