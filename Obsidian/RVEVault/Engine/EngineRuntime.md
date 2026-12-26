@@ -352,6 +352,12 @@ Overlay создаётся по требованию и освобождает m
 - Меш-частицы: `ParticleSnapshot.mesh` (`ParticleMeshFrame`) собирается в `pipeline/particles.rs` из `gpu_scene.by_object` того же объекта, поэтому `set_material`, `set_material_params`, быстрые и тяжёлые префабы и смена сцены работают как у обычного меша. Части с неподдержанным материалом пропускаются, `report_unsupported_particle_parts` предупреждает один раз на объект и материал.
 - Spawn и destroy: `apply_changes` после физики шлёт `ParticleRequest::Create` для объектов поддерева с описанием из `GpuSceneTable.particle_templates` (быстрые шаблоны — при `upload_scene`, тяжёлые — при `Ready`), а `Destroy` со всеми удалёнными хендлами через `RenderResourceRequest::Particle`. Render thread применяет заявки по хендлу; повтор и поздний `Destroy` безопасны. Текстуры эмиттеров тяжёлого префаба создаются в `submit_prefab` и освобождаются в `release_prefab`.
 
+## Ленты
+
+Геометрию строит scripts thread через [[Engine/EngineSceneRender#Ленты|RibbonBuilder]] и отдаёт в `FrameSnapshot.ribbons` (`Arc`). Повторный показ снимка, Resize и свёрнутое окно новых точек не добавляют. Фоновый тик без снимка тоже вызывает `World::advance_trails`, поэтому точки headless-сервера истекают.
+
+Материалы лежат в `GpuSceneTable.ribbons` по объекту и в `ribbon_templates` по пути префаба. Тяжёлый префаб загружает их шагом `UploadStep::Ribbon`; ошибка `.rvemat` даёт материал ошибки и не отменяет префаб. При смене сцены id входят в `SceneGpuIds`: материалы уходят с последней ссылкой, у сохраняемого объекта остаются.
+
 ## Объёмный туман
 
 `FogQuality` из bootstrap попадает в `ScriptThreadConfig.fog_quality` и задаёт начальное значение `ScriptHost`. На каждом кадре `make_snapshot` переводит `SceneFrame.fog_volumes` через `engine_scene_render::fog_volume` с текущим качеством хоста в `FrameSnapshot.fog_volumes`, поэтому изменение из скрипта действует с того же снимка и сохраняется при смене сцены. Движение идёт от `sim_time` и останавливается вместе с ним.

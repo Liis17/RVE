@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ash",
  "engine-assets",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "blake3",
  "engine-files",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "engine-assets",
  "engine-files",
@@ -1452,11 +1452,12 @@ dependencies = [
  "engine-scene",
  "engine-terrain",
  "glam",
+ "log",
 ]
 
 [[package]]
 name = "engine-script"
-version = "0.48.1"
+version = "0.49.0"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -4243,7 +4244,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.39.2"
+version = "0.40.1"
 dependencies = [
  "blake3",
  "engine-assets",
@@ -4281,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.112.0"
+version = "0.113.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4352,7 +4353,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.40.0"
+version = "0.41.0"
 
 [[package]]
 name = "rve-server"
@@ -4380,7 +4381,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.16.2"
+version = "0.17.1"
 dependencies = [
  "engine-assets",
  "engine-core",

@@ -36,6 +36,7 @@ pub(crate) fn drain_prefab_replies(
                     gpu,
                     particles,
                     decals,
+                    ribbons,
                     cpu,
                 } = *ready;
                 if !prefabs.is_current(&token) {
@@ -78,6 +79,10 @@ pub(crate) fn drain_prefab_replies(
                 gpu_scene
                     .particle_templates
                     .insert(token.path.clone(), particles);
+                gpu_scene.ribbon_templates.insert(
+                    token.path.clone(),
+                    ribbons.into_iter().map(ribbon_ids).collect(),
+                );
                 gpu_scene
                     .material_templates
                     .insert(token.path.clone(), material_models);
@@ -135,6 +140,22 @@ pub(crate) fn attach_prefab_material_sources(
     }
 }
 
+fn ribbon_ids(materials: Option<[Option<MaterialId>; 2]>) -> Option<RibbonMaterials> {
+    materials.map(|[spline_mesh, trail]| RibbonMaterials { spline_mesh, trail })
+}
+
+/// Записывает материалы лент шаблона на объекты поддерева.
+pub(crate) fn attach_prefab_ribbons(gpu_scene: &mut GpuSceneTable, spawned: &SpawnedObject) {
+    let Some(templates) = gpu_scene.ribbon_templates.get(&spawned.prefab) else {
+        return;
+    };
+    for (object, materials) in spawned.objects.iter().zip(templates) {
+        if let Some(materials) = materials {
+            gpu_scene.ribbons.insert(*object, *materials);
+        }
+    }
+}
+
 pub(crate) fn detach_material_sources(gpu_scene: &mut GpuSceneTable, handles: &[ObjectHandle]) {
     for handle in handles {
         gpu_scene.material_sources.remove(handle);
@@ -148,6 +169,7 @@ pub(crate) fn detach_object_render_data(gpu_scene: &mut GpuSceneTable, handles: 
     for handle in handles {
         gpu_scene.texture_owners.remove(handle);
         gpu_scene.decals.remove(handle);
+        gpu_scene.ribbons.remove(handle);
     }
 }
 

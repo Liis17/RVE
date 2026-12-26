@@ -30,6 +30,7 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | Rigid Body → CCD | Auto checks fast relative motion. On checks any motion. Off allows the body to be a sweep target. Only dynamic bodies initiate checks. |
 | Joint | Offered for objects with a Dynamic rigid body. Choose Kind and drag the second object into Connected, or leave None for the world. See [Joint editing](#joint-editing) |
 | Spline | Choose Kind, edit the points in the list or press Edit Points to move them in Scene. See [Spline editing](#spline-editing) |
+| Spline Mesh and Trail Renderer | Set the material, size and texture scale. See [Ribbons and trails](#ribbons-and-trails) |
 | Audio Source, Audio Zone, Acoustic Shape and Acoustic Probes | Assign the clip or sound event, check attenuation and acoustic geometry. Use Bake acoustics after relevant changes |
 | Animator and Particle Emitter | Configure clips, markers and blend trees or emitter properties |
 | Volumetric Fog | Set the box size, density, opacity, animation and lighting. Keep Quality on Global to follow Project Settings or choose Low, Medium or High for this object. See [volumetric fog](../rendering/volumetric-fog.md) |
@@ -85,6 +86,14 @@ With **Edit Points** on and the Scene tab visible, clicks and drags in Scene act
 | Escape | Leave the mode and keep the object selected |
 
 Selecting another object, opening another scene, hiding the Scene tab, choosing a terrain tool, a modal window and Play also leave the mode. The point selection is cleared when the number of points changes, including after Undo and Redo.
+
+### Ribbons and trails
+
+**Add Component → Spline Mesh** draws a [strip along the spline](../scenes/ribbons.md). If the object has no Spline, one with two points is added in the same Undo entry. Scene and Game show the strip at once, also while points are dragged. Removing Spline removes Spline Mesh too.
+
+**Add Component → Trail Renderer** adds a trail. **Source** chooses between Points from a script and Blade. For Blade of a selected object, Scene draws a line between **Blade start** and **Blade end**. Trails grow only in Play, stop with Pause and disappear when Play ends.
+
+Material accepts a Lit `.rvemat`. An empty field gives white Lit. The preview of an object being placed does not show ribbons.
 
 ### Mesh particles
 

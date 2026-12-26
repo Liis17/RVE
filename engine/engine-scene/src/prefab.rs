@@ -29,6 +29,9 @@ use crate::network::{
 use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
 use crate::physics_material::resolve_collider_material;
 use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
+use crate::ribbon::{
+    SplineMeshComponent, TrailRendererComponent, validate_spline_mesh, validate_trail_renderer,
+};
 use crate::spline::{SplineComponent, spline_problem};
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
 use crate::world::topological_order;
@@ -119,6 +122,10 @@ pub struct PrefabOverride {
     pub ui_canvas: Option<UiCanvasComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline: Option<SplineComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline_mesh: Option<SplineMeshComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_renderer: Option<TrailRendererComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<EnvironmentComponent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -345,6 +352,20 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override spline: у объекта нет spline")?;
         *target = spline.clone();
+    }
+    if let Some(mesh) = &change.spline_mesh {
+        let target = object
+            .spline_mesh
+            .as_mut()
+            .ok_or("override spline_mesh: у объекта нет spline_mesh")?;
+        *target = mesh.clone();
+    }
+    if let Some(trail) = &change.trail_renderer {
+        let target = object
+            .trail_renderer
+            .as_mut()
+            .ok_or("override trail_renderer: у объекта нет trail_renderer")?;
+        *target = trail.clone();
     }
     if let Some(controller) = change.character_controller {
         let target = object
@@ -882,6 +903,12 @@ pub(crate) fn validate_instances(
             }
             if let Some(problem) = change.spline.as_ref().and_then(spline_problem) {
                 return Err(SceneError::new(source, Some(id), problem));
+            }
+            if let Some(mesh) = &change.spline_mesh {
+                validate_spline_mesh(source, id, assets, mesh)?;
+            }
+            if let Some(trail) = &change.trail_renderer {
+                validate_trail_renderer(source, id, assets, trail)?;
             }
             if let Some(environment) = &change.environment {
                 validate_environment(source, id, assets, environment)?;

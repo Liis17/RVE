@@ -13,6 +13,7 @@ use engine_scene::{LocalTransform, ObjectEdit, ObjectHandle, World};
 use glam::{Quat, Vec3};
 
 mod joints;
+mod ribbons;
 
 const DT: f32 = 1.0 / 60.0;
 

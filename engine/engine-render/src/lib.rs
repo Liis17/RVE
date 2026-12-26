@@ -99,6 +99,8 @@ pub use post::{
     Vignette,
 };
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
+pub use ribbon::{MAX_RIBBON_VERTICES, RibbonDraw, RibbonFrame, RibbonGroup, RibbonVertex};
+use ribbon::{RibbonPass, record_ribbons, validate_ribbons};
 pub use terrain::{
     MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_FAR_STEP,
     TERRAIN_FAR_VERTICES, TERRAIN_PALETTE_SLOTS, TerrainChunkData, TerrainDesc,
@@ -391,6 +393,8 @@ pub struct Renderer {
     screen_shader_layout: Option<ScreenShaderLayout>,
     overlay_pipeline_layout: Option<vk::PipelineLayout>,
     overlay_pipeline: Option<vk::Pipeline>,
+    /// Создаётся вместе с первой лентой.
+    ribbon_pipeline: Option<vk::Pipeline>,
     ui_pipeline_layout: Option<vk::PipelineLayout>,
     ui_pipeline: Option<vk::Pipeline>,
     /// UI игрового вида: тот же layout, формат цвета viewport target.
@@ -682,6 +686,7 @@ mod fxaa_reference_tests;
 mod transfer_tests;
 
 mod particle_mesh_gpu;
+mod ribbon;
 /// Deterministic CPU foliage reference.
 pub mod terrain_foliage;
 pub use terrain_foliage::Wind;

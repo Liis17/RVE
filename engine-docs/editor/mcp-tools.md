@@ -347,14 +347,14 @@ Returns `object,origin,source`. **Possible failure** — Unknown ID.
 
 ### get_component
 
-`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline")`
+`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer")`
 
 Get one component from an expanded scene object. Requires `read`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"` | required |
+| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 
 Returns `id,kind,value`. **Possible failure** — Component absent.
 
@@ -654,14 +654,14 @@ Returns `id`. **Possible failure** — Malformed vector.
 
 ### set_component
 
-`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline", value: object, merge?: boolean)`
+`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer", value: object, merge?: boolean)`
 
 Merge component JSON over its current value by default, validate, and store one undoable edit. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"` | required |
+| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 | `value` | `object` | required |
 | `merge` | `boolean` | true |
 
@@ -693,6 +693,14 @@ For `kind: "spline"`, `value` uses the fields of the [spline component](../scene
 
 ```json
 {"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"route","kind":"spline","value":{"kind":"linear","points":[{"position":[0,0,0]},{"position":[4,0,0]}]}}}}
+```
+
+### Ribbon and trail fields
+
+For `kind: "spline_mesh"` and `kind: "trail_renderer"`, `value` uses the fields of the [ribbon components](../scenes/ribbons.md#reference). Setting `spline_mesh` on an object without a spline also creates a spline with two points. Removing `spline` removes `spline_mesh` too. Trail points exist only in Play and are not part of the component.
+
+```json
+{"jsonrpc":"2.0","id":114,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"sword","kind":"trail_renderer","value":{"source":"blade","blade_end":[0,1.2,0],"lifetime":0.12,"fade_time":0.1}}}}
 ```
 
 ### LOD group modes
@@ -743,14 +751,14 @@ Send the assignment, then read it back. To return to the default material, repla
 
 ### remove_component
 
-`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline")`
+`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer")`
 
 Remove a component using its scene command and validation rules. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"` | required |
+| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 
 Returns `id,removed`. **Possible failure** — Protected component.
 

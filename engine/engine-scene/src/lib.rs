@@ -28,10 +28,12 @@ pub mod particles;
 pub mod physics_material;
 pub mod post_process;
 pub mod prefab;
+pub mod ribbon;
 pub mod shader_asset;
 pub mod sound_asset;
 pub mod spline;
 pub mod terrain;
+pub mod trail;
 pub mod transform;
 pub mod ui_canvas;
 pub mod wind;
@@ -95,6 +97,10 @@ pub use particles::{
     ParticleRenderMode, ParticleShapeComponent, ParticleSizeKeyComponent,
 };
 pub use physics_material::{CombineMode, PhysicsMaterialError, PhysicsMaterialSettings};
+pub use ribbon::{
+    MAX_TRAIL_POINTS, SplineMeshComponent, TrailRendererComponent, TrailSource,
+    spline_mesh_problem, trail_problem,
+};
 pub use shader_asset::{
     MAX_NUMERIC_SHADER_PROPERTIES, MAX_TEXTURE_SHADER_PROPERTIES, ShaderAsset, ShaderAssetError,
     ShaderColorSpace, ShaderLighting, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
@@ -108,9 +114,10 @@ pub use sound_asset::{
 };
 pub use spline::{
     MAX_SPLINE_POINTS, SplineComponent, SplineError, SplineKind, SplinePoint, SplineSample,
-    spline_problem,
+    SplineSection, catmull_rom_segment, segment_point, spline_problem,
 };
 pub use terrain::{TerrainComponent, TerrainInstance};
+pub use trail::{TrailCommand, TrailPoint, TrailState, trail_alpha};
 pub use ui_canvas::UiCanvasComponent;
 
 pub use camera_settings::{

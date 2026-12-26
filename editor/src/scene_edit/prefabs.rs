@@ -2,8 +2,8 @@
 
 use super::{
     EditorScene, ensure_asset, ensure_param_assets, expand_document_with, file_stem,
-    remap_document_refs, remap_instance_refs, remap_object_refs, rename_reference, subtree_ids,
-    unique_id,
+    remap_document_refs, remap_instance_refs, remap_object_refs, rename_reference,
+    ribbon_materials, subtree_ids, unique_id,
 };
 use engine_files::VirtualPath;
 use engine_scene::{
@@ -443,6 +443,7 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
         if let Some(shape) = &object.acoustic_shape {
             collected.extend(shape.material.iter().cloned());
         }
+        collected.extend(ribbon_materials(&object.spline_mesh, &object.trail_renderer).cloned());
     }
     for instance in &document.instances {
         collected.push(instance.prefab.clone());
@@ -466,6 +467,8 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
             if let Some(shape) = &change.acoustic_shape {
                 collected.extend(shape.material.iter().cloned());
             }
+            collected
+                .extend(ribbon_materials(&change.spline_mesh, &change.trail_renderer).cloned());
         }
     }
     paths.extend(collected);
@@ -608,6 +611,12 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.spline.is_some() {
         base.spline = outer.spline.clone();
     }
+    if outer.spline_mesh.is_some() {
+        base.spline_mesh = outer.spline_mesh.clone();
+    }
+    if outer.trail_renderer.is_some() {
+        base.trail_renderer = outer.trail_renderer.clone();
+    }
     if outer.ui_canvas.is_some() {
         base.ui_canvas = outer.ui_canvas.clone();
     }
@@ -658,6 +667,8 @@ pub(super) fn is_empty(change: &PrefabOverride) -> bool {
         && change.network_identity.is_none()
         && change.network_transform.is_none()
         && change.spline.is_none()
+        && change.spline_mesh.is_none()
+        && change.trail_renderer.is_none()
         && change.ui_canvas.is_none()
         && change.lite_params.is_empty()
         && change.heavy_params.is_empty()
@@ -817,6 +828,16 @@ pub(crate) fn object_override(
     match (&base.spline, &edited.spline) {
         (None, None) => {}
         (Some(from), Some(to)) => change.spline = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.spline_mesh, &edited.spline_mesh) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.spline_mesh = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.trail_renderer, &edited.trail_renderer) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.trail_renderer = (to != from).then(|| to.clone()),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (base.network_identity, edited.network_identity) {
@@ -996,6 +1017,8 @@ pub enum OverrideField {
     NetworkTransform,
     UiCanvas,
     Spline,
+    SplineMesh,
+    TrailRenderer,
     LiteParams(VirtualPath),
     HeavyParams(String),
 }
@@ -1040,6 +1063,8 @@ impl EditorScene {
             OverrideField::NetworkTransform => change.network_transform.is_some(),
             OverrideField::UiCanvas => change.ui_canvas.is_some(),
             OverrideField::Spline => change.spline.is_some(),
+            OverrideField::SplineMesh => change.spline_mesh.is_some(),
+            OverrideField::TrailRenderer => change.trail_renderer.is_some(),
             OverrideField::LiteParams(path) => {
                 change.lite_params.iter().any(|params| &params.path == path)
             }
@@ -1096,6 +1121,8 @@ impl EditorScene {
                     OverrideField::NetworkTransform => change.network_transform = None,
                     OverrideField::UiCanvas => change.ui_canvas = None,
                     OverrideField::Spline => change.spline = None,
+                    OverrideField::SplineMesh => change.spline_mesh = None,
+                    OverrideField::TrailRenderer => change.trail_renderer = None,
                     OverrideField::LiteParams(path) => {
                         change.lite_params.retain(|params| &params.path != path)
                     }
@@ -1265,6 +1292,7 @@ fn override_paths(change: &PrefabOverride) -> Vec<VirtualPath> {
     {
         paths.push(texture);
     }
+    paths.extend(ribbon_materials(&change.spline_mesh, &change.trail_renderer).cloned());
     paths
 }
 
@@ -3015,6 +3043,68 @@ params = { model = { asset = "/models/base-b.fbx" } }
         scene.revert_field("path", &OverrideField::Spline).unwrap();
         assert!(!scene.is_overridden("path", &OverrideField::Spline));
         assert_eq!(scene.object("path").unwrap().spline, Some(original));
+    }
+
+    #[test]
+    fn ribbon_overrides_replace_the_whole_component_and_revert() {
+        let prefab = "[[objects]]\nid = \"road\"\n[objects.spline]\n[[objects.spline.points]]\nposition = [1.0, 0.0, 0.0]\n[objects.spline_mesh]\nwidth = 2.0\n[objects.trail_renderer]\nwidth = 0.1\n";
+        let files = Files::with(&[("prefabs/road.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/road.rveprefab"), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        let material = path("/materials/road.rvemat");
+        scene
+            .edit_object("road", None, |object| {
+                let mesh = object.spline_mesh.as_mut().unwrap();
+                mesh.width = 4.0;
+                mesh.material = Some(material.clone());
+                object.trail_renderer.as_mut().unwrap().lifetime = 3.0;
+                Ok(())
+            })
+            .unwrap();
+        for field in [OverrideField::SplineMesh, OverrideField::TrailRenderer] {
+            assert!(scene.is_overridden("road", &field));
+        }
+        assert!(!scene.is_overridden("road", &OverrideField::Spline));
+        let change = scene.object_override("road").unwrap().clone();
+        let object = scene.object("road").unwrap();
+        assert_eq!(change.spline_mesh, object.spline_mesh);
+        assert_eq!(change.trail_renderer, object.trail_renderer);
+        assert!(
+            scene
+                .document()
+                .assets
+                .iter()
+                .any(|asset| asset.path == material),
+            "материал переопределения объявлен в сцене"
+        );
+        assert!(scene.remove_spline_mesh("road").is_err());
+        assert!(scene.remove_trail_renderer("road").is_err());
+
+        scene
+            .revert_field("road", &OverrideField::SplineMesh)
+            .unwrap();
+        assert!(!scene.is_overridden("road", &OverrideField::SplineMesh));
+        assert!(scene.is_overridden("road", &OverrideField::TrailRenderer));
+        let mesh = scene.object("road").unwrap().spline_mesh.clone().unwrap();
+        assert_eq!((mesh.width, mesh.material), (2.0, None));
+        scene
+            .revert_field("road", &OverrideField::TrailRenderer)
+            .unwrap();
+        assert_eq!(
+            scene
+                .object("road")
+                .unwrap()
+                .trail_renderer
+                .as_ref()
+                .unwrap()
+                .lifetime,
+            8.0
+        );
     }
 
     #[test]

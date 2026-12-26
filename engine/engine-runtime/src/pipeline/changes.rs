@@ -109,6 +109,7 @@ pub(crate) fn apply_changes(
             attach_prefab_levels(&mut gpu_scene.by_object, templates, spawned);
         }
         attach_prefab_material_sources(gpu_scene, spawned);
+        attach_prefab_ribbons(gpu_scene, spawned);
     }
     detach_object_render_data(gpu_scene, &changes.despawned);
     if !changes.despawned.is_empty() {
@@ -247,6 +248,7 @@ pub(crate) fn apply_prefab_requests(
                 gpu_scene.prefabs.remove(path);
                 gpu_scene.particle_templates.remove(path);
                 gpu_scene.decal_templates.remove(path);
+                gpu_scene.ribbon_templates.remove(path);
                 gpu_scene.material_templates.remove(path);
                 gpu_scene.prefab_tokens.remove(path);
                 if let Some(slot) = prefabs.forget(path) {

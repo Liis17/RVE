@@ -27,6 +27,7 @@ pub(crate) fn resource_reply(prefab: LoadedPrefab) -> PrefabReply {
         gpu: Vec::new(),
         particles: Vec::new(),
         decals: Vec::new(),
+        ribbons: Vec::new(),
         cpu,
     }))
 }

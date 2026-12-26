@@ -442,6 +442,8 @@ pub struct Frame<'a> {
     pub fog_volumes: &'a [FogVolume],
     /// Active projectors in stable compositing order, including off-camera bake inputs.
     pub decals: &'a [Decal],
+    /// Ленты вида: полосы вдоль сплайнов и следы.
+    pub ribbons: RibbonFrame<'a>,
     pub reflection_probes: &'a [ReflectionProbe],
 }
 

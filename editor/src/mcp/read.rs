@@ -382,6 +382,8 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             (object.network_transform.is_some(), "network_transform"),
             (object.ui_canvas.is_some(), "ui_canvas"),
             (object.spline.is_some(), "spline"),
+            (object.spline_mesh.is_some(), "spline_mesh"),
+            (object.trail_renderer.is_some(), "trail_renderer"),
         ]
         .into_iter()
         .filter_map(|(present, name)| present.then_some(name)),
@@ -426,6 +428,8 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "network_transform": object.network_transform,
         "ui_canvas": object.ui_canvas,
         "spline": object.spline,
+        "spline_mesh": object.spline_mesh,
+        "trail_renderer": object.trail_renderer,
         "lite_scripts": object.lite_scripts,
         "heavy_scripts": object.heavy_scripts,
     })
@@ -520,7 +524,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 26] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 28] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -548,6 +552,8 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 26] {
         (ComponentKind::NetworkTransform, "network_transform"),
         (ComponentKind::UiCanvas, "ui_canvas"),
         (ComponentKind::Spline, "spline"),
+        (ComponentKind::SplineMesh, "spline_mesh"),
+        (ComponentKind::TrailRenderer, "trail_renderer"),
     ]
 }
 
@@ -579,6 +585,8 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::NetworkTransform(value) => serde_json::to_value(value),
         Component::UiCanvas(value) => serde_json::to_value(value),
         Component::Spline(value) => serde_json::to_value(value),
+        Component::SplineMesh(value) => serde_json::to_value(value),
+        Component::TrailRenderer(value) => serde_json::to_value(value),
     }
     .map_err(|error| error.to_string())
 }

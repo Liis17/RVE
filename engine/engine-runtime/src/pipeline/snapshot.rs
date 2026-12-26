@@ -284,6 +284,7 @@ pub(crate) fn make_snapshot(
         wind: engine_scene_render::scene_wind(world.wind()),
         joint_palettes,
         ui: empty_paint(),
+        ribbons: Arc::default(),
         object_motion,
     })
 }

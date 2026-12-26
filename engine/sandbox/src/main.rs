@@ -1481,6 +1481,7 @@ impl WindowHandler for Sandbox {
             decals: &[],
             reflection_probes: &[],
             particle_step,
+            ribbons: Default::default(),
         };
         renderer.set_latency_frame(frame_id);
         let status = renderer.render_frame(&frame);

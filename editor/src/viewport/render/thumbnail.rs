@@ -206,6 +206,7 @@ impl ThumbnailRenderer {
                 decals: &[],
                 reflection_probes: &[],
                 particle_step: 0.0,
+                ribbons: Default::default(),
             },
         ))
     }

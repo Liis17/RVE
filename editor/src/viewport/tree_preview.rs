@@ -290,6 +290,7 @@ impl TreePreviewFrame {
             terrains: &[],
             fog_volumes: &[],
             decals: &[],
+            ribbons: Default::default(),
             reflection_probes: &[],
         }
     }
