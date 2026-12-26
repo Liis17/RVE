@@ -183,6 +183,8 @@ pub struct SceneViewInfo {
     pub show_audio_zones: bool,
     /// Рисовать акустические формы и объёмы зондов всех объектов; выделенные — всегда.
     pub show_acoustics: bool,
+    /// Скрывает линии сплайнов; сплайн выделенного объекта рисуется всегда.
+    pub hide_splines: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -305,6 +307,8 @@ pub struct EditorState {
     pub last_wheel_trackpad: bool,
     pub smart_zoom: bool,
     pub gizmo_drag: Option<GizmoDrag>,
+    /// Режим Edit Points сплайна выделенного объекта.
+    pub(crate) spline_edit: Option<crate::ui::scene_view::spline_tools::SplineEdit>,
     pub play: Option<PlaySession>,
     /// Сплешскрины перед сценой in-process Play; пока показ идёт, сессия не тикает.
     pub play_splash: Option<crate::play_splash::PlaySplash>,
@@ -517,6 +521,7 @@ impl EditorState {
             last_wheel_trackpad: false,
             smart_zoom: false,
             gizmo_drag: None,
+            spline_edit: None,
             play: None,
             play_splash: None,
             play_process: None,
@@ -649,6 +654,7 @@ impl EditorState {
     pub fn enter_play(&mut self, session: PlaySession) {
         self.play = Some(session);
         self.gizmo_drag = None;
+        self.spline_edit = None;
         self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.hierarchy_rename_focus = None;
@@ -1012,6 +1018,7 @@ impl EditorState {
         self.edit_world = None;
         self.camera_settings_error_revision = None;
         self.gizmo_drag = None;
+        self.spline_edit = None;
         self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.game_camera = None;

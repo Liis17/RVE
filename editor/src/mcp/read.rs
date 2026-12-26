@@ -379,6 +379,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             (object.network_identity.is_some(), "network_identity"),
             (object.network_transform.is_some(), "network_transform"),
             (object.ui_canvas.is_some(), "ui_canvas"),
+            (object.spline.is_some(), "spline"),
         ]
         .into_iter()
         .filter_map(|(present, name)| present.then_some(name)),
@@ -420,6 +421,7 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "network_identity": object.network_identity,
         "network_transform": object.network_transform,
         "ui_canvas": object.ui_canvas,
+        "spline": object.spline,
         "lite_scripts": object.lite_scripts,
         "heavy_scripts": object.heavy_scripts,
     })
@@ -498,6 +500,7 @@ fn component_sample() -> SceneObject {
             visible: true,
             layer: None,
         }),
+        spline: Some(crate::scene_edit::default_spline()),
         ..SceneObject::default()
     }
 }
@@ -509,7 +512,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 23] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 24] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -534,6 +537,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 23] {
         (ComponentKind::NetworkIdentity, "network_identity"),
         (ComponentKind::NetworkTransform, "network_transform"),
         (ComponentKind::UiCanvas, "ui_canvas"),
+        (ComponentKind::Spline, "spline"),
     ]
 }
 
@@ -562,6 +566,7 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::NetworkIdentity(value) => serde_json::to_value(value),
         Component::NetworkTransform(value) => serde_json::to_value(value),
         Component::UiCanvas(value) => serde_json::to_value(value),
+        Component::Spline(value) => serde_json::to_value(value),
     }
     .map_err(|error| error.to_string())
 }
@@ -1007,7 +1012,12 @@ mod tests {
             joint["default"],
             json!(engine_scene::JointComponent::default())
         );
-        for kind in ["acoustic_shape", "acoustic_probes", "volumetric_fog"] {
+        for kind in [
+            "acoustic_shape",
+            "acoustic_probes",
+            "volumetric_fog",
+            "spline",
+        ] {
             assert!(
                 described_components
                     .iter()

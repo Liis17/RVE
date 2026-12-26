@@ -29,6 +29,7 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | Collider, Rigid Body, Character Controller | Check shape, motion and layer assignment together |
 | Rigid Body → CCD | Auto checks fast relative motion. On checks any motion. Off allows the body to be a sweep target. Only dynamic bodies initiate checks. |
 | Joint | Offered for objects with a Dynamic rigid body. Choose Kind and drag the second object into Connected, or leave None for the world. See [Joint editing](#joint-editing) |
+| Spline | Choose Kind, edit the points in the list or press Edit Points to move them in Scene. See [Spline editing](#spline-editing) |
 | Audio Source, Audio Zone, Acoustic Shape and Acoustic Probes | Assign the clip or sound event, check attenuation and acoustic geometry. Use Bake acoustics after relevant changes |
 | Animator and Particle Emitter | Configure clips, markers and blend trees or emitter properties |
 | Volumetric Fog | Set the box size, density, opacity, animation and lighting. Keep Quality on Global to follow Project Settings or choose Low, Medium or High for this object. See [volumetric fog](../rendering/volumetric-fog.md) |
@@ -55,6 +56,35 @@ Scene draws the joint of selected objects: a cross at each anchor, lines from th
 Renaming an object ID updates joints that refer to it. Duplicating both objects connects the copies. Pasting an object into a scene without its connected object drops the joint. Deleting an object, or removing its Collider, also removes joints to it in the same Undo entry. Removing the last Dynamic body of a joined pair is rejected until the joint is removed.
 
 For a minimal joint, add Collider and Rigid Body to a cube, then **Add Component → Joint** and press Play: the cube stays in place. For a door, add a post with a Collider, set Kind to Hinge, drag the post into Connected, move Anchor to the edge of the door and enable Limits.
+
+### Spline editing
+
+**Add Component → Spline** creates a Catmull-Rom curve with two points. See [splines](../scenes/splines.md) for the kinds.
+
+| Control | Behavior |
+|---|---|
+| Kind | Linear, Catmull-Rom or Bezier. The first switch to Bezier creates handles that keep the current shape |
+| Closed | Join the last point to the first |
+| Length | World length in metres with the scale of the object and its parents |
+| Edit Points | Turn point editing in Scene on or off |
+| Add | Add a point after the last one |
+| + / × | Insert a point in the middle of the next segment / delete the point |
+| In / Out | Handles of a Bezier point, as offsets from it |
+
+Scene draws the line of every spline. Turn **Splines** off in **Overlays** to see only those of selected objects. A selected object also shows its points and Bezier handles.
+
+With **Edit Points** on and the Scene tab visible, clicks and drags in Scene act on the points of the active object:
+
+| Action | Result |
+|---|---|
+| Click a point or handle | Select it. The Move arrows appear at it with any tool chosen. Clicking elsewhere clears the point selection |
+| Drag an arrow or plane | Move the point or handle as one Undo entry. Global, Local and Snap work as for objects |
+| Drag a Bezier handle | The opposite handle turns with it and keeps its length. Hold Shift to leave it in place |
+| Shift+click the line | Insert a point there. A Bezier curve keeps its shape |
+| Delete | Delete the selected point. The object is not deleted, even without a selected point |
+| Escape | Leave the mode and keep the object selected |
+
+Selecting another object, opening another scene, hiding the Scene tab, choosing a terrain tool, a modal window and Play also leave the mode. The point selection is cleared when the number of points changes, including after Undo and Redo.
 
 ### Particle emitter wind
 
