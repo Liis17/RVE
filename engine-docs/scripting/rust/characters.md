@@ -25,7 +25,7 @@ pub enum CharacterError { Unavailable, Rejected }
 ### PlayerCameraMode
 
 ```rust
-pub enum PlayerCameraMode { FirstPerson, ThirdPerson }
+pub enum PlayerCameraMode { FirstPerson = 0, ThirdPerson = 1 }
 ```
 
 Select a view for the Player’s configured camera.
@@ -75,7 +75,14 @@ pub struct CharacterFrame {
 ### MotionState
 
 ```rust
-pub enum MotionState { Grounded, Windup, Rising, Falling, LightLanding, HeavyLanding }
+pub enum MotionState {
+    Grounded = 1,
+    Windup = 2,
+    Rising = 3,
+    Falling = 4,
+    LightLanding = 5,
+    HeavyLanding = 6,
+}
 ```
 
 The current motor state. Use `grounded` for actual ground contact.
@@ -83,7 +90,16 @@ The current motor state. Use `grounded` for actual ground contact.
 ### Direction
 
 ```rust
-pub enum Direction { Forward, ForwardRight, Right, BackRight, Back, BackLeft, Left, ForwardLeft }
+pub enum Direction {
+    Forward = 1,
+    ForwardRight = 2,
+    Right = 3,
+    BackRight = 4,
+    Back = 5,
+    BackLeft = 6,
+    Left = 7,
+    ForwardLeft = 8,
+}
 ```
 
 Direction in body axes. `None` means little or no horizontal motion.
@@ -91,7 +107,13 @@ Direction in body axes. `None` means little or no horizontal motion.
 ### MotionEvent
 
 ```rust
-pub enum MotionEvent { LeftStep, RightStep, Jump, LightLanding, HeavyLanding }
+pub enum MotionEvent {
+    LeftStep = 1,
+    RightStep = 2,
+    Jump = 3,
+    LightLanding = 4,
+    HeavyLanding = 5,
+}
 ```
 
 A foot contact, jump or landing. The associated `noise` is a radius in metres.
@@ -99,7 +121,12 @@ A foot contact, jump or landing. The associated `noise` is a radius in metres.
 ### NoiseKind
 
 ```rust
-pub enum NoiseKind { Footstep, Jump, Landing, Custom }
+pub enum NoiseKind {
+    Footstep = 1,
+    Jump = 2,
+    Landing = 3,
+    Custom = 4,
+}
 ```
 
 The sound category. Scripted noise is `Custom`.
@@ -176,7 +203,7 @@ Sight events mark visibility changes. A lost target may have been destroyed. Che
 ### Object::character_move
 
 ```rust
-pub fn character_move(&self, ctx: &Context<'_>, direction: Vec3) -> Result<vector: array(direction), CharacterError>;
+pub fn character_move(&self, ctx: &mut Context<'_>, direction: Vec3) -> Result<(), CharacterError>;
 ```
 
 Supply a world direction. The motor ignores Y and limits the horizontal length to 1. This overrides Player movement input for one step. An NPC keeps moving until you change direction, start navigation or stop it. Manual movement cancels active navigation.
@@ -184,7 +211,7 @@ Supply a world direction. The motor ignores Y and limits the horizontal length t
 ### Object::run
 
 ```rust
-pub fn run(&self, ctx: &Context<'_>, enabled: bool) -> Result<value: enabled.into(), CharacterError>;
+pub fn run(&self, ctx: &mut Context<'_>, enabled: bool) -> Result<(), CharacterError>;
 ```
 
 Set the persistent run request. Holding the Player run input also requests running.
@@ -192,7 +219,7 @@ Set the persistent run request. Holding the Player run input also requests runni
 ### Object::crouch
 
 ```rust
-pub fn crouch(&self, ctx: &Context<'_>, enabled: bool) -> Result<value: enabled.into(), CharacterError>;
+pub fn crouch(&self, ctx: &mut Context<'_>, enabled: bool) -> Result<(), CharacterError>;
 ```
 
 Request crouching or standing. An overhead obstruction can keep the character crouched. Player input can toggle this state.
@@ -216,7 +243,7 @@ Request zero movement, clear the pending jump and script run request, and cancel
 ### Object::look_at
 
 ```rust
-pub fn look_at(&self, ctx: &Context<'_>, point: Vec3) -> Result<vector: array(point), CharacterError>;
+pub fn look_at(&self, ctx: &mut Context<'_>, point: Vec3) -> Result<(), CharacterError>;
 ```
 
 Aim the model’s gaze at a world point until replaced or cleared.
@@ -224,7 +251,7 @@ Aim the model’s gaze at a world point until replaced or cleared.
 ### Object::look_at_object
 
 ```rust
-pub fn look_at_object(&self, ctx: &Context<'_>, target: Object) -> Result<target: target.handle, CharacterError>;
+pub fn look_at_object(&self, ctx: &mut Context<'_>, target: Object) -> Result<(), CharacterError>;
 ```
 
 Track the target’s world position with the model’s gaze. This does not steer the motor.
@@ -240,7 +267,7 @@ Remove the gaze override and restore the default pose.
 ### Object::set_face
 
 ```rust
-pub fn set_face(&self, ctx: &Context<'_>, face: Face) -> Result<face: [face.blink, face.brow, face.anger, face.smile, face.jaw], CharacterError>;
+pub fn set_face(&self, ctx: &mut Context<'_>, face: Face) -> Result<(), CharacterError>;
 ```
 
 Replace all facial weights. The model profile determines which channels are visible.
@@ -248,7 +275,7 @@ Replace all facial weights. The model profile determines which channels are visi
 ### Object::set_camera_mode
 
 ```rust
-pub fn set_camera_mode(&self, ctx: &Context<'_>, mode: PlayerCameraMode) -> Result<value: mode as u32, CharacterError>;
+pub fn set_camera_mode(&self, ctx: &mut Context<'_>, mode: PlayerCameraMode) -> Result<(), CharacterError>;
 ```
 
 Switch the Player’s view. This does not activate another camera. NPCs reject this command.
@@ -256,7 +283,7 @@ Switch the Player’s view. This does not activate another camera. NPCs reject t
 ### Object::go_to
 
 ```rust
-pub fn go_to(&self, ctx: &Context<'_>, point: Vec3) -> Result<vector: array(point), CharacterError>;
+pub fn go_to(&self, ctx: &mut Context<'_>, point: Vec3) -> Result<(), CharacterError>;
 ```
 
 Send an NPC to a world point on the [navigation mesh](../../scenes/navigation.md). The command ends on arrival, partial progress to the closest reachable endpoint, or failure.
@@ -272,7 +299,7 @@ Loop over 1–256 stops in order. Wait at each stop before advancing. An invalid
 ### Object::chase
 
 ```rust
-pub fn chase(&self, ctx: &Context<'_>, target: Object) -> Result<target: target.handle, CharacterError>;
+pub fn chase(&self, ctx: &mut Context<'_>, target: Object) -> Result<(), CharacterError>;
 ```
 
 Follow an active object and replan at the configured interval when it moves. The NPC pauses within reach and resumes if the target moves away. Losing sight alone does not end the chase. Destruction or deactivation of the target ends it.
@@ -280,7 +307,7 @@ Follow an active object and replan at the configured interval when it moves. The
 ### Object::watch
 
 ```rust
-pub fn watch(&self, ctx: &Context<'_>, target: Object) -> Result<target: target.handle, CharacterError>;
+pub fn watch(&self, ctx: &mut Context<'_>, target: Object) -> Result<(), CharacterError>;
 ```
 
 Start sampling a target with the observer’s vision component. Repeating the request preserves the sampling timer.
@@ -288,7 +315,7 @@ Start sampling a target with the observer’s vision component. Repeating the re
 ### Object::unwatch
 
 ```rust
-pub fn unwatch(&self, ctx: &Context<'_>, target: Object) -> Result<target: target.handle, CharacterError>;
+pub fn unwatch(&self, ctx: &mut Context<'_>, target: Object) -> Result<(), CharacterError>;
 ```
 
 Remove the vision subscription and cached observation. This does not cancel navigation.
