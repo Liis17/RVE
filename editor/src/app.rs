@@ -3573,7 +3573,7 @@ fn render_scene_frame(
         (None, Some(project)) => project.fog_quality,
         (None, None) => engine_scene::FogQuality::default(),
     };
-    let probe_scene = state.probes.scene_id(
+    state.probes.sync_scene(
         playing,
         scene_frame.reflection_probes.first().map(|p| p.scene),
     );
@@ -3582,13 +3582,7 @@ fn render_scene_frame(
     let reflection_probes: Vec<_> = scene_frame
         .reflection_probes
         .iter()
-        .map(|instance| {
-            let mut probe = engine_scene_render::reflection_probe(instance);
-            if let Some(scene) = probe_scene {
-                probe.scene = scene;
-            }
-            probe
-        })
+        .map(engine_scene_render::reflection_probe)
         .collect();
     let fog_volumes = scene_frame
         .fog_volumes

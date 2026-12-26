@@ -980,6 +980,7 @@ impl World {
             self.active_camera = added[scene_camera];
         }
         self.source_label = scene.source_label.clone();
+        self.probe_scene = scene.probe_scene;
         self.wind = scene.wind;
         self.navigation = scene.navigation;
         Ok(SceneReplacement { removed, added })

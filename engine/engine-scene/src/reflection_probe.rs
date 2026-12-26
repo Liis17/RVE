@@ -239,8 +239,12 @@ mod tests {
         let b = next.build_frame().0.reflection_probes[0];
         assert_eq!(a.object, b.object);
         assert_ne!(a.scene, b.scene);
-        next.retain_probe_scene(&first);
-        assert_eq!(next.build_frame().0.reflection_probes[0], a);
+        let mut edit = World::from_document(&doc).unwrap();
+        edit.retain_probe_scene(&first);
+        assert_eq!(edit.build_frame().0.reflection_probes[0], a);
+
+        first.replace_nonpersistent(next).unwrap();
+        assert_eq!(first.build_frame().0.reflection_probes[0].scene, b.scene);
     }
     #[test]
     fn invalid_probes() {

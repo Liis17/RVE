@@ -271,13 +271,13 @@ pub struct ProbeBakes {
 }
 
 impl ProbeBakes {
-    // World IDs change on every edit. Keep one ID per open scene to avoid
-    // triggering an automatic bake on each drag update.
-    pub fn scene_id(&mut self, playing: bool, source: Option<u64>) -> Option<u64> {
-        if source.is_none() || self.scene.is_some_and(|(previous, _)| previous != playing) {
+    // The world owns the generation. Only the UI state is local to the editor.
+    pub fn sync_scene(&mut self, playing: bool, source: Option<u64>) {
+        let scene = source.map(|id| (playing, id));
+        if scene.is_none() || (self.scene.is_some() && self.scene != scene) {
             *self = Self::default();
         }
-        source.map(|id| self.scene.get_or_insert((playing, id)).1)
+        self.scene = scene;
     }
 }
 
@@ -1086,6 +1086,7 @@ impl EditorState {
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
                 self.probes = ProbeBakes::default();
+                self.edit_world = None;
                 self.log.info(format!(
                     "/{}: перечитана после изменения на диске",
                     path.as_str()
@@ -1129,6 +1130,7 @@ impl EditorState {
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
                 self.probes = ProbeBakes::default();
+                self.edit_world = None;
                 for warning in warnings {
                     self.log.push(crate::console::LogLevel::Warn, warning);
                 }
@@ -1546,17 +1548,21 @@ settings = "/cameras/problem.camerasettings"
     }
 
     #[test]
-    fn probe_capture_identity_survives_edits_and_resets_on_scene_changes() {
+    fn probe_bake_requests_do_not_cross_play_or_scene_changes() {
         let mut state = state_with_scene();
-        assert_eq!(state.probes.scene_id(false, Some(10)), Some(10));
+        state.probes.sync_scene(false, Some(10));
         state.probes.requested = [true, false];
-        assert_eq!(state.probes.scene_id(false, Some(11)), Some(10));
+        state.probes.sync_scene(false, Some(10));
         assert!(state.probes.requested[0]);
-        assert_eq!(state.probes.scene_id(true, Some(12)), Some(12));
+        state.probes.sync_scene(true, Some(12));
         assert!(!state.probes.requested[0]);
+        state.probes.requested = [true, true];
+        state.probes.status[1].generation = 7;
+        state.probes.sync_scene(true, Some(13));
+        assert_eq!(state.probes.requested, [false, false]);
+        assert_eq!(state.probes.status[1].generation, 0);
         state.scene_replaced();
-        assert_eq!(state.probes.scene_id(true, Some(13)), Some(13));
-        assert_eq!(state.probes.scene_id(true, None), None);
+        assert!(state.probes.scene.is_none());
     }
 
     fn state_with_scene() -> EditorState {
