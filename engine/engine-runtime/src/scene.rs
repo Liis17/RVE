@@ -6182,6 +6182,12 @@ distance = 10.0
         else {
             panic!("headless scene needs full terrain");
         };
+        let weak = Arc::downgrade(terrain);
+        let mut table = super::GpuSceneTable {
+            full_terrains: prepared.render_assets.full_terrains(),
+            ..Default::default()
+        };
+        let views = table.script_terrains();
         for x in [0.25, 255.75, 256.25, 511.5] {
             let ray =
                 engine_physics::Ray::new(Vec3::new(x as f32 + 4., 500., 16.25), -Vec3::Y, 1000.)
@@ -6192,7 +6198,6 @@ distance = 10.0
                 .unwrap();
             assert_eq!(sync.object_for_body(hit.body), Some(ground));
             let expected = terrain.height_at(x, 10.25).unwrap() + 5.;
-            let views = prepared.render_assets.full_terrains();
             let sample = views["terrain/island.rveterrain"]
                 .sample([4., 5., 6.], x + 4., 16.25, true)
                 .unwrap();
@@ -6241,6 +6246,12 @@ distance = 10.0
             desc.build_with_terrains(&prepared.world, &mut disabled.physics_shapes.clone())
                 .is_err()
         );
+        drop(prepared.render_assets);
+        table.full_terrains.clear();
+        assert!(weak.upgrade().is_some());
+        drop(views);
+        assert!(weak.upgrade().is_none());
+
         project.write("ground.rvephysmat", b"bounciness=-1\n");
         let bad = source.replace(
             "[objects.terrain]",

@@ -820,6 +820,7 @@ fn run_from_args(
             }
         };
         modules.absorb(std::mem::take(&mut ready.modules));
+        drop(ready.render_assets);
         run_headless(
             &mut modules,
             &status,
