@@ -331,6 +331,17 @@ fn preview_drawable(window: &Window) -> bool {
     size.width > 0 && size.height > 0 && window.is_minimized() != Some(true)
 }
 
+fn route_captures<K: PartialEq, V>(
+    results: &mut Vec<(K, V)>,
+    thumbnail: Option<K>,
+    mcp: Option<K>,
+) -> Option<V> {
+    let image = take_ticket(results, thumbnail);
+    // A freed viewport can report a late failure after its ticket was cancelled.
+    results.retain(|(ticket, _)| Some(ticket) == mcp.as_ref());
+    image
+}
+
 fn take_ticket<K: PartialEq, V>(results: &mut Vec<(K, V)>, ticket: Option<K>) -> Option<V> {
     let ticket = ticket?;
     let index = results.iter().position(|(key, _)| *key == ticket)?;
@@ -629,9 +640,6 @@ impl EditorApp {
         self.watch_project_assets();
         self.refresh_tree_only();
         if let Some(project) = self.state.project.as_ref() {
-            self.state
-                .project_previews
-                .open(&project.root, &self.state.asset_tree);
             self.state
                 .materials
                 .refresh_all(project, &self.state.asset_tree);
@@ -2031,7 +2039,11 @@ impl EditorApp {
         if let Some(project) = &self.state.project {
             match project.assets_dir.list() {
                 Ok(tree) => ui::project_panel::replace_tree(&mut self.state, tree),
-                Err(error) => self.state.log.error(error.to_string()),
+                Err(error) => {
+                    // Only a successful listing can authorize pruning missing files.
+                    self.state.project_previews = Default::default();
+                    self.state.log.error(error.to_string());
+                }
             }
         }
     }
@@ -4238,7 +4250,11 @@ impl WindowHandler for EditorApp {
         // Both clients consume the same readback queue, including when MCP is disabled.
         if let Some(gpu) = &mut self.gpu {
             gpu.captures.extend(gpu.renderer.take_captures());
-            let result = take_ticket(&mut gpu.captures, gpu.thumbnail.ticket());
+            let result = route_captures(
+                &mut gpu.captures,
+                gpu.thumbnail.ticket(),
+                self.state.mcp_capture.as_ref().and_then(|job| job.ticket()),
+            );
             if gpu.thumbnail.ticket().is_some() && result.is_none() && !preview_drawable(window) {
                 self.state.project_previews.suspend_capture();
             }
@@ -4658,6 +4674,46 @@ mod tests {
         assert_eq!(take_ticket(&mut results, Some(42)), Some(Err("thumbnail")));
         assert_eq!(take_ticket(&mut results, Some(17)), Some(Ok("MCP")));
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn late_captures_after_cancellation_are_discarded_without_losing_active_results() {
+        let mut results = vec![(1, Err("viewport was freed")), (2, Ok("old MCP"))];
+        assert_eq!(route_captures(&mut results, None, None), None);
+        assert!(results.is_empty());
+        results.extend([(3, Ok("MCP")), (4, Ok("thumbnail")), (2, Err("cancelled"))]);
+        assert_eq!(
+            route_captures(&mut results, Some(4), Some(3)),
+            Some(Ok("thumbnail"))
+        );
+        results.push((1, Err("late")));
+        assert_eq!(route_captures(&mut results, None, Some(3)), None);
+        assert_eq!(results, [(3, Ok("MCP"))]);
+    }
+
+    #[test]
+    fn failed_asset_listing_blocks_pruning_until_successful_empty_scan() {
+        let root = temp_project("missing-assets");
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        let assets = root.join("Assets");
+        std::fs::write(assets.join("a.rvemat"), "").unwrap();
+        app.refresh_tree_only();
+        assert!(app.state.project_previews.modal_open());
+        std::fs::rename(&assets, root.join("unavailable")).unwrap();
+        app.refresh_tree_only();
+        app.state.project_previews.changed(&AssetChanges {
+            rescan: true,
+            ..Default::default()
+        });
+        assert!(!app.state.project_previews.pending());
+        assert!(!app.state.project_previews.modal_open());
+        std::fs::create_dir(&assets).unwrap();
+        app.refresh_tree_only();
+        assert!(app.state.project_previews.pending());
+        assert!(!app.state.project_previews.modal_open());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Проект без `bootstrap.rves`: окно восстановления, затем Repair или открытие без изменений.

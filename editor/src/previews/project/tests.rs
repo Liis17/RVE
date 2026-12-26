@@ -340,3 +340,112 @@ fn large_visible_grid_shrinks_back_to_bounded_lru() {
     assert_eq!(previews.textures.len(), MAX_PREVIEWS);
     assert!(!previews.textures.contains_key("1.rvemat"));
 }
+
+fn replace_preserving_metadata(path: &std::path::Path, bytes: &[u8]) {
+    let before = path.metadata().unwrap();
+    assert_eq!(before.len(), bytes.len() as u64);
+    fs::write(path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    assert_eq!(
+        before.modified().unwrap(),
+        path.metadata().unwrap().modified().unwrap()
+    );
+}
+
+#[test]
+fn shared_png_replaced_with_same_size_and_timestamp_uses_decoded_bytes() {
+    let project = Project::new();
+    project.write("paint.png", PNG);
+    for name in ["a.rvemat", "c.rvemat"] {
+        project.write(name, "[properties]\nbase_color_texture='/paint.png'");
+    }
+    project.write("b.rvemat", "");
+    let mut previews = project.open();
+    request(&mut previews).reply.send(Ok(capture())).unwrap();
+    let middle = request(&mut previews);
+    let mut changed = OTHER.to_vec();
+    changed.resize(PNG.len(), 0);
+    replace_preserving_metadata(&project.0.join("Assets/paint.png"), &changed);
+    middle.reply.send(Ok(capture())).unwrap();
+    let last = request(&mut previews);
+    let Prepared::Material(surface) = &last.item else {
+        panic!()
+    };
+    let DecodedImage::Texture(decoded) = &surface.textures[0].3 else {
+        panic!()
+    };
+    assert_eq!(*decoded, engine_assets::decode_png(&changed).unwrap());
+    last.reply.send(Ok(capture())).unwrap();
+    drain(&mut previews);
+    let index = project.index();
+    assert_eq!(
+        index["c.rvemat"].dependencies["paint.png"],
+        cache::hash(&changed)
+    );
+    project.write("paint.png", PNG);
+    assert_eq!(drain(&mut project.open()).0, ["c.rvemat"]);
+}
+
+#[test]
+fn equal_length_edit_or_new_lod_during_readback_rejects_the_capture() {
+    for edit in [
+        "model.fbx",
+        "props.png",
+        "model.fbx.lod.toml",
+        "paint.rvemat",
+        "paint.rveshader",
+    ] {
+        let project = Project::new();
+        if edit.starts_with("paint") {
+            project.write("paint.rvemat", "shader='/paint.rveshader'");
+            project.write(
+                "paint.rveshader",
+                "[shader]\n---\nvoid surface(inout Surface s) {}",
+            );
+        } else {
+            project.write("model.fbx", FBX);
+            project.write("props.png", PNG);
+        }
+        let mut previews = project.open();
+        let pending = request(&mut previews);
+        let path = project.0.join("Assets").join(edit);
+        if let Ok(mut bytes) = fs::read(&path) {
+            bytes[0] ^= 1;
+            replace_preserving_metadata(&path, &bytes);
+        } else {
+            project.write(edit, "bad");
+        }
+        pending.reply.send(Ok(capture())).unwrap();
+        drain(&mut previews);
+        assert!(project.index().is_empty(), "{edit}");
+    }
+}
+
+#[test]
+fn evicted_memory_only_card_recovers_without_interrupting_current_pass() {
+    let project = Project::new();
+    fs::write(project.0.join(".rve"), "disk unavailable").unwrap();
+    for i in 0..MAX_PREVIEWS + 2 {
+        project.write(&format!("{i:03}.rvemat"), "");
+    }
+    let mut previews = project.open();
+    for _ in 0..=MAX_PREVIEWS {
+        request(&mut previews).reply.send(Ok(capture())).unwrap();
+    }
+    let last = request(&mut previews);
+    for _ in 0..3 {
+        assert!(previews.get("000.rvemat").is_none());
+        assert!(!last.cancel.load(Ordering::Acquire));
+    }
+    last.reply.send(Ok(capture())).unwrap();
+    drain(&mut previews);
+    assert!(previews.get("000.rvemat").is_none());
+    assert_eq!(drain(&mut previews).0, ["000.rvemat"]);
+    assert!(previews.get("000.rvemat").is_some());
+    assert_eq!(previews.textures.len(), MAX_PREVIEWS);
+}

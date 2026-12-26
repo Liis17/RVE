@@ -172,7 +172,9 @@ pub(crate) fn replace_tree(state: &mut EditorState, tree: Vec<AssetEntry>) {
     {
         select_current_folder(state);
     }
-    state.project_previews.tree_changed(&tree);
+    if let Some(project) = &state.project {
+        state.project_previews.tree_changed(&project.root, &tree);
+    }
     state.asset_tree = tree;
 }
 

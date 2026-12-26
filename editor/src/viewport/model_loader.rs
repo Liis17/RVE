@@ -25,7 +25,7 @@ pub struct LoadedModel {
 
 /// Строит mip-цепочки для индексов `normal_texture` материалов модели. Ошибка построения —
 /// ошибка загрузки модели, как и ошибка разбора.
-fn build_normal_chains(model: &Model) -> Result<HashMap<usize, NormalMipChain>, String> {
+pub(crate) fn build_normal_chains(model: &Model) -> Result<HashMap<usize, NormalMipChain>, String> {
     let mut chains = HashMap::new();
     for index in model
         .meshes
@@ -117,8 +117,7 @@ impl ModelLoader {
         }));
     }
 
-    /// Shared CPU preparation. The preview worker resolves and hashes external files before decoding.
-    pub(crate) fn load_geometry(
+    fn load_geometry(
         assets: &Assets,
         path: &str,
         cancel: &AtomicBool,

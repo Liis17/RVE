@@ -142,13 +142,14 @@ impl ProjectPreviews {
             root: root.to_owned(),
             ..Default::default()
         };
-        self.tree_changed(tree);
+        self.inventory.collect(tree);
         self.restart = true; // Also prune the last entry when Assets became empty while closed.
         self.modal = !self.inventory.paths.is_empty();
     }
 
-    pub fn tree_changed(&mut self, tree: &[AssetEntry]) {
-        if self.root.as_os_str().is_empty() {
+    pub fn tree_changed(&mut self, root: &Path, tree: &[AssetEntry]) {
+        if self.root != root {
+            self.open(root, tree);
             return;
         }
         let mut inventory = Inventory::default();
@@ -252,8 +253,16 @@ impl ProjectPreviews {
             *last = self.clock;
             return Some(handle.id());
         }
-        if !entry.image.is_empty()
-            && !self.reading.contains(&entry.image)
+        if entry.image.is_empty() {
+            // No disk copy survived eviction. Coalesce visible misses only after
+            // the current pass finishes so scrolling cannot cancel its capture.
+            if self.run.is_none() {
+                self.ready.remove(path);
+                self.restart = true;
+            }
+            return None;
+        }
+        if !self.reading.contains(&entry.image)
             && let Some(reader) = &self.reader
             && reader
                 .request

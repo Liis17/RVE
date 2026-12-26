@@ -111,6 +111,10 @@ pub(crate) struct CaptureJob {
 }
 
 impl CaptureJob {
+    pub(crate) fn ticket(&self) -> Option<CaptureTicket> {
+        self.plan.ticket
+    }
+
     /// Задача ещё в фазе Rendering: участвует в отрисовке кадра и держит GPU-ресурсы.
     pub(crate) fn rendering(&self) -> bool {
         self.phase.rendering()

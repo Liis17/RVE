@@ -2,9 +2,9 @@
 use super::cache::{self, Entry, Index};
 use super::project::{Event, Prepared, RenderRequest, Surface};
 use crate::viewport::image_loader::{DecodedImage, normal_texture_chain};
-use crate::viewport::model_loader::ModelLoader;
+use crate::viewport::model_loader::build_normal_chains;
 use crate::viewport::render::slot_texture_role;
-use engine_assets::Assets;
+use engine_assets::{Assets, decode_png};
 use engine_files::VirtualPath;
 use engine_render::{CapturedImage, TextureRole};
 use engine_scene::{MaterialAsset, ShaderAsset, ShaderSchema};
@@ -30,7 +30,6 @@ struct Inputs {
     assets: Assets,
     hashes: HashMap<String, Result<String, String>>,
     png_set: String,
-    stamps: HashMap<String, (u64, std::time::SystemTime)>,
 }
 
 impl Inputs {
@@ -52,33 +51,27 @@ impl Inputs {
         Ok(file)
     }
 
-    fn stamp(&self, path: &str) -> Result<(u64, std::time::SystemTime), String> {
-        let meta = self
-            .file(path)?
+    fn regular_file(&self, path: &str) -> Result<PathBuf, String> {
+        let file = self.file(path)?;
+        if !file
             .metadata()
-            .map_err(|e| format!("{path}: {e}"))?;
-        if !meta.is_file() {
+            .map_err(|e| format!("{path}: {e}"))?
+            .is_file()
+        {
             return Err(format!("{path}: expected a regular asset file"));
         }
-        Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
+        Ok(file)
     }
 
-    // Catch a write during preparation/readback, before the watcher's debounce expires.
-    fn unchanged(&self, path: &str, entry: &Entry) -> bool {
-        std::iter::once(path)
-            .chain(entry.dependencies.keys().map(String::as_str))
-            .all(|key| {
-                self.stamp(key)
-                    .is_ok_and(|stamp| self.stamps.get(key) == Some(&stamp))
-            })
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(self.regular_file(path)?).map_err(|e| format!("{path}: {e}"))
     }
 
-    fn hash(&mut self, path: &str) -> Result<String, String> {
-        if let Some(result) = self.hashes.get(path) {
+    fn hash(&mut self, path: &str, fresh: bool) -> Result<String, String> {
+        if !fresh && let Some(result) = self.hashes.get(path) {
             return result.clone();
         }
-        self.stamps.insert(path.to_owned(), self.stamp(path)?);
-        let file = self.file(path)?;
+        let file = self.regular_file(path)?;
         let result = (|| -> io::Result<String> {
             let mut input = std::fs::File::open(file)?;
             let mut hasher = blake3::Hasher::new();
@@ -97,8 +90,10 @@ impl Inputs {
         result
     }
 
-    fn matches(&mut self, path: &str, old: &Entry) -> bool {
-        if !old.valid(path) || self.hash(path).as_ref() != Ok(&old.source) {
+    // Cache hits share the pass memo. New captures always recheck the files and
+    // candidate resolution, even if file lengths and timestamps haven't changed.
+    fn matches(&mut self, path: &str, old: &Entry, fresh: bool) -> bool {
+        if !old.valid(path) || self.hash(path, fresh).as_ref() != Ok(&old.source) {
             return false;
         }
         if super::project::fbx(path) {
@@ -111,7 +106,7 @@ impl Inputs {
             {
                 return false;
             }
-            if old.png_set.as_ref() != Some(&self.png_set) {
+            if fresh || old.png_set.as_ref() != Some(&self.png_set) {
                 let Ok(paths) = self.assets.model_dependencies(path) else {
                     return false;
                 };
@@ -129,41 +124,43 @@ impl Inputs {
         }
         old.dependencies
             .iter()
-            .all(|(dep, expected)| self.hash(dep).as_ref() == Ok(expected))
+            .all(|(dep, expected)| self.hash(dep, fresh).as_ref() == Ok(expected))
     }
 
     fn prepare(&mut self, path: &str, cancel: &AtomicBool) -> Result<(Entry, Prepared), String> {
-        let source = self.hash(path)?;
+        let source;
         let mut dependencies = BTreeMap::new();
         let mut png_set = None;
         let item = if super::project::fbx(path) {
-            let sidecar = format!("{path}.lod.toml");
-            if self
-                .file(&sidecar)?
-                .try_exists()
-                .map_err(|e| e.to_string())?
-            {
-                dependencies.insert(sidecar.clone(), self.hash(&sidecar)?);
-            }
-            for dep in self
+            self.regular_file(path)?;
+            let (model, mut hashes) = self
                 .assets
-                .model_dependencies(path)
-                .map_err(|e| e.to_string())?
-            {
-                let dep = dep.trim_start_matches('/');
-                dependencies.insert(dep.to_owned(), self.hash(dep)?);
+                .load_model_with_hashes(path, cancel)
+                .map_err(|e| e.to_string())?;
+            source = hashes
+                .remove(&format!("/{path}"))
+                .ok_or("missing model hash")?
+                .to_hex()
+                .to_string();
+            for (dep, hash) in hashes {
+                dependencies.insert(
+                    dep.trim_start_matches('/').to_owned(),
+                    hash.to_hex().to_string(),
+                );
             }
-            let (model, chains) = ModelLoader::load_geometry(&self.assets, path, cancel)?;
+            let chains = build_normal_chains(&model)?;
             png_set = Some(self.png_set.clone());
             Prepared::Model(Box::new(model), chains)
         } else {
-            let text = |file| std::fs::read_to_string(file).map_err(|e| e.to_string());
-            let asset =
-                MaterialAsset::parse(path, &text(self.file(path)?)?).map_err(|e| e.to_string())?;
+            let text = |path| String::from_utf8(self.read(path)?).map_err(|e| e.to_string());
+            let material = text(path)?;
+            source = cache::hash(material.as_bytes());
+            let asset = MaterialAsset::parse(path, &material).map_err(|e| e.to_string())?;
             let shader = if let Some(dep) = &asset.shader {
                 let dep = dep.as_str();
-                dependencies.insert(dep.to_owned(), self.hash(dep)?);
-                Some(ShaderAsset::parse(dep, &text(self.file(dep)?)?).map_err(|e| e.to_string())?)
+                let code = text(dep)?;
+                dependencies.insert(dep.to_owned(), cache::hash(code.as_bytes()));
+                Some(ShaderAsset::parse(dep, &code).map_err(|e| e.to_string())?)
             } else {
                 None
             };
@@ -175,8 +172,20 @@ impl Inputs {
             for (slot, entry) in resolved.textures.iter().enumerate() {
                 let Some((dep, space)) = entry else { continue };
                 let dep = dep.as_str();
-                dependencies.insert(dep.to_owned(), self.hash(dep)?);
-                let data = self.assets.load_texture(dep).map_err(|e| e.to_string())?;
+                if !dep
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("png"))
+                {
+                    return Err(format!("{dep}: expected PNG texture"));
+                }
+                let bytes = self.read(dep)?;
+                let hash = cache::hash(&bytes);
+                if let Some(previous) = dependencies.insert(dep.to_owned(), hash.clone())
+                    && previous != hash
+                {
+                    return Err(format!("{dep}: texture changed during preparation"));
+                }
+                let data = decode_png(&bytes).map_err(|e| format!("{dep}: {e}"))?;
                 let role = slot_texture_role(&schema, slot);
                 let image = match role {
                     TextureRole::Normal => normal_texture_chain(&data)?,
@@ -227,7 +236,7 @@ impl Pass {
     fn process(&self, inputs: &mut Inputs, path: &str, index: &mut Index) -> Result<bool, String> {
         let old = index.remove(path);
         if let Some(mut old) = old
-            && inputs.matches(path, &old)
+            && inputs.matches(path, &old, false)
             && cache::load(&self.root, path, &old).is_ok()
         {
             let changed = old
@@ -243,10 +252,10 @@ impl Pass {
         }
         let (mut entry, item) = inputs.prepare(path, &self.cancel)?;
         let image = self.capture(item)?;
-        if !inputs.unchanged(path, &entry) {
+        let bytes = entry.encode(path, &image)?;
+        if !inputs.matches(path, &entry, true) {
             return Err("asset changed during capture".into());
         }
-        let bytes = entry.encode(path, &image)?;
         let fallback = match cache::save_image(&self.root, &entry, &bytes, &self.cancel) {
             Ok(()) => {
                 index.insert(path.to_owned(), entry.clone());
@@ -289,7 +298,6 @@ impl Pass {
         let mut inputs = Inputs {
             assets: Assets::new(self.root.join("Assets")),
             hashes: HashMap::new(),
-            stamps: HashMap::new(),
             png_set: cache::hash(self.pngs.join("\0").as_bytes()),
         };
         let total = self.pending.len();
