@@ -1,0 +1,1105 @@
+[navigation]
+agent_radius = 0.45
+agent_height = 1.7
+max_climb = 0.22
+cell_size = 0.25
+cell_height = 0.05
+
+[[assets]]
+path = "/scripts/yard.lua"
+
+[[assets]]
+path = "/prefabs/npc.rveprefab"
+max_instances = 1
+
+[[assets]]
+path = "/models/cube.fbx"
+
+[[assets]]
+path = "/models/block.gltf"
+
+[[assets]]
+path = "/materials/paving.rvemat"
+
+[[assets]]
+path = "/materials/slate.rvemat"
+
+[[assets]]
+path = "/materials/chalk.rvemat"
+
+[[assets]]
+path = "/materials/teal.rvemat"
+
+[[assets]]
+path = "/materials/amber.rvemat"
+
+[[assets]]
+path = "/materials/coral.rvemat"
+
+[[assets]]
+path = "/Characters/Mika/Mika.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/idle.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/low.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/launch.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/fall.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/brace.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_f.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_fr.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_r.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_br.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_b.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_bl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_l.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_fl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_f.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_fr.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_r.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_br.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_b.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_bl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_l.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_fl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_f.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_fr.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_r.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_br.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_b.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_bl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_l.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_fl.fbx"
+auto_character = true
+
+[[objects]]
+id = "camera"
+name = "Yard overview"
+[objects.transform]
+position = [0.0, 9.8, 9.0]
+rotation = [-35.0, 0.0, 0.0]
+[objects.camera]
+active = false
+
+[[objects]]
+id = "sun"
+[objects.transform]
+rotation = [-47.0, -35.0, 0.0]
+[objects.directional_light]
+color = [2.45, 2.22, 1.92]
+ambient = [0.15, 0.19, 0.26]
+shadows = true
+shadow_distance = 32.0
+shadow_cascades = 4
+
+[[objects]]
+id = "sky"
+[objects.environment]
+intensity = 0.52
+[objects.environment.procedural]
+zenith_color = [0.09, 0.26, 0.55]
+horizon_color = [0.73, 0.84, 0.94]
+ground_color = [0.27, 0.29, 0.34]
+sun_size_deg = 1.2
+sun_intensity = 4.0
+
+[[objects]]
+id = "yard"
+[[objects.lite_scripts]]
+path = "/scripts/yard.lua"
+
+[[objects]]
+id = "player"
+name = "Player Controller"
+
+[objects.transform]
+position = [0.0, 0.86, 0.0]
+
+[objects.character_controller]
+radius = 0.43
+height = 0.84
+step_height = 0.24
+max_slope_deg = 45.0
+snap_distance = 0.2
+skin = 0.01
+push_strength = 1.0
+
+[objects.player_controller]
+camera = "player_camera"
+mode = "first_person"
+sensitivity = 0.115
+first_person_offset = [0.0, 1.52, -0.135]
+third_person_offset = [0.0, 1.01, 0.0]
+third_person_distance = 2.45
+camera_radius = 0.265
+camera_return_speed = 9.0
+
+[objects.player_controller.locomotion]
+walk_speed = 2.325
+run_speed = 4.83
+crouch_speed = 0.83
+acceleration = 28.0
+braking = 36.0
+turn_speed_deg = 620.0
+crouch_height_ratio = 0.5952381
+crouch_time = 0.35
+jump_windup = 0.105
+jump_speed = 4.35
+gravity = 12.5
+terminal_speed = 9.0
+heavy_landing_speed = 6.0
+walk_step_length = 1.05
+run_step_length = 1.65
+crouch_step_length = 0.55
+
+[objects.player_controller.profile]
+model = "player_model"
+yaw_offset_deg = 180.0
+motion = "locomotion"
+pelvis = "Pelvis"
+spine = "Spine"
+head = "Head"
+blink = ["Blink.L", "Blink.R"]
+gaze = ["Gaze.L", "Gaze.R"]
+brow = ["Brow.L", "Brow.R"]
+smile = ["Smile.L", "Smile.R"]
+jaw = "Jaw"
+feet = ["Foot.L", "Foot.R"]
+hands = ["Hand.L", "Hand.R"]
+palms = ["Palm.L", "Palm.R"]
+hair = ["Locks", "Ends"]
+hem = "Breeze"
+
+[[objects]]
+id = "player_model"
+name = "Mika"
+parent = "player"
+
+[objects.transform]
+position = [0.0, -0.86, 0.0]
+rotation = [0.0, 180.0, 0.0]
+
+[objects.mesh_renderer]
+model = "/Characters/Mika/Mika.fbx"
+
+[objects.animator]
+clips = [
+    "/Characters/Mika/motions/idle.fbx",
+    "/Characters/Mika/motions/low.fbx",
+    "/Characters/Mika/motions/launch.fbx",
+    "/Characters/Mika/motions/fall.fbx",
+    "/Characters/Mika/motions/brace.fbx",
+    "/Characters/Mika/motions/walk_f.fbx",
+    "/Characters/Mika/motions/walk_fr.fbx",
+    "/Characters/Mika/motions/walk_r.fbx",
+    "/Characters/Mika/motions/walk_br.fbx",
+    "/Characters/Mika/motions/walk_b.fbx",
+    "/Characters/Mika/motions/walk_bl.fbx",
+    "/Characters/Mika/motions/walk_l.fbx",
+    "/Characters/Mika/motions/walk_fl.fbx",
+    "/Characters/Mika/motions/run_f.fbx",
+    "/Characters/Mika/motions/run_fr.fbx",
+    "/Characters/Mika/motions/run_r.fbx",
+    "/Characters/Mika/motions/run_br.fbx",
+    "/Characters/Mika/motions/run_b.fbx",
+    "/Characters/Mika/motions/run_bl.fbx",
+    "/Characters/Mika/motions/run_l.fbx",
+    "/Characters/Mika/motions/run_fl.fbx",
+    "/Characters/Mika/motions/crouch_f.fbx",
+    "/Characters/Mika/motions/crouch_fr.fbx",
+    "/Characters/Mika/motions/crouch_r.fbx",
+    "/Characters/Mika/motions/crouch_br.fbx",
+    "/Characters/Mika/motions/crouch_b.fbx",
+    "/Characters/Mika/motions/crouch_bl.fbx",
+    "/Characters/Mika/motions/crouch_l.fbx",
+    "/Characters/Mika/motions/crouch_fl.fbx",
+]
+default_motion = "locomotion"
+
+[[objects.animator.matching]]
+name = "locomotion"
+bones = ["Foot.L", "Foot.R", "Pelvis"]
+blend_time = 0.12
+velocity_weight = 0.5
+trajectory_weight = 6.0
+
+[[objects.animator.matching.clips]]
+clip = "idle"
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "low"
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "launch"
+velocity = [0.0, 3.0, 0.0]
+tag = "air"
+
+[[objects.animator.matching.clips]]
+clip = "fall"
+velocity = [0.0, -4.0, 0.0]
+tag = "air"
+
+[[objects.animator.matching.clips]]
+clip = "walk_f"
+velocity = [0.0, 0.0, 2.325]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_fr"
+velocity = [-1.411, 0.0, 1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_r"
+velocity = [-1.53, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_br"
+velocity = [-1.411, 0.0, -1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_b"
+velocity = [0.0, 0.0, -2.325]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_bl"
+velocity = [1.411, 0.0, -1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_l"
+velocity = [1.53, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_fl"
+velocity = [1.411, 0.0, 1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_f"
+velocity = [0.0, 0.0, 4.83]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_fr"
+velocity = [-2.792, 0.0, 2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_r"
+velocity = [-2.856, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_br"
+velocity = [-2.792, 0.0, -2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_b"
+velocity = [0.0, 0.0, -4.83]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_bl"
+velocity = [2.792, 0.0, -2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_l"
+velocity = [2.856, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_fl"
+velocity = [2.792, 0.0, 2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_f"
+velocity = [0.0, 0.0, 0.83]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_fr"
+velocity = [-0.566, 0.0, 0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_r"
+velocity = [-0.65, 0.0, 0.0]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_br"
+velocity = [-0.566, 0.0, -0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_b"
+velocity = [0.0, 0.0, -0.83]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_bl"
+velocity = [0.566, 0.0, -0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_l"
+velocity = [0.65, 0.0, 0.0]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_fl"
+velocity = [0.566, 0.0, 0.566]
+tag = "crouch"
+
+[[objects]]
+id = "player_camera"
+name = "Camera"
+parent = "player"
+
+[objects.transform]
+position = [0.0, 0.65999997, -0.135]
+
+[objects.camera]
+active = true
+
+[objects.camera.cursor]
+hide_on_start = true
+lock_on_start = true
+
+[[objects]]
+id = "npc"
+name = "NPC Controller"
+
+[objects.transform]
+position = [2.0, 0.86, -3.0]
+rotation = [0.0, 146.31, 0.0]
+
+[objects.character_controller]
+radius = 0.43
+height = 0.84
+step_height = 0.24
+max_slope_deg = 45.0
+snap_distance = 0.2
+skin = 0.01
+push_strength = 1.0
+
+[objects.npc_controller]
+arrival_radius = 0.2
+repath_interval = 0.25
+
+[objects.npc_controller.locomotion]
+walk_speed = 2.325
+run_speed = 4.83
+crouch_speed = 0.83
+acceleration = 28.0
+braking = 36.0
+turn_speed_deg = 620.0
+crouch_height_ratio = 0.5952381
+crouch_time = 0.35
+jump_windup = 0.105
+jump_speed = 4.35
+gravity = 12.5
+terminal_speed = 9.0
+heavy_landing_speed = 6.0
+walk_step_length = 1.05
+run_step_length = 1.65
+crouch_step_length = 0.55
+
+[objects.npc_controller.profile]
+model = "npc_model"
+yaw_offset_deg = 180.0
+motion = "locomotion"
+pelvis = "Pelvis"
+spine = "Spine"
+head = "Head"
+blink = ["Blink.L", "Blink.R"]
+gaze = ["Gaze.L", "Gaze.R"]
+brow = ["Brow.L", "Brow.R"]
+smile = ["Smile.L", "Smile.R"]
+jaw = "Jaw"
+feet = ["Foot.L", "Foot.R"]
+hands = ["Hand.L", "Hand.R"]
+palms = ["Palm.L", "Palm.R"]
+hair = ["Locks", "Ends"]
+hem = "Breeze"
+
+[objects.vision]
+range = 15.0
+angle_deg = 90.0
+interval = 0.1
+eye_offset = [0.0, 0.6, 0.0]
+speed_sensitivity = 1.0
+crouch_multiplier = 0.25
+shadow_multiplier = 0.4
+occlusion = true
+
+[objects.hearing]
+range = 20.0
+interval = 0.1
+threshold = 1.0
+occluded_multiplier = 0.35
+
+[[objects]]
+id = "npc_model"
+name = "Mika"
+parent = "npc"
+
+[objects.transform]
+position = [0.0, -0.86, 0.0]
+rotation = [0.0, 180.0, 0.0]
+
+[objects.mesh_renderer]
+model = "/Characters/Mika/Mika.fbx"
+
+[objects.animator]
+clips = [
+    "/Characters/Mika/motions/idle.fbx",
+    "/Characters/Mika/motions/low.fbx",
+    "/Characters/Mika/motions/launch.fbx",
+    "/Characters/Mika/motions/fall.fbx",
+    "/Characters/Mika/motions/brace.fbx",
+    "/Characters/Mika/motions/walk_f.fbx",
+    "/Characters/Mika/motions/walk_fr.fbx",
+    "/Characters/Mika/motions/walk_r.fbx",
+    "/Characters/Mika/motions/walk_br.fbx",
+    "/Characters/Mika/motions/walk_b.fbx",
+    "/Characters/Mika/motions/walk_bl.fbx",
+    "/Characters/Mika/motions/walk_l.fbx",
+    "/Characters/Mika/motions/walk_fl.fbx",
+    "/Characters/Mika/motions/run_f.fbx",
+    "/Characters/Mika/motions/run_fr.fbx",
+    "/Characters/Mika/motions/run_r.fbx",
+    "/Characters/Mika/motions/run_br.fbx",
+    "/Characters/Mika/motions/run_b.fbx",
+    "/Characters/Mika/motions/run_bl.fbx",
+    "/Characters/Mika/motions/run_l.fbx",
+    "/Characters/Mika/motions/run_fl.fbx",
+    "/Characters/Mika/motions/crouch_f.fbx",
+    "/Characters/Mika/motions/crouch_fr.fbx",
+    "/Characters/Mika/motions/crouch_r.fbx",
+    "/Characters/Mika/motions/crouch_br.fbx",
+    "/Characters/Mika/motions/crouch_b.fbx",
+    "/Characters/Mika/motions/crouch_bl.fbx",
+    "/Characters/Mika/motions/crouch_l.fbx",
+    "/Characters/Mika/motions/crouch_fl.fbx",
+]
+default_motion = "locomotion"
+
+[[objects.animator.matching]]
+name = "locomotion"
+bones = ["Foot.L", "Foot.R", "Pelvis"]
+blend_time = 0.12
+velocity_weight = 0.5
+trajectory_weight = 6.0
+
+[[objects.animator.matching.clips]]
+clip = "idle"
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "low"
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "launch"
+velocity = [0.0, 3.0, 0.0]
+tag = "air"
+
+[[objects.animator.matching.clips]]
+clip = "fall"
+velocity = [0.0, -4.0, 0.0]
+tag = "air"
+
+[[objects.animator.matching.clips]]
+clip = "walk_f"
+velocity = [0.0, 0.0, 2.325]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_fr"
+velocity = [-1.411, 0.0, 1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_r"
+velocity = [-1.53, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_br"
+velocity = [-1.411, 0.0, -1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_b"
+velocity = [0.0, 0.0, -2.325]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_bl"
+velocity = [1.411, 0.0, -1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_l"
+velocity = [1.53, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_fl"
+velocity = [1.411, 0.0, 1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_f"
+velocity = [0.0, 0.0, 4.83]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_fr"
+velocity = [-2.792, 0.0, 2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_r"
+velocity = [-2.856, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_br"
+velocity = [-2.792, 0.0, -2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_b"
+velocity = [0.0, 0.0, -4.83]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_bl"
+velocity = [2.792, 0.0, -2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_l"
+velocity = [2.856, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_fl"
+velocity = [2.792, 0.0, 2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_f"
+velocity = [0.0, 0.0, 0.83]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_fr"
+velocity = [-0.566, 0.0, 0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_r"
+velocity = [-0.65, 0.0, 0.0]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_br"
+velocity = [-0.566, 0.0, -0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_b"
+velocity = [0.0, 0.0, -0.83]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_bl"
+velocity = [0.566, 0.0, -0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_l"
+velocity = [0.65, 0.0, 0.0]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_fl"
+velocity = [0.566, 0.0, 0.566]
+tag = "crouch"
+
+# The template cube spans -1 to +1 on each axis. Scale gives its half extents in metres.
+
+[[objects]]
+id = "floor"
+static = true
+[objects.transform]
+position = [0.0, -0.2, -4.0]
+scale = [11.0, 0.2, 9.0]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/paving.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "north_wall"
+static = true
+[objects.transform]
+position = [0.0, 1.4, -12.8]
+scale = [11.0, 1.4, 0.2]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/slate.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "north_band"
+static = true
+[objects.transform]
+position = [0.0, 2.38, -12.8]
+scale = [11.0, 0.08, 0.22]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/chalk.rvemat"]
+
+[[objects]]
+id = "south_wall"
+static = true
+[objects.transform]
+position = [0.0, 1.4, 4.8]
+scale = [11.0, 1.4, 0.2]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/slate.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "south_band"
+static = true
+[objects.transform]
+position = [0.0, 2.38, 4.8]
+scale = [11.0, 0.08, 0.22]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/chalk.rvemat"]
+
+[[objects]]
+id = "west_wall"
+static = true
+[objects.transform]
+position = [-10.8, 1.0, -4.0]
+scale = [0.2, 1.0, 8.6]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/slate.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "west_band"
+static = true
+[objects.transform]
+position = [-10.8, 1.72, -4.0]
+scale = [0.22, 0.06, 8.6]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+
+[[objects]]
+id = "east_wall"
+static = true
+[objects.transform]
+position = [10.8, 1.0, -4.0]
+scale = [0.2, 1.0, 8.6]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/slate.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "east_band"
+static = true
+[objects.transform]
+position = [10.8, 1.72, -4.0]
+scale = [0.22, 0.06, 8.6]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+
+# Six 18 cm steps and a ramp share a landing 1.08 m above the floor.
+
+[[objects]]
+id = "step_1"
+static = true
+[objects.transform]
+position = [-5.6, 0.09, -2.2]
+scale = [1.2, 0.09, 0.25]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "step_2"
+static = true
+[objects.transform]
+position = [-5.6, 0.18, -2.7]
+scale = [1.2, 0.18, 0.25]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/paving.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "step_3"
+static = true
+[objects.transform]
+position = [-5.6, 0.27, -3.2]
+scale = [1.2, 0.27, 0.25]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "step_4"
+static = true
+[objects.transform]
+position = [-5.6, 0.36, -3.7]
+scale = [1.2, 0.36, 0.25]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/paving.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "step_5"
+static = true
+[objects.transform]
+position = [-5.6, 0.45, -4.2]
+scale = [1.2, 0.45, 0.25]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "step_6"
+static = true
+[objects.transform]
+position = [-5.6, 0.54, -4.7]
+scale = [1.2, 0.54, 0.25]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/paving.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "landing"
+static = true
+[objects.transform]
+position = [-6.8, 0.54, -6.25]
+scale = [2.4, 0.54, 1.3]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "ramp"
+static = true
+[objects.transform]
+position = [-8.0, 0.384418, -2.73734]
+rotation = [13.495733, 0.0, 0.0]
+scale = [1.2, 0.16, 2.313893]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+# Clearance under the lintel is 1.45 m. The crouched capsule is 1.36 m tall.
+
+[[objects]]
+id = "tunnel_left"
+static = true
+[objects.transform]
+position = [-3.7, 0.725, -4.5]
+scale = [0.16, 0.725, 1.4]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/slate.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "tunnel_right"
+static = true
+[objects.transform]
+position = [-1.3, 0.725, -4.5]
+scale = [0.16, 0.725, 1.4]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/slate.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "lintel"
+static = true
+[objects.transform]
+position = [-2.5, 1.65, -4.5]
+scale = [1.36, 0.2, 1.4]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/amber.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "threshold"
+static = true
+[objects.transform]
+position = [-2.5, 0.003, -2.85]
+scale = [1.025, 0.003, 0.08]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/amber.rvemat"]
+
+# Sight break and four painted patrol stops. The east lane belongs to the spawned NPC.
+
+[[objects]]
+id = "cover"
+static = true
+[objects.transform]
+position = [2.5, 1.05, -6.0]
+scale = [1.4, 1.05, 0.3]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/coral.rvemat"]
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "cover_band"
+static = true
+[objects.transform]
+position = [2.5, 1.77, -6.0]
+scale = [1.405, 0.075, 0.31]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/chalk.rvemat"]
+
+[[objects]]
+id = "stop_1"
+static = true
+[objects.transform]
+position = [5.0, 0.003, -3.0]
+scale = [0.4, 0.003, 0.4]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/chalk.rvemat"]
+
+[[objects]]
+id = "stop_2"
+static = true
+[objects.transform]
+position = [5.0, 0.003, -9.0]
+scale = [0.4, 0.003, 0.4]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/chalk.rvemat"]
+
+[[objects]]
+id = "stop_3"
+static = true
+[objects.transform]
+position = [0.0, 0.003, -9.0]
+scale = [0.4, 0.003, 0.4]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/chalk.rvemat"]
+
+[[objects]]
+id = "stop_4"
+static = true
+[objects.transform]
+position = [0.0, 0.003, -3.0]
+scale = [0.4, 0.003, 0.4]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/chalk.rvemat"]
+
+[[objects]]
+id = "east_lane"
+static = true
+[objects.transform]
+position = [8.0, 0.003, -6.0]
+scale = [0.065, 0.003, 3.0]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+
+[[objects]]
+id = "lane_far"
+static = true
+[objects.transform]
+position = [8.0, 0.003, -9.0]
+scale = [0.675, 0.003, 0.08]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+
+[[objects]]
+id = "lane_near"
+static = true
+[objects.transform]
+position = [8.0, 0.003, -3.0]
+scale = [0.675, 0.003, 0.08]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+materials = ["/materials/teal.rvemat"]
+
+# The small amber crate is light enough to push. The two fixed crates form a jump test.
+
+[[objects]]
+id = "push_crate"
+[objects.transform]
+position = [3.2, 0.35, 0.6]
+scale = [0.7, 0.7, 0.7]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/amber.rvemat"]
+[objects.collider]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 1.0
+
+[[objects]]
+id = "low_crate"
+static = true
+[objects.transform]
+position = [5.2, 0.28, 0.5]
+scale = [1.45, 0.56, 1.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/teal.rvemat"]
+[objects.collider]
+
+[[objects]]
+id = "high_crate"
+static = true
+[objects.transform]
+position = [6.7, 0.56, 0.5]
+scale = [1.45, 1.12, 1.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/chalk.rvemat"]
+[objects.collider]
