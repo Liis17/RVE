@@ -387,6 +387,24 @@ pub(crate) fn convex_triangle_distance(
     Ok(gjk(&convex, &TriangleProxy { vertices })?.distance)
 }
 
+pub(crate) fn triangle_depth(
+    shape: &Shape,
+    pose: Pose,
+    vertices: [Vec3; 3],
+) -> Result<f32, NarrowphaseError> {
+    let contact = match shape {
+        Shape::Sphere { radius } => {
+            sphere_triangle_contact(pose.position, *radius, vertices, 0, false)?
+        }
+        _ => generic_contact(
+            &WorldShape::new(shape, pose)?,
+            &TriangleProxy { vertices },
+            0,
+        )?,
+    };
+    Ok(contact.map_or(0., |(_, point)| point.penetration))
+}
+
 fn sphere_sphere(
     center_a: Vec3,
     radius_a: f32,
@@ -1215,7 +1233,7 @@ fn invert_manifold(mut manifold: ContactManifold) -> ContactManifold {
     manifold
 }
 
-fn single_contact(
+pub(crate) fn single_contact(
     normal: Vec3,
     point_a: Vec3,
     point_b: Vec3,

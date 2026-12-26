@@ -6196,21 +6196,14 @@ fn script_cursor_change_is_published_after_update_once() {
     assert_eq!(sink.0.lock().unwrap().len(), states.len());
 }
 
-#[test]
-fn skinned_object_whose_palette_has_another_joint_count_is_dropped_from_skinning() {
-    // Регрессия: палитра другой длины не должна доходить до renderer и валить кадр.
-    let text = "[[assets]]\npath = \"/models/hero.fbx\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"hero\"\n[objects.mesh_renderer]\nmodel = \"/models/hero.fbx\"\n[objects.animator]\n";
-    let world =
-        World::from_document(&engine_scene::SceneDocument::parse("scene.rvescene", text).unwrap())
-            .unwrap();
-    let hero = world.handle("hero").unwrap();
+fn single_bone_model() -> engine_assets::Model {
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let model = std::sync::Arc::new(engine_assets::Model {
+    engine_assets::Model {
         lods: Vec::new(),
         meshes: Vec::new(),
         textures: Vec::new(),
@@ -6232,7 +6225,116 @@ fn skinned_object_whose_palette_has_another_joint_count_is_dropped_from_skinning
             }],
         }),
         animations: Vec::new(),
+    }
+}
+
+#[test]
+fn animation_markers_run_after_late_update_in_the_crossing_frame() {
+    let scene = r#"
+[[assets]]
+path = "/hero.lua"
+[[assets]]
+path = "/hero.fbx"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "hero"
+[objects.mesh_renderer]
+model = "/hero.fbx"
+[objects.animator]
+looping = false
+[[objects.lite_scripts]]
+path = "/hero.lua"
+"#;
+    let mut world =
+        World::from_document(&SceneDocument::parse("scene.rvescene", scene).unwrap()).unwrap();
+    let source = r#"
+local S = {}
+function S:on_update()
+  rve.log_info("update")
+  if rve.time.frame == 1 then
+    rve.start_coroutine(function()
+      rve.log_info("resume")
+    end)
+    rve.send("hero", "ordinary", true)
+    rve.timer.after(0.25, function() rve.log_info("timer") end)
+  end
+end
+function S:on_late_update()
+  if rve.time.frame == 1 then rve.find("hero"):play_animation("Walk", {loop=false}) end
+  rve.log_info("late")
+end
+function S:on_animation_marker(marker, motion, clip)
+  assert(motion == "Walk" and clip == "Walk")
+  rve.log_info(marker)
+  if rve.time.frame == 2 then
+    rve.send("hero", "reply", true)
+    local hero = rve.find("hero")
+    hero:play_animation("Walk", {loop=false})
+    hero:set_animation_speed(2)
+  end
+end
+function S:on_message(sender, name, value)
+  assert(sender == "hero")
+  if name == "animation_finished" then assert(value == "Walk") end
+  rve.log_info(name)
+end
+return S
+"#;
+    let sources = BTreeMap::from([("hero.lua".to_owned(), source.to_owned())]);
+    let mut scripts = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    let mut model = single_bone_model();
+    model.animations.push(engine_assets::ModelAnimation {
+        name: "Walk".into(),
+        duration: 0.5,
+        tracks: vec![],
+        markers: vec![engine_assets::ModelMarker {
+            name: "step".into(),
+            time: 0.5,
+        }],
+        file_marker_warnings: vec![],
+        marker_warnings: vec![],
     });
+    let mut animation = AnimationBridge::build(
+        &world,
+        |_| Ok(std::sync::Arc::new(model.clone())),
+        |_| Ok(std::sync::Arc::new(Vec::new())),
+    );
+    for frame in 1..=4 {
+        let time = engine_script::ScriptFrameTime::advance(
+            0.25,
+            1.0,
+            (frame - 1) as f64 * 0.25,
+            (frame - 1) as f64 * 0.25,
+            scripts.fixed_dt(),
+            frame,
+        );
+        super::update_scripts_and_animation(&mut scripts, &mut world, &mut animation, time);
+        let messages: Vec<_> = scripts
+            .drain_events()
+            .into_iter()
+            .map(|event| event.message)
+            .collect();
+        let expected = match frame {
+            2 => vec!["update", "resume", "ordinary", "timer", "late", "step"],
+            3 => vec!["update", "animation_finished", "reply", "late", "step"],
+            4 => vec!["update", "animation_finished", "late"],
+            _ => vec!["update", "late"],
+        };
+        assert_eq!(messages, expected, "frame {frame}");
+    }
+}
+
+#[test]
+fn skinned_object_whose_palette_has_another_joint_count_is_dropped_from_skinning() {
+    // Регрессия: палитра другой длины не должна доходить до renderer и валить кадр.
+    let text = "[[assets]]\npath = \"/models/hero.fbx\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"hero\"\n[objects.mesh_renderer]\nmodel = \"/models/hero.fbx\"\n[objects.animator]\n";
+    let world =
+        World::from_document(&engine_scene::SceneDocument::parse("scene.rvescene", text).unwrap())
+            .unwrap();
+    let hero = world.handle("hero").unwrap();
+    let model = std::sync::Arc::new(single_bone_model());
     // Палитра моста одна (одна кость), а меш объявлен с двумя костями.
     let animation = AnimationBridge::build(
         &world,

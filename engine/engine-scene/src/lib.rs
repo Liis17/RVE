@@ -108,13 +108,13 @@ pub use camera_settings::{
 };
 pub use color_lut::{CubeLut, CubeLutError, MAX_CUBE_LUT_SIZE, MIN_CUBE_LUT_SIZE};
 pub use document::{
-    CameraComponent, CameraCursor, CharacterControllerComponent, ColliderComponent, ColliderShape,
-    DirectionalLightComponent, EnvironmentComponent, HeavyScript, LAYER_COUNT, LOD_HYSTERESIS,
-    LiteScript, LodGroup, LodLevel, LodMode, MAX_LOD_LEVELS, MAX_SCREEN_SHADER_PARAMS,
-    MAX_SCREEN_SHADERS, MaterialAlphaMode, MaterialOverride, MeshRenderer, ParamValue,
-    PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SceneAsset,
-    SceneDocument, SceneError, SceneObject, SceneTransform, ScreenShaderRef, ScreenShaderStage,
-    SpotLightComponent,
+    CameraComponent, CameraCursor, CcdMode, CharacterControllerComponent, ColliderComponent,
+    ColliderShape, DirectionalLightComponent, EnvironmentComponent, HeavyScript, LAYER_COUNT,
+    LOD_HYSTERESIS, LiteScript, LodGroup, LodLevel, LodMode, MAX_LOD_LEVELS,
+    MAX_SCREEN_SHADER_PARAMS, MAX_SCREEN_SHADERS, MaterialAlphaMode, MaterialOverride,
+    MeshRenderer, ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent,
+    RigidBodyKind, SceneAsset, SceneDocument, SceneError, SceneObject, SceneTransform,
+    ScreenShaderRef, ScreenShaderStage, SpotLightComponent,
 };
 pub use params::{ComponentKind, ParamKind, ParamSchema, ParamSpec};
 pub use post_process::{

@@ -272,6 +272,7 @@ fn swapping_body_kinds_in_one_frame_recreates_the_joint() {
             mass: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.05,
+            ccd: Default::default(),
             gravity_scale: 1.0,
             lock_rotation: false,
         });

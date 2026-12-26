@@ -99,8 +99,11 @@ fn animation_marker_probe_factory(_: &Params) -> Result<Box<dyn Script>, String>
 impl Script for AnimationMarkerProbe {
     fn on_animation_marker(&mut self, ctx: &mut Context<'_>, marker: &rve_sdk::AnimationMarker) {
         ctx.log_info(format!(
-            "marker {} {} {}",
-            marker.marker, marker.motion, marker.clip
+            "marker {} {} {} at {}",
+            marker.marker,
+            marker.motion,
+            marker.clip,
+            ctx.time().frame
         ));
     }
 
@@ -1365,19 +1368,20 @@ fn rust_guest_receives_animation_marker_fields() {
     let library = library();
     let mut host = load_host(&world, &library);
     let camera = world.handle("camera").unwrap();
-    host.queue_animation_markers(
-        &world,
-        [(
-            camera,
-            "walk".to_owned(),
-            "walk.fbx".to_owned(),
-            "footstep".to_owned(),
-        )],
+    host.update_frame_with_animation(
+        &mut world,
+        crate::ScriptFrameTime {
+            frame: 7,
+            ..Default::default()
+        },
+        |_, _| vec![(camera, "walk".into(), "walk.fbx".into(), "footstep".into())],
     );
-
-    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
-
-    assert_eq!(message_list(&mut host), ["marker footstep walk walk.fbx"]);
+    assert_eq!(
+        message_list(&mut host),
+        ["marker footstep walk walk.fbx at 7"]
+    );
+    host.update(&mut world, 0.0, ScriptTime::default());
+    assert!(message_list(&mut host).is_empty());
 }
 
 #[test]
@@ -7191,7 +7195,7 @@ impl Script for WindProbe {
 #[test]
 fn abi34_wind_read_partial_update_and_atomic_validation() {
     let _guard = test_lock();
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
     let mut world = world("[[objects]]\nid='wind'\n[[objects.heavy_scripts]]\nname='WindProbe'");
     let library = library();
     let mut host = load_host(&world, &library);

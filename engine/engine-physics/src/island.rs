@@ -163,6 +163,7 @@ mod tests {
                     PairKey::new(*first, *second),
                     ActivePair {
                         kind: *kind,
+                        additional: vec![],
                         manifold: None,
                     },
                 )
