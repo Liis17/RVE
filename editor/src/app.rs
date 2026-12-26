@@ -1,5 +1,7 @@
 //! Приложение редактора: окно, цикл кадра egui + renderer и выполнение действий.
 
+mod asset_viewer;
+
 use crate::acoustic_bake::{AcousticBakeManager, AcousticBakeStatus};
 use crate::asset_watch::{AssetChanges, AssetWatcher, ChangeBatch};
 use crate::autosave::{AUTOSAVE_INTERVAL, AutosaveStore, autosave_due};
@@ -739,6 +741,9 @@ impl EditorApp {
         build_scripts: bool,
         discard: bool,
     ) -> Result<(), String> {
+        if self.state.viewer.is_some() {
+            return Err("close the asset viewer first".into());
+        }
         if self.state.is_playing() {
             return Err("stop Play before opening a project".to_owned());
         }
@@ -760,6 +765,9 @@ impl EditorApp {
     }
 
     pub(crate) fn mcp_open_scene(&mut self, path: &str, discard: bool) -> Result<(), String> {
+        if self.state.viewer.is_some() {
+            return Err("close the asset viewer first".into());
+        }
         if self.state.is_playing() {
             return Err("stop Play before opening a scene".to_owned());
         }
@@ -770,6 +778,9 @@ impl EditorApp {
     }
 
     pub(crate) fn mcp_new_scene(&mut self, discard: bool) -> Result<(), String> {
+        if self.state.viewer.is_some() {
+            return Err("close the asset viewer first".into());
+        }
         if self.state.project.is_none() {
             return Err("project is not open".to_owned());
         }
@@ -818,6 +829,9 @@ impl EditorApp {
         network: Option<bool>,
         build_scripts: bool,
     ) -> Result<String, String> {
+        if self.state.viewer.is_some() {
+            return Err("close the asset viewer first".into());
+        }
         if self.state.is_playing() || self.state.pending_play {
             return Err("Play is already running or starting".to_owned());
         }
@@ -915,6 +929,9 @@ impl EditorApp {
     }
 
     pub(crate) fn mcp_create_prefab(&mut self, id: &str) -> Result<String, String> {
+        if self.state.asset_preview() {
+            return Err("scene edits are unavailable in asset previews".into());
+        }
         if self.state.is_playing() {
             return Err("stop Play before editing the scene".to_owned());
         }
@@ -922,6 +939,9 @@ impl EditorApp {
     }
 
     pub(crate) fn mcp_apply_to_prefab(&mut self, id: &str) -> Result<String, String> {
+        if self.state.asset_preview() {
+            return Err("scene edits are unavailable in asset previews".into());
+        }
         if self.state.is_playing() {
             return Err("stop Play before editing the scene".to_owned());
         }
@@ -954,7 +974,16 @@ impl EditorApp {
         }
     }
 
+    fn reset_terrain_compression(&mut self) {
+        self.state.compression.reset(|id| {
+            if let Some(gpu) = &mut self.gpu {
+                let _ = gpu.renderer.clear_terrain_preview(id);
+            }
+        });
+    }
+
     fn cancel_project_jobs(&mut self) {
+        self.reset_terrain_compression();
         self.state.build_settings = None;
         self.state.terrain_generate.reset();
         self.state.terrain_geo_import.close();
@@ -1097,7 +1126,9 @@ impl EditorApp {
             return;
         };
         self.user_settings.recent_projects = self.state.recent_projects.clone();
-        self.user_settings.layout = Some(self.dock.clone());
+        let mut layout = self.dock.clone();
+        crate::layout::remove_asset(&mut layout);
+        self.user_settings.layout = Some(layout);
         self.user_settings
             .pinned_tabs
             .clone_from(&self.state.dock_pins.tabs);
@@ -1147,6 +1178,9 @@ impl EditorApp {
     }
 
     fn apply_asset_changes(&mut self, changes: AssetChanges) {
+        if let Some(viewer) = &mut self.state.viewer {
+            viewer.changes.extend(changes.clone());
+        }
         self.state.project_previews.changed(&changes);
         let scene_file_changed = self
             .state
@@ -1419,7 +1453,7 @@ impl EditorApp {
 
     /// Записывает копию изменённой сцены не чаще `AUTOSAVE_INTERVAL`.
     fn autosave_tick(&mut self) {
-        if self.state.terrain_generate.modal_open() {
+        if self.state.terrain_generate.modal_open() || self.state.asset_preview() {
             return;
         }
         let Some(scene) = &self.state.scene else {
@@ -1449,6 +1483,7 @@ impl EditorApp {
         let revision = scene.revision();
         // Пока решение о копии прошлого сеанса не принято, её нельзя перезаписать.
         if self.state.recovery_prompt.is_some()
+            || self.state.asset_preview()
             || !scene.document_is_dirty()
             || self.autosaved_revision == Some(revision)
         {
@@ -1486,7 +1521,8 @@ impl EditorApp {
     /// Срок следующего автосохранения, если в сцене есть незаписанные изменения.
     fn autosave_deadline(&self) -> Option<Instant> {
         let scene = self.state.scene.as_ref()?;
-        let waiting = scene.document_is_dirty()
+        let waiting = !self.state.asset_preview()
+            && scene.document_is_dirty()
             && !self.state.is_playing()
             && self.state.recovery_prompt.is_none()
             && self.autosaved_revision != Some(scene.revision());
@@ -1588,12 +1624,15 @@ impl EditorApp {
     }
 
     fn set_scene(&mut self, scene: EditorScene) {
+        self.reset_terrain_compression();
         if let Some(scene) = &mut self.state.scene {
             scene.commit_terrain_stroke();
         }
         self.state.terrain_generate.reset();
-        self.state.nav_bake.reset();
-        self.acoustic_bake.reset();
+        if self.state.viewer.is_none() {
+            self.state.nav_bake.reset();
+            self.acoustic_bake.reset();
+        }
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
         self.state.scene_replaced();
@@ -1605,7 +1644,9 @@ impl EditorApp {
 
     /// Спрашивает о несохранённых изменениях перед действием, отбрасывающим сцену.
     fn run_guarded(&mut self, action: Action) {
-        if self.state.has_unsaved_changes() {
+        if self.state.viewer.is_some() && !matches!(action, Action::BuildPlayerAt { .. }) {
+            self.request_asset(Action::LeaveAsset(Box::new(action)));
+        } else if self.state.has_unsaved_changes() {
             self.state.unsaved_prompt = Some(UnsavedPrompt { then: action });
         } else {
             self.run_confirmed(action);
@@ -1614,6 +1655,20 @@ impl EditorApp {
 
     fn run_confirmed(&mut self, action: Action) {
         match action {
+            Action::OpenAsset(path) => {
+                if let Err(error) = self.open_asset(path) {
+                    self.state.log.error(error);
+                }
+            }
+            Action::CloseAsset => self.close_asset(),
+            Action::LeaveAsset(then) => {
+                self.close_asset();
+                if *then == Action::Play {
+                    self.start_play();
+                } else {
+                    self.run_guarded(*then);
+                }
+            }
             Action::NewScene => self.new_scene(),
             Action::OpenScene(Some(path)) => self.open_scene(&path),
             Action::OpenScene(None) => {
@@ -1952,6 +2007,15 @@ impl EditorApp {
     }
 
     fn save(&mut self, choose_path: bool) -> bool {
+        if self.state.viewer.is_some() && (!choose_path || self.state.asset_preview()) {
+            return match self.save_asset() {
+                Ok(()) => true,
+                Err(error) => {
+                    self.state.log.error(error);
+                    false
+                }
+            };
+        }
         if let Err(error) = self.state.save_project_prefabs() {
             self.state.log.error(error);
             return false;
@@ -2005,6 +2069,9 @@ impl EditorApp {
     }
 
     fn save_target(&mut self, target: VirtualPath) -> Result<(), String> {
+        if self.state.asset_preview() {
+            return Err("Предпросмотр нельзя сохранить как сцену".into());
+        }
         let existing = self
             .state
             .scene
@@ -2019,6 +2086,9 @@ impl EditorApp {
             .map_err(|error| error.to_string())?;
         scene.save_terrains(project.assets_dir.root())?;
         scene.save(&file, target.clone())?;
+        if let Some(viewer) = &mut self.state.viewer {
+            viewer.path = target.as_str().to_owned();
+        }
         if !scene.document().is_prefab() {
             self.remember_scene(target.as_str());
         }
@@ -2031,7 +2101,9 @@ impl EditorApp {
         self.refresh_tree_only();
         self.remove_autosave(existing.as_ref());
         self.remove_autosave(Some(&target));
-        self.schedule_acoustic_bake_after_save();
+        if self.state.viewer.is_none() {
+            self.schedule_acoustic_bake_after_save();
+        }
         Ok(())
     }
 
@@ -2480,6 +2552,9 @@ impl EditorApp {
                 continue;
             }
             match action {
+                action @ (Action::OpenAsset(_) | Action::CloseAsset | Action::LeaveAsset(_)) => {
+                    self.request_asset(action);
+                }
                 Action::Save => {
                     if !self.state.is_playing() {
                         self.save(false);
@@ -2528,6 +2603,9 @@ impl EditorApp {
                         self.schedule_acoustic_bake_after_material_save();
                     }
                 }
+                Action::Play if self.state.viewer.is_some() => {
+                    self.request_asset(Action::LeaveAsset(Box::new(Action::Play)));
+                }
                 Action::Play => self.start_play(),
                 Action::Stop => self.stop_play(),
                 Action::NewProject => {
@@ -2575,10 +2653,17 @@ impl EditorApp {
                         self.run_guarded(action);
                     }
                 }
+                Action::Discard(then)
+                    if matches!(*then, Action::OpenAsset(_) | Action::BuildPlayerAt { .. }) =>
+                {
+                    // Сборка читает файлы с диска, а open_asset проверяет новый ресурс до замены.
+                    self.run_confirmed(*then);
+                }
                 Action::Discard(then) => {
-                    // При экспорте Discard означает «собрать с диска», а не бросить работу
-                    // в редакторе. Не удалять её единственную актуальную копию восстановления.
-                    if !matches!(&*then, Action::BuildPlayerAt { .. }) {
+                    if self.state.viewing_tree() {
+                        self.state.tree_document = None;
+                        self.state.tree_preview.clear();
+                    } else if !self.state.asset_preview() {
                         let scene = self
                             .state
                             .scene
@@ -2609,6 +2694,17 @@ impl EditorApp {
                 Action::CloseProjectRepair => self.state.project_repair = None,
                 Action::SaveThen(then) => {
                     if self.save(false) {
+                        if self.state.viewer.is_some() {
+                            if matches!(*then, Action::BuildPlayerAt { .. })
+                                && self.state.has_unsaved_changes()
+                            {
+                                self.close_asset();
+                                self.run_guarded(*then);
+                            } else {
+                                self.run_confirmed(*then);
+                            }
+                            continue;
+                        }
                         match self.state.save_project_prefabs() {
                             Ok(()) => self.run_confirmed(*then),
                             Err(error) => self.state.log.error(error),
@@ -2660,10 +2756,17 @@ impl EditorApp {
             title.push_str(" — ");
             title.push_str(&project.settings.name);
         }
-        if let Some(scene) = &self.state.scene {
+        if let Some(scene) = self.state.main_scene() {
             title.push_str(" — ");
             title.push_str(scene.path().map_or("untitled", |path| path.as_str()));
             if scene.is_dirty() {
+                title.push('*');
+            }
+        }
+        if let Some(viewer) = &self.state.viewer {
+            title.push_str(" — ");
+            title.push_str(&viewer.path);
+            if self.state.viewer_dirty() {
                 title.push('*');
             }
         }
@@ -3522,7 +3625,16 @@ fn render_scene_frame(
             &scene_frame.terrains,
             parts.log,
         )?;
-        let scene_terrain_frames = scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
+        let mut scene_terrain_frames =
+            scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
+        scene.sync_compression(
+            renderer,
+            parts.project,
+            parts.scene,
+            parts.compression,
+            playing || scene_size.is_none(),
+            &mut scene_terrain_frames,
+        );
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
@@ -3583,6 +3695,7 @@ fn render_scene_frame(
         )
     };
     state.placement_preview_bounds = placement_bounds;
+    ui::asset_viewer::fit(state);
     state.pending_frame = still_loading;
     if let Some(project) = state.project.as_ref() {
         scene.sync_screen_shaders(
@@ -4379,7 +4492,20 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
-        let terrain_preview_pending = self.state.terrain_generate.needs_poll();
+        let view = self.state.scene_view;
+        let drawable = self.gpu.is_some()
+            && self.state.scene.is_some()
+            && self.state.project.is_some()
+            && !self.state.is_playing()
+            && view.visible
+            && !view.size.contains(&0);
+        let compression_pending = self.state.compression.poll(drawable, |id| {
+            if let Some(gpu) = &mut self.gpu {
+                let _ = gpu.renderer.clear_terrain_preview(id);
+            }
+        });
+        let terrain_preview_pending =
+            self.state.terrain_generate.needs_poll() || compression_pending;
         let selected = self.state.scene.as_ref().and_then(|s| {
             let object = s.selected_object()?;
             let entry = s.terrain_for_object(&object.id)?;
@@ -4460,11 +4586,11 @@ impl WindowHandler for EditorApp {
         }
         self.state.terrain_generate.finish_tracking();
         let geo_import_pending = self.state.terrain_geo_import.needs_poll();
-        if let Some((level, message)) = self
-            .state
-            .terrain_geo_import
-            .poll(self.state.scene.as_mut(), playing)
-        {
+        let import_scene = match &mut self.state.viewer {
+            Some(viewer) => viewer.scene.as_mut(),
+            None => self.state.scene.as_mut(),
+        };
+        if let Some((level, message)) = self.state.terrain_geo_import.poll(import_scene, playing) {
             self.state.log.push(level, message);
             self.refresh_tree_only();
         }
@@ -5397,7 +5523,7 @@ mod tests {
     }
 
     /// Временный проект без сцен; копии в нём пишутся через `AutosaveStore`.
-    fn temp_project(name: &str) -> std::path::PathBuf {
+    pub(super) fn temp_project(name: &str) -> std::path::PathBuf {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

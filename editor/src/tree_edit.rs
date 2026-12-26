@@ -265,6 +265,10 @@ pub fn create(assets: &AssetsDir, folder: &str, name: &str) -> Result<String, St
 
 /// Открывает дерево в окне. Несохранённые правки другого дерева сначала требуют выбора.
 pub fn open(state: &mut EditorState, path: &str) {
+    if state.viewing_tree() {
+        state.action(Action::OpenAsset(path.to_owned()));
+        return;
+    }
     state.tree_editor_requested = true;
     if state
         .tree_document

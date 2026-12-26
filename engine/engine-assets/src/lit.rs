@@ -32,12 +32,12 @@ impl LitMap {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LitTexture {
     map: LitMap,
     width: u32,
     height: u32,
-    data: Vec<u8>,
+    data: std::sync::Arc<Vec<u8>>,
 }
 
 fn word(data: &[u8], i: usize) -> u32 {
@@ -69,21 +69,29 @@ impl LitTexture {
             map,
             width,
             height,
-            data,
+            data: data.into(),
         };
         if t.block_bytes()? != t.data.len() {
             return Err("invalid Lit texture size".into());
         }
         Ok(t)
     }
-    fn block_bytes(&self) -> Result<usize, String> {
-        if self.width == 0
-            || self.height == 0
-            || u64::from(self.width) * u64::from(self.height) > super::PNG_DECODE_LIMIT as u64 / 4
-            || self.levels().map(|(w, h, _)| w * h * 4).sum::<usize>() > super::PNG_DECODE_LIMIT
-        {
+    /// Bound the complete RGBA8 fallback chain before reading or encoding pixels.
+    pub fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
+        if width == 0 || height == 0 {
             return Err("invalid Lit texture dimensions".into());
         }
+        let mut remaining = super::PNG_DECODE_LIMIT as u64 / 4;
+        for n in 0..=width.max(height).ilog2() {
+            let pixels = u64::from((width >> n).max(1)) * u64::from((height >> n).max(1));
+            remaining = remaining
+                .checked_sub(pixels)
+                .ok_or("Lit RGBA8 mip chain exceeds 512 MiB")?;
+        }
+        Ok(())
+    }
+    fn block_bytes(&self) -> Result<usize, String> {
+        Self::validate_dimensions(self.width, self.height)?;
         Ok(self.levels().map(|(_, _, len)| len).sum())
     }
     // Exact header comparison also excludes aliases, overlapping ranges and unsupported metadata.
@@ -181,7 +189,7 @@ impl LitTexture {
             map,
             width: word(bytes, 20),
             height: word(bytes, 24),
-            data: Vec::new(),
+            data: Default::default(),
         };
         let len = t.block_bytes()?;
         if len > bytes.len() || len > remaining {
@@ -196,16 +204,25 @@ impl LitTexture {
             data.extend_from_slice(&bytes[end - l..end]);
             end -= l
         }
-        t.data = data;
+        t.data = data.into();
 
         Ok(t)
     }
     pub fn rgba(&self) -> Vec<u8> {
+        self.decode(4)
+    }
+
+    /// Decode a BC4 chain directly into the terrain height array staging format.
+    pub fn red(&self) -> Option<Vec<u8>> {
+        (self.map == LitMap::Occlusion).then(|| self.decode(1))
+    }
+
+    fn decode(&self, stride: usize) -> Vec<u8> {
         let mut src = self.data.chunks_exact(self.map.block());
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.levels().map(|(w, h, _)| w * h * stride).sum());
         for (w, h, _) in self.levels() {
             let base = out.len();
-            out.resize(base + w * h * 4, 0);
+            out.resize(base + w * h * stride, 0);
             for y in (0..h).step_by(4) {
                 for x in (0..w).step_by(4) {
                     let block = src.next().unwrap();
@@ -226,9 +243,11 @@ impl LitTexture {
                     };
                     for j in 0..4.min(h - y) {
                         for i in 0..4.min(w - x) {
-                            let p = base + ((y + j) * w + x + i) * 4;
+                            let p = base + ((y + j) * w + x + i) * stride;
                             let q = (j * 4 + i) * channels;
-                            out[p + 3] = 255;
+                            if stride == 4 {
+                                out[p + 3] = 255;
+                            }
                             out[p..p + channels].copy_from_slice(&pixels[q..q + channels])
                         }
                     }
@@ -253,7 +272,12 @@ pub const SLOTS: [LitMap; 5] = [
     LitMap::Occlusion,
 ];
 pub fn manifest_path(source: &str) -> String {
-    format!("/rve/lit/v1/{}.maps", source.trim_start_matches('/'))
+    let version = if source.to_ascii_lowercase().ends_with(".rveterrain") {
+        "terrain/v1"
+    } else {
+        "v1"
+    };
+    format!("/rve/lit/{version}/{}.maps", source.trim_start_matches('/'))
 }
 pub fn payload_path(owner: &str, hash: &[u8; 32]) -> String {
     format!(
@@ -278,7 +302,82 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainMaps {
+    pub size: [u32; 2],
+    pub bc5: bool,
+    pub layers: Vec<(u8, bool, [f32; 4])>,
+}
+
+impl TerrainMaps {
+    pub fn append(&self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.size.into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend([self.bc5 as u8, self.layers.len() as u8]);
+        for (id, height, mean) in &self.layers {
+            bytes.extend([*id, *height as u8]);
+            bytes.extend(mean.iter().flat_map(|v| v.to_le_bytes()));
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let count = *bytes.get(9)? as usize;
+        if !(1..=32).contains(&count) || bytes[8] > 1 {
+            return None;
+        }
+        let size = [word(bytes, 0), word(bytes, 4)];
+        let bc5 = bytes[8] != 0;
+        terrain_map_bytes(size, count, [true, bc5, true]).ok()?;
+        let mut layers = Vec::new();
+        let end = 10 + 18 * count;
+        for row in bytes.get(10..end)?.as_chunks::<18>().0 {
+            let mean: [f32; 4] = std::array::from_fn(|i| f32::from_bits(word(row, 2 + 4 * i)));
+            if row[1] > 1 || !mean.iter().all(|v| (0.0..=1.0).contains(v)) {
+                return None;
+            }
+            layers.push((row[0], row[1] != 0, mean));
+        }
+        Some((Self { size, bc5, layers }, &bytes[end..]))
+    }
+}
+
+/// Physical bytes, counting repeated layers, partial edge blocks and every mip.
+/// Independent of the deduplicated archive budget. Bound one RGBA working chain too.
+pub fn terrain_map_bytes(
+    [w, h]: [u32; 2],
+    count: usize,
+    direct: [bool; 3],
+) -> Result<usize, String> {
+    if w == 0
+        || h == 0
+        || !(1..=32).contains(&count)
+        || u64::from(w) * u64::from(h) > MAX_LIT_BYTES as u64 / 4
+    {
+        return Err("invalid terrain map dimensions or layer count".into());
+    }
+    LitTexture::validate_dimensions(w, h)?;
+    let mut total = 0u64;
+    for level in 0..=w.max(h).ilog2() {
+        let (x, y) = (
+            u64::from((w >> level).max(1)),
+            u64::from((h >> level).max(1)),
+        );
+        for ((bc, block), bpp) in direct.into_iter().zip([16, 16, 8]).zip([4, 4, 1]) {
+            total += if bc {
+                x.div_ceil(4) * y.div_ceil(4) * block
+            } else {
+                x * y * bpp
+            };
+        }
+    }
+    total *= count as u64;
+    if total > MAX_LIT_BYTES as u64 {
+        return Err(format!("terrain arrays exceed 512 MiB ({total} bytes)"));
+    }
+    Ok(total as usize)
+}
+
 pub struct Manifest {
+    pub terrain: Option<TerrainMaps>,
     pub owner: String,
     pub entries: Vec<Entry>,
 }
@@ -310,10 +409,12 @@ impl Assets {
             Err(e) if is_missing_texture_candidate(&e) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
+        let terrain = name.starts_with("/rve/lit/terrain/");
         let limit = remaining.min(MAX_LIT_ENTRIES);
         checked_size(
             stat.size,
-            MAX_TABLE_BYTES - (MAX_LIT_ENTRIES - limit) * ENTRY_SIZE,
+            MAX_TABLE_BYTES + if terrain { 10 + 32 * 18 } else { 0 }
+                - (MAX_LIT_ENTRIES - limit) * ENTRY_SIZE,
             &name,
         )?;
         let bytes = self.read_asset(&name, &path).map_err(|e| e.to_string())?;
@@ -324,6 +425,12 @@ impl Assets {
         let end = bytes.iter().position(|b| *b == 0).ok_or_else(bad)?;
         let (owner, records) = (&bytes[..end], &bytes[end + 1..]);
         let owner = std::str::from_utf8(owner).map_err(|_| bad())?;
+        let (terrain, records) = if terrain {
+            let (metadata, rest) = TerrainMaps::parse(records).ok_or_else(bad)?;
+            (Some(metadata), rest)
+        } else {
+            (None, records)
+        };
         if owner.is_empty()
             || owner.len() > 64
             || !owner
@@ -350,7 +457,23 @@ impl Assets {
                 hash: row[6..].try_into().unwrap(),
             })
         }
+        if let Some(meta) = &terrain {
+            let expected = meta.layers.iter().flat_map(|(id, _, _)| {
+                [LitMap::Base, LitMap::Normal, LitMap::Occlusion]
+                    .into_iter()
+                    .filter(|m| meta.bc5 || *m != LitMap::Normal)
+                    .map(|m| (u32::from(*id), m, false))
+            });
+            if !entries
+                .iter()
+                .map(|e| (e.part, e.map, e.blend))
+                .eq(expected)
+            {
+                return Err(bad());
+            }
+        }
         Ok(Some(Manifest {
+            terrain,
             owner: owner.into(),
             entries,
         }))
@@ -465,6 +588,45 @@ impl Assets {
 mod tests {
     use super::*;
     #[test]
+    fn terrain_physical_budget_counts_defaults_repeats_and_mixed_fallback() {
+        assert_eq!(terrain_map_bytes([1, 1], 32, [true; 3]).unwrap(), 32 * 40);
+        assert_eq!(
+            terrain_map_bytes([3, 5], 2, [true, false, true]).unwrap(),
+            2 * (4 * 24 + 18 * 4)
+        );
+        assert_eq!(
+            terrain_map_bytes([2048; 2], 8, [false; 3]).unwrap(),
+            5_592_405 * 9 * 8
+        );
+        assert!(terrain_map_bytes([4096; 2], 32, [false; 3]).is_err());
+        assert!(terrain_map_bytes([4096; 2], 8, [true; 3]).is_ok());
+        assert!(terrain_map_bytes([4096; 2], 8, [true, false, true]).is_err());
+        assert!(terrain_map_bytes([u32::MAX; 2], 1, [true; 3]).is_err());
+    }
+
+    #[test]
+    fn terrain_table_checks_flags_dimensions_and_means() {
+        let meta = TerrainMaps {
+            size: [7, 3],
+            bc5: true,
+            layers: vec![(42, false, [0.5; 4])],
+        };
+        let mut bytes = vec![];
+        meta.append(&mut bytes);
+        assert_eq!(TerrainMaps::parse(&bytes).unwrap().0, meta);
+        for len in 0..bytes.len() {
+            assert!(TerrainMaps::parse(&bytes[..len]).is_none())
+        }
+        for offset in [8, 9, 11] {
+            let mut bad = bytes.clone();
+            bad[offset] = 255;
+            assert!(TerrainMaps::parse(&bad).is_none());
+        }
+        bytes[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(TerrainMaps::parse(&bytes).is_none());
+    }
+
+    #[test]
     fn independent_bc5_ktx2_layout() {
         // Independent 1x1 fixture. DFD words follow Khronos KTX-Software 186a0b4a,
         // external/dfdutils/vk2dfd.inl and createdfd.c, c_BC5 / s_UNORM.
@@ -496,6 +658,10 @@ mod tests {
     fn bc4_known_block_and_profile_bounds() {
         let t = LitTexture::new(LitMap::Occlusion, 1, 1, vec![42, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert_eq!(t.rgba(), [42, 0, 0, 255]);
+        assert_eq!(t.red().unwrap(), [42]);
+        let npot =
+            LitTexture::new(LitMap::Occlusion, 3, 5, [42, 0, 0, 0, 0, 0, 0, 0].repeat(4)).unwrap();
+        assert_eq!(npot.red().unwrap(), [42; 18]);
         let bytes = t.encode();
         assert!(LitTexture::parse(LitMap::Normal, &bytes).is_err());
         for offset in [

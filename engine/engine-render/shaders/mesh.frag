@@ -860,6 +860,10 @@ TerrainLayerSurface terrain_layer_projection(
             sampler2DArray(terrain_layer_normals, terrain_material_sampler),
             array_uv, gradient_x, gradient_y
         ).xyz * 2.0 - 1.0;
+        // A negative layer count marks XY-only normals, including decoded BC5.
+        if (terrain_layer_params.terrain_params.z < 0.0) {
+            sampled_normal.z = sqrt(max(0.0, 1.0 - dot(sampled_normal.xy, sampled_normal.xy)));
+        }
         vec3 base_normal = terrain_unproject_normal(
             geometric_normal, geometric_normal, projection
         );
@@ -942,6 +946,10 @@ TerrainLayerSurface terrain_layer_projection(
                 sampler2DArray(terrain_layer_normals, terrain_material_sampler),
                 array_uv, uv_gradient_x[index], uv_gradient_y[index]
             ).xyz * 2.0 - 1.0;
+            // A negative layer count marks XY-only normals, including decoded BC5.
+            if (terrain_layer_params.terrain_params.z < 0.0) {
+                sampled_normal.z = sqrt(max(0.0, 1.0 - dot(sampled_normal.xy, sampled_normal.xy)));
+            }
             sampled_normal.xy = transpose(rotations[index]) * sampled_normal.xy;
             vec3 base_normal = terrain_unproject_normal(
                 geometric_normal, geometric_normal, projection

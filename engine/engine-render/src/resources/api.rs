@@ -5,7 +5,7 @@ use crate::*;
 fn supports_bc(
     enabled: bool,
     features: vk::FormatFeatureFlags,
-    (w, h, levels): (u32, u32, u32),
+    (w, h, levels, layers): (u32, u32, u32, u32),
     properties: impl FnOnce() -> Result<vk::ImageFormatProperties, vk::Result>,
 ) -> Result<bool, RenderError> {
     let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
@@ -15,9 +15,10 @@ fn supports_bc(
         return Ok(false);
     }
     match properties() {
-        Ok(p) => {
-            Ok(w <= p.max_extent.width && h <= p.max_extent.height && levels <= p.max_mip_levels)
-        }
+        Ok(p) => Ok(w <= p.max_extent.width
+            && h <= p.max_extent.height
+            && levels <= p.max_mip_levels
+            && layers <= p.max_array_layers),
         Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -310,6 +311,44 @@ impl Renderer {
         Ok(TextureId(self.textures.len() - 1))
     }
 
+    pub(crate) fn supports_sampled_array(
+        &self,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        levels: u32,
+        layers: u32,
+    ) -> Result<bool, RenderError> {
+        let instance = self.instance()?;
+        let gpu = self.physical_device;
+        // SAFETY: the selected physical device belongs to this instance.
+        unsafe {
+            supports_bc(
+                matches!(
+                    format,
+                    vk::Format::R8_UNORM | vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM
+                ) || instance
+                    .get_physical_device_features(gpu)
+                    .texture_compression_bc
+                    != 0,
+                instance
+                    .get_physical_device_format_properties(gpu, format)
+                    .optimal_tiling_features,
+                (w, h, levels, layers),
+                || {
+                    instance.get_physical_device_image_format_properties(
+                        gpu,
+                        format,
+                        vk::ImageType::TYPE_2D,
+                        vk::ImageTiling::OPTIMAL,
+                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageCreateFlags::empty(),
+                    )
+                },
+            )
+        }
+    }
+
     /// Copies every cooked level, decoding blocks only for unsupported device formats.
     pub fn create_lit_texture(
         &mut self,
@@ -324,31 +363,7 @@ impl Renderer {
         } else {
             TextureColorSpace::Linear
         };
-        let instance = self.instance()?;
-        let gpu = self.physical_device;
-        // SAFETY: the selected physical device belongs to this instance.
-        let direct = unsafe {
-            supports_bc(
-                instance
-                    .get_physical_device_features(gpu)
-                    .texture_compression_bc
-                    != 0,
-                instance
-                    .get_physical_device_format_properties(gpu, format)
-                    .optimal_tiling_features,
-                (w, h, levels),
-                || {
-                    instance.get_physical_device_image_format_properties(
-                        gpu,
-                        format,
-                        vk::ImageType::TYPE_2D,
-                        vk::ImageTiling::OPTIMAL,
-                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                        vk::ImageCreateFlags::empty(),
-                    )
-                },
-            )?
-        };
+        let direct = self.supports_sampled_array(format, w, h, levels, 1)?;
         let slot = self.reserve_texture_slot()?;
         let rgba;
         let (storage, bytes) = if direct {
@@ -900,10 +915,12 @@ fn partial_bc_support_is_independent_of_descriptor_slots() {
                 depth: 1,
             },
             max_mip_levels: 4,
+            max_array_layers: 1,
             ..Default::default()
         })
     };
-    let size = (8, 8, 4);
+    let size = (8, 8, 4, 1);
+    assert!(!supports_bc(true, full, (8, 8, 4, 2), properties).unwrap());
     for bindless in [false, true] {
         let slots = bindless.then(|| SlotTable::new(1));
         for (flags, direct) in [
@@ -922,7 +939,7 @@ fn partial_bc_support_is_independent_of_descriptor_slots() {
         }
     }
     assert!(!supports_bc(false, full, size, || unreachable!()).unwrap());
-    assert!(!supports_bc(true, full, (16, 8, 5), properties).unwrap());
+    assert!(!supports_bc(true, full, (16, 8, 5, 1), properties).unwrap());
     assert!(
         !supports_bc(true, full, size, || Err(
             vk::Result::ERROR_FORMAT_NOT_SUPPORTED

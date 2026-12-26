@@ -201,6 +201,12 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
         return;
     };
 
+    let playing = state.is_playing();
+    let entries = state.scene.as_ref().unwrap().terrains();
+    let slot = entries.slot_for_path(path).unwrap();
+    state
+        .compression
+        .inspector(ui, (entries.registry_id, slot), playing);
     ui.horizontal(|ui| {
         ui.label(if dirty {
             "Unsaved terrain changes"
@@ -933,7 +939,11 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
     match kind {
         AssetKind::Scene | AssetKind::Prefab => {
             if ui.button("Open").clicked() {
-                state.action(Action::OpenScene(Some(path.to_owned())));
+                state.action(if kind == AssetKind::Prefab {
+                    Action::OpenAsset(path.to_owned())
+                } else {
+                    Action::OpenScene(Some(path.to_owned()))
+                });
             }
         }
         AssetKind::Ui => {

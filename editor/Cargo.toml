@@ -1,6 +1,6 @@
 [package]
 name = "rve-editor"
-version = "0.112.0"
+version = "0.114.0"
 edition.workspace = true
 license.workspace = true
 
@@ -35,7 +35,7 @@ engine-project = { path = "../engine/engine-project" }
 engine-render = { path = "../engine/engine-render" }
 engine-resources = { path = "../engine/engine-resources" }
 engine-scene = { path = "../engine/engine-scene" }
-engine-scene-render = { path = "../engine/engine-scene-render" }
+engine-scene-render = { path = "../engine/engine-scene-render", features = ["compression"] }
 engine-terrain-gen = { path = "../engine/engine-terrain-gen" }
 engine-terrain = { path = "../engine/engine-terrain" }
 engine-tree = { path = "../engine/engine-tree" }

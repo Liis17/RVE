@@ -98,7 +98,7 @@ impl AssetChanges {
         })
     }
 
-    fn extend(&mut self, mut other: Self) {
+    pub(crate) fn extend(&mut self, mut other: Self) {
         self.paths.extend(other.paths.drain());
         self.directory_paths.extend(other.directory_paths.drain());
         self.tree_changed |= other.tree_changed;

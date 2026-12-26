@@ -315,8 +315,9 @@ mod tests {
         create_terrain_project(root.path());
 
         let summary = check_project(root.path()).unwrap();
-        assert!(summary.to_string().contains("ресурсов 4"));
-        assert!(summary.to_string().contains("архив scene-main: ресурсов 4"));
+        // The scene stays in base. Its archive owns three originals, far data, the table and three chains.
+        assert_eq!(summary.resources, 9);
+        assert!(summary.to_string().contains("архив scene-main: ресурсов 8"));
     }
 
     #[test]

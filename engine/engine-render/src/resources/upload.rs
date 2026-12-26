@@ -90,19 +90,10 @@ impl Renderer {
         }
     }
 
-    /// `data` — либо базовый уровень, либо вся mip-цепочка.
-    pub(crate) fn upload_image(
-        &mut self,
-        format: vk::Format,
-        mip_levels: u32,
-        width: u32,
-        height: u32,
-        data: &[u8],
-        source: MipSource,
-    ) -> Result<(DeviceImage, u64), RenderError> {
+    fn reserve_image_upload(&mut self, len: usize) -> Result<(), RenderError> {
         let instance = self.instance()?.clone();
         let device = self.device()?.clone();
-        let layout = upload_data_layout(0, data.len(), self.upload_alignment).ok_or(
+        let layout = upload_data_layout(0, len, self.upload_alignment).ok_or(
             RenderError::InvalidTexture("размер данных текстуры переполняет DeviceSize".to_owned()),
         )?;
         let capacity = upload_batch_capacity(layout.1, self.upload_alignment).ok_or(
@@ -113,7 +104,7 @@ impl Renderer {
                 batch.oversized,
                 batch.cursor,
                 batch.capacity,
-                data.len(),
+                len,
                 self.upload_alignment,
             )
         });
@@ -137,6 +128,84 @@ impl Renderer {
             )?);
             self.next_upload_serial = next_serial;
         }
+        Ok(())
+    }
+
+    /// Record one complete array slice in the ordinary transfer batch. Keep the image
+    /// alive even if the terrain is cancelled or construction fails before publication.
+    pub(crate) fn upload_array_mips(
+        &mut self,
+        image: &Arc<DeviceImage>,
+        layer: u32,
+        format: vk::Format,
+        [w, h]: [u32; 2],
+        data: &[u8],
+    ) -> Result<u64, RenderError> {
+        let levels = mip_level_count(w, h);
+        let mut len = 0;
+        let mut copies = Vec::new();
+        for n in 0..levels {
+            let width = (w >> n).max(1);
+            let height = (h >> n).max(1);
+            let (x, y) = (width as usize, height as usize);
+            let bytes = match format {
+                vk::Format::BC7_SRGB_BLOCK | vk::Format::BC5_UNORM_BLOCK => {
+                    x.div_ceil(4) * y.div_ceil(4) * 16
+                }
+                vk::Format::BC4_UNORM_BLOCK => x.div_ceil(4) * y.div_ceil(4) * 8,
+                vk::Format::R8_UNORM => x * y,
+                _ => x * y * 4,
+            };
+            copies.push((n, len, bytes, vk::Extent2D { width, height }));
+            len += bytes;
+        }
+        if len != data.len() {
+            return Err(RenderError::InvalidTexture(
+                "invalid array mip chain".into(),
+            ));
+        }
+        let padded: usize = copies
+            .iter()
+            .map(|(_, _, bytes, _)| bytes.next_multiple_of(4))
+            .sum();
+        self.reserve_image_upload(padded)?;
+        let batch = self.pending_upload.as_mut().expect("reserved image upload");
+        let (base, end) = upload_data_layout(batch.cursor, padded, self.upload_alignment)
+            .expect("reserved staging range");
+        let mut cursor = base;
+        let mut regions = Vec::with_capacity(copies.len());
+        for (level, start, bytes, extent) in copies {
+            batch
+                .staging
+                .write_at(cursor, &data[start..start + bytes])?;
+            regions.push((level, cursor, extent));
+            cursor += bytes.next_multiple_of(4);
+        }
+        batch.arrays.push(image.clone());
+        batch.record_image_upload(
+            image.image,
+            w,
+            h,
+            levels,
+            (MipUploadPlan::Copies(regions), base, layer),
+            MipSource::AllLevels,
+        );
+        batch.cursor = end;
+        Ok(batch.serial)
+    }
+
+    pub(crate) fn upload_image(
+        &mut self,
+        format: vk::Format,
+        mip_levels: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        source: MipSource,
+    ) -> Result<(DeviceImage, u64), RenderError> {
+        let instance = self.instance()?.clone();
+        let device = self.device()?.clone();
+        self.reserve_image_upload(data.len())?;
         let image = DeviceImage::new(
             &instance,
             &device,
@@ -177,7 +246,7 @@ impl Renderer {
             width,
             height,
             mip_levels,
-            (plan, layout.0),
+            (plan, layout.0, 0),
             source,
         );
         batch.cursor = layout.1;
@@ -882,6 +951,7 @@ pub(crate) struct TransferCommands {
 /// Fence сигналит graphics-часть, которая ждёт семафор transfer-части, поэтому одного
 /// fence достаточно для освобождения staging и обоих command pool.
 pub(crate) struct UploadBatch {
+    arrays: Vec<Arc<DeviceImage>>,
     pub(crate) device: ash::Device,
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
@@ -948,6 +1018,7 @@ impl UploadBatch {
         let (command_pool, command_buffer) = begin_upload_commands(device, queues.graphics_family)?;
         // Дальше частично созданная пачка освобождается своим Drop.
         let mut batch = Self {
+            arrays: Vec::new(),
             device: device.clone(),
             command_pool,
             command_buffer,
@@ -1069,18 +1140,23 @@ impl UploadBatch {
         &self,
         image: vk::Image,
         level: u32,
+        layer: u32,
         buffer_offset: usize,
         extent: vk::Extent2D,
     ) {
         let region = [vk::BufferImageCopy::default()
             .buffer_offset(buffer_offset as vk::DeviceSize)
-            .image_subresource(color_subresource_layers().mip_level(level))
+            .image_subresource(
+                color_subresource_layers()
+                    .mip_level(level)
+                    .base_array_layer(layer),
+            )
             .image_extent(vk::Extent3D {
                 width: extent.width,
                 height: extent.height,
                 depth: 1,
             })];
-        // SAFETY: the staging range holds exactly this level's RGBA8 texels at an aligned offset.
+        // SAFETY: the staging range holds exactly this level's texels or compressed blocks at an aligned offset.
         unsafe {
             self.device.cmd_copy_buffer_to_image(
                 self.copy_command_buffer(),
@@ -1098,22 +1174,26 @@ impl UploadBatch {
         width: u32,
         height: u32,
         mip_levels: u32,
-        (plan, buffer_offset): (MipUploadPlan, usize),
+        (plan, buffer_offset, layer): (MipUploadPlan, usize, u32),
         source: MipSource,
     ) {
         let copy_buffer = self.copy_command_buffer();
-        let barriers = image_upload_barriers(image, mip_levels, source, self.ownership);
+        let mut barriers = image_upload_barriers(image, mip_levels, source, self.ownership);
+        barriers.before_copy.subresource_range.base_array_layer = layer;
+        for barrier in barriers.release.iter_mut().chain(&mut barriers.acquire) {
+            barrier.subresource_range.base_array_layer = layer;
+        }
         pipeline_barrier(&self.device, copy_buffer, barriers.before_copy);
 
         let blit = match plan {
             MipUploadPlan::Copies(levels) => {
                 for (level, offset, extent) in levels {
-                    self.record_level_copy(image, level, offset, extent);
+                    self.record_level_copy(image, level, layer, offset, extent);
                 }
                 false
             }
             MipUploadPlan::Blit => {
-                self.record_level_copy(image, 0, buffer_offset, vk::Extent2D { width, height });
+                self.record_level_copy(image, 0, 0, buffer_offset, vk::Extent2D { width, height });
                 true
             }
         };

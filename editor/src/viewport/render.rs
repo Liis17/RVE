@@ -16,7 +16,7 @@ use crate::viewport::image_loader::{DecodedImage, ImageKind, ImageLoader};
 use crate::viewport::model_loader::ModelLoader;
 use crate::viewport::placement::{PlacementCache, PlacementPreview};
 use engine_animation::{AnimationBridge, PaletteRemap};
-use engine_assets::{Assets, Model, ModelSkeleton, TextureData, decode_png};
+use engine_assets::{Assets, Model, ModelSkeleton, decode_png};
 use engine_files::VirtualPath;
 use engine_render::AlphaMode;
 use engine_render::{
@@ -142,6 +142,18 @@ impl<Id> Default for TerrainResources<Id> {
     }
 }
 impl<Id> TerrainResources<Id> {
+    fn compression_target(&self, key: TerrainKey, entry: &EditorTerrain) -> Option<Id>
+    where
+        Id: Copy,
+    {
+        let gpu = self.get(&key)?;
+        (self.suspended != Some(key)
+            && entry.render_error().is_none()
+            && !entry.manifest_render_dirty()
+            && !self.uploads.contains_key(&key))
+        .then_some(gpu.id)
+    }
+
     fn needs_redraw(&self) -> bool {
         !self.uploads.is_empty() || self.retired.values().any(|retired| !retired.is_empty())
     }
@@ -260,7 +272,12 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         ) {
             return Ok(None);
         }
-        let maps = load_terrain_maps(self.project, entry).map_err(RenderError::InvalidTerrain)?;
+        let maps = load_terrain_maps(
+            &self.project.assets,
+            entry,
+            self.renderer.max_texture_size(),
+        )
+        .map_err(RenderError::InvalidTerrain)?;
         for warning in &maps.warnings {
             log.warn(format!("{}: {warning}", entry.path()));
         }
@@ -270,6 +287,10 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         render_desc.cell_size *= self.cell_multiplier as f32;
         render_desc.lod_base_distance *= self.cell_multiplier as f32;
         let mut resources = FoliageGpuResources::default();
+        // A layer PNG reload also replaces the GPU terrain backing the compression preview.
+        resources
+            .dependencies
+            .extend(crate::terrain_compression::sources(desc).map(str::to_owned));
         let result = (|| {
             for (source, target) in desc
                 .foliage_types
@@ -494,60 +515,54 @@ pub(super) fn prepare_foliage_assets(
 }
 
 fn load_terrain_maps(
-    project: &OpenProject,
+    assets: &Assets,
     entry: &EditorTerrain,
+    max_texture_size: u32,
 ) -> Result<TerrainLayerMaps, String> {
-    let layers = &entry.terrain().desc().layers;
-    let images = layers
+    let desc = entry.terrain().desc();
+    let paths = crate::terrain_compression::sources(desc).collect::<BTreeSet<_>>();
+    let mut size = [0; 2];
+    for &path in &paths {
+        let [w, h] =
+            crate::terrain_compression::dimensions(assets, path, entry.created_file(path))?;
+        size = [size[0].max(w), size[1].max(h)];
+    }
+    if size.into_iter().max().unwrap() > max_texture_size {
+        return Err(format!(
+            "terrain layer size {size:?} exceeds GPU limit {max_texture_size}"
+        ));
+    }
+    engine_assets::lit::terrain_map_bytes(size, desc.layers.len(), [false; 3])?;
+
+    let mut images = HashMap::new();
+    for path in paths {
+        let t = if let Some(bytes) = entry.created_file(path) {
+            decode_png(bytes).map_err(|e| format!("{path}: {e}"))?
+        } else {
+            assets.load_texture(path).map_err(|e| e.to_string())?
+        };
+        if t.width > size[0] || t.height > size[1] {
+            return Err(format!("terrain texture {path} changed during loading"));
+        }
+        images.insert(path, t);
+    }
+    let image = |path: &str| {
+        let t = &images[path];
+        TerrainImage {
+            size: [t.width, t.height],
+            rgba: &t.rgba,
+        }
+    };
+    let layers = desc
+        .layers
         .iter()
-        .map(|layer| {
-            Ok((
-                load_terrain_image(project, entry, &layer.albedo)?,
-                layer
-                    .normal
-                    .as_deref()
-                    .map(|path| load_terrain_image(project, entry, path))
-                    .transpose()?,
-                layer
-                    .height
-                    .as_deref()
-                    .map(|path| load_terrain_image(project, entry, path))
-                    .transpose()?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let layer_images = images
-        .iter()
-        .map(|(albedo, normal, height)| TerrainLayerImages {
-            albedo: TerrainImage {
-                size: [albedo.width, albedo.height],
-                rgba: &albedo.rgba,
-            },
-            normal: normal.as_ref().map(|image| TerrainImage {
-                size: [image.width, image.height],
-                rgba: &image.rgba,
-            }),
-            height: height.as_ref().map(|image| TerrainImage {
-                size: [image.width, image.height],
-                rgba: &image.rgba,
-            }),
+        .map(|layer| TerrainLayerImages {
+            albedo: image(&layer.albedo),
+            normal: layer.normal.as_deref().map(image),
+            height: layer.height.as_deref().map(image),
         })
         .collect::<Vec<_>>();
-    terrain_layer_maps(&layer_images)
-}
-
-fn load_terrain_image(
-    project: &OpenProject,
-    entry: &EditorTerrain,
-    path: &str,
-) -> Result<TextureData, String> {
-    if let Some(bytes) = entry.created_file(path) {
-        return decode_png(bytes);
-    }
-    project
-        .assets
-        .load_texture(path)
-        .map_err(|error| error.to_string())
+    terrain_layer_maps(&layers)
 }
 
 fn terrain_chunk_buffers(
@@ -1796,6 +1811,30 @@ impl SceneRenderer {
         }
         Ok(())
     }
+    pub fn sync_compression(
+        &self,
+        renderer: &mut Renderer,
+        project: &OpenProject,
+        scene: &EditorScene,
+        preview: &mut crate::terrain_compression::Preview,
+        playing: bool,
+        frames: &mut [TerrainFrame],
+    ) {
+        preview.sync(
+            renderer,
+            project,
+            scene.terrains(),
+            |key| {
+                if playing {
+                    return None;
+                }
+                self.terrains
+                    .compression_target(key, scene.terrains().by_slot(key.1)?)
+            },
+            frames,
+        );
+    }
+
     pub fn scene_terrain_frames(
         &self,
         scene: &EditorScene,
@@ -1810,6 +1849,7 @@ impl SceneRenderer {
         )
         .into_iter()
         .map(|(id, origin, casts_shadow)| TerrainFrame {
+            compressed_preview: false,
             id,
             origin,
             casts_shadow,
@@ -1868,6 +1908,7 @@ impl SceneRenderer {
         }
         Ok(terrain_draws(&self.terrains, scene.terrains(), instances)
             .map(|(id, instance)| TerrainFrame {
+                compressed_preview: false,
                 id,
                 origin: instance.origin,
                 casts_shadow: instance.casts_shadow,
@@ -1988,8 +2029,7 @@ impl SceneRenderer {
         Ok(())
     }
 
-    /// Перезагружает ресурсы по изменённым зависимостям. Тирейны пересоздаются
-    /// только при изменении зависимостей растительности, включая каталоги и rescan.
+    /// Перезагружает ресурсы по изменённым зависимостям, включая карты слоёв и растительность.
     pub fn reload_changed(
         &mut self,
         renderer: &mut Renderer,
@@ -7654,6 +7694,88 @@ active = true
             test.sync();
         }
         assert!(test.publisher.live.is_empty());
+    }
+
+    #[test]
+    fn original_terrain_probes_unsaved_headers_before_decoding_and_resampling() {
+        use engine_terrain::{TerrainDesc, TerrainLayer};
+        let probe = |width, height, count, limit, full| {
+            let mut bytes = Vec::new();
+            drop(
+                png::Encoder::new(&mut bytes, width, height)
+                    .write_header()
+                    .unwrap(),
+            );
+            bytes.truncate(33);
+            let layers = (0..count)
+                .map(|id| TerrainLayer::new(id, format!("Layer {id}"), "/earth.png"))
+                .collect();
+            let mut entries = EditorTerrains::default();
+            let edit = entries
+                .creation_edit(
+                    "earth.rveterrain".into(),
+                    Terrain::new(TerrainDesc::new(layers)).unwrap(),
+                    [(
+                        "earth.png".into(),
+                        if full {
+                            crate::terrain_edit::grey_albedo_png().unwrap()
+                        } else {
+                            bytes
+                        },
+                    )]
+                    .into(),
+                )
+                .unwrap();
+            entries.apply_edit(&edit, true).unwrap();
+            load_terrain_maps(
+                &Assets::new("unused"),
+                entries.by_slot(edit.slot()).unwrap(),
+                limit,
+            )
+        };
+        // Only IHDR is present. Neither error should depend on the missing pixel stream.
+        assert!(
+            probe(4096, 4096, 3, 8192, false)
+                .unwrap_err()
+                .contains("512 MiB")
+        );
+        assert!(
+            probe(4096, 1, 1, 2048, false)
+                .unwrap_err()
+                .contains("GPU limit")
+        );
+        assert!(probe(8, 8, 1, 2048, false).is_err());
+        let maps = probe(256, 256, 2, 256, true).unwrap();
+        assert_eq!(maps.size, [256; 2]);
+        assert_eq!(maps.layers[0].albedo, maps.layers[1].albedo);
+    }
+
+    #[test]
+    fn failed_png_reload_blocks_compression_of_retained_id_until_retry_publishes() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let target = |t: &TerrainTest| {
+            t.resources
+                .compression_target(key, t.terrains.by_slot(0).unwrap())
+        };
+        // An unsaved chunk change keeps the manifest and original resource in place.
+        test.replace_chunk();
+        assert_eq!(target(&test), Some(1));
+        restart_terrain_upload(&mut test.publisher, &mut test.resources, key).unwrap();
+        assert_eq!(target(&test), None);
+        test.publisher.fail_create = true;
+        test.sync();
+        assert!(test.resources.uploads.is_empty());
+        assert_eq!(test.resources[&key].id, 1);
+        assert!(test.terrains.by_slot(0).unwrap().render_error().is_some());
+        assert_eq!(target(&test), None);
+        assert!(!test.resources.needs_redraw());
+        test.terrains.iter_mut().next().unwrap().retry_render();
+        assert_eq!(target(&test), None);
+        test.publisher.fail_create = false;
+        test.sync();
+        assert_eq!(test.publisher.destroyed, [1]);
+        assert_eq!(target(&test), Some(3));
     }
 
     #[test]

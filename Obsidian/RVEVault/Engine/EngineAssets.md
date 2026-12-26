@@ -4,6 +4,8 @@ Parent: [[Index]]
 
 `engine/engine-assets/src/tree.rs` загружает `.rvetree` через [[Engine/EngineTree]] без FBX. `Assets::build_tree` принимает параметры из памяти. Пустые части пропускаются, вид части определяет материал. Листья используют двустороннюю маску.
 
+TerrainMaps в engine/engine-assets/src/lit.rs хранит общий размер, режим нормалей и упорядоченные id, has_height и средний цвет. Для каждого слоя проверяются роли Base, Normal (при BC5) и Occlusion (красный канал высоты). LitTexture разделяет буфер блоков между потребителями. Для карт слоёв texture_dimensions читает только PNG IHDR. Декодер проверяет размер своего выхода и RGBA8 до выделения буферов. LitTexture::validate_dimensions проверяет всю цепочку RGBA8 до кодирования и при чтении KTX2. Для карточек проверка по IHDR выполняется до декодирования в сборке и предпросмотре.
+
 ## Назначение
 
 `engine-assets` загружает FBX, glTF 2.0 (`.gltf`, `.glb`), [[Glossary#Готовая модель|готовые модели]], текстуры PNG и environment panoramas Radiance HDR в память CPU. `Assets::with_resources` читает байты через [[Engine/EngineResources]] из loose files или RVEPAK; `Assets::new(root)` сохраняет совместимый файловый API. Крейт не зависит от renderer; `engine-runtime`, редактор и [[Engine/Sandbox]] переводят CPU-данные в ресурсы [[Engine/EngineRender]].
