@@ -29,6 +29,7 @@ pub mod post_process;
 pub mod prefab;
 pub mod shader_asset;
 pub mod sound_asset;
+pub mod spline;
 pub mod terrain;
 pub mod transform;
 pub mod ui_canvas;
@@ -86,10 +87,10 @@ pub use network::{
     NetworkIdentityComponent, NetworkTransformComponent, PeerId, SERVER_PEER_ID, scene_net_id,
 };
 pub use particles::{
-    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_PARTICLE_CURVE_KEYS,
-    ParticleBlendMode, ParticleBurstComponent, ParticleCollisionComponent,
+    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_MESH_PARTICLE_CAPACITY,
+    MAX_PARTICLE_CURVE_KEYS, ParticleBlendMode, ParticleBurstComponent, ParticleCollisionComponent,
     ParticleColorKeyComponent, ParticleEmitterComponent, ParticleFlipbookComponent,
-    ParticleShapeComponent, ParticleSizeKeyComponent,
+    ParticleRenderMode, ParticleShapeComponent, ParticleSizeKeyComponent,
 };
 pub use physics_material::{CombineMode, PhysicsMaterialError, PhysicsMaterialSettings};
 pub use shader_asset::{
@@ -102,6 +103,10 @@ pub use sound_asset::{
     MAX_SOUND_EVENT_PARAMETERS, SOUND_EVENT_EXTENSION, SoundClipNode, SoundCurve, SoundEvent,
     SoundEventCatalog, SoundLayerNode, SoundModifiers, SoundNode, SoundParameter, SoundRandomNode,
     SoundSwitchCase, SoundSwitchNode, evaluate_curve,
+};
+pub use spline::{
+    MAX_SPLINE_POINTS, SplineComponent, SplineError, SplineKind, SplinePoint, SplineSample,
+    spline_problem,
 };
 pub use terrain::{TerrainComponent, TerrainInstance};
 pub use ui_canvas::UiCanvasComponent;
@@ -135,6 +140,7 @@ pub use prefab::{
 pub use world::{
     EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState,
     LocalTransform, LodSelector, LodSphere, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance,
-    ObjectEdit, ObjectHandle, ParticleEmitterInstance, SceneFrame, SceneReplacement, SceneWarning,
-    SpawnOptions, World, WorldObject, quat_from_yxz_degrees, yxz_degrees_from_quat,
+    ObjectEdit, ObjectHandle, ParticleEmitterInstance, ParticleMeshInstance, SceneFrame,
+    SceneReplacement, SceneWarning, SpawnOptions, World, WorldObject, quat_from_yxz_degrees,
+    yxz_degrees_from_quat,
 };

@@ -58,6 +58,7 @@ use engine_scene::camera::Camera;
 use engine_scene::world::LightState;
 use engine_scene::world::MeshMaterialParams;
 use engine_scene::{LocalLightState, ObjectHandle, SceneDocument, SpawnOptions, World};
+use engine_scene_render::ParticleCommandQueue;
 use engine_script::ScriptLoadOptions;
 use engine_script::{
     Key, ScriptEvent, ScriptEventLevel, ScriptHost, ScriptInterruptHandle, ScriptTime,
@@ -609,7 +610,7 @@ struct FakeBackend {
     #[cfg(feature = "dev-console")]
     debug_views: Option<mpsc::Sender<engine_render::DebugView>>,
     /// Пачки команд частиц, принятые `apply_particle_commands`: тест считает применения.
-    applied_particles: Option<mpsc::Sender<Vec<engine_scene::world::ParticleCommand>>>,
+    applied_particles: Option<mpsc::Sender<ParticleCommandQueue>>,
 }
 
 impl RenderBackend for FakeBackend {
@@ -657,9 +658,9 @@ impl RenderBackend for FakeBackend {
         }
     }
 
-    fn apply_particle_commands(&mut self, commands: &[engine_scene::world::ParticleCommand]) {
+    fn apply_particle_commands(&mut self, commands: &ParticleCommandQueue) {
         if let Some(applied) = &self.applied_particles {
-            let _ = applied.send(commands.to_vec());
+            let _ = applied.send(commands.clone());
         }
     }
 
@@ -722,7 +723,7 @@ fn render_test_snapshot(
         backend,
         snapshot,
         history,
-        &mut Vec::new(),
+        &mut ParticleCommandQueue::default(),
         paused,
         640,
         480,
@@ -878,7 +879,7 @@ fn empty_snapshot() -> FrameSnapshot {
         leaf_obstacles: Vec::new(),
         terrain_output: None,
         terrains: Vec::new(),
-        particle_commands: Vec::new(),
+        particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
@@ -933,7 +934,7 @@ fn motion_snapshot(
         leaf_obstacles: Vec::new(),
         terrain_output: None,
         terrains: Vec::new(),
-        particle_commands: Vec::new(),
+        particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
@@ -1186,6 +1187,116 @@ fn snapshots_take_probes_only_from_the_current_scene() {
     assert!(!probe.sphere);
     assert!(snapshot("").reflection_probes.is_empty());
     assert!(empty_snapshot().reflection_probes.is_empty());
+}
+
+#[test]
+fn mesh_emitter_snapshot_follows_the_objects_gpu_parts() {
+    let document = SceneDocument::parse(
+        "scene.rvescene",
+        "[[assets]]\npath=\"rock.fbx\"\n[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"debris\"\n[objects.mesh_renderer]\nmodel=\"rock.fbx\"\n[objects.particle_emitter]\nrender_mode=\"mesh\"\n",
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let debris = world.handle("debris").unwrap();
+    let mut gpu = GpuSceneTable::default();
+    let parts = |world: &mut World, gpu: &GpuSceneTable| {
+        let (frame, _) = world.build_frame();
+        let snapshot = make_snapshot(
+            frame,
+            world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::default(),
+        )
+        .unwrap();
+        assert!(snapshot.draws.is_empty(), "саму модель объект не рисует");
+        let mesh = snapshot.particles[0].mesh.clone().unwrap();
+        (
+            mesh.visible,
+            mesh.parts
+                .iter()
+                .map(|part| (part.mesh, part.material.unwrap()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // Ресурсы тяжёлого префаба ещё грузятся: эмиттер есть, рисовать нечего.
+    assert_eq!(parts(&mut world, &gpu), (true, Vec::new()));
+    let model = vec![
+        (fake_mesh_id(1), fake_material_id(2)),
+        (fake_mesh_id(3), fake_material_id(4)),
+    ];
+    gpu.by_object.insert(debris, vec![model.clone()]);
+    assert_eq!(parts(&mut world, &gpu), (true, model));
+    // set_material и set_material_params заменяют материалы в той же таблице.
+    let replaced = vec![
+        (fake_mesh_id(1), fake_material_id(9)),
+        (fake_mesh_id(3), fake_material_id(9)),
+    ];
+    gpu.by_object.insert(debris, vec![replaced.clone()]);
+    world.set_mesh_visible(debris, false).unwrap();
+    assert_eq!(parts(&mut world, &gpu), (false, replaced));
+}
+
+#[test]
+fn background_burst_keeps_the_place_of_its_tick() {
+    let world = World::from_document(
+        &SceneDocument::parse(
+            "particles.rvescene",
+            "[[assets]]\npath=\"/fx.lua\"\n[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"fx\"\n[objects.particle_emitter]\n[[objects.lite_scripts]]\npath=\"/fx.lua\"\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let waiting = clock.observe_waits();
+    let scripts = start_test_scripts_with_clock(
+        world,
+        &[(
+            "fx.lua",
+            "local S = {}\nfunction S:on_update()\n  self.x = (self.x or 0) + 1\n  self.object:set_world_position({x = self.x, y = 0, z = 0})\n  if self.x <= 2 then self.object:particles_emit(3) end\nend\nreturn S\n",
+        )],
+        PreparedPrefabs::default(),
+        None,
+        Arc::clone(&clock),
+    );
+    scripts
+        .control
+        .send(ScriptControl::Background(true))
+        .unwrap();
+    scripts
+        .control
+        .send(ScriptControl::Go(Box::default()))
+        .unwrap();
+    for _ in 0..2 {
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("фоновое ожидание тика");
+        clock.advance(Duration::from_secs(1));
+        scripts
+            .control
+            .send(ScriptControl::Go(Box::default()))
+            .unwrap();
+    }
+    waiting
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ожидание после двух фоновых тиков");
+    scripts
+        .control
+        .send(ScriptControl::Background(false))
+        .unwrap();
+    let frame = scripts
+        .frames
+        .recv_timeout(Duration::from_secs(2))
+        .expect("кадр после выхода из фона");
+    assert_eq!(frame.particles[0].transform[3][0], 3.0);
+    let places = frame
+        .particle_commands
+        .iter()
+        .map(|placed| placed.transform[3][0])
+        .collect::<Vec<_>>();
+    assert_eq!(places, [1.0, 2.0]);
+    shutdown_test_scripts(scripts);
 }
 
 #[test]
@@ -1716,12 +1827,31 @@ fn paused_render_notifies_scripts_to_tick_in_background() {
     let _ = frame_tx;
 }
 
-fn snapshot_with_particle_commands(
-    commands: Vec<engine_scene::world::ParticleCommand>,
-) -> Arc<FrameSnapshot> {
+fn snapshot_with_particle_commands(commands: ParticleCommandQueue) -> Arc<FrameSnapshot> {
     let mut snapshot = empty_snapshot();
     snapshot.particle_commands = commands;
     Arc::new(snapshot)
+}
+
+/// Команды одного тика, в котором объект `first` стоит в точке `x`.
+fn particle_tick(
+    x: f32,
+    command: impl FnOnce(ObjectHandle) -> engine_scene::world::ParticleCommand,
+) -> ParticleCommandQueue {
+    let document = SceneDocument::parse(
+        "particles.rvescene",
+        "[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"first\"\n[objects.particle_emitter]\n",
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let object = world.handle("first").unwrap();
+    world
+        .set_world_position(object, Vec3::new(x, 0.0, 0.0))
+        .unwrap();
+    world.recalculate_world_matrices();
+    let mut queue = ParticleCommandQueue::default();
+    queue.push_tick(&world, [command(object)]);
+    queue
 }
 
 #[test]
@@ -1734,8 +1864,11 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
         applied_particles: Some(applied_tx),
         ..Default::default()
     };
-    let command = engine_scene::world::ParticleCommand::Restart {
-        object: motion_test_handles().1,
+    let burst = |x| {
+        particle_tick(x, |object| engine_scene::world::ParticleCommand::Burst {
+            object,
+            count: 5,
+        })
     };
     let worker = std::thread::spawn(move || {
         render_loop(
@@ -1755,12 +1888,13 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
         script_rx.recv().unwrap(),
         ScriptControl::Background(true)
     ));
-    // Снимок с командой принят на паузе и заменён следующим: команда не должна пропасть.
+    // Снимок с командой принят на паузе и заменён следующим: выброс не должен пропасть и
+    // сохраняет место, где объект стоял в своём тике.
     frame_tx
-        .send(snapshot_with_particle_commands(vec![command]))
+        .send(snapshot_with_particle_commands(burst(1.0)))
         .unwrap();
     frame_tx
-        .send(snapshot_with_particle_commands(Vec::new()))
+        .send(snapshot_with_particle_commands(burst(8.0)))
         .unwrap();
     control_tx.send(RenderControl::Occluded(false)).unwrap();
     assert!(matches!(
@@ -1768,13 +1902,21 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
         ScriptControl::Background(false)
     ));
     frame_tx
-        .send(snapshot_with_particle_commands(Vec::new()))
+        .send(snapshot_with_particle_commands(
+            ParticleCommandQueue::default(),
+        ))
         .unwrap();
     control_tx.send(RenderControl::Shutdown).unwrap();
     assert!(worker.join().unwrap().is_ok());
     assert_eq!(
-        applied_rx.try_iter().collect::<Vec<_>>(),
-        vec![vec![command]]
+        applied_rx
+            .try_iter()
+            .map(|queue| queue
+                .iter()
+                .map(|placed| placed.transform[3][0])
+                .collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        vec![vec![1.0, 8.0]]
     );
 }
 
@@ -1789,9 +1931,9 @@ fn particle_commands_are_not_reapplied_when_the_latest_frame_is_redrawn() {
         applied_particles: Some(applied_tx),
         ..Default::default()
     };
-    let command = engine_scene::world::ParticleCommand::Restart {
-        object: motion_test_handles().1,
-    };
+    let command = particle_tick(0.0, |object| {
+        engine_scene::world::ParticleCommand::Restart { object }
+    });
     let worker = std::thread::spawn(move || {
         render_loop(
             &mut backend,
@@ -1806,11 +1948,11 @@ fn particle_commands_are_not_reapplied_when_the_latest_frame_is_redrawn() {
         )
     });
     frame_tx
-        .send(snapshot_with_particle_commands(vec![command]))
+        .send(snapshot_with_particle_commands(command.clone()))
         .unwrap();
     assert_eq!(
         applied_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        vec![command]
+        command
     );
     // Смена debug view перерисовывает последний снимок тем же набором команд.
     control_tx
@@ -2503,7 +2645,7 @@ fn paused_snapshot_is_dropped_without_calling_the_renderer() {
             &mut backend,
             &mut snapshot,
             &mut history,
-            &mut Vec::new(),
+            &mut ParticleCommandQueue::default(),
             true,
             0,
             0,
@@ -2598,6 +2740,82 @@ fn headless_loop_stops_by_itself_after_frame_limit_ticks() {
         .recv_timeout(Duration::from_secs(2))
         .expect("цикл остановился по --frames без Shutdown");
     assert!(scripts.modules.shutdown().is_empty());
+}
+
+/// Скрипт ведёт объект по сплайну без GPU, окна и физики: два фоновых тика, как в `rve-server`,
+/// затем один обычный кадр, из которого видна позиция.
+#[test]
+fn scripts_move_an_object_along_a_spline_in_the_headless_loop() {
+    const SCENE: &str = r#"
+[[assets]]
+path = "/follow.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+[[objects.lite_scripts]]
+path = "/follow.lua"
+[[objects]]
+id = "track"
+[objects.transform]
+position = [1.0, 2.0, 3.0]
+rotation = [0.0, 30.0, 0.0]
+scale = [3.0, 1.0, 0.5]
+[objects.spline]
+[[objects.spline.points]]
+position = [0.0, 0.0, 0.0]
+[[objects.spline.points]]
+position = [1.0, 1.0, 0.0]
+[[objects.spline.points]]
+position = [2.0, 0.0, 4.0]
+"#;
+    const SCRIPT: &str = r#"
+local Follow = { distance = 0 }
+function Follow:on_update()
+  self.distance = self.distance + 1.25
+  local sample = rve.find("track"):spline_sample_distance(self.distance)
+  self.object:set_world_position(sample.position)
+end
+return Follow
+"#;
+    let world =
+        World::from_document(&SceneDocument::parse("track.rvescene", SCENE).unwrap()).unwrap();
+    let track = world.handle("track").unwrap();
+    let expected = world
+        .spline(track)
+        .unwrap()
+        .sample_distance(world.current_world_matrix(track).unwrap(), 3.0 * 1.25)
+        .unwrap()
+        .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let waits = clock.observe_waits();
+    let scripts = start_test_scripts_configured(
+        world,
+        &[("follow.lua", SCRIPT)],
+        PreparedPrefabs::default(),
+        None,
+        Arc::clone(&clock),
+        None,
+        true,
+    );
+    for background in [true, true, false] {
+        waits.recv_timeout(SIGNAL_TIMEOUT).expect("ожидание тика");
+        if background {
+            clock.advance(Duration::from_millis(100));
+        }
+        scripts
+            .control
+            .send(ScriptControl::Background(background))
+            .unwrap();
+    }
+    let snapshot = scripts.frames.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+    let position = snapshot.camera.position;
+    assert!(
+        (position - expected.position).length() < 1.0e-4,
+        "{position} is not {}",
+        expected.position
+    );
+    shutdown_test_scripts(scripts);
 }
 
 #[test]

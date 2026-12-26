@@ -674,6 +674,15 @@ pub(crate) fn record_shadow_draws(
         shadow,
         local_shadow,
     );
+    record_mesh_particle_shadows(
+        device,
+        command_buffer,
+        extent,
+        cascade_index,
+        light_view_projection,
+        shadow,
+        local_shadow,
+    );
     if shadow.draws.is_empty() {
         return;
     }
@@ -877,11 +886,6 @@ pub(crate) fn pack_instances<'a>(
             let mut normal_from_model = normal_matrix(&draw.model);
             // The vertex shader uses only xyz of these three columns. Keep the instance stride
             // and draw batching unchanged; zero inherits the material even for old instance data.
-            let live_factor = |value: Option<f32>| {
-                value
-                    .filter(|v| v.is_finite())
-                    .map_or(0.0, |v| 1.0 + v.clamp(0.0, 1.0))
-            };
             normal_from_model[0][3] = live_factor(draw.wetness);
             normal_from_model[1][3] = live_factor(draw.ripple_strength);
             normal_from_model[2][3] = material_index(draw) as f32;
@@ -896,6 +900,13 @@ pub(crate) fn pack_instances<'a>(
         }
     }
     (bytes, bases)
+}
+
+/// Живое значение плёнки воды экземпляра для шейдера: 0 наследует материал, иначе `1 + value`.
+pub(crate) fn live_factor(value: Option<f32>) -> f32 {
+    value
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| 1.0 + v.clamp(0.0, 1.0))
 }
 
 #[allow(clippy::too_many_arguments)]

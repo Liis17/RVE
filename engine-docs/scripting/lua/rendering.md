@@ -471,7 +471,7 @@ return S
 |---|---|---|---|
 | count | integer | Required | 1–4096 |
 
-Queues a burst and returns true. Dead objects return false. Missing components or invalid settings can raise errors.
+Queues a burst from the object's place at the end of the current tick and returns true. See [a burst between two points](../../rendering/scene-controls.md#a-burst-between-two-points) for a line of debris. Dead objects return false. Missing components or invalid settings can raise errors.
 
 ```lua
 local S = {}

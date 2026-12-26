@@ -83,7 +83,7 @@ RVE — workspace игрового движка на Rust. `engine-runtime` со
 - [[Engine/EngineResources]] — фоновый доступ к loose files и RVEPAK через ограниченный worker pool.
 - `rvepak` — CLI для сборки, просмотра и проверки наборов архивов через `engine-pak`.
 - [[Engine/EngineAssets]] — пути ресурсов и загрузка FBX/glTF/готовых моделей, PNG и Radiance HDR в память CPU, без зависимости от renderer.
-- [[Engine/EngineScene]] — форматы .rvescene, .rvemat, .rveshader, .camerasettings, .postprocess и .rvephysmat, их проверка и runtime-граф World с множеством камер, per-FBX-part material slots, трансформациями, светом, ресурсами и script-конфигурацией; независимо от renderer и script runtime.
+- [[Engine/EngineScene]] — форматы .rvescene, .rvemat, .rveshader, .camerasettings, .postprocess и .rvephysmat, их проверка и runtime-граф World с множеством камер, per-FBX-part material slots, трансформациями, светом, ресурсами и script-конфигурацией; математика сплайнов; независимо от renderer и script runtime.
 - [[Engine/EngineNav]] — навигационная сетка: ядро `engine-nav` (heightfield, полигоны, формат `.rvenav`, запросы пути) не зависит от сцены, физики, runtime или renderer; `engine-nav-scene` собирает его вход из статических коллайдеров сцены, считает хеш входов и загружает готовую сетку.
 - [[Engine/EngineTerrain]] — CPU-модель тирейна, формат `.rveterrain` v2, чанки `.rvetchunk` v1 и дальние данные `.rvetfar` v1; не зависит от сцены, renderer и физики, потребители — `engine-terrain-gen` (проверка правил генератора), `engine-physics` (heightfield), `engine-nav-scene`, sandbox, `engine-scene-render`, runtime, `rve-editor` и `rve-build`.
 - [[Engine/EngineTerrainGen]] — CPU-генератор рельефа, эрозия, импорт карты высот, правила слоёв/растительности и формат участка `.rvegeo`; зависит от `engine-terrain`, `engine-files`, serde, toml, png и zstd; потребители — `engine-geo-import` и rve-editor. Runtime и rve-build используют готовые чанки без генератора.
@@ -265,7 +265,7 @@ Sandbox, runtime и редактор создают меши с локально
 
 ## GPU-частицы
 
-Поток кадра: после wireframe и тумана `record_scene` записывает частицы. Сначала depth переводится в read-only, затем выполняются spawn и sim владельца, сортировка alpha в каждом виде, где эмиттер рисуется, и billboards с depth-тестом без записи. Состояние эмиттеров коммитится только для отправленного кадра, шаг симуляции считается от последнего отправленного кадра. Компонент сцены проверяется в engine-scene, описание эмиттера строится в engine-runtime и редакторе. Ограничения и причины решений — в [[Engine/EngineRender]], компонент — в [[Engine/EngineScene]].
+Поток кадра: после wireframe и тумана `record_scene` записывает частицы. Сначала depth переводится в read-only, затем выполняются spawn и sim владельца, сортировка alpha в каждом виде, где эмиттер рисуется, и billboards с depth-тестом без записи. Состояние эмиттеров коммитится только для отправленного кадра, шаг симуляции считается от последнего отправленного кадра. Эмиттеры с `render_mode = "mesh"` симулируются и рисуются раньше — сразу после opaque, с записью depth и velocity, до skybox. Одноразовые выбросы несут матрицу своего тика: её захватывают поток скриптов runtime и шаг `PlaySession`. Компонент сцены проверяется в engine-scene, описание эмиттера строится в engine-runtime и редакторе. Ограничения и причины решений — в [[Engine/EngineRender]], компонент — в [[Engine/EngineScene]].
 
 ## Текстуры Lit в релизе
 

@@ -1,5 +1,6 @@
 //! Панель Scene: изображение сцены, камера редактора, выделение и гизмо.
 
+pub(crate) mod spline_tools;
 pub(crate) mod terrain_tools;
 mod transform_handles;
 use transform_handles::{Projected, View as HandleView};
@@ -209,6 +210,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
                 ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
                 ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
+                let mut splines = !state.scene_view.hide_splines;
+                ui.checkbox(&mut splines, "Splines");
+                state.scene_view.hide_splines = !splines;
             });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             camera_settings(ui, state)
@@ -255,6 +259,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let [width, height] = state.scene_view.size;
     if state.editor_modal_open() {
         terrain_tools::hide(state);
+        spline_tools::hide(state);
         return;
     }
 
@@ -267,11 +272,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     speed_overlay(ui, state, rect, old_speed);
     if state.is_playing() {
         terrain_tools::hide(state);
+        spline_tools::hide(state);
         return;
     }
     let view_projection = state.camera.camera().view_projection(width, height);
     let Some(markers) = collect_markers(state) else {
         terrain_tools::hide(state);
+        spline_tools::hide(state);
         return;
     };
     let brush_taken = terrain_tools::show(ui, state, &response, &markers, view_projection, rect);
@@ -288,9 +295,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     });
     draw_colliders(ui, &wires, view_projection, rect);
     draw_component_wires(ui, state, view_projection, rect);
+    spline_tools::draw(ui, state, view_projection, rect);
     let gizmo_taken = brush_taken
         || asset_owns_pointer
         || chunk_marker_taken
+        || spline_tools::show(ui, state, &response, view_projection, rect)
         || handle_gizmo(ui, state, &response, view_projection, rect);
     if !gizmo_taken
         && response.clicked()
@@ -645,6 +654,9 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     Some("SUN")
                 } else if object.point_light.is_some() || object.spot_light.is_some() {
                     Some("LGT")
+                } else if object.renders_mesh_particles() {
+                    // Сама модель такого объекта не рисуется, поэтому выбирается маркер.
+                    Some("FX")
                 } else {
                     None
                 };
@@ -662,6 +674,9 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     world: matrix,
                     label,
                     model: object.mesh_renderer.as_ref().and_then(|mesh| {
+                        if object.renders_mesh_particles() {
+                            return None;
+                        }
                         let group = object.lod_group.as_ref();
                         let drawn = drawn_lod.get(&object.id).copied().unwrap_or_default();
                         let level = world.select_lod(
@@ -1055,6 +1070,7 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             || object.spot_light.is_some()
             || object.reflection_probe.is_some()
             || object.volumetric_fog.is_some()
+            || object.particle_emitter.is_some()
     }) {
         if world.active_in_hierarchy(object.handle) != Some(true) {
             continue;
@@ -1099,6 +1115,14 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             draw(
                 wires::fog(matrix, fog.size),
                 Color32::from_rgb(176, 196, 222),
+            );
+        }
+        if let Some(emitter) = &object.particle_emitter
+            && let engine_scene::ParticleShapeComponent::Segment { length, .. } = emitter.shape
+        {
+            draw(
+                wires::particle_segment(matrix, length),
+                Color32::from_rgb(255, 150, 90),
             );
         }
         let light_color = Color32::from_rgb(255, 221, 126);

@@ -283,6 +283,12 @@ const SHADERS: &[ShaderBuild] = &[
     (
         "mesh.frag",
         naga::ShaderStage::Fragment,
+        &[("NO_SCREEN_AO", "1")],
+        "mesh.frag.opaque.no_ao.spv",
+    ),
+    (
+        "mesh.frag",
+        naga::ShaderStage::Fragment,
         &[("ALPHA_MASK", "1"), ("NO_SCREEN_AO", "1")],
         "mesh.frag.mask.spv",
     ),
@@ -416,6 +422,24 @@ const SHADERS: &[ShaderBuild] = &[
         "particle.frag.spv",
     ),
     (
+        "particle_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[],
+        "particle_mesh.vert.spv",
+    ),
+    (
+        "particle_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1")],
+        "particle_mesh.shadow.vert.spv",
+    ),
+    (
+        "particle_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1"), ("LOCAL_SHADOW", "1")],
+        "particle_mesh.shadow.local.vert.spv",
+    ),
+    (
         "particle_sort.comp",
         naga::ShaderStage::Compute,
         &[],
@@ -505,9 +529,8 @@ const SHADERS: &[ShaderBuild] = &[
 fn has_bindless_variant(name: &str, defines: &[(&str, &str)]) -> bool {
     match name {
         "mesh.frag" => !defines.contains(&("TERRAIN", "1")),
-        "mesh.vert" | "shadow.vert" | "shadow.frag" | "foliage_card.frag" | "foliage_mesh.frag" => {
-            true
-        }
+        "mesh.vert" | "shadow.vert" | "shadow.frag" | "foliage_card.frag" | "foliage_mesh.frag"
+        | "particle_mesh.vert" => true,
         _ => false,
     }
 }
@@ -706,7 +729,8 @@ fn main() {
         if (name == "shadow.vert"
             || name == "terrain.vert"
             || name == "foliage_card.vert"
-            || name == "foliage_mesh.vert")
+            || name == "foliage_mesh.vert"
+            || name == "particle_mesh.vert")
             && shader_options.defines.contains_key("LOCAL_SHADOW")
         {
             shader_options.defines.insert(

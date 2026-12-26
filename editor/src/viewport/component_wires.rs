@@ -217,6 +217,17 @@ pub fn fog(world: Mat4, size: [f32; 3]) -> Vec<Segment> {
     out
 }
 
+/// Отрезок рождения частиц вдоль локальной X и направление вылета (+Y) из его центра.
+pub fn particle_segment(world: Mat4, length: f32) -> Vec<Segment> {
+    let end = |side: f32| world.transform_point3(Vec3::X * (length * 0.5 * side));
+    let center = world.w_axis.truncate();
+    let mut out = vec![[end(-1.0), end(1.0)]];
+    if let Some(up) = world.transform_vector3(Vec3::Y).try_normalize() {
+        out.push([center, center + up * 0.5]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +257,21 @@ mod tests {
                 .iter()
                 .flatten()
                 .all(|v| (v.length() - 3.5).abs() < 1e-5)
+        );
+    }
+
+    #[test]
+    fn particle_segment_follows_the_object_axes() {
+        let world = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0))
+            * Mat4::from_scale(Vec3::new(3.0, 2.0, 1.0));
+        let segments = particle_segment(world, 2.0);
+        assert_eq!(
+            segments[0],
+            [Vec3::new(-2.0, 2.0, 3.0), Vec3::new(4.0, 2.0, 3.0)]
+        );
+        assert_eq!(
+            segments[1],
+            [Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.5, 3.0)]
         );
     }
 

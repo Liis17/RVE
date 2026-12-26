@@ -41,6 +41,16 @@ use std::path::Path;
 const MAX_UNDO_DEPTH: usize = 128;
 const MAX_ID_LENGTH: usize = 64;
 
+/// Новый сплайн редактора: Catmull-Rom с двумя точками вокруг начала координат объекта.
+pub fn default_spline() -> engine_scene::SplineComponent {
+    engine_scene::SplineComponent {
+        points: [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+            .map(engine_scene::SplinePoint::new)
+            .to_vec(),
+        ..Default::default()
+    }
+}
+
 fn default_acoustic_probes() -> AcousticProbesComponent {
     AcousticProbesComponent {
         half_extents: [5.0, 3.0, 5.0],
@@ -114,6 +124,7 @@ pub enum ComponentKind {
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
+    Spline,
 }
 
 /// Значение компонента объекта: копируется в буфер Inspector и вставляется в объект.
@@ -143,6 +154,7 @@ pub enum Component {
     NetworkIdentity(NetworkIdentityComponent),
     NetworkTransform(NetworkTransformComponent),
     UiCanvas(engine_scene::UiCanvasComponent),
+    Spline(engine_scene::SplineComponent),
 }
 
 impl Component {
@@ -172,6 +184,7 @@ impl Component {
             Self::NetworkIdentity(_) => ComponentKind::NetworkIdentity,
             Self::NetworkTransform(_) => ComponentKind::NetworkTransform,
             Self::UiCanvas(_) => ComponentKind::UiCanvas,
+            Self::Spline(_) => ComponentKind::Spline,
         }
     }
 
@@ -206,6 +219,7 @@ impl Component {
             ComponentKind::NetworkIdentity => Self::NetworkIdentity(object.network_identity?),
             ComponentKind::NetworkTransform => Self::NetworkTransform(object.network_transform?),
             ComponentKind::UiCanvas => Self::UiCanvas(object.ui_canvas.clone()?),
+            ComponentKind::Spline => Self::Spline(object.spline.clone()?),
         })
     }
 
@@ -268,6 +282,7 @@ impl Component {
                 Self::NetworkTransform(NetworkTransformComponent::default())
             }
             ComponentKind::UiCanvas => Self::UiCanvas(object.ui_canvas.clone()?),
+            ComponentKind::Spline => Self::Spline(default_spline()),
         })
     }
 
@@ -301,6 +316,7 @@ impl Component {
             Self::NetworkIdentity(value) => object.network_identity = Some(value),
             Self::NetworkTransform(value) => object.network_transform = Some(value),
             Self::UiCanvas(value) => object.ui_canvas = Some(value),
+            Self::Spline(value) => object.spline = Some(value),
         }
     }
 }
@@ -2517,6 +2533,14 @@ impl EditorScene {
     pub fn remove_volumetric_fog(&mut self, id: &str) -> Result<(), String> {
         self.edit_object(id, None, |object| {
             object.volumetric_fog = None;
+            Ok(())
+        })
+    }
+
+    /// Удаляет сплайн объекта.
+    pub fn remove_spline(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.spline = None;
             Ok(())
         })
     }
@@ -5007,6 +5031,96 @@ mod tests {
                 .map(|value| value.capacity),
             Some(kept.capacity)
         );
+    }
+
+    #[test]
+    fn mesh_particles_need_the_mesh_renderer_and_copy_with_it() {
+        let mut scene = scene();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let mesh_emitter = Component::ParticleEmitter(engine_scene::ParticleEmitterComponent {
+            render_mode: engine_scene::ParticleRenderMode::Mesh,
+            shape: engine_scene::ParticleShapeComponent::Segment {
+                length: 3.0,
+                angle: 0.2,
+            },
+            ..engine_scene::ParticleEmitterComponent::default()
+        });
+        let error = scene.set_component(&id, mesh_emitter.clone()).unwrap_err();
+        assert!(error.contains("требует mesh_renderer"), "{error}");
+
+        scene
+            .set_component(
+                &id,
+                Component::MeshRenderer(MeshRenderer {
+                    model: VirtualPath::parse("rock.fbx").unwrap(),
+                    texture: None,
+                    material: None,
+                    materials: Vec::new(),
+                }),
+            )
+            .unwrap();
+        scene.set_component(&id, mesh_emitter).unwrap();
+        let before = scene.object(&id).unwrap().clone();
+        let error = scene.remove_mesh_renderer(&id).unwrap_err();
+        assert!(error.contains("требует mesh_renderer"), "{error}");
+        assert_eq!(scene.object(&id).unwrap(), &before);
+
+        let copied =
+            Component::read(scene.object(&id).unwrap(), ComponentKind::ParticleEmitter).unwrap();
+        scene.remove_particle_emitter(&id).unwrap();
+        scene.remove_mesh_renderer(&id).unwrap();
+        assert!(scene.undo());
+        scene.set_component(&id, copied).unwrap();
+        assert_eq!(
+            scene.object(&id).unwrap().particle_emitter,
+            before.particle_emitter
+        );
+    }
+
+    #[test]
+    fn spline_is_added_copied_reset_removed_and_undone() {
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let spline = |scene: &EditorScene, id: &str| scene.object(id).unwrap().spline.clone();
+        scene
+            .set_component(&id, Component::Spline(default_spline()))
+            .unwrap();
+        assert_eq!(spline(&scene, &id).unwrap().points.len(), 2);
+
+        let mut edited = default_spline();
+        edited.convert_kind(engine_scene::SplineKind::Bezier);
+        edited.closed = true;
+        edited.split_segment(0, 0.5);
+        scene
+            .set_component(&id, Component::Spline(edited.clone()))
+            .unwrap();
+        let mut invalid = edited.clone();
+        invalid.points[1].position[2] = f32::NAN;
+        let error = scene
+            .set_component(&id, Component::Spline(invalid))
+            .unwrap_err();
+        assert!(error.contains("spline.points[1].position"), "{error}");
+        assert_eq!(spline(&scene, &id), Some(edited.clone()));
+
+        // Копия компонента вставляется в другой объект.
+        let other = scene.create_object(&NewObject::Empty, None).unwrap();
+        let copied = Component::read(scene.object(&id).unwrap(), ComponentKind::Spline).unwrap();
+        scene.set_component(&other, copied).unwrap();
+        assert_eq!(spline(&scene, &other), Some(edited.clone()));
+        assert!(scene.undo());
+        assert_eq!(spline(&scene, &other), None);
+
+        let reset = Component::reset(scene.object(&id).unwrap(), ComponentKind::Spline).unwrap();
+        scene.set_component(&id, reset).unwrap();
+        assert_eq!(spline(&scene, &id), Some(default_spline()));
+        scene.remove_spline(&id).unwrap();
+        assert_eq!(spline(&scene, &id), None);
+        assert!(scene.undo());
+        assert_eq!(spline(&scene, &id), Some(default_spline()));
+        assert!(scene.undo());
+        assert_eq!(spline(&scene, &id), Some(edited));
+        assert!(scene.redo());
+        assert_eq!(spline(&scene, &id), Some(default_spline()));
     }
 
     #[test]

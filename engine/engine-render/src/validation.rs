@@ -65,6 +65,32 @@ pub(crate) fn validate_draws<M, T>(
     Ok(())
 }
 
+/// Проверяет меши и материалы частиц кадра так же, как [`validate_draws`].
+pub(crate) fn validate_particle_meshes<M, T>(
+    emitters: &[ParticleEmitterFrame],
+    meshes: &[Option<M>],
+    materials: &[Option<T>],
+) -> Result<(), RenderError> {
+    for part in emitters
+        .iter()
+        .filter_map(|emitter| emitter.mesh.as_ref())
+        .flat_map(|mesh| &mesh.parts)
+    {
+        if !meshes.get(part.mesh.0).is_some_and(Option::is_some) {
+            return Err(RenderError::InvalidMesh("MeshId не принадлежит renderer"));
+        }
+        let material = part
+            .material
+            .map_or(DEFAULT_MATERIAL, |material| material.0);
+        if !materials.get(material).is_some_and(Option::is_some) {
+            return Err(RenderError::InvalidMaterial(
+                "MaterialId не принадлежит renderer".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_material(
     material: &Material,
     texture_spaces: &[Option<TextureColorSpace>],

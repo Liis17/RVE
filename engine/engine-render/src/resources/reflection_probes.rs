@@ -407,6 +407,7 @@ impl Renderer {
             instances,
             shadow_cascades: &[],
             local_shadow_matrices: &[],
+            mesh_particles: None,
             stats: &stats,
         };
         let scene = ScenePass {
@@ -463,6 +464,7 @@ impl Renderer {
             fog: None,
             projection_scale: [1.; 2],
             particles: None,
+            mesh_particles: None,
             terrain: &terrain[0],
             stats: &stats,
         };

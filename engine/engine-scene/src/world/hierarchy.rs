@@ -252,6 +252,12 @@ impl World {
         Ok(local)
     }
 
+    /// Мировая матрица по текущим локальным трансформациям. В отличие от [`World::world_matrix`] не
+    /// ждёт пересчёта кеша.
+    pub fn current_world_matrix(&self, handle: ObjectHandle) -> Option<Mat4> {
+        Some(self.fresh_world_matrix(self.dense(handle)?))
+    }
+
     /// Мировая позиция по текущим локальным трансформациям.
     pub fn world_position(&self, handle: ObjectHandle) -> Option<Vec3> {
         let index = self.dense(handle)?;
@@ -475,6 +481,7 @@ fn component_present(object: &WorldObject, kind: &ComponentKind) -> bool {
         ComponentKind::AudioZone => object.audio_zone.is_some(),
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
         ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
+        ComponentKind::Spline => object.spline.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::VolumetricFog => object.volumetric_fog.is_some(),

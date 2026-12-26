@@ -19,9 +19,10 @@ use engine_render::{
     AntiAliasing as RenderAntiAliasing, ColorLutId, DebugView, DrawCommand, DrawStats,
     EnvironmentId, EnvironmentSource, Exposure, FogQuality, FogVolume, Frame, FrameCamera,
     FrameEnvironment, FrameProfile, FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode,
-    Material, MaterialId, MeshId, ParticleBlend, ParticleCollision, ParticleEmitterDesc,
-    ParticleEmitterFrame, ParticleShape, PostProcess, ProceduralSky, Renderer, RendererConfig,
-    TerrainVariationProjections, TextureColorSpace, TextureId, TextureRole,
+    Material, MaterialId, MeshId, ParticleBlend, ParticleBurst, ParticleCollision,
+    ParticleEmitterDesc, ParticleEmitterFrame, ParticleMeshFrame, ParticleMeshPart,
+    ParticleRenderMode, ParticleShape, ParticleSizeKey, PostProcess, ProceduralSky, Renderer,
+    RendererConfig, TerrainVariationProjections, TextureColorSpace, TextureId, TextureRole,
     Tonemapper as RenderTonemapper, ViewSettings,
 };
 use engine_resources::{ResourceConfig, ResourceHandle, ResourceSystem};
@@ -725,8 +726,11 @@ struct ResizeTest {
     complete: bool,
 }
 
-/// Процедурный аддитивный фонтан над кубом для ручной проверки путя частиц.
-fn create_particle_emitters(renderer: &mut Renderer) -> Result<Vec<ParticleEmitterFrame>, String> {
+/// Аддитивный фонтан, дым и обломки-меши из `debris` вдоль отрезка для ручной проверки частиц.
+fn create_particle_emitters(
+    renderer: &mut Renderer,
+    debris: ParticleMeshPart,
+) -> Result<Vec<ParticleEmitterFrame>, String> {
     let fountain = ParticleEmitterDesc {
         capacity: 8192,
         blend: ParticleBlend::Additive,
@@ -762,12 +766,48 @@ fn create_particle_emitters(renderer: &mut Renderer) -> Result<Vec<ParticleEmitt
         soft_distance: 0.5,
         ..ParticleEmitterDesc::default()
     };
+    let blocks = ParticleEmitterDesc {
+        render_mode: ParticleRenderMode::Mesh,
+        capacity: 512,
+        shape: ParticleShape::Segment {
+            length: 4.0,
+            angle: 0.5,
+        },
+        rate: 0.0,
+        bursts: vec![ParticleBurst {
+            time: 0.0,
+            count: 150,
+        }],
+        duration: 9.0,
+        lifetime: [7.0, 8.0],
+        speed: [2.0, 4.5],
+        size: [0.08, 0.2],
+        angular_velocity: [-8.0, 8.0],
+        gravity: [0.0, -9.8, 0.0],
+        size_over_life: vec![
+            ParticleSizeKey {
+                time: 0.85,
+                size: 1.0,
+            },
+            ParticleSizeKey {
+                time: 1.0,
+                size: 0.0,
+            },
+        ],
+        collision: Some(ParticleCollision {
+            restitution: 0.35,
+            friction: 0.3,
+            thickness: 0.0,
+        }),
+        ..ParticleEmitterDesc::default()
+    };
     [
-        (fountain, Vec3::new(0.0, 1.0, 0.0)),
-        (smoke, Vec3::new(-1.6, 0.5, 0.0)),
+        (fountain, Vec3::new(0.0, 1.0, 0.0), None),
+        (smoke, Vec3::new(-1.6, 0.5, 0.0), None),
+        (blocks, Vec3::new(0.0, -0.9, 1.6), Some(debris)),
     ]
     .into_iter()
-    .map(|(desc, position)| {
+    .map(|(desc, position, part)| {
         let emitter = renderer
             .create_particle_emitter(desc)
             .map_err(|error| format!("ошибка создания эмиттера частиц: {error}"))?;
@@ -775,6 +815,12 @@ fn create_particle_emitters(renderer: &mut Renderer) -> Result<Vec<ParticleEmitt
             emitter,
             transform: Mat4::from_translation(position).to_cols_array_2d(),
             emitting: true,
+            mesh: part.map(|part| ParticleMeshFrame {
+                parts: vec![part],
+                visible: true,
+                wetness: None,
+                ripple_strength: None,
+            }),
         })
     })
     .collect()
@@ -1166,18 +1212,23 @@ impl WindowHandler for Sandbox {
                     capabilities.transfer_queue,
                     capabilities.bindless_materials
                 );
+                if let Err(error) = self.upload_content(&mut renderer) {
+                    self.failure = Some(error);
+                    return false;
+                }
                 if self.content.motion == Scene::Particles {
-                    match create_particle_emitters(&mut renderer) {
+                    let (mesh, material, _) = self.meshes[0];
+                    let debris = ParticleMeshPart {
+                        mesh,
+                        material: Some(material),
+                    };
+                    match create_particle_emitters(&mut renderer, debris) {
                         Ok(emitters) => self.particle_emitters = emitters,
                         Err(error) => {
                             self.failure = Some(error);
                             return false;
                         }
                     }
-                }
-                if let Err(error) = self.upload_content(&mut renderer) {
-                    self.failure = Some(error);
-                    return false;
                 }
                 if let Some(terrain) = self.terrain.as_mut()
                     && let Err(error) = terrain.upload(&mut renderer)

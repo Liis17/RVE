@@ -523,6 +523,18 @@ pub(crate) fn record_scene(
             GpuPass::FoliageDraw
         },
     );
+    // SSR ignores background depth. Resolve before mesh particles overwrite depth
+    // without writing the material attachments, preserving the GPU timestamp order.
+    if let Some(view) = scene.ssr {
+        view.record(
+            device,
+            command_buffer,
+            target,
+            render_extent,
+            scene.temporal_plan.jitter_ndc,
+        );
+    }
+    record_mesh_particles(device, command_buffer, target, render_extent, scene);
     if let Some(skybox) = scene.skybox
         && scene.debug_view != DebugView::Overdraw
     {
@@ -600,15 +612,6 @@ pub(crate) fn record_scene(
         // SAFETY: this matches the preceding dynamic-rendering begin call.
         unsafe { device.cmd_end_rendering(command_buffer) };
         mark_pass(device, command_buffer, scene.timestamps, GpuPass::Skybox);
-    }
-    if let Some(view) = scene.ssr {
-        view.record(
-            device,
-            command_buffer,
-            target,
-            render_extent,
-            scene.temporal_plan.jitter_ndc,
-        );
     }
     if scene.debug_view != DebugView::Overdraw && has_transparent_draws(scene) {
         let color_to_blend = vk::ImageMemoryBarrier2::default()

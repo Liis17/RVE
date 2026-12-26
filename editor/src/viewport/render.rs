@@ -22,10 +22,11 @@ use engine_render::{
     AntiAliasing as RenderAntiAliasing, DebugView, DirectionalLight, DrawCommand, EnvironmentId,
     EnvironmentSource, Exposure, FogVolume, Frame, FrameCamera, FrameEnvironment, LocalLight,
     LocalLightShadow, LocalLightShadowMatrices, Material, MaterialId, MeshId, NormalMipChain,
-    ParticleEmitterFrame, ParticleEmitterId, PostProcess, ProceduralSky, RenderError, Renderer,
-    SHADOW_MAP_RESOLUTION, ShaderId, SkinBinding, SkinId, SurfaceLighting, SurfaceShaderSource,
-    TerrainChunkData, TerrainFrame, TerrainId, TextureColorSpace, TextureId, TextureRole,
-    Tonemapper as RenderTonemapper, TreeSurface, Vertex, ViewSettings, ViewportId,
+    ParticleEmitterFrame, ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess,
+    ProceduralSky, RenderError, Renderer, SHADOW_MAP_RESOLUTION, ShaderId, SkinBinding, SkinId,
+    SurfaceLighting, SurfaceShaderSource, TerrainChunkData, TerrainFrame, TerrainId,
+    TextureColorSpace, TextureId, TextureRole, Tonemapper as RenderTonemapper, TreeSurface, Vertex,
+    ViewSettings, ViewportId,
 };
 use engine_render::{
     ColorLutId, SCREEN_SHADER_PARAM_COUNT, ScreenShaderId, ScreenShaderPass, ScreenShaderStage,
@@ -49,10 +50,10 @@ use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
 use engine_scene_render::{
-    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh,
-    create_scene_part, model_alpha_mode, model_tree_surface, particle_emitter_desc,
-    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,
-    terrain_render_desc,
+    ParticleCommandQueue, TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps,
+    create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
+    particle_emitter_desc, terrain_chunk_data, terrain_layer_maps, terrain_publish_group,
+    terrain_publish_regions, terrain_render_desc,
 };
 use engine_terrain::{ChunkCoord, Terrain};
 use glam::{Mat3, Mat4, Vec3};
@@ -1146,6 +1147,8 @@ pub struct SceneRenderer {
     skin_mismatch_reported: HashSet<ObjectHandle>,
     particle_emitters: HashMap<ObjectHandle, EditorParticleEmitter>,
     particle_frames: Vec<ParticleEmitterFrame>,
+    /// Объекты и материалы частиц-мешей, о пропуске которых уже сообщено.
+    reported_particle_parts: HashSet<(ObjectHandle, MaterialId)>,
     particle_step: f32,
     particle_clock: Option<Instant>,
     particles_playing: Option<bool>,
@@ -1302,6 +1305,7 @@ impl SceneRenderer {
             reported_material_warnings: HashSet::new(),
             particle_emitters: HashMap::new(),
             particle_frames: Vec::new(),
+            reported_particle_parts: HashSet::new(),
             particle_step: 0.0,
             particle_clock: None,
             particles_playing: None,
@@ -2885,7 +2889,7 @@ impl SceneRenderer {
         scene_material_drag: Option<&SceneMaterialDrag>,
         world: &World,
         frame: &SceneFrame,
-        particle_commands: &[ParticleCommand],
+        particle_commands: &ParticleCommandQueue,
         scene_terrain_frames: &[TerrainFrame],
         terrain_frames: &[TerrainFrame],
         scene_time: f64,
@@ -2995,6 +2999,16 @@ impl SceneRenderer {
                     None,
                 )?;
             }
+            append_particle_parts(
+                renderer,
+                world,
+                frame,
+                &self.particle_emitters,
+                &mut self.particle_frames,
+                &mut resources,
+                &mut self.reported_particle_parts,
+                log,
+            )?;
             resources.used_object_materials
         };
         let obstacles = std::cell::OnceCell::new();
@@ -3623,7 +3637,7 @@ impl SceneRenderer {
         renderer: &mut Renderer,
         world: &World,
         frame: &SceneFrame,
-        commands: &[ParticleCommand],
+        commands: &ParticleCommandQueue,
         particle_dt: Option<f32>,
     ) -> Result<(), RenderError> {
         // Старые ссылки на эмиттеры могут уйти на замену; при ошибке кадр не должен их использовать.
@@ -3693,6 +3707,13 @@ impl SceneRenderer {
                     emitter: entry.id,
                     transform: instance.model.to_cols_array_2d(),
                     emitting: instance.emitting,
+                    // Части модели добавляет `build_draws`, когда готовы материалы объекта.
+                    mesh: instance.mesh.map(|mesh| ParticleMeshFrame {
+                        parts: Vec::new(),
+                        visible: mesh.visible,
+                        wetness: mesh.wetness,
+                        ripple_strength: mesh.ripple_strength,
+                    }),
                 });
             }
         }
@@ -3707,8 +3728,8 @@ impl SceneRenderer {
                 renderer.destroy_particle_emitter(old.id)?;
             }
         }
-        for command in commands {
-            let (object, burst) = match *command {
+        for placed in commands.iter() {
+            let (object, burst) = match placed.command {
                 ParticleCommand::Restart { object } => (object, None),
                 ParticleCommand::Burst { object, count } => (object, Some(count)),
             };
@@ -3717,7 +3738,9 @@ impl SceneRenderer {
             };
             match burst {
                 None => renderer.restart_particle_emitter(entry.id)?,
-                Some(count) => renderer.emit_particle_burst(entry.id, count)?,
+                Some(count) => {
+                    renderer.emit_particle_burst(entry.id, count, placed.transform)?;
+                }
             }
         }
         self.particle_frames = frames;
@@ -4031,153 +4054,242 @@ fn append_world_draws(
             .map_or(&[][..], |m| m.lod_thresholds.as_slice());
         (lod_sphere(models, object), thresholds)
     };
-    for (instance, (level, mesh_lod)) in visible_mesh_levels(world, frame, camera, lod, sphere) {
-        let Some(object) = world.object(instance.object) else {
-            continue;
-        };
-        let Some(mesh) = &object.mesh_renderer else {
-            continue;
-        };
-        let Some(model_path) = lod_model_path(mesh, object.lod_group.as_ref(), level) else {
-            continue;
-        };
-        let Some(Some(model)) = resources.models.get(model_path) else {
-            continue;
-        };
-        let replacement =
-            lod_texture_path(mesh, object.lod_group.as_ref(), level).and_then(|path| {
+    for (instance, level) in visible_mesh_levels(world, frame, camera, lod, sphere) {
+        append_object_draws(
+            renderer,
+            world,
+            instance,
+            level,
+            resources,
+            motion_history,
+            draws,
+            masks.as_deref_mut(),
+            scene_material_drag,
+        )?;
+    }
+    lod.finish_frame();
+    Ok(())
+}
+
+/// Части модели одного экземпляра на уровне `level` с материалами объекта.
+#[allow(clippy::too_many_arguments)]
+fn append_object_draws(
+    renderer: &mut Renderer,
+    world: &World,
+    instance: &MeshInstance,
+    (level, mesh_lod): (usize, u8),
+    resources: &mut DrawResources<'_>,
+    motion_history: &mut MotionHistory,
+    draws: &mut Vec<DrawCommand>,
+    mut masks: Option<&mut HashSet<(ObjectHandle, usize)>>,
+    scene_material_drag: Option<&SceneMaterialDrag>,
+) -> Result<(), RenderError> {
+    let Some(object) = world.object(instance.object) else {
+        return Ok(());
+    };
+    let Some(mesh) = &object.mesh_renderer else {
+        return Ok(());
+    };
+    let Some(model_path) = lod_model_path(mesh, object.lod_group.as_ref(), level) else {
+        return Ok(());
+    };
+    let Some(Some(model)) = resources.models.get(model_path) else {
+        return Ok(());
+    };
+    let replacement = lod_texture_path(mesh, object.lod_group.as_ref(), level).and_then(|path| {
+        resources
+            .textures
+            .get(&(path.to_owned(), TextureColorSpace::Srgb, TextureRole::Color))
+            .copied()
+            .flatten()
+    });
+    for (mesh_index, (mesh_id, base_material, base_material_id)) in model.meshes.iter().enumerate()
+    {
+        // Путь из set_material заменяет слоты всех частей, как в runtime.
+        let preview = drag_material_for_part(scene_material_drag, &object.id, mesh_index);
+        let slot = world
+            .mesh_material_path(instance.object)
+            .or(preview)
+            .or_else(|| mesh.materials.get(mesh_index).and_then(Option::as_ref));
+        let assigned = slot.and_then(|path| resources.asset_materials.get(path.as_str()));
+        let tree = base_material.tree;
+        let (shared_material, base_material_id) = assigned
+            .map_or((*base_material, *base_material_id), |(material, id)| {
+                (*material, *id)
+            });
+        let custom_shader =
+            shared_material.shader.is_some() || resources.error_material == Some(base_material_id);
+        let base_material = with_model_tree(shared_material, tree, custom_shader);
+        let override_material = mesh.material.as_ref();
+        let mr_texture = override_material
+            .and_then(|material| material.metallic_roughness_texture.as_ref())
+            .and_then(|path| {
                 resources
                     .textures
-                    .get(&(path.to_owned(), TextureColorSpace::Srgb, TextureRole::Color))
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Linear,
+                        TextureRole::Color,
+                    ))
                     .copied()
                     .flatten()
             });
-        for (mesh_index, (mesh_id, base_material, base_material_id)) in
-            model.meshes.iter().enumerate()
-        {
-            // Путь из set_material заменяет слоты всех частей, как в runtime.
-            let preview = drag_material_for_part(scene_material_drag, &object.id, mesh_index);
-            let slot = world
-                .mesh_material_path(instance.object)
-                .or(preview)
-                .or_else(|| mesh.materials.get(mesh_index).and_then(Option::as_ref));
-            let assigned = slot.and_then(|path| resources.asset_materials.get(path.as_str()));
-            let tree = base_material.tree;
-            let (shared_material, base_material_id) = assigned
-                .map_or((*base_material, *base_material_id), |(material, id)| {
-                    (*material, *id)
-                });
-            let custom_shader = shared_material.shader.is_some()
-                || resources.error_material == Some(base_material_id);
-            let base_material = with_model_tree(shared_material, tree, custom_shader);
-            let override_material = mesh.material.as_ref();
-            let mr_texture = override_material
-                .and_then(|material| material.metallic_roughness_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Linear,
-                            TextureRole::Color,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let normal_texture = override_material
-                .and_then(|material| material.normal_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Linear,
-                            TextureRole::Normal,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let emissive_texture = override_material
-                .and_then(|material| material.emissive_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Srgb,
-                            TextureRole::Color,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let occlusion_texture = override_material
-                .and_then(|material| material.occlusion_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Linear,
-                            TextureRole::Color,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let resolved = if custom_shader {
-                base_material
-            } else {
-                resolve_material(
-                    base_material,
-                    replacement,
-                    override_material,
-                    mr_texture,
-                    normal_texture,
-                    emissive_texture,
-                    occlusion_texture,
-                )
-            };
-            if let Some(masks) = masks.as_deref_mut()
-                && matches!(resolved.alpha_mode, AlphaMode::Mask { .. })
-            {
-                masks.insert((instance.object, mesh_index));
-            }
-            let material_id = if resolved == shared_material {
-                base_material_id
-            } else {
-                // Keep the transient preview combination distinct from Game/capture's material.
-                let mut key = object_material_key(instance.object, model_path, level, mesh_index);
-                key.preview = preview.is_some();
-                resources.used_object_materials.insert(key.clone());
-                match resources.object_materials.get(&key) {
-                    Some((cached, id)) if *cached == resolved => *id,
-                    previous => {
-                        let id = renderer.create_material(&resolved)?;
-                        if let Some((_, old_id)) = previous {
-                            renderer.destroy_material(*old_id)?;
-                        }
-                        resources.object_materials.insert(key, (resolved, id));
-                        id
-                    }
-                }
-            };
-            let skin = resources.skin_binding(instance.object, level, mesh_index);
-            draws.push(DrawCommand {
-                is_static: world.is_static(instance.object).unwrap_or(false),
-                wetness: instance.wetness,
-                ripple_strength: instance.ripple_strength,
-                mesh: *mesh_id,
-                material: Some(material_id),
-                model: instance.model.to_cols_array_2d(),
-                previous_model: motion_history.previous_model(instance.object),
-                mesh_lod,
-                lod_level: u8::try_from(level).unwrap_or(u8::MAX).max(mesh_lod),
-                casts_shadow: true,
-                skin,
+        let normal_texture = override_material
+            .and_then(|material| material.normal_texture.as_ref())
+            .and_then(|path| {
+                resources
+                    .textures
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Linear,
+                        TextureRole::Normal,
+                    ))
+                    .copied()
+                    .flatten()
             });
-            motion_history.record_current(instance.object, instance.model.to_cols_array_2d());
+        let emissive_texture = override_material
+            .and_then(|material| material.emissive_texture.as_ref())
+            .and_then(|path| {
+                resources
+                    .textures
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Srgb,
+                        TextureRole::Color,
+                    ))
+                    .copied()
+                    .flatten()
+            });
+        let occlusion_texture = override_material
+            .and_then(|material| material.occlusion_texture.as_ref())
+            .and_then(|path| {
+                resources
+                    .textures
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Linear,
+                        TextureRole::Color,
+                    ))
+                    .copied()
+                    .flatten()
+            });
+        let resolved = if custom_shader {
+            base_material
+        } else {
+            resolve_material(
+                base_material,
+                replacement,
+                override_material,
+                mr_texture,
+                normal_texture,
+                emissive_texture,
+                occlusion_texture,
+            )
+        };
+        if let Some(masks) = masks.as_deref_mut()
+            && matches!(resolved.alpha_mode, AlphaMode::Mask { .. })
+        {
+            masks.insert((instance.object, mesh_index));
         }
+        let material_id = if resolved == shared_material {
+            base_material_id
+        } else {
+            // Keep the transient preview combination distinct from Game/capture's material.
+            let mut key = object_material_key(instance.object, model_path, level, mesh_index);
+            key.preview = preview.is_some();
+            resources.used_object_materials.insert(key.clone());
+            match resources.object_materials.get(&key) {
+                Some((cached, id)) if *cached == resolved => *id,
+                previous => {
+                    let id = renderer.create_material(&resolved)?;
+                    if let Some((_, old_id)) = previous {
+                        renderer.destroy_material(*old_id)?;
+                    }
+                    resources.object_materials.insert(key, (resolved, id));
+                    id
+                }
+            }
+        };
+        let skin = resources.skin_binding(instance.object, level, mesh_index);
+        draws.push(DrawCommand {
+            is_static: world.is_static(instance.object).unwrap_or(false),
+            wetness: instance.wetness,
+            ripple_strength: instance.ripple_strength,
+            mesh: *mesh_id,
+            material: Some(material_id),
+            model: instance.model.to_cols_array_2d(),
+            previous_model: motion_history.previous_model(instance.object),
+            mesh_lod,
+            lod_level: u8::try_from(level).unwrap_or(u8::MAX).max(mesh_lod),
+            casts_shadow: true,
+            skin,
+        });
+        motion_history.record_current(instance.object, instance.model.to_cols_array_2d());
     }
-    lod.finish_frame();
+    Ok(())
+}
+
+/// Добавляет эмиттерам частиц-мешей части модели их объектов. О части с неподдерживаемым
+/// материалом сообщает один раз на объект и материал; renderer её пропускает.
+#[allow(clippy::too_many_arguments)]
+fn append_particle_parts(
+    renderer: &mut Renderer,
+    world: &World,
+    frame: &SceneFrame,
+    emitters: &HashMap<ObjectHandle, EditorParticleEmitter>,
+    frames: &mut [ParticleEmitterFrame],
+    resources: &mut DrawResources<'_>,
+    reported: &mut HashSet<(ObjectHandle, MaterialId)>,
+    log: &mut ConsoleLog,
+) -> Result<(), RenderError> {
+    for instance in &frame.particle_emitters {
+        let Some(mesh) = emitters
+            .get(&instance.object)
+            .and_then(|entry| frames.iter_mut().find(|frame| frame.emitter == entry.id))
+            .and_then(|frame| frame.mesh.as_mut())
+        else {
+            continue;
+        };
+        let model = MeshInstance {
+            object: instance.object,
+            wetness: None,
+            ripple_strength: None,
+            model: instance.model,
+        };
+        let mut draws = Vec::new();
+        // `lod_group` рядом с таким эмиттером запрещён, поэтому уровень всегда нулевой.
+        append_object_draws(
+            renderer,
+            world,
+            &model,
+            (0, 0),
+            resources,
+            &mut MotionHistory::default(),
+            &mut draws,
+            None,
+            None,
+        )?;
+        for draw in &draws {
+            if let Some(material) = draw.material
+                && !renderer.supports_particle_mesh(material)
+                && reported.insert((instance.object, material))
+            {
+                let id = world
+                    .object(instance.object)
+                    .map_or("", |object| object.id.as_str());
+                log.warn(format!(
+                    "{id}: частицы-меши пропускают часть модели; её материал должен быть Lit без Blend, custom shader и дерева"
+                ));
+            }
+        }
+        mesh.parts = draws
+            .iter()
+            .map(|draw| ParticleMeshPart {
+                mesh: draw.mesh,
+                material: draw.material,
+            })
+            .collect();
+    }
     Ok(())
 }
 

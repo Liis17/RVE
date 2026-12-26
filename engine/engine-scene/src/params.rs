@@ -35,6 +35,7 @@ pub enum ComponentKind {
     AudioZone,
     AcousticShape,
     AcousticProbes,
+    Spline,
     Script(String),
 }
 
@@ -67,6 +68,7 @@ impl ComponentKind {
             "audio_zone" => Self::AudioZone,
             "acoustic_shape" => Self::AcousticShape,
             "acoustic_probes" => Self::AcousticProbes,
+            "spline" => Self::Spline,
             _ => return None,
         })
     }
@@ -96,6 +98,7 @@ impl ComponentKind {
             Self::AudioZone => "audio_zone".to_owned(),
             Self::AcousticShape => "acoustic_shape".to_owned(),
             Self::AcousticProbes => "acoustic_probes".to_owned(),
+            Self::Spline => "spline".to_owned(),
             Self::Script(script) => format!("script:{script}"),
         }
     }

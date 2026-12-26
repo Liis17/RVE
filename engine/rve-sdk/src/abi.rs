@@ -44,7 +44,8 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// Version 37 appends joint read/write/remove callbacks after the v36 navigation tail and the nullable
 /// joint-break callback after the v28 descriptor tail.
 /// Version 38 appends physics_get_ccd and physics_set_ccd without changing the descriptor.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 38;
+/// Version 39 appends spline component callbacks after the v38 CCD tail; the descriptor is unchanged.
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 39;
 
 /// Largest number of points [`RveNavFindPathFn`] writes.
 pub const RVE_NAV_MAX_POINTS: u32 = 256;
@@ -81,7 +82,7 @@ pub const RVE_PROPERTY_PHASE_COMMIT: u32 = 1;
 
 /// Component names accepted by RveHost::object_has_component, in the order used by
 /// components() on the guest side.
-pub const RVE_COMPONENT_NAMES: [&str; 22] = [
+pub const RVE_COMPONENT_NAMES: [&str; 23] = [
     "transform",
     "camera",
     "mesh_renderer",
@@ -104,6 +105,7 @@ pub const RVE_COMPONENT_NAMES: [&str; 22] = [
     "acoustic_probes",
     "volumetric_fog",
     "joint",
+    "spline",
 ];
 /// Camera anti-aliasing code for [`RveCameraSettings::anti_aliasing`].
 pub const RVE_ANTI_ALIASING_FXAA: u32 = 0;
@@ -1415,6 +1417,103 @@ pub type RvePhysicsSetJointFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, value: *const RveJointValue) -> bool;
 /// Stages removal of the object's joint; removing a missing joint succeeds. Appended in ABI v37.
 pub type RvePhysicsRemoveJointFn = unsafe extern "C" fn(ctx: *mut c_void, object: u64) -> bool;
+
+/// Spline kind code for [`RveSplineInfo::kind`].
+pub const RVE_SPLINE_LINEAR: u32 = 0;
+/// Spline kind code; see [`RVE_SPLINE_LINEAR`].
+pub const RVE_SPLINE_CATMULL_ROM: u32 = 1;
+/// Spline kind code; see [`RVE_SPLINE_LINEAR`].
+pub const RVE_SPLINE_BEZIER: u32 = 2;
+/// The spline query wrote its output.
+pub const RVE_SPLINE_OK: u32 = 0;
+/// The object has no spline, or a length or sample query found no points. Nothing is written.
+pub const RVE_SPLINE_EMPTY: u32 = 1;
+/// The spline query was refused. Nothing is written.
+pub const RVE_SPLINE_REJECTED: u32 = 2;
+/// [`RveSplineEditPointFn`] inserts the point before `index`; `index` equal to the count appends.
+pub const RVE_SPLINE_POINT_INSERT: u32 = 0;
+/// [`RveSplineEditPointFn`] replaces the point at `index`.
+pub const RVE_SPLINE_POINT_SET: u32 = 1;
+/// [`RveSplineEditPointFn`] removes the point at `index`; the point pointer is ignored.
+pub const RVE_SPLINE_POINT_REMOVE: u32 = 2;
+/// [`RveSplineSampleFn`] takes a parameter in `0..1`, split evenly between the segments.
+pub const RVE_SPLINE_BY_T: u32 = 0;
+/// [`RveSplineSampleFn`] takes a distance in world metres from the first point.
+pub const RVE_SPLINE_BY_DISTANCE: u32 = 1;
+
+/// Spline component without its points. Appended in ABI v39.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RveSplineInfo {
+    /// `RVE_SPLINE_LINEAR`, `RVE_SPLINE_CATMULL_ROM` or `RVE_SPLINE_BEZIER`.
+    pub kind: u32,
+    /// Nonzero for a closed curve.
+    pub closed: u32,
+    /// Number of points.
+    pub count: u32,
+}
+
+/// Spline point in the local space of its object. Tangents are offsets from the position and act
+/// only on Bezier splines. Appended in ABI v39.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveSplinePoint {
+    pub position: [f32; 3],
+    pub in_tangent: [f32; 3],
+    pub out_tangent: [f32; 3],
+}
+
+/// World-space point of a spline. Appended in ABI v39.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveSplineSample {
+    pub position: [f32; 3],
+    /// Unit direction, or zero when the curve has no direction here.
+    pub tangent: [f32; 3],
+    pub t: f32,
+    pub distance: f32,
+}
+
+/// Reads a spline and returns an `RVE_SPLINE_*` query code. `info` always receives the point count;
+/// `points` is written only when `capacity` holds every point and may be null for zero capacity.
+/// Appended in ABI v39.
+pub type RveSplineGetFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    object: u64,
+    info: *mut RveSplineInfo,
+    points: *mut RveSplinePoint,
+    capacity: u32,
+) -> u32;
+/// Stages a whole spline, creating the component when it is missing. `points` holds `info.count`
+/// elements and may be null for zero. Appended in ABI v39.
+pub type RveSplineSetFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    object: u64,
+    info: *const RveSplineInfo,
+    points: *const RveSplinePoint,
+) -> bool;
+/// Stages removal of the spline; removing a missing spline succeeds. Appended in ABI v39.
+pub type RveSplineRemoveFn = unsafe extern "C" fn(ctx: *mut c_void, object: u64) -> bool;
+/// Stages one `RVE_SPLINE_POINT_*` edit. Appended in ABI v39.
+pub type RveSplineEditPointFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    object: u64,
+    operation: u32,
+    index: u32,
+    point: *const RveSplinePoint,
+) -> bool;
+/// Reads the world length in metres and returns an `RVE_SPLINE_*` query code. Appended in ABI v39.
+pub type RveSplineLengthFn =
+    unsafe extern "C" fn(ctx: *mut c_void, object: u64, out: *mut f32) -> u32;
+/// Samples the curve by `RVE_SPLINE_BY_T` or `RVE_SPLINE_BY_DISTANCE` and returns an `RVE_SPLINE_*`
+/// query code. Appended in ABI v39.
+pub type RveSplineSampleFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    object: u64,
+    mode: u32,
+    value: f32,
+    out: *mut RveSplineSample,
+) -> u32;
 /// Guest joint-break callback; the event is borrowed for the call. Appended in ABI v37.
 pub type RveJointBreakFn = unsafe extern "C" fn(
     instance: *mut c_void,
@@ -2553,6 +2652,13 @@ pub struct RveHost {
     /// ABI 38. Modes are 0 auto, 1 off and 2 on.
     pub physics_get_ccd: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> bool>,
     pub physics_set_ccd: Option<unsafe extern "C" fn(*mut c_void, u64, u32) -> bool>,
+    /// Spline component callbacks; appended in ABI v39.
+    pub spline_get: Option<RveSplineGetFn>,
+    pub spline_set: Option<RveSplineSetFn>,
+    pub spline_remove: Option<RveSplineRemoveFn>,
+    pub spline_edit_point: Option<RveSplineEditPointFn>,
+    pub spline_length: Option<RveSplineLengthFn>,
+    pub spline_sample: Option<RveSplineSampleFn>,
 }
 
 impl RveHost {
@@ -3371,7 +3477,7 @@ pub struct RveScriptDescV28 {
     pub animation_marker: Option<RveAnimationMarkerFn>,
 }
 
-/// Current script descriptor (ABI v37): the v28 layout plus the joint-break callback.
+/// Current script descriptor (ABI v37 and later): the v28 layout plus the joint-break callback.
 #[repr(C)]
 pub struct RveScriptDesc {
     pub name: RveStr,
@@ -3699,7 +3805,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3753,7 +3859,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3780,7 +3886,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -3867,7 +3973,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3938,7 +4044,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3955,7 +4061,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3984,7 +4090,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -4000,7 +4106,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -4025,7 +4131,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -4166,7 +4272,7 @@ mod tests {
             offset_of!(super::RveHost, scene_set_wind),
             tail[7] + 6 * pointer
         );
-        assert_eq!(size_of::<super::RveHost>(), tail[7] + 13 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[7] + 19 * pointer);
         assert_eq!(size_of::<super::RveGamepadTouch>(), 12);
         assert_eq!(size_of::<super::RveGamepadDevice>(), 32);
         assert_eq!(offset_of!(super::RveGamepadDevice, touch), 8);
@@ -4178,7 +4284,7 @@ mod tests {
     fn abi35_wind_callbacks_append_after_the_abi34_fog_prefix() {
         use std::mem::{offset_of, size_of};
         let pointer = size_of::<usize>();
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 39);
         assert_eq!(
             offset_of!(super::RveHost, scene_wind),
             offset_of!(super::RveHost, fog_set_quality) + pointer
@@ -4208,7 +4314,7 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
-        assert_eq!(size_of::<super::RveHost>(), tail[5] + pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[5] + 7 * pointer);
         assert_eq!(offset_of!(super::RveJointValue, kind), 8);
         assert_eq!(offset_of!(super::RveJointValue, limits_deg), 48);
         assert_eq!(offset_of!(super::RveJointValue, break_torque), 88);
@@ -4229,9 +4335,61 @@ mod tests {
     }
 
     #[test]
+    fn abi39_spline_callbacks_append_after_the_abi38_ccd_tail() {
+        use std::mem::{offset_of, size_of};
+        let pointer = size_of::<usize>();
+        let tail = [
+            offset_of!(super::RveHost, physics_set_ccd),
+            offset_of!(super::RveHost, spline_get),
+            offset_of!(super::RveHost, spline_set),
+            offset_of!(super::RveHost, spline_remove),
+            offset_of!(super::RveHost, spline_edit_point),
+            offset_of!(super::RveHost, spline_length),
+            offset_of!(super::RveHost, spline_sample),
+        ];
+        for pair in tail.windows(2) {
+            assert_eq!(pair[1], pair[0] + pointer);
+        }
+        assert_eq!(size_of::<super::RveHost>(), tail[6] + pointer);
+        assert_eq!(size_of::<super::RveSplineInfo>(), 12);
+        assert_eq!(size_of::<super::RveSplinePoint>(), 36);
+        assert_eq!(offset_of!(super::RveSplinePoint, out_tangent), 24);
+        assert_eq!(size_of::<super::RveSplineSample>(), 32);
+        assert_eq!(offset_of!(super::RveSplineSample, t), 24);
+        assert_eq!(
+            [
+                super::RVE_SPLINE_LINEAR,
+                super::RVE_SPLINE_CATMULL_ROM,
+                super::RVE_SPLINE_BEZIER,
+            ],
+            [0, 1, 2]
+        );
+        assert_eq!(
+            [
+                super::RVE_SPLINE_OK,
+                super::RVE_SPLINE_EMPTY,
+                super::RVE_SPLINE_REJECTED,
+            ],
+            [0, 1, 2]
+        );
+        assert_eq!(
+            [
+                super::RVE_SPLINE_POINT_INSERT,
+                super::RVE_SPLINE_POINT_SET,
+                super::RVE_SPLINE_POINT_REMOVE,
+            ],
+            [0, 1, 2]
+        );
+        assert_eq!(
+            [super::RVE_SPLINE_BY_T, super::RVE_SPLINE_BY_DISTANCE],
+            [0, 1]
+        );
+    }
+
+    #[test]
     fn abi36_navigation_callback_ends_the_abi36_prefix() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 39);
         assert_eq!(
             offset_of!(super::RveHost, physics_get_joint),
             offset_of!(super::RveHost, nav_find_path) + size_of::<usize>()
@@ -4264,7 +4422,7 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
-        assert_eq!(size_of::<super::RveHost>(), tail[4] + 9 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[4] + 15 * pointer);
         assert_eq!(size_of::<super::RveFogState>(), 80);
         assert_eq!(offset_of!(super::RveFogState, quality), 72);
         assert_eq!(offset_of!(super::RveFogState, receive_shadows), 76);
@@ -4296,7 +4454,7 @@ mod tests {
     fn abi30_appends_acoustic_callbacks_after_the_abi29_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 38);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 39);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_set_spatializer),

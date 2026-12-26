@@ -16,10 +16,13 @@ use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_object,
     validate_scene_net_ids,
 };
-use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
+use crate::particles::{
+    ParticleEmitterComponent, validate_particle_emitter, validate_particle_mesh,
+};
 use crate::physics_material::PhysicsMaterialSettings;
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
 use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
+use crate::spline::{SplineComponent, spline_problem};
 use crate::terrain::TerrainComponent;
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
 use crate::world::{LocalTransform, calculate_world_matrices};
@@ -503,6 +506,10 @@ impl SceneDocument {
             }
             if let Some(emitter) = &object.particle_emitter {
                 validate_particle_emitter(source, &object.id, &asset_paths, emitter)?;
+                validate_particle_mesh(source, object)?;
+            }
+            if let Some(problem) = object.spline.as_ref().and_then(spline_problem) {
+                return Err(SceneError::new(source, Some(&object.id), problem));
             }
             if let Some(fog) = &object.volumetric_fog {
                 validate_volumetric_fog(source, &object.id, fog)?;
@@ -855,6 +862,8 @@ pub struct SceneObject {
     pub network_transform: Option<NetworkTransformComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_canvas: Option<UiCanvasComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline: Option<SplineComponent>,
     #[serde(default)]
     pub lite_scripts: Vec<LiteScript>,
     #[serde(default)]
@@ -897,6 +906,7 @@ impl Default for SceneObject {
             network_identity: None,
             network_transform: None,
             ui_canvas: None,
+            spline: None,
             lite_scripts: Vec::new(),
             heavy_scripts: Vec::new(),
         }

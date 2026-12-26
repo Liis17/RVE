@@ -3,11 +3,13 @@
 use crate::assets_fs::AssetKind;
 use crate::icons;
 use crate::scene_edit::{
-    Component, ComponentKind, OverrideField, default_environment, default_light,
+    Component, ComponentKind, OverrideField, default_environment, default_light, default_spline,
 };
 use crate::state::{Action, AssetDrag, EditorState, ObjectDrag};
+use crate::ui::scene_view;
 use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
+use engine_scene::ParticleRenderMode;
 use engine_scene::{
     AcousticMaterialPreset, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
     AcousticShapeRole, AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff,
@@ -20,8 +22,8 @@ use engine_scene::{
     MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
     ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
-    SceneObject, SceneTransform, SpotLightComponent, acoustic_probes_problem,
-    acoustic_shape_problem,
+    SceneObject, SceneTransform, SplineComponent, SplineKind, SplinePoint, SpotLightComponent,
+    acoustic_probes_problem, acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
@@ -425,6 +427,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(fog) = object.volumetric_fog {
         show_volumetric_fog(ui, state, id, fog);
+    }
+    if let Some(spline) = &object.spline {
+        show_spline(ui, state, id, spline);
     }
     if let Some(environment) = &object.environment {
         show_environment(ui, state, id, environment);
@@ -3467,6 +3472,11 @@ fn show_particle_emitter(
     emitter: &engine_scene::ParticleEmitterComponent,
 ) {
     let field = OverrideField::ParticleEmitter;
+    let mesh_problem = state
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.object(id))
+        .and_then(particle_mesh_problem);
     let textures = state.assets_of_kind(AssetKind::Texture);
     let mut texture_choice = None;
     let action = component_header(
@@ -3490,71 +3500,110 @@ fn show_particle_emitter(
                     let mut discrete = false;
                     let mut picked = false;
                     section_row(ui, "Rendering");
-                    ui.label("Blend");
+                    ui.label("Render mode");
                     responses.push(
-                        egui::ComboBox::from_id_salt("particle_blend")
-                            .selected_text(particle_blend_label(value.blend))
+                        egui::ComboBox::from_id_salt("particle_render_mode")
+                            .selected_text(particle_render_mode_label(value.render_mode))
                             .show_ui(ui, |ui| {
-                                for option in [
-                                    engine_scene::ParticleBlendMode::Additive,
-                                    engine_scene::ParticleBlendMode::Alpha,
-                                ] {
+                                ui.selectable_value(
+                                    &mut value.render_mode,
+                                    ParticleRenderMode::Billboard,
+                                    particle_render_mode_label(ParticleRenderMode::Billboard),
+                                );
+                                ui.add_enabled_ui(mesh_problem.is_none(), |ui| {
                                     ui.selectable_value(
-                                        &mut value.blend,
-                                        option,
-                                        particle_blend_label(option),
-                                    );
-                                }
+                                        &mut value.render_mode,
+                                        ParticleRenderMode::Mesh,
+                                        particle_render_mode_label(ParticleRenderMode::Mesh),
+                                    )
+                                    .on_hover_text("Частицы рисуют модель Mesh Renderer объекта, сам объект не рисуется")
+                                    .on_disabled_hover_text(mesh_problem.unwrap_or_default());
+                                });
                             })
                             .response,
                     );
                     ui.end_row();
-                    ui.label("Texture");
-                    texture_choice = asset_picker(
-                        ui,
-                        "particle_texture",
-                        value.texture.as_ref().map_or("", |path| path.as_str()),
-                        &textures,
-                    );
-                    ui.end_row();
-                    ui.label("Soft distance")
-                        .on_hover_text("Мягкое затухание у геометрии; 0 — выключено");
-                    responses.push(
-                        ui.add(
-                            egui::DragValue::new(&mut value.soft_distance)
-                                .speed(0.01)
-                                .range(0.0..=f32::MAX)
-                                .suffix(" m"),
-                        ),
-                    );
-                    ui.end_row();
-                    responses.push(slider_row(
-                        ui,
-                        "Flipbook columns",
-                        egui::Slider::new(&mut value.flipbook.columns, 1..=16),
-                    ));
-                    responses.push(slider_row(
-                        ui,
-                        "Flipbook rows",
-                        egui::Slider::new(&mut value.flipbook.rows, 1..=16),
-                    ));
-                    ui.label("Flipbook speed");
-                    responses.push(
-                        ui.add(
-                            egui::DragValue::new(&mut value.flipbook.frames_per_second)
-                                .speed(0.1)
-                                .range(0.0..=f32::MAX)
-                                .suffix(" fps"),
-                        ),
-                    );
-                    ui.end_row();
+                    let mesh = value.render_mode == ParticleRenderMode::Mesh;
+                    value.capacity = value.capacity.min(if mesh {
+                        engine_scene::MAX_MESH_PARTICLE_CAPACITY
+                    } else {
+                        u32::MAX
+                    });
+                    if mesh {
+                        ui.label("Casts shadow");
+                        responses.push(ui.checkbox(&mut value.casts_shadow, ""));
+                        ui.end_row();
+                    } else {
+                        ui.label("Blend");
+                        responses.push(
+                            egui::ComboBox::from_id_salt("particle_blend")
+                                .selected_text(particle_blend_label(value.blend))
+                                .show_ui(ui, |ui| {
+                                    for option in [
+                                        engine_scene::ParticleBlendMode::Additive,
+                                        engine_scene::ParticleBlendMode::Alpha,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut value.blend,
+                                            option,
+                                            particle_blend_label(option),
+                                        );
+                                    }
+                                })
+                                .response,
+                        );
+                        ui.end_row();
+                        ui.label("Texture");
+                        texture_choice = asset_picker(
+                            ui,
+                            "particle_texture",
+                            value.texture.as_ref().map_or("", |path| path.as_str()),
+                            &textures,
+                        );
+                        ui.end_row();
+                        ui.label("Soft distance")
+                            .on_hover_text("Мягкое затухание у геометрии; 0 — выключено");
+                        responses.push(
+                            ui.add(
+                                egui::DragValue::new(&mut value.soft_distance)
+                                    .speed(0.01)
+                                    .range(0.0..=f32::MAX)
+                                    .suffix(" m"),
+                            ),
+                        );
+                        ui.end_row();
+                        responses.push(slider_row(
+                            ui,
+                            "Flipbook columns",
+                            egui::Slider::new(&mut value.flipbook.columns, 1..=16),
+                        ));
+                        responses.push(slider_row(
+                            ui,
+                            "Flipbook rows",
+                            egui::Slider::new(&mut value.flipbook.rows, 1..=16),
+                        ));
+                        ui.label("Flipbook speed");
+                        responses.push(
+                            ui.add(
+                                egui::DragValue::new(&mut value.flipbook.frames_per_second)
+                                    .speed(0.1)
+                                    .range(0.0..=f32::MAX)
+                                    .suffix(" fps"),
+                            ),
+                        );
+                        ui.end_row();
+                    }
 
                     section_row(ui, "Emission");
                     ui.label("Capacity");
                     responses.push(
                         ui.add(
                             egui::DragValue::new(&mut value.capacity)
-                                .range(1..=engine_scene::MAX_ADDITIVE_PARTICLE_CAPACITY),
+                                .range(1..=if mesh {
+                                    engine_scene::MAX_MESH_PARTICLE_CAPACITY
+                                } else {
+                                    engine_scene::MAX_ADDITIVE_PARTICLE_CAPACITY
+                                }),
                         ),
                     );
                     ui.end_row();
@@ -3662,8 +3711,17 @@ fn show_particle_emitter(
                             );
                             // Палитра получает копию: она не показывает HDR-значения выше 1.
                             let mut shown = key.color;
-                            if ui
-                                .color_edit_button_rgba_unmultiplied(&mut shown)
+                            let palette = if mesh {
+                                // У мешей альфа не действует.
+                                let [red, green, blue, _] = &mut shown;
+                                let mut rgb = [*red, *green, *blue];
+                                let response = ui.color_edit_button_rgb(&mut rgb);
+                                [*red, *green, *blue] = rgb;
+                                response
+                            } else {
+                                ui.color_edit_button_rgba_unmultiplied(&mut shown)
+                            };
+                            if palette
                                 .on_hover_text("Значения выше 1 (HDR) задаются в полях R, G, B")
                                 .changed()
                             {
@@ -3685,17 +3743,75 @@ fn show_particle_emitter(
                             let (rgb, alpha) = key.color.split_at_mut(3);
                             let mut combined = None;
                             channel_fields(ui, rgb, 0.0..=f32::MAX, &mut combined);
-                            let alpha_field = egui::DragValue::new(&mut alpha[0])
-                                .speed(0.01)
-                                .range(0.0..=1.0)
-                                .prefix(CHANNELS[3]);
-                            merge_response(&mut combined, ui.add(alpha_field));
+                            if !mesh {
+                                let alpha_field = egui::DragValue::new(&mut alpha[0])
+                                    .speed(0.01)
+                                    .range(0.0..=1.0)
+                                    .prefix(CHANNELS[3]);
+                                merge_response(&mut combined, ui.add(alpha_field));
+                            }
                             responses.extend(combined);
                         });
                         ui.end_row();
                     }
                     if let Some(index) = removed_key {
                         value.color_over_life.remove(index);
+                        discrete = true;
+                    }
+                    ui.label("Size over life")
+                        .on_hover_text("Множитель размера; 0 — частица не видна");
+                    if ui
+                        .add_enabled(
+                            value.size_over_life.len() < engine_scene::MAX_PARTICLE_CURVE_KEYS,
+                            egui::Button::new("+").small(),
+                        )
+                        .on_hover_text("Add size key")
+                        .clicked()
+                    {
+                        add_particle_size_key(&mut value.size_over_life);
+                        discrete = true;
+                    }
+                    ui.end_row();
+                    let mut removed_key = None;
+                    for index in 0..value.size_over_life.len() {
+                        let time_range = particle_key_time_range(
+                            index
+                                .checked_sub(1)
+                                .map(|previous| value.size_over_life[previous].time),
+                            value.size_over_life.get(index + 1).map(|next| next.time),
+                        );
+                        let key = &mut value.size_over_life[index];
+                        ui.label(format!("  #{}", index + 1));
+                        ui.horizontal(|ui| {
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(&mut key.time)
+                                        .speed(0.01)
+                                        .range(time_range)
+                                        .prefix("t "),
+                                )
+                                .on_hover_text("Normalized lifetime, 0..1"),
+                            );
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(&mut key.size)
+                                        .speed(0.01)
+                                        .range(0.0..=f32::MAX)
+                                        .prefix("× "),
+                                ),
+                            );
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Remove size key")
+                                .clicked()
+                            {
+                                removed_key = Some(index);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if let Some(index) = removed_key {
+                        value.size_over_life.remove(index);
                         discrete = true;
                     }
                     section_row(ui, "Motion");
@@ -3777,6 +3893,32 @@ fn show_particle_emitter(
                             ui.label("Half extents");
                             responses.push(axis_fields(ui, half_extents, 0.01, 0.0..=f32::MAX, ""));
                             ui.end_row();
+                        }
+                        engine_scene::ParticleShapeComponent::Segment { length, angle } => {
+                            ui.label("Length").on_hover_text(
+                                "Отрезок вдоль локальной X с центром в объекте; масштаб X удлиняет его",
+                            );
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(length)
+                                        .speed(0.01)
+                                        .range(0.0..=f32::MAX)
+                                        .suffix(" m"),
+                                ),
+                            );
+                            ui.end_row();
+                            let mut degrees = angle.to_degrees();
+                            let response = slider_row(
+                                ui,
+                                "Angle",
+                                egui::Slider::new(&mut degrees, 0.0..=90.0)
+                                    .custom_formatter(decimals(1))
+                                    .suffix("°"),
+                            );
+                            if response.changed() {
+                                *angle = degrees.to_radians().min(std::f32::consts::FRAC_PI_2);
+                            }
+                            responses.push(response);
                         }
                     }
                     let mut collision_enabled = value.collision.is_some();
@@ -4070,6 +4212,181 @@ fn fog_quality_mode_label(
     }
 }
 
+const SPLINE_KINDS: [(SplineKind, &str); 3] = [
+    (SplineKind::Linear, "Linear"),
+    (SplineKind::CatmullRom, "Catmull-Rom"),
+    (SplineKind::Bezier, "Bezier"),
+];
+
+/// Высота видимой части списка точек; остальные строки не строятся.
+const SPLINE_LIST_HEIGHT: f32 = 220.0;
+
+fn show_spline(ui: &mut egui::Ui, state: &mut EditorState, id: &str, spline: &SplineComponent) {
+    let field = OverrideField::Spline;
+    let menu = component_menu(state, id, ComponentKind::Spline);
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Spline",
+            icon: component_icon(state, ComponentKind::Spline),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("spline").num_columns(2).show(ui, |ui| {
+                choice_row(
+                    ui,
+                    state,
+                    id,
+                    "Kind",
+                    spline.kind,
+                    &SPLINE_KINDS,
+                    |object, kind| {
+                        if let Some(spline) = &mut object.spline {
+                            spline.convert_kind(kind);
+                        }
+                    },
+                );
+                ui.label("Closed");
+                let mut closed = spline.closed;
+                if ui.checkbox(&mut closed, "").changed() {
+                    edit_spline(state, id, |spline| spline.closed = closed);
+                }
+                ui.end_row();
+                ui.label("Length");
+                let length = state.world_mut().and_then(|world| {
+                    let handle = world.object_by_id(id)?.handle;
+                    spline.length(world.world_matrix(handle)?).ok()?
+                });
+                ui.label(length.map_or_else(|| "—".to_owned(), |length| format!("{length:.3} m")))
+                    .on_hover_text("World length, with the scale of the object and its parents");
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                let editing = scene_view::spline_tools::active(state);
+                let button = egui::Button::new("Edit Points").selected(editing);
+                if ui
+                    .add(button)
+                    .on_hover_text("Move, insert and delete points in Scene. Needs a visible Scene tab. Esc leaves the mode")
+                    .clicked()
+                {
+                    scene_view::spline_tools::toggle(state);
+                }
+                if ui
+                    .button("Add")
+                    .on_hover_text("Add a point to the end")
+                    .clicked()
+                {
+                    edit_spline(state, id, |spline| {
+                        let point = next_spline_point(spline);
+                        spline.points.push(point);
+                    });
+                }
+                ui.weak(format!("{} points", spline.points.len()));
+            });
+            show_spline_points(ui, state, id, spline);
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_spline(id));
+    }
+    run_menu_action(state, id, ComponentKind::Spline, action);
+}
+
+/// Список точек. У Bézier точка занимает три строки: положение и две ручки.
+fn show_spline_points(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    spline: &SplineComponent,
+) {
+    let lines = if spline.kind == SplineKind::Bezier {
+        3
+    } else {
+        1
+    };
+    let height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .id_salt("spline_points")
+        .max_height(SPLINE_LIST_HEIGHT)
+        .auto_shrink([false, true])
+        .show_rows(ui, height, spline.points.len() * lines, |ui, rows| {
+            for row in rows {
+                let (index, line) = (row / lines, row % lines);
+                ui.push_id(row, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut point = spline.points[index];
+                        let (label, value) = match line {
+                            0 => (format!("{index}"), &mut point.position),
+                            1 => ("In".to_owned(), &mut point.in_tangent),
+                            _ => ("Out".to_owned(), &mut point.out_tangent),
+                        };
+                        ui.add_sized([24.0, height], egui::Label::new(label));
+                        let response = axis_fields(ui, value, 0.02, f32::MIN..=f32::MAX, "");
+                        commit(state, id, "spline", &response, |object| {
+                            if let Some(spline) = &mut object.spline {
+                                spline.points[index] = point;
+                            }
+                        });
+                        if line > 0 {
+                            return;
+                        }
+                        let insert = egui::Button::new("+").small();
+                        if ui
+                            .add_enabled(index < spline.segment_count(), insert)
+                            .on_hover_text("Insert a point after this one")
+                            .clicked()
+                        {
+                            edit_spline(state, id, |spline| {
+                                spline.split_segment(index, 0.5);
+                            });
+                        }
+                        if ui.small_button("×").on_hover_text("Delete point").clicked() {
+                            edit_spline(state, id, |spline| {
+                                spline.points.remove(index);
+                            });
+                        }
+                    });
+                });
+            }
+        });
+}
+
+/// Отдельная запись истории с правкой сплайна объекта.
+fn edit_spline(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SplineComponent)) {
+    commit_list_change(state, id, |object| {
+        if let Some(spline) = &mut object.spline {
+            change(spline);
+        }
+    });
+}
+
+/// Точка для кнопки Add: продолжает последний отрезок, у Bézier — с ручками вдоль него.
+fn next_spline_point(spline: &SplineComponent) -> SplinePoint {
+    let position = |index: usize| glam::Vec3::from_array(spline.points[index].position);
+    let count = spline.points.len();
+    if count == 0 {
+        return SplinePoint::default();
+    }
+    let step = if count > 1 {
+        position(count - 1) - position(count - 2)
+    } else {
+        glam::Vec3::X
+    };
+    let mut point = SplinePoint::new((position(count - 1) + step).to_array());
+    if spline.kind == SplineKind::Bezier {
+        point.in_tangent = (step / -3.0).to_array();
+        point.out_tangent = (step / 3.0).to_array();
+    }
+    point
+}
+
 /// Применяет добавление или удаление элемента отдельной записью истории: правка без ключа
 /// объединения не сливается с предыдущим перетаскиванием и завершает его.
 fn commit_list_change(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SceneObject)) {
@@ -4107,13 +4424,65 @@ fn particle_color_key_time_range(
     keys: &[engine_scene::ParticleColorKeyComponent],
     index: usize,
 ) -> std::ops::RangeInclusive<f32> {
-    let low = index
-        .checked_sub(1)
-        .map_or(0.0, |previous| keys[previous].time.next_up());
-    let high = keys
-        .get(index + 1)
-        .map_or(1.0, |next| next.time.next_down());
-    low..=high
+    particle_key_time_range(
+        index.checked_sub(1).map(|previous| keys[previous].time),
+        keys.get(index + 1).map(|next| next.time),
+    )
+}
+
+/// Допустимое время ключа кривой между временами его соседей.
+fn particle_key_time_range(
+    previous: Option<f32>,
+    next: Option<f32>,
+) -> std::ops::RangeInclusive<f32> {
+    previous.map_or(0.0, f32::next_up)..=next.map_or(1.0, f32::next_down)
+}
+
+/// Добавляет ключ размера, если их меньше [`engine_scene::MAX_PARTICLE_CURVE_KEYS`]: в самый
+/// широкий промежуток кривой, как [`add_particle_color_key`]. Размер берётся с кривой, поэтому
+/// новый ключ её не меняет; пустая кривая получает 1 в начале.
+fn add_particle_size_key(keys: &mut Vec<engine_scene::ParticleSizeKeyComponent>) {
+    if keys.len() >= engine_scene::MAX_PARTICLE_CURVE_KEYS {
+        return;
+    }
+    let (Some(first), Some(last)) = (keys.first().copied(), keys.last().copied()) else {
+        keys.push(engine_scene::ParticleSizeKeyComponent {
+            time: 0.0,
+            size: 1.0,
+        });
+        return;
+    };
+    // (ширина промежутка, позиция вставки, время, размер)
+    let mut best = (first.time, 0, 0.0, first.size);
+    for (index, pair) in keys.windows(2).enumerate() {
+        let width = pair[1].time - pair[0].time;
+        if width > best.0 {
+            best = (
+                width,
+                index + 1,
+                pair[0].time + width * 0.5,
+                (pair[0].size + pair[1].size) * 0.5,
+            );
+        }
+    }
+    if 1.0 - last.time > best.0 {
+        best = (1.0 - last.time, keys.len(), 1.0, last.size);
+    }
+    let (_, index, time, size) = best;
+    keys.insert(index, engine_scene::ParticleSizeKeyComponent { time, size });
+}
+
+/// Почему частицы объекта не могут рисовать его модель; `None` — могут.
+fn particle_mesh_problem(object: &SceneObject) -> Option<&'static str> {
+    if object.mesh_renderer.is_none() {
+        Some("Добавьте объекту Mesh Renderer: частицы рисуют его модель")
+    } else if object.animator.is_some() {
+        Some("Частицы-меши несовместимы с Animator")
+    } else if object.lod_group.is_some() {
+        Some("Частицы-меши несовместимы с LOD Group")
+    } else {
+        None
+    }
 }
 
 /// Добавляет ключ цвета в самый широкий промежуток кривой: на край [0, 1] с цветом
@@ -4222,7 +4591,14 @@ fn particle_blend_label(blend: engine_scene::ParticleBlendMode) -> &'static str 
     }
 }
 
-fn particle_shape_options() -> [engine_scene::ParticleShapeComponent; 4] {
+fn particle_render_mode_label(mode: ParticleRenderMode) -> &'static str {
+    match mode {
+        ParticleRenderMode::Billboard => "Billboard",
+        ParticleRenderMode::Mesh => "Mesh",
+    }
+}
+
+fn particle_shape_options() -> [engine_scene::ParticleShapeComponent; 5] {
     [
         engine_scene::ParticleShapeComponent::Point {},
         engine_scene::ParticleShapeComponent::Sphere { radius: 0.5 },
@@ -4233,6 +4609,10 @@ fn particle_shape_options() -> [engine_scene::ParticleShapeComponent; 4] {
         engine_scene::ParticleShapeComponent::Box {
             half_extents: [0.5; 3],
         },
+        engine_scene::ParticleShapeComponent::Segment {
+            length: 2.0,
+            angle: 0.3,
+        },
     ]
 }
 
@@ -4242,6 +4622,7 @@ fn particle_shape_label(shape: &engine_scene::ParticleShapeComponent) -> &'stati
         engine_scene::ParticleShapeComponent::Sphere { .. } => "Sphere",
         engine_scene::ParticleShapeComponent::Cone { .. } => "Cone",
         engine_scene::ParticleShapeComponent::Box { .. } => "Box",
+        engine_scene::ParticleShapeComponent::Segment { .. } => "Segment",
     }
 }
 
@@ -5925,6 +6306,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ScriptComponentKind::NetworkTransform => object.network_transform.is_some(),
         ScriptComponentKind::UiCanvas => object.ui_canvas.is_some(),
+        ScriptComponentKind::Spline => object.spline.is_some(),
         ScriptComponentKind::Script(script) => {
             object
                 .lite_scripts
@@ -6064,6 +6446,9 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                     Component::VolumetricFog(engine_scene::VolumetricFogComponent::default()),
                 )
             });
+        }
+        if object.spline.is_none() && ui.button("Spline").clicked() {
+            state.edit_scene(|scene| scene.set_component(id, Component::Spline(default_spline())));
         }
         if object.audio_source.is_none() {
             ui.menu_button("Audio Source", |ui| {
@@ -7345,6 +7730,79 @@ mod particle_emitter_tests {
         }
         assert_eq!(emitter(&state, &id), before);
         assert_eq!(state.scene.as_ref().unwrap().revision(), revision);
+    }
+
+    #[test]
+    fn size_keys_fill_the_widest_gap_without_changing_the_curve() {
+        let mut keys = Vec::new();
+        add_particle_size_key(&mut keys);
+        assert_eq!((keys[0].time, keys[0].size), (0.0, 1.0));
+        add_particle_size_key(&mut keys);
+        keys[1].size = 0.0;
+        add_particle_size_key(&mut keys);
+        assert_eq!((keys[1].time, keys[1].size), (0.5, 0.5));
+        for _ in 0..3 {
+            add_particle_size_key(&mut keys);
+        }
+        assert_eq!(keys.len(), MAX_PARTICLE_CURVE_KEYS);
+        assert!(keys.windows(2).all(|pair| pair[0].time < pair[1].time));
+    }
+
+    #[test]
+    fn mesh_emitter_inspector_and_segment_drag_are_one_undo_step() {
+        let (mut state, id) = state_with_emitter();
+        assert!(
+            state
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.object(&id))
+                .and_then(particle_mesh_problem)
+                .is_some()
+        );
+        state
+            .edit_scene(|scene| {
+                scene.set_component(
+                    &id,
+                    Component::MeshRenderer(engine_scene::MeshRenderer {
+                        model: VirtualPath::parse("rock.fbx").unwrap(),
+                        texture: None,
+                        material: None,
+                        materials: Vec::new(),
+                    }),
+                )?;
+                scene.edit_object(&id, None, |object| {
+                    let emitter = object.particle_emitter.as_mut().unwrap();
+                    emitter.render_mode = ParticleRenderMode::Mesh;
+                    emitter.shape = engine_scene::ParticleShapeComponent::Segment {
+                        length: 1.0,
+                        angle: 0.3,
+                    };
+                    add_particle_size_key(&mut emitter.size_over_life);
+                    add_particle_color_key(&mut emitter.color_over_life);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let before = emitter(&state, &id);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                show_particle_emitter(ui, &mut state, &id, &before);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(emitter(&state, &id), before);
+
+        let drag = format!("{id}/particle_emitter");
+        for length in [2.0, 3.0, 4.0] {
+            edit_emitter(&mut state, &id, Some(&drag), |value| {
+                value.shape = engine_scene::ParticleShapeComponent::Segment { length, angle: 0.3 };
+            })
+            .unwrap();
+        }
+        state.scene.as_mut().unwrap().end_continuous_edit();
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert_eq!(emitter(&state, &id), before);
     }
 
     #[test]

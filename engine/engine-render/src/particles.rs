@@ -4,6 +4,7 @@
 //! который renderer коммитит после успешной отправки кадра. Живые частицы никогда не
 //! перезаписываются: слот освобождается, когда его batch гарантированно умер.
 
+use crate::culling::LocalBounds;
 use crate::{RenderError, TextureId};
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
@@ -14,10 +15,28 @@ pub const MAX_PARTICLE_STEP: f32 = 0.1;
 pub const MAX_ADDITIVE_PARTICLE_CAPACITY: u32 = 262_144;
 /// Ёмкость эмиттера с альфа-смешиванием; ограничена стоимостью bitonic-сортировки.
 pub const MAX_ALPHA_PARTICLE_CAPACITY: u32 = 65_536;
+/// Ёмкость эмиттера, который рисует меши.
+pub const MAX_MESH_PARTICLE_CAPACITY: u32 = 4096;
+/// Сколько ручных выбросов с разными матрицами ждёт шага симуляции; более новые отбрасываются.
+const MAX_QUEUED_BURSTS: usize = 64;
+/// Скорость контакта, ниже которой частица-меш замирает; к ней добавляется прирост от гравитации
+/// за шаг, иначе лежащая частица никогда не станет достаточно медленной.
+const MESH_SLEEP_SPEED: f32 = 0.1;
 /// Максимум ключей кривых цвета и размера.
 pub const MAX_PARTICLE_CURVE_KEYS: usize = 4;
 /// Максимум строк и столбцов flipbook.
 pub const MAX_FLIPBOOK_GRID: u32 = 16;
+
+/// Чем рисуется частица.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParticleRenderMode {
+    /// Квад, повёрнутый к камере.
+    #[default]
+    Billboard,
+    /// Непрозрачные освещённые меши из `ParticleEmitterFrame::mesh`. `blend`, `texture`, `flipbook`,
+    /// `soft_distance` и альфа кривой цвета не действуют.
+    Mesh,
+}
 
 /// Форма области рождения частиц.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +49,9 @@ pub enum ParticleShape {
     Cone { angle: f32, radius: f32 },
     /// Прямоугольная область; частицы летят вдоль +Y.
     Box { half_extents: [f32; 3] },
+    /// Отрезок длины `length` вдоль локальной X с центром в начале координат; направления — конус
+    /// с полууглом `angle` вокруг +Y. Масштаб X меняет длину, масштаб Y — скорость.
+    Segment { length: f32, angle: f32 },
 }
 
 /// Разовый выброс `count` частиц в момент `time` цикла (секунды).
@@ -92,6 +114,9 @@ pub struct ParticleCollision {
 /// Полное описание эмиттера для `Renderer::create_particle_emitter`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParticleEmitterDesc {
+    pub render_mode: ParticleRenderMode,
+    /// Отбрасывают ли тень частицы-меши; billboard-частицы теней не дают.
+    pub casts_shadow: bool,
     pub capacity: u32,
     pub blend: ParticleBlend,
     pub shape: ParticleShape,
@@ -105,7 +130,7 @@ pub struct ParticleEmitterDesc {
     pub lifetime: [f32; 2],
     /// Начальная скорость, м/с: `[min, max]`.
     pub speed: [f32; 2],
-    /// Ширина квада частицы в мировых единицах: `[min, max]`.
+    /// Ширина квада в мировых единицах или множитель размера меша: `[min, max]`.
     pub size: [f32; 2],
     /// Начальный поворот квада, радианы: `[min, max]`.
     pub rotation: [f32; 2],
@@ -132,6 +157,8 @@ pub struct ParticleEmitterDesc {
 impl Default for ParticleEmitterDesc {
     fn default() -> Self {
         Self {
+            render_mode: ParticleRenderMode::Billboard,
+            casts_shadow: true,
             capacity: 256,
             blend: ParticleBlend::Additive,
             shape: ParticleShape::Point,
@@ -168,9 +195,10 @@ fn finite_range(range: [f32; 2]) -> bool {
 
 /// Проверяет описание эмиттера. Ошибка — `InvalidConfig` с причиной.
 pub fn validate_desc(desc: &ParticleEmitterDesc) -> Result<(), RenderError> {
-    let capacity_limit = match desc.blend {
-        ParticleBlend::Additive => MAX_ADDITIVE_PARTICLE_CAPACITY,
-        ParticleBlend::Alpha => MAX_ALPHA_PARTICLE_CAPACITY,
+    let capacity_limit = match (desc.render_mode, desc.blend) {
+        (ParticleRenderMode::Mesh, _) => MAX_MESH_PARTICLE_CAPACITY,
+        (ParticleRenderMode::Billboard, ParticleBlend::Additive) => MAX_ADDITIVE_PARTICLE_CAPACITY,
+        (ParticleRenderMode::Billboard, ParticleBlend::Alpha) => MAX_ALPHA_PARTICLE_CAPACITY,
     };
     if desc.capacity == 0 || desc.capacity > capacity_limit {
         return Err(invalid("ёмкость эмиттера частиц вне диапазона"));
@@ -197,6 +225,14 @@ pub fn validate_desc(desc: &ParticleEmitterDesc) -> Result<(), RenderError> {
                 .any(|value| !value.is_finite() || *value < 0.0)
             {
                 return Err(invalid("размеры бокса эмиттера частиц некорректны"));
+            }
+        }
+        ParticleShape::Segment { length, angle } => {
+            if !length.is_finite()
+                || length < 0.0
+                || !(0.0..=std::f32::consts::FRAC_PI_2).contains(&angle)
+            {
+                return Err(invalid("параметры отрезка эмиттера частиц некорректны"));
             }
         }
     }
@@ -392,6 +428,10 @@ pub fn shape_bounds(shape: ParticleShape) -> ParticleAabb {
             min: half_extents.map(|value| -value),
             max: half_extents,
         },
+        ParticleShape::Segment { length, .. } => ParticleAabb {
+            min: [-0.5 * length, 0.0, 0.0],
+            max: [0.5 * length, 0.0, 0.0],
+        },
     }
 }
 
@@ -402,8 +442,57 @@ pub fn shape_bounds(shape: ParticleShape) -> ParticleAabb {
 /// (максимумы сумм модулей по столбцам и строкам): точна для равномерного масштаба и корректна при сдвиге.
 /// Гравитация и толщина коллизии заданы в мире. Квад шириной `size·c` имеет полудиагональ `size·c·√2/2`,
 /// где `c` — максимум кривой размера, но не меньше 1 (вне ключей размер множится на 1).
+/// Размер меша сюда не входит: модель известна только в кадре, см. [`MeshExtents::margin`].
 pub fn motion_margin(desc: &ParticleEmitterDesc, transform: [[f32; 4]; 4]) -> f32 {
     let lifetime = desc.lifetime[1];
+    let speed = desc.speed[1]
+        * match desc.shape {
+            ParticleShape::Segment { .. } => linear_norm(segment_velocity_basis(transform)),
+            _ => linear_norm(transform),
+        };
+    let gravity = length(desc.gravity);
+    let thickness = desc.collision.map_or(0.0, |collision| collision.thickness);
+    let half_diagonal = match desc.render_mode {
+        ParticleRenderMode::Billboard => {
+            desc.size[1] * max_size_scale(desc) * std::f32::consts::FRAC_1_SQRT_2
+        }
+        ParticleRenderMode::Mesh => 0.0,
+    };
+    let margin = speed * lifetime + 0.5 * gravity * lifetime * lifetime + thickness + half_diagonal;
+    if desc.wind_influence > 0.0 {
+        margin + 0.5 * desc.wind_influence * 100.0 * lifetime * lifetime
+    } else {
+        margin
+    }
+}
+
+fn length(vector: [f32; 3]) -> f32 {
+    vector.iter().map(|value| value * value).sum::<f32>().sqrt()
+}
+
+/// Максимум кривой размера, но не меньше 1: вне ключей размер множится на 1.
+fn max_size_scale(desc: &ParticleEmitterDesc) -> f32 {
+    desc.size_over_life
+        .iter()
+        .map(|key| key.size)
+        .fold(1.0_f32, f32::max)
+}
+
+/// Матрица скоростей отрезка (`particle_spawn.comp`): оси без масштаба, умноженные на длину оси Y.
+fn segment_velocity_basis(transform: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let axis_length = |axis: usize| length([0, 1, 2].map(|row| transform[axis][row]));
+    let speed = axis_length(1);
+    std::array::from_fn(|column| {
+        if column == 3 {
+            return [0.0; 4];
+        }
+        let scale = speed / axis_length(column).max(1e-6);
+        transform[column].map(|value| value * scale)
+    })
+}
+
+/// Оценка сверху спектральной нормы верхнего блока 3×3.
+fn linear_norm(transform: [[f32; 4]; 4]) -> f32 {
     let max_column_sum = (0..3)
         .map(|column| (0..3).map(|row| transform[column][row].abs()).sum::<f32>())
         .fold(0.0_f32, f32::max);
@@ -414,26 +503,52 @@ pub fn motion_margin(desc: &ParticleEmitterDesc, transform: [[f32; 4]; 4]) -> f3
                 .sum::<f32>()
         })
         .fold(0.0_f32, f32::max);
-    let linear_norm = (max_column_sum * max_row_sum).sqrt();
-    let speed = desc.speed[1] * linear_norm;
-    let gravity = desc
-        .gravity
-        .iter()
-        .map(|value| value * value)
-        .sum::<f32>()
-        .sqrt();
-    let thickness = desc.collision.map_or(0.0, |collision| collision.thickness);
-    let size_scale = desc
-        .size_over_life
-        .iter()
-        .map(|key| key.size)
-        .fold(1.0_f32, f32::max);
-    let half_diagonal = desc.size[1] * size_scale * std::f32::consts::FRAC_1_SQRT_2;
-    let margin = speed * lifetime + 0.5 * gravity * lifetime * lifetime + thickness + half_diagonal;
-    if desc.wind_influence > 0.0 {
-        margin + 0.5 * desc.wind_influence * 100.0 * lifetime * lifetime
-    } else {
-        margin
+    (max_column_sum * max_row_sum).sqrt()
+}
+
+/// Габариты модели, которую рисуют частицы-меши, в её единицах.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MeshExtents {
+    /// Центр модели: вокруг него частица вращается, и он совпадает с её позицией.
+    pub(crate) center: [f32; 3],
+    /// Наименьший полуразмер: на этом расстоянии центр частицы останавливается над поверхностью.
+    pub(crate) contact: f32,
+    /// Радиус описанной сферы.
+    pub(crate) radius: f32,
+}
+
+impl MeshExtents {
+    /// Габариты всех частей модели вместе; без частей — нулевые.
+    pub(crate) fn from_bounds(bounds: impl IntoIterator<Item = LocalBounds>) -> Self {
+        let Some(bounds) = bounds
+            .into_iter()
+            .map(|LocalBounds { min, max }| ParticleAabb { min, max })
+            .reduce(ParticleAabb::union)
+        else {
+            return Self::default();
+        };
+        let (center, radius) = bounds.bounding_sphere();
+        let contact = (0..3)
+            .map(|axis| (bounds.max[axis] - bounds.min[axis]) * 0.5)
+            .fold(f32::INFINITY, f32::min);
+        Self {
+            center,
+            contact,
+            radius,
+        }
+    }
+
+    /// Запас bounds сверх [`motion_margin`]: размер модели и отступ от поверхности.
+    pub(crate) fn margin(self, desc: &ParticleEmitterDesc) -> f32 {
+        desc.size[1] * max_size_scale(desc) * (self.radius + self.contact)
+    }
+}
+
+/// Порог скорости, при котором частица-меш замирает на опоре; 0 у billboard — не замирает никогда.
+pub(crate) fn sleep_speed(desc: &ParticleEmitterDesc, step: f32) -> f32 {
+    match desc.render_mode {
+        ParticleRenderMode::Billboard => 0.0,
+        ParticleRenderMode::Mesh => MESH_SLEEP_SPEED + length(desc.gravity) * step,
     }
 }
 
@@ -459,8 +574,36 @@ pub struct ParticleEmitterState {
     batches: VecDeque<ParticleBatch>,
     time: f64,
     rate_remainder: f64,
-    /// Ручной выброс, ожидающий следующего шага; рождается даже при выключенной эмиссии.
-    queued_burst: u32,
+    /// Ручные выбросы, ожидающие следующего шага; рождаются даже при выключенной эмиссии.
+    queued_bursts: VecDeque<QueuedBurst>,
+}
+
+/// Место рождения частиц: матрица эмиттера и посчитанные по ней bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnPlace {
+    /// Мировая матрица эмиттера, столбцы.
+    pub transform: [[f32; 4]; 4],
+    /// Мировой AABB области рождения.
+    pub origin: ParticleAabb,
+    /// Запас bounds, см. [`motion_margin`].
+    pub motion_margin: f32,
+}
+
+impl SpawnPlace {
+    pub fn new(desc: &ParticleEmitterDesc, transform: [[f32; 4]; 4]) -> Self {
+        Self {
+            transform,
+            origin: shape_bounds(desc.shape).transformed(transform),
+            motion_margin: motion_margin(desc, transform),
+        }
+    }
+}
+
+/// Ручной выброс запоминает место вызова: эмиттер мог сдвинуться до шага симуляции.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QueuedBurst {
+    count: u32,
+    place: SpawnPlace,
 }
 
 #[cfg(test)]
@@ -497,9 +640,16 @@ pub fn particle_motion_step(
 }
 
 impl ParticleEmitterState {
-    /// Ставит одноразовый выброс `count` частиц на следующий шаг симуляции.
-    pub fn queue_burst(&mut self, count: u32) {
-        self.queued_burst = self.queued_burst.saturating_add(count);
+    /// Ставит одноразовый выброс `count` частиц на следующий шаг симуляции. Подряд идущие выбросы
+    /// из одного места складываются; сверх [`MAX_QUEUED_BURSTS`] мест новый выброс отбрасывается.
+    pub fn queue_burst(&mut self, count: u32, place: SpawnPlace) {
+        if let Some(last) = self.queued_bursts.back_mut()
+            && last.place == place
+        {
+            last.count = last.count.saturating_add(count);
+        } else if self.queued_bursts.len() < MAX_QUEUED_BURSTS {
+            self.queued_bursts.push_back(QueuedBurst { count, place });
+        }
     }
 }
 
@@ -555,19 +705,19 @@ impl ParticleEmitterState {
             let mut available = input.capacity.saturating_sub(next.occupied());
             let retire_time = end + f64::from(input.lifetime_max);
 
-            // Ручной выброс берётся в любом случае; не умещающийся в буфер выброс отбрасывается.
-            let manual = std::mem::take(&mut next.queued_burst);
-            let accepted = manual.min(available);
-            if accepted > 0 {
-                spawns.push(next.push_batch(
-                    input.capacity,
-                    accepted,
-                    PreAge::Fixed(0.0),
-                    input.origin,
-                    retire_time,
-                    input.motion_margin,
-                ));
-                available -= accepted;
+            // Ручные выбросы берутся в любом случае; не умещающееся в буфер отбрасывается.
+            for burst in std::mem::take(&mut next.queued_bursts) {
+                let accepted = burst.count.min(available);
+                if accepted > 0 {
+                    spawns.push(next.push_batch(
+                        input.capacity,
+                        accepted,
+                        PreAge::Fixed(0.0),
+                        burst.place,
+                        retire_time,
+                    ));
+                    available -= accepted;
+                }
             }
 
             if input.emitting {
@@ -582,9 +732,8 @@ impl ParticleEmitterState {
                         input.capacity,
                         accepted,
                         PreAge::Fixed((end - time) as f32),
-                        input.origin,
+                        input.place,
                         retire_time,
-                        input.motion_margin,
                     ));
                     available -= accepted;
                 }
@@ -601,9 +750,8 @@ impl ParticleEmitterState {
                             input.capacity,
                             accepted,
                             PreAge::Random,
-                            input.origin,
+                            input.place,
                             retire_time,
-                            input.motion_margin,
                         ));
                     }
                 } else {
@@ -639,17 +787,16 @@ impl ParticleEmitterState {
         capacity: u32,
         count: u32,
         pre_age: PreAge,
-        origin: ParticleAabb,
+        place: SpawnPlace,
         retire_time: f64,
-        margin: f32,
     ) -> SpawnBatch {
         let first_serial = self.head;
         self.batches.push_back(ParticleBatch {
             first_serial,
             count,
             retire_time,
-            origin,
-            margin,
+            origin: place.origin,
+            margin: place.motion_margin,
         });
         self.head += u64::from(count);
         SpawnBatch {
@@ -657,7 +804,7 @@ impl ParticleEmitterState {
             first_slot: (first_serial % u64::from(capacity)) as u32,
             count,
             pre_age,
-            origin,
+            transform: place.transform,
         }
     }
 }
@@ -672,10 +819,8 @@ pub struct StepInput<'a> {
     pub looping: bool,
     /// Максимальное время жизни: `desc.lifetime[1]`.
     pub lifetime_max: f32,
-    /// Мировой AABB области рождения на время этого шага.
-    pub origin: ParticleAabb,
-    /// Запас bounds, см. [`motion_margin`].
-    pub motion_margin: f32,
+    /// Место рождения частиц этого шага, кроме ручных выбросов.
+    pub place: SpawnPlace,
     /// Шаг симуляции в секундах; 0 — только отрисовка.
     pub step: f32,
 }
@@ -696,7 +841,8 @@ pub struct SpawnBatch {
     pub first_slot: u32,
     pub count: u32,
     pub pre_age: PreAge,
-    pub origin: ParticleAabb,
+    /// Мировая матрица эмиттера в момент рождения.
+    pub transform: [[f32; 4]; 4],
 }
 
 /// Результат шага: что спавнить, состояние после шага (для коммита) и диапазон отрисовки.
@@ -789,7 +935,8 @@ const GPU_CURVE_KEYS: usize = MAX_PARTICLE_CURVE_KEYS;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EmitterParamsGpu {
-    /// (kind, radius, cone angle, cone radius); kind: 0 point, 1 sphere, 2 cone, 3 box.
+    /// (kind, a, b, 0); kind: 0 point, 1 sphere (радиус), 2 cone (угол, радиус), 3 box,
+    /// 4 segment (угол, длина).
     pub shape: [f32; 4],
     /// Полуразмеры бокса xyz.
     pub box_extents: [f32; 4],
@@ -825,6 +972,7 @@ pub fn emitter_params(desc: &ParticleEmitterDesc, has_texture: bool) -> EmitterP
             0.0,
             [half_extents[0], half_extents[1], half_extents[2], 0.0],
         ),
+        ParticleShape::Segment { length, angle } => (4.0, angle, length, [0.0; 4]),
     };
     let mut color_times = [0.0; 4];
     let mut color_values = [[0.0; 4]; GPU_CURVE_KEYS];
@@ -905,7 +1053,8 @@ pub struct ParticleGpu {
     pub position_age: [f32; 4],
     /// xyz — скорость, w — время жизни.
     pub velocity_life: [f32; 4],
-    /// x — ширина, y — поворот, z — угловая скорость, w — случайное значение для flipbook.
+    /// x — размер (отрицательный у замершей частицы-меша), y — поворот, z — угловая скорость,
+    /// w — случайное значение для flipbook и ориентации меша.
     pub params: [f32; 4],
 }
 
@@ -1036,7 +1185,10 @@ pub struct SimPushGpu {
     /// Размер кадра в пикселях: нужен для проекции частицы в depth буфер.
     pub render_width: f32,
     pub render_height: f32,
-    pub padding: [u32; 2],
+    /// [`MeshExtents::contact`]; 0 у billboard.
+    pub contact_extent: f32,
+    /// [`sleep_speed`]; 0 — частицы не замирают.
+    pub sleep_speed: f32,
 }
 
 /// Push constants вершинного и фрагментного шейдеров (`particle.vert`/`particle.frag`), 32 байта.
@@ -1064,6 +1216,20 @@ mod tests {
         [0.0, 0.0, 0.0, 1.0],
     ];
 
+    /// Место рождения в точке `(x, 0, 0)` без запаса движения.
+    fn place_at(x: f32) -> SpawnPlace {
+        let mut transform = IDENTITY;
+        transform[3][0] = x;
+        SpawnPlace {
+            transform,
+            origin: ParticleAabb {
+                min: [x, 0.0, 0.0],
+                max: [x, 0.0, 0.0],
+            },
+            motion_margin: 0.0,
+        }
+    }
+
     fn step_input<'a>(bursts: &'a [ParticleBurst]) -> StepInput<'a> {
         StepInput {
             capacity: 8,
@@ -1073,11 +1239,7 @@ mod tests {
             duration: 1.0,
             looping: true,
             lifetime_max: 0.5,
-            origin: ParticleAabb {
-                min: [0.0; 3],
-                max: [0.0; 3],
-            },
-            motion_margin: 0.0,
+            place: place_at(0.0),
             step: 0.1,
         }
     }
@@ -1169,7 +1331,7 @@ mod tests {
     #[test]
     fn queued_burst_spawns_once_and_ignores_the_emitting_flag() {
         let mut state = ParticleEmitterState::default();
-        state.queue_burst(3);
+        state.queue_burst(3, place_at(0.0));
         let mut input = step_input(&[]);
         input.emitting = false;
         let plan = commit(&mut state, &input);
@@ -1181,7 +1343,7 @@ mod tests {
     #[test]
     fn queued_burst_waits_for_a_simulation_step_and_is_clamped_by_capacity() {
         let mut state = ParticleEmitterState::default();
-        state.queue_burst(20);
+        state.queue_burst(20, place_at(0.0));
         let mut input = step_input(&[]);
         input.capacity = 8;
         input.step = 0.0;
@@ -1198,6 +1360,237 @@ mod tests {
         let plan = state.plan_step(input);
         *state = plan.next.clone();
         plan
+    }
+
+    #[test]
+    fn queued_bursts_keep_their_own_transforms_and_the_queue_is_bounded() {
+        let mut state = ParticleEmitterState::default();
+        state.queue_burst(2, place_at(10.0));
+        state.queue_burst(1, place_at(10.0));
+        state.queue_burst(3, place_at(20.0));
+        let plan = commit(&mut state, &step_input(&[]));
+        let spawns: Vec<_> = plan
+            .spawns
+            .iter()
+            .map(|spawn| (spawn.count, spawn.transform[3][0]))
+            .collect();
+        assert_eq!(spawns, [(3, 10.0), (3, 20.0)]);
+        let bounds = plan.bounds.unwrap();
+        assert_eq!((bounds.min[0], bounds.max[0]), (10.0, 20.0));
+
+        for index in 0..10 * MAX_QUEUED_BURSTS {
+            state.queue_burst(1, place_at(index as f32));
+        }
+        assert_eq!(state.queued_bursts.len(), MAX_QUEUED_BURSTS);
+        assert_eq!(
+            state.queued_bursts[0].place,
+            place_at(0.0),
+            "лишними считаются новые выбросы"
+        );
+    }
+
+    #[test]
+    fn segment_bounds_cover_its_ends_and_cone() {
+        let desc = ParticleEmitterDesc {
+            shape: ParticleShape::Segment {
+                length: 4.0,
+                angle: 0.6,
+            },
+            speed: [0.0, 3.0],
+            lifetime: [1.0, 1.0],
+            render_mode: ParticleRenderMode::Mesh,
+            ..ParticleEmitterDesc::default()
+        };
+        assert!(validate_desc(&desc).is_ok());
+        // Поворот на 90° вокруг Y, растяжение X в 5 раз, скорость ×2.
+        let transform = [
+            [0.0, 0.0, -5.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        let place = SpawnPlace::new(&desc, transform);
+        assert_eq!(place.origin.min, [1.0, 2.0, -7.0]);
+        assert_eq!(place.origin.max, [1.0, 2.0, 13.0]);
+        // Длина отрезка на скорость не влияет: 3 м/с · 2 · 1 с.
+        assert!((place.motion_margin - 6.0).abs() < 1e-4);
+        assert_eq!(emitter_params(&desc, false).shape, [4.0, 0.6, 4.0, 0.0]);
+
+        for shape in [
+            ParticleShape::Segment {
+                length: -1.0,
+                angle: 0.0,
+            },
+            ParticleShape::Segment {
+                length: 1.0,
+                angle: 2.0,
+            },
+        ] {
+            let desc = ParticleEmitterDesc {
+                shape,
+                ..ParticleEmitterDesc::default()
+            };
+            assert!(validate_desc(&desc).is_err());
+        }
+    }
+
+    #[test]
+    fn mesh_capacity_ignores_blend_and_is_limited() {
+        for blend in [ParticleBlend::Additive, ParticleBlend::Alpha] {
+            let mut desc = ParticleEmitterDesc {
+                render_mode: ParticleRenderMode::Mesh,
+                blend,
+                capacity: MAX_MESH_PARTICLE_CAPACITY,
+                ..ParticleEmitterDesc::default()
+            };
+            assert!(validate_desc(&desc).is_ok());
+            desc.capacity += 1;
+            assert!(validate_desc(&desc).is_err());
+        }
+    }
+
+    #[test]
+    fn mesh_extents_join_parts_and_scale_with_the_largest_size() {
+        let part = |min, max| LocalBounds { min, max };
+        let extents = MeshExtents::from_bounds([
+            part([0.0; 3], [2.0, 1.0, 1.0]),
+            part([2.0, 0.0, 0.0], [4.0, 3.0, 1.0]),
+        ]);
+        assert_eq!(extents.center, [2.0, 1.5, 0.5]);
+        assert_eq!(extents.contact, 0.5);
+        assert!((extents.radius - 6.5_f32.sqrt()).abs() < 1e-5);
+        let desc = ParticleEmitterDesc {
+            render_mode: ParticleRenderMode::Mesh,
+            size: [0.1, 0.5],
+            size_over_life: vec![ParticleSizeKey {
+                time: 0.0,
+                size: 2.0,
+            }],
+            ..ParticleEmitterDesc::default()
+        };
+        assert!((extents.margin(&desc) - (extents.radius + 0.5)).abs() < 1e-5);
+        assert_eq!(MeshExtents::from_bounds([]), MeshExtents::default());
+    }
+
+    /// Обломок над полом y = 0.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Debris {
+        position: [f32; 3],
+        velocity: [f32; 3],
+        /// Как `ParticleGpu::params`.
+        params: [f32; 4],
+    }
+
+    /// CPU-эталон шага частицы-меша в `particle_sim.comp` для пола y = 0, который виден целиком.
+    fn mesh_step_on_floor(
+        desc: &ParticleEmitterDesc,
+        wind: crate::terrain_foliage::Wind,
+        contact_extent: f32,
+        debris: Debris,
+        step: f32,
+    ) -> Debris {
+        let Debris {
+            position,
+            velocity,
+            mut params,
+        } = debris;
+        if params[0] < 0.0 {
+            return debris;
+        }
+        let collision = desc.collision.unwrap();
+        let (mut position, mut velocity) =
+            particle_motion_step(desc, wind, 0.0, position, velocity, step);
+        let offset = collision.thickness + params[0] * contact_extent;
+        if position[1] < offset {
+            if velocity[1] < 0.0 {
+                velocity[0] *= 1.0 - collision.friction;
+                velocity[1] *= -collision.restitution;
+                velocity[2] *= 1.0 - collision.friction;
+            }
+            position[1] = offset;
+            params[2] *= 1.0 - collision.friction;
+            if length(velocity) < sleep_speed(desc, step) {
+                velocity = [0.0; 3];
+                params[2] = 0.0;
+                params[0] = -params[0];
+            }
+        }
+        params[1] += params[2] * step;
+        Debris {
+            position,
+            velocity,
+            params,
+        }
+    }
+
+    #[test]
+    fn mesh_particle_bounces_rests_on_its_half_extent_and_sleeps() {
+        let desc = ParticleEmitterDesc {
+            render_mode: ParticleRenderMode::Mesh,
+            gravity: [0.0, -9.8, 0.0],
+            wind_influence: 1.0,
+            collision: Some(ParticleCollision {
+                restitution: 0.4,
+                friction: 0.2,
+                thickness: 0.01,
+            }),
+            ..ParticleEmitterDesc::default()
+        };
+        let calm = crate::terrain_foliage::Wind {
+            strength: 0.0,
+            gust_strength: 0.0,
+            ..Default::default()
+        };
+        for step in [1.0 / 240.0, 1.0 / 60.0, 1.0 / 20.0] {
+            let mut debris = Debris {
+                position: [0.0, 1.0, 0.0],
+                velocity: [2.0, 3.0, 0.0],
+                params: [0.5, 0.0, 6.0, 0.3],
+            };
+            let mut time = 0.0;
+            while debris.params[0] > 0.0 {
+                debris = mesh_step_on_floor(&desc, calm, 0.4, debris, step);
+                time += step;
+                assert!(time < 6.0, "частица не замерла при шаге {step}");
+            }
+            assert!(time > 0.5, "частица замерла в полёте при шаге {step}");
+            assert!((debris.position[1] - 0.21).abs() < 1e-5);
+            assert_eq!(debris.velocity, [0.0; 3]);
+            assert_eq!(debris.params[0], -0.5);
+
+            let storm = crate::terrain_foliage::Wind {
+                strength: 100.0,
+                ..Default::default()
+            };
+            let rested = mesh_step_on_floor(&desc, storm, 0.4, debris, step);
+            assert_eq!(
+                rested, debris,
+                "гравитация и ветер не двигают замершую частицу"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_birth_speed_is_not_sleep_and_billboards_never_sleep() {
+        let mut desc = ParticleEmitterDesc {
+            render_mode: ParticleRenderMode::Mesh,
+            gravity: [0.0, -9.8, 0.0],
+            collision: Some(ParticleCollision {
+                restitution: 0.0,
+                friction: 0.0,
+                thickness: 0.0,
+            }),
+            ..ParticleEmitterDesc::default()
+        };
+        let born = Debris {
+            position: [0.0, 5.0, 0.0],
+            velocity: [0.0; 3],
+            params: [1.0, 0.0, 0.0, 0.0],
+        };
+        let falling = mesh_step_on_floor(&desc, Default::default(), 0.5, born, 0.1);
+        assert!(falling.velocity[1] < 0.0 && falling.params[0] > 0.0);
+        desc.render_mode = ParticleRenderMode::Billboard;
+        assert_eq!(sleep_speed(&desc, 0.1), 0.0);
     }
 
     fn live_slots(state: &ParticleEmitterState, capacity: u32) -> Vec<u32> {
@@ -1603,13 +1996,13 @@ mod tests {
         let mut input = step_input(&[]);
         input.rate = 10.0;
         input.lifetime_max = 1.0;
-        input.motion_margin = 2.0;
-        input.origin = ParticleAabb {
+        input.place.motion_margin = 2.0;
+        input.place.origin = ParticleAabb {
             min: [0.0, 0.0, 0.0],
             max: [1.0, 0.0, 0.0],
         };
         commit(&mut state, &input);
-        input.origin = ParticleAabb {
+        input.place.origin = ParticleAabb {
             min: [5.0, -1.0, 0.0],
             max: [5.0, 1.0, 0.0],
         };
@@ -1709,11 +2102,11 @@ mod tests {
         let mut input = step_input(&[]);
         input.rate = 10.0;
         input.lifetime_max = 1.0;
-        input.motion_margin = 2.0;
+        input.place.motion_margin = 2.0;
         commit(&mut state, &input);
         // Следующий шаг без спавна и с меньшим запасом (масштаб эмиттера уменьшился).
         input.emitting = false;
-        input.motion_margin = 0.5;
+        input.place.motion_margin = 0.5;
         let plan = commit(&mut state, &input);
         let bounds = plan.bounds.expect("live batch produces bounds");
         assert!(bounds.max[0] >= 2.0 - 1e-6 && bounds.min[0] <= -2.0 + 1e-6);

@@ -324,7 +324,9 @@ pub(crate) fn scripts_thread(
     let mut published_cursor = None;
     set_initial_cursor(&mut scripts, &world, &cursor, &mut published_cursor);
     scripts.start(&mut world, start_time);
+    // Команды тика получают матрицы в его конце, затем ждут снимка в `particle_queue`.
     let mut particle_commands = scripts.drain_particle_commands();
+    let mut particle_queue = ParticleCommandQueue::default();
     print_script_events(scripts.drain_events());
     publish_script_cursor(&scripts, &cursor, &mut published_cursor);
     let mut audio = audio.map(|(handle, resources)| {
@@ -754,6 +756,8 @@ pub(crate) fn scripts_thread(
             sync_started.elapsed(),
         );
         if background {
+            world.recalculate_world_matrices();
+            particle_queue.push_tick(&world, particle_commands.drain(..));
             next_background_tick = now.saturating_add(interval);
             continue;
         }
@@ -769,6 +773,7 @@ pub(crate) fn scripts_thread(
             break;
         }
         let (scene_frame, warnings) = world.build_frame();
+        particle_queue.push_tick(&world, particle_commands.drain(..));
         timings.record(
             script_phase::LOOP,
             script_phase::BUILD_FRAME,
@@ -804,7 +809,7 @@ pub(crate) fn scripts_thread(
         .map(|mut snapshot| {
             snapshot.terrain_output = terrain_output;
             snapshot.sim_time = sim_time;
-            snapshot.particle_commands = std::mem::take(&mut particle_commands);
+            snapshot.particle_commands = std::mem::take(&mut particle_queue);
             snapshot.ui = ui_paint;
             snapshot.screen_shaders.time = screen_shader_time(sim_time);
             snapshot

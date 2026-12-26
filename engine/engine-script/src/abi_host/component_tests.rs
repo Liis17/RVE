@@ -52,7 +52,7 @@ fn world(source: &str) -> World {
     World::from_document(&SceneDocument::parse("scene.rvescene", source).unwrap()).unwrap()
 }
 
-fn writable_transaction(world: &World) -> ScriptTransaction {
+pub(super) fn writable_transaction(world: &World) -> ScriptTransaction {
     let mut transaction = ScriptTransaction::default();
     transaction.begin(ScriptTransactionInit {
         world,
