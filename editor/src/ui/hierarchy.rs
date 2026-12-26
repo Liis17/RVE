@@ -284,6 +284,7 @@ fn create_menu(parent: &str, has_environment: bool) -> Vec<super::context_menu::
             "Lights",
             vec![
                 make("Directional Light", NewObject::DirectionalLight),
+                make("Reflection Probe", NewObject::ReflectionProbe),
                 make("Point Light", NewObject::PointLight),
                 make("Spot Light", NewObject::SpotLight),
             ],

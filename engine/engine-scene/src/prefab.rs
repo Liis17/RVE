@@ -27,6 +27,7 @@ use crate::network::{
 };
 use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
 use crate::physics_material::resolve_collider_material;
+use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
 use crate::ribbon::{
     SplineMeshComponent, TrailRendererComponent, validate_spline_mesh, validate_trail_renderer,
 };
@@ -108,6 +109,8 @@ pub struct PrefabOverride {
     pub particle_emitter: Option<ParticleEmitterComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumetric_fog: Option<VolumetricFogComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_probe: Option<ReflectionProbeComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +419,13 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override volumetric_fog: у объекта нет volumetric_fog")?;
         *target = fog;
+    }
+    if let Some(probe) = change.reflection_probe {
+        let target = object
+            .reflection_probe
+            .as_mut()
+            .ok_or("override reflection_probe: у объекта нет reflection_probe")?;
+        *target = probe;
     }
     if let Some(identity) = change.network_identity {
         let target = object
@@ -913,6 +923,9 @@ pub(crate) fn validate_instances(
             }
             if let Some(fog) = &change.volumetric_fog {
                 validate_volumetric_fog(source, id, fog)?;
+            }
+            if let Some(probe) = &change.reflection_probe {
+                validate_reflection_probe(source, id, probe)?;
             }
             if let Some(transform) = &change.network_transform {
                 validate_network_transform(source, id, transform)?;

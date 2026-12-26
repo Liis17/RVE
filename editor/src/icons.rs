@@ -155,6 +155,7 @@ pub fn component_icon(kind: ComponentKind) -> &'static str {
         ComponentKind::Camera => "camera",
         ComponentKind::MeshRenderer => "mesh-renderer",
         ComponentKind::DirectionalLight => "directional-light",
+        ComponentKind::ReflectionProbe => "hdr-environment",
         ComponentKind::PointLight => "point-light",
         ComponentKind::SpotLight => "spot-light",
         ComponentKind::Collider => "collider",
@@ -215,6 +216,7 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
 
         particle_emitter,
         volumetric_fog,
+        reflection_probe,
         network_identity,
         network_transform,
         ui_canvas,
@@ -230,6 +232,9 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
     }
     if directional_light.is_some() {
         return "directional-light";
+    }
+    if reflection_probe.is_some() {
+        return component_icon(ComponentKind::ReflectionProbe);
     }
     if point_light.is_some() {
         return "point-light";
@@ -510,6 +515,7 @@ mod tests {
             MeshRenderer,
             LodGroup,
             DirectionalLight,
+            ReflectionProbe,
             PointLight,
             SpotLight,
             Environment,

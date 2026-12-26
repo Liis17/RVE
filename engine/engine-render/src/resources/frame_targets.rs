@@ -249,6 +249,7 @@ pub(crate) struct OffscreenTarget {
     pub(crate) depth_set: vk::DescriptorSet,
     /// Экранный AO цели; создаётся, когда эффект запланирован, и живёт вместе с целью.
     pub(crate) ao: Option<AoTarget>,
+    pub(crate) ssr: Option<ssr::Target>,
     /// Hi-Z и indirect-аргументы occlusion culling; создаются для первого вида с тестом.
     pub(crate) occlusion: Option<OcclusionTarget>,
     /// Уменьшенная цель тумана; создаётся при первом видимом объёме.
@@ -262,6 +263,23 @@ impl OffscreenTarget {
         physical_device: vk::PhysicalDevice,
         extent: vk::Extent2D,
         depth_set_layout: vk::DescriptorSetLayout,
+    ) -> Result<Self, RenderError> {
+        Self::with_color_usage(
+            instance,
+            device,
+            physical_device,
+            extent,
+            depth_set_layout,
+            vk::ImageUsageFlags::empty(),
+        )
+    }
+    pub(crate) fn with_color_usage(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        extent: vk::Extent2D,
+        depth_set_layout: vk::DescriptorSetLayout,
+        additional: vk::ImageUsageFlags,
     ) -> Result<Self, RenderError> {
         let depth = DeviceImage::new(
             instance,
@@ -282,7 +300,7 @@ impl OffscreenTarget {
                 physical_device,
                 extent,
                 OFFSCREEN_FORMAT,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | additional,
                 color_subresource_range(),
             )?,
             velocity: DeviceImage::new(
@@ -301,6 +319,7 @@ impl OffscreenTarget {
             _depth_pool: depth_pool,
             depth_set,
             ao: None,
+            ssr: None,
             occlusion: None,
             fog: None,
         })

@@ -3909,6 +3909,7 @@ fn post_process_not_used_by_any_camera_opens_in_the_inspector() {
     let inspector = inspector_frame(&mut harness, Vec::new());
     position_of(&inspector, "Post Process");
     position_of(&inspector, "Exposure");
+    position_of(&inspector, "Screen Space Reflections (SSR)");
     position_of(&inspector, "Save");
 }
 

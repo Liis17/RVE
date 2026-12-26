@@ -594,6 +594,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.volumetric_fog.is_some() {
         base.volumetric_fog = outer.volumetric_fog;
     }
+    if outer.reflection_probe.is_some() {
+        base.reflection_probe = outer.reflection_probe;
+    }
     if outer.network_identity.is_some() {
         base.network_identity = outer.network_identity;
     }
@@ -654,6 +657,7 @@ pub(super) fn is_empty(change: &PrefabOverride) -> bool {
         && change.animator.is_none()
         && change.particle_emitter.is_none()
         && change.volumetric_fog.is_none()
+        && change.reflection_probe.is_none()
         && change.network_identity.is_none()
         && change.network_transform.is_none()
         && change.spline.is_none()
@@ -803,6 +807,11 @@ pub(crate) fn object_override(
     match (base.volumetric_fog, edited.volumetric_fog) {
         (None, None) => {}
         (Some(from), Some(to)) => change.volumetric_fog = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (base.reflection_probe, edited.reflection_probe) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.reflection_probe = (to != from).then_some(to),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (&base.spline, &edited.spline) {
@@ -977,6 +986,7 @@ pub enum OverrideField {
     Mesh,
     Camera,
     Light,
+    ReflectionProbe,
     PointLight,
     SpotLight,
     Environment,
@@ -1021,6 +1031,7 @@ impl EditorScene {
             OverrideField::Mesh => change.mesh_renderer.is_some(),
             OverrideField::Camera => change.camera.is_some(),
             OverrideField::Light => change.directional_light.is_some(),
+            OverrideField::ReflectionProbe => change.reflection_probe.is_some(),
             OverrideField::PointLight => change.point_light.is_some(),
             OverrideField::SpotLight => change.spot_light.is_some(),
             OverrideField::Environment => change.environment.is_some(),
@@ -1077,6 +1088,7 @@ impl EditorScene {
                     OverrideField::Mesh => change.mesh_renderer = None,
                     OverrideField::Camera => change.camera = None,
                     OverrideField::Light => change.directional_light = None,
+                    OverrideField::ReflectionProbe => change.reflection_probe = None,
                     OverrideField::PointLight => change.point_light = None,
                     OverrideField::SpotLight => change.spot_light = None,
                     OverrideField::Environment => change.environment = None,
@@ -2142,6 +2154,37 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let animator = scene.object("hero").unwrap().animator.clone().unwrap();
         assert_eq!(animator.speed, 1.0);
         assert_eq!(animator.clips, vec![path("/anim/walk.fbx")]);
+    }
+
+    #[test]
+    fn reflection_probe_override_reverts_and_undo_restores_it() {
+        let files = Files::with(&[(
+            "prefabs/probe.rveprefab",
+            "[[objects]]\nid='probe'\n[objects.reflection_probe]\nshape='sphere'\nradius=2.0",
+        )]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/probe.rveprefab"), [0.; 3]),
+                None,
+            )
+            .unwrap();
+        scene
+            .edit_object("probe", None, |object| {
+                object.reflection_probe = Some(crate::scene_edit::default_probe());
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.is_overridden("probe", &OverrideField::ReflectionProbe));
+        scene
+            .revert_field("probe", &OverrideField::ReflectionProbe)
+            .unwrap();
+        assert!(!scene.is_overridden("probe", &OverrideField::ReflectionProbe));
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object("probe").unwrap().reflection_probe,
+            Some(crate::scene_edit::default_probe())
+        );
     }
 
     #[test]

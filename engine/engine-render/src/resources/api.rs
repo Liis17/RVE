@@ -486,8 +486,10 @@ impl Renderer {
         validate_surface_shader_source(source)?;
         let compiled = compile_surface_shader_for(source, self.bindless.is_some())
             .map_err(|error| RenderError::InvalidShader(error.to_string()))?;
-        let pipelines = self.create_surface_pipelines(&compiled)?;
+        let pipelines = self.create_surface_pipelines(&compiled, false)?;
         self.surface_shaders.push(Some(GpuSurfaceShader {
+            source: source.clone(),
+            ssr: None,
             device: self.device()?.clone(),
             pipelines,
             properties: source.properties.clone(),

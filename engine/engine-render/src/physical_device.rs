@@ -543,6 +543,16 @@ pub(crate) fn bindless_unsupported_reasons(
             "maxDescriptorSetUpdateAfterBindSamplers",
         ),
         (
+            indexing.max_per_stage_descriptor_update_after_bind_uniform_buffers,
+            2,
+            "maxPerStageDescriptorUpdateAfterBindUniformBuffers",
+        ),
+        (
+            indexing.max_descriptor_set_update_after_bind_uniform_buffers,
+            2,
+            "maxDescriptorSetUpdateAfterBindUniformBuffers",
+        ),
+        (
             indexing.max_per_stage_descriptor_update_after_bind_storage_buffers,
             BINDLESS_STORAGE_BUFFERS,
             "maxPerStageDescriptorUpdateAfterBindStorageBuffers",
@@ -1131,6 +1141,8 @@ mod bindless_tests {
     fn indexing() -> vk::PhysicalDeviceDescriptorIndexingProperties<'static> {
         let textures = BINDLESS_TEXTURE_CAPACITY + BINDLESS_OTHER_RESOURCES;
         vk::PhysicalDeviceDescriptorIndexingProperties::default()
+            .max_per_stage_descriptor_update_after_bind_uniform_buffers(2)
+            .max_descriptor_set_update_after_bind_uniform_buffers(2)
             .max_per_stage_descriptor_update_after_bind_sampled_images(textures)
             .max_descriptor_set_update_after_bind_sampled_images(textures)
             .max_per_stage_update_after_bind_resources(textures)
@@ -1187,6 +1199,14 @@ mod bindless_tests {
         }
         let small = BINDLESS_TEXTURE_CAPACITY;
         for (indexing, name) in [
+            (
+                indexing().max_per_stage_descriptor_update_after_bind_uniform_buffers(1),
+                "maxPerStageDescriptorUpdateAfterBindUniformBuffers",
+            ),
+            (
+                indexing().max_descriptor_set_update_after_bind_uniform_buffers(1),
+                "maxDescriptorSetUpdateAfterBindUniformBuffers",
+            ),
             (
                 indexing().max_per_stage_descriptor_update_after_bind_sampled_images(small),
                 "maxPerStageDescriptorUpdateAfterBindSampledImages",

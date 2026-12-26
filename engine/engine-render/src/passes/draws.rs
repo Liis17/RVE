@@ -27,6 +27,7 @@ pub(crate) fn record_draws(
                 command_buffer,
                 render_extent,
                 scene.terrain,
+                scene.ssr,
                 scene.frame_set,
                 scene.environment_set,
                 pass,
@@ -89,7 +90,7 @@ pub(crate) fn record_draws(
             pass,
             scene.depth_prepass,
         )?;
-        let pipeline = scene_pipeline(scene, pipeline_choice)?;
+        let pipeline = ssr::select(scene.ssr, scene_pipeline(scene, pipeline_choice)?);
         // Skinned draw'ы не отсекаются по bind-pose AABB: поза меняется каждый кадр.
         if draw.skin.is_none()
             && mesh
@@ -335,11 +336,18 @@ pub(crate) fn scene_pipeline(
             .surface_shaders
             .get(shader.0)
             .and_then(Option::as_ref)
-            .map(|shader| match variant {
-                SurfacePipelineVariant::Opaque => shader.pipelines.opaque,
-                SurfacePipelineVariant::OpaqueAfterPrepass => shader.pipelines.opaque_equal,
-                SurfacePipelineVariant::Mask => shader.pipelines.mask,
-                SurfacePipelineVariant::Blend => shader.pipelines.blend,
+            .map(|shader| {
+                let pipelines = if scene.ssr.is_some() {
+                    shader.ssr.unwrap()
+                } else {
+                    shader.pipelines
+                };
+                match variant {
+                    SurfacePipelineVariant::Opaque => pipelines.opaque,
+                    SurfacePipelineVariant::OpaqueAfterPrepass => pipelines.opaque_equal,
+                    SurfacePipelineVariant::Mask => pipelines.mask,
+                    SurfacePipelineVariant::Blend => shader.pipelines.blend,
+                }
             }),
     }
 }
@@ -382,7 +390,7 @@ fn record_terrain_scene_draws(
         command_buffer,
         render_extent,
         scene_viewport(render_extent),
-        pipeline,
+        ssr::select(scene.ssr, pipeline),
         scene.terrain.pipeline_layout,
         scene.frame_set,
         scene.environment_set,
@@ -646,6 +654,7 @@ pub(crate) fn record_shadow_draws(
             height: extent.height,
         },
         shadow.terrain,
+        None,
         shadow.frame_set,
         shadow.environment_set,
         if local_shadow {
@@ -906,6 +915,7 @@ fn record_foliage_draws(
     command: vk::CommandBuffer,
     extent: vk::Extent2D,
     terrain: &TerrainViewDraws,
+    ssr: Option<ssr::View<'_>>,
     frame: vk::DescriptorSet,
     environment: vk::DescriptorSet,
     pass: terrain_foliage::card_gpu::Pass,
@@ -956,7 +966,7 @@ fn record_foliage_draws(
             device.cmd_bind_pipeline(
                 command,
                 vk::PipelineBindPoint::GRAPHICS,
-                draw.pipelines[pipeline_index],
+                ssr::select(ssr, draw.pipelines[pipeline_index]),
             );
             device.cmd_set_viewport(command, 0, &[scene_viewport(extent)]);
             device.cmd_set_scissor(

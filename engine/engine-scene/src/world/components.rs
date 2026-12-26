@@ -415,6 +415,22 @@ impl World {
         Ok(())
     }
 
+    pub fn set_reflection_probe(
+        &mut self,
+        handle: ObjectHandle,
+        probe: crate::ReflectionProbeComponent,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        probe
+            .validate()
+            .map_err(|error| self.handle_error(handle, error))?;
+        let Some(current) = self.objects[index].reflection_probe.as_mut() else {
+            return Err(self.handle_error(handle, "у объекта нет reflection_probe"));
+        };
+        *current = probe;
+        Ok(())
+    }
+
     /// Заменяет параметры объёмного тумана.
     pub fn set_volumetric_fog(
         &mut self,

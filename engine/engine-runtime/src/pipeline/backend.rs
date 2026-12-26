@@ -649,6 +649,7 @@ impl RenderBackend for VulkanBackend {
             particles: &particles,
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            reflection_probes: &snapshot.reflection_probes,
             particle_step,
             ribbons: snapshot.ribbons.frame(),
         };
@@ -797,6 +798,7 @@ impl RenderBackend for VulkanBackend {
             particles: &[],
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            reflection_probes: &snapshot.reflection_probes,
             particle_step: 0.0,
             ribbons: snapshot.ribbons.frame(),
         };

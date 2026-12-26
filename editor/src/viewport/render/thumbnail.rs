@@ -55,6 +55,7 @@ fn draw(mesh: MeshId, material: MaterialId) -> DrawCommand {
         mesh_lod: 0,
         lod_level: 0,
         casts_shadow: false,
+        is_static: false,
         skin: None,
     }
 }
@@ -201,6 +202,7 @@ impl ThumbnailRenderer {
                 particles: &[],
                 terrains: &[],
                 fog_volumes: &[],
+                reflection_probes: &[],
                 particle_step: 0.0,
                 ribbons: Default::default(),
             },

@@ -290,12 +290,14 @@ impl TreePreviewFrame {
             terrains: &[],
             fog_volumes: &[],
             ribbons: Default::default(),
+            reflection_probes: &[],
         }
     }
 }
 
 fn draw(mesh: MeshId, material: MaterialId, casts_shadow: bool) -> DrawCommand {
     DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh,

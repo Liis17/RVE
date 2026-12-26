@@ -60,7 +60,7 @@ pub struct CachedShader {
 pub struct MaterialLibrary {
     materials: HashMap<String, CachedMaterial>,
     shaders: HashMap<String, CachedShader>,
-    next_revision: u64,
+    pub(crate) next_revision: u64,
 }
 
 impl MaterialLibrary {

@@ -233,6 +233,7 @@ fn draw(renderer: &mut Renderer, ui: &[UiPrimitive<'_>]) -> Result<(), String> {
         ribbons: Default::default(),
         terrains: &[],
         fog_volumes: &[],
+        reflection_probes: &[],
     };
     renderer
         .render_frame(&frame)

@@ -481,6 +481,14 @@ const SHADERS: &[ShaderBuild] = &[
         &[],
         "gtao_denoise.comp.spv",
     ),
+    (
+        "ssr_temporal.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "ssr_temporal.comp.spv",
+    ),
+    ("ssr.comp", naga::ShaderStage::Compute, &[], "ssr.comp.spv"),
+    ("ssr.frag", naga::ShaderStage::Fragment, &[], "ssr.frag.spv"),
     ("hiz.comp", naga::ShaderStage::Compute, &[], "hiz.comp.spv"),
     (
         "occlusion.comp",
@@ -626,7 +634,19 @@ fn main() {
             .into_iter()
             .take(1 + usize::from(bindless))
     });
-    for ((name, stage, defines, output), bindless) in variants {
+    let variants = variants.flat_map(|variant| {
+        let ((name, _, defines, _), _) = variant;
+        let mrt = matches!(
+            name,
+            "mesh.frag" | "foliage_card.frag" | "foliage_mesh.frag"
+        ) && !defines
+            .iter()
+            .any(|(key, _)| matches!(*key, "DEPTH_ONLY" | "ALPHA_BLEND"));
+        [(variant, false), (variant, true)]
+            .into_iter()
+            .take(1 + usize::from(mrt))
+    });
+    for (((name, stage, defines, output), bindless), mrt) in variants {
         let path = PathBuf::from("shaders").join(name);
         println!("cargo::rerun-if-changed={}", path.display());
         let source = fs::read_to_string(&path)
@@ -683,6 +703,11 @@ fn main() {
             shader_options
                 .defines
                 .insert("BINDLESS".to_owned(), "1".to_owned());
+        }
+        if mrt {
+            shader_options
+                .defines
+                .insert("rve_ssr_mrt".into(), "1".into());
         }
         shader_options.defines.extend(
             defines
@@ -799,6 +824,11 @@ fn main() {
         if samples_materials {
             words = bindless_shader::complete_non_uniform_spirv(&words);
         }
+        let output = if mrt {
+            output.replace(".spv", ".ssr.spv")
+        } else {
+            output.to_owned()
+        };
         let output = if bindless {
             output.replace(".spv", ".bindless.spv")
         } else {

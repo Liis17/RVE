@@ -347,6 +347,7 @@ fn show_menus(
                 ("Create Empty", NewObject::Empty),
                 ("Camera", NewObject::Camera),
                 ("Directional Light", NewObject::DirectionalLight),
+                ("Reflection Probe", NewObject::ReflectionProbe),
                 ("Point Light", NewObject::PointLight),
                 ("Spot Light", NewObject::SpotLight),
                 ("Volumetric Fog", NewObject::VolumetricFog),
@@ -387,6 +388,30 @@ fn show_menus(
                 }
             });
         });
+    });
+    ui.menu_button("Reflections", |ui| {
+        for (i, name) in ["Scene", "Game"].into_iter().enumerate() {
+            let status = &state.probes.status[i];
+            let label = if state.probes.requested[i] {
+                "Queued (open view)"
+            } else if status.stale {
+                "Stale"
+            } else if status.ready == 0 {
+                "Missing"
+            } else {
+                "Ready"
+            };
+            ui.label(format!("{name}: {label} ({})", status.ready));
+            if status.omitted > 0 {
+                ui.label(format!("Skipped: {}", status.omitted));
+            }
+            if let Some(error) = &status.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if ui.button(format!("Bake {name}")).clicked() {
+                state.probes.requested[i] = true;
+            }
+        }
     });
     ui.menu_button("Window", |ui| {
         for tab in Tab::ALL {

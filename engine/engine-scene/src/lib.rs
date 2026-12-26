@@ -11,6 +11,10 @@ pub mod camera_settings;
 pub mod color_lut;
 pub mod document;
 pub mod fog;
+pub mod reflection_probe;
+pub use reflection_probe::{
+    ProbeBlend, ReflectionProbeComponent, ReflectionProbeInstance, select_probes,
+};
 pub mod joint;
 pub mod light;
 pub mod material_asset;
@@ -132,7 +136,7 @@ pub use params::{ComponentKind, ParamKind, ParamSchema, ParamSpec};
 pub use post_process::{
     AmbientOcclusionQuality, AmbientOcclusionSettings, BloomSettings, ChromaticAberrationSettings,
     ColorGradingSettings, DepthOfFieldSettings, ExposureMode, ExposureSettings, FilmGrainSettings,
-    MotionBlurSettings, PostProcessError, PostProcessSettings, TonemappingSettings,
+    MotionBlurSettings, PostProcessError, PostProcessSettings, SsrSettings, TonemappingSettings,
     VignetteSettings, resolve_post_process,
 };
 pub use prefab::{

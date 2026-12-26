@@ -10,6 +10,8 @@ mod environments;
 mod frame_targets;
 mod image;
 mod materials;
+mod reflection_probes;
+pub(crate) use reflection_probes::*;
 mod upload;
 mod viewports;
 
@@ -54,6 +56,7 @@ pub(crate) enum RetiredResource {
     FsrView(#[allow(dead_code)] Box<FsrView>),
     #[cfg(all(windows, feature = "dlss"))]
     DlssView(#[allow(dead_code)] Box<DlssView>),
+    Probes(#[allow(dead_code)] Box<BakedProbes>),
     Environment(#[allow(dead_code)] Box<GpuEnvironment>),
     SkinInstance(#[allow(dead_code)] Box<skin::SkinInstance>),
     ParticleEmitter(#[allow(dead_code)] Box<ParticleEmitter>),

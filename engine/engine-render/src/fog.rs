@@ -501,6 +501,7 @@ mod tests {
             ribbons: Default::default(),
             terrains: &[],
             fog_volumes: volumes,
+            reflection_probes: &[],
         }
     }
 
