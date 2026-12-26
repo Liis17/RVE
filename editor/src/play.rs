@@ -35,6 +35,7 @@ use engine_script::{
 };
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -132,47 +133,50 @@ fn watch(shared: &WatchdogShared, fire: &dyn Fn(), limit: Duration) {
 /// Скелеты и клипы готовятся до регистрации шаблона. GPU-модели загружает viewport.
 #[derive(Default)]
 struct PrefabAnimations {
-    models: BTreeMap<String, Result<Arc<Model>, String>>,
-    clips: BTreeMap<String, Result<Arc<Vec<ModelAnimation>>, String>>,
+    models: BTreeMap<String, Arc<Model>>,
+    clips: BTreeMap<String, Arc<Vec<ModelAnimation>>>,
 }
 
 impl PrefabAnimations {
-    fn load(template: &PrefabTemplate, assets: &Assets, stop: &dyn Fn() -> bool) -> Self {
+    fn load(
+        template: &PrefabTemplate,
+        assets: &Assets,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
         let mut data = Self::default();
         for object in template.objects() {
             let (Some(animator), Some(mesh)) = (&object.animator, &object.mesh_renderer) else {
                 continue;
             };
             if stop() {
-                break;
+                return Err(HEAVY_LOAD_INTERRUPTED.to_owned());
             }
             let path = mesh.model.as_str();
-            data.models.entry(path.to_owned()).or_insert_with(|| {
-                assets
+            if let Entry::Vacant(entry) = data.models.entry(path.to_owned()) {
+                let model = assets
                     .load_model(&format!("/{path}"))
-                    .map(|model| {
-                        Arc::new(Model {
-                            skeleton: model.skeleton,
-                            animations: model.animations,
-                            meshes: Vec::new(),
-                            textures: Vec::new(),
-                            lods: Vec::new(),
-                        })
-                    })
-                    .map_err(|error| error.to_string())
-            });
+                    .map_err(|error| error.to_string())?;
+                entry.insert(Arc::new(Model {
+                    skeleton: model.skeleton,
+                    animations: model.animations,
+                    meshes: Vec::new(),
+                    textures: Vec::new(),
+                    lods: Vec::new(),
+                }));
+            }
             for path in &animator.clips {
                 if stop() {
-                    break;
+                    return Err(HEAVY_LOAD_INTERRUPTED.to_owned());
                 }
-                data.clips
-                    .entry(path.as_str().to_owned())
-                    .or_insert_with(|| {
-                        crate::viewport::animation::load_clip_file(assets, path.as_str())
-                    });
+                if let Entry::Vacant(entry) = data.clips.entry(path.as_str().to_owned()) {
+                    entry.insert(crate::viewport::animation::load_clip_file(
+                        assets,
+                        path.as_str(),
+                    )?);
+                }
             }
         }
-        data
+        Ok(data)
     }
 }
 
@@ -188,14 +192,14 @@ fn sync_spawned_animation(
                 .values()
                 .find_map(|a| a.models.get(path.as_str()))
                 .cloned()
-                .unwrap_or_else(|| Err(format!("модель {} не загружена", path.as_str())))
+                .ok_or_else(|| format!("модель {} не загружена", path.as_str()))
         },
         |path| {
             prefabs
                 .values()
                 .find_map(|a| a.clips.get(path.as_str()))
                 .cloned()
-                .unwrap_or_else(|| Err(format!("клип {} не загружен", path.as_str())))
+                .ok_or_else(|| format!("клип {} не загружен", path.as_str()))
         },
     );
 }
@@ -475,21 +479,29 @@ impl PlayPrefabs {
         (prefabs, warnings)
     }
 
-    /// Готовит анимации быстрых префабов и задаёт ресурсы фонового загрузчика.
+    /// Задаёт ресурсы проекта для загрузки префабов.
     pub fn with_resources(mut self, resources: ResourceHandle) -> Self {
-        let assets = Assets::with_resources(resources.clone());
-        self.animations = self
-            .templates
-            .iter()
-            .map(|(path, template)| {
-                (
-                    path.clone(),
-                    PrefabAnimations::load(template, &assets, &|| false),
-                )
-            })
-            .collect();
         self.resources = Some(resources);
         self
+    }
+
+    /// Выполняется до регистрации быстрых префабов при старте и смене сцены.
+    fn prepare_animations(&mut self, assets: Option<&Assets>) -> Result<(), String> {
+        for (path, template) in &self.templates {
+            if !template
+                .objects()
+                .iter()
+                .any(|object| object.animator.is_some())
+            {
+                continue;
+            }
+            let assets =
+                assets.ok_or_else(|| format!("префаб /{path}: ресурсы проекта недоступны"))?;
+            let animation = PrefabAnimations::load(template, assets, &|| false)
+                .map_err(|error| format!("префаб /{path}: {error}"))?;
+            self.animations.insert(path.clone(), animation);
+        }
+        Ok(())
     }
 
     /// Задаёт включённые сцены проекта для `rve.scene.load`.
@@ -756,7 +768,7 @@ fn load_heavy_prefab(
         },
         template.assets().iter().map(|asset| &asset.path),
     )?;
-    let animation = PrefabAnimations::load(&template, &assets, &interrupted);
+    let animation = PrefabAnimations::load(&template, &assets, &interrupted)?;
     if interrupted() {
         return Err(HEAVY_LOAD_INTERRUPTED.to_owned());
     }
@@ -831,10 +843,11 @@ impl PlayScene {
     pub fn prepare(
         path: &str,
         world: World,
-        prefabs: PlayPrefabs,
+        mut prefabs: PlayPrefabs,
         mut read_source: impl FnMut(&str) -> Result<String, String>,
         assets: &Assets,
     ) -> Result<Self, String> {
+        prefabs.prepare_animations(Some(assets))?;
         let sound_events = prefabs.load_sound_events(&world)?;
         let mut sources = BTreeMap::new();
         for object in world.objects() {
@@ -1053,13 +1066,15 @@ impl PlaySession {
         library: Option<&ScriptLibrary>,
         input_settings: &InputSettings,
         mut read_source: impl FnMut(&str) -> Result<String, String>,
-        prefabs: PlayPrefabs,
+        mut prefabs: PlayPrefabs,
         model_geometry: Vec<ModelGeometry>,
         physics_settings: &PhysicsSettings,
         time_limit: Duration,
         audio: AudioConfig,
         animation: AnimationBridge,
     ) -> Result<Self, String> {
+        let assets = prefabs.resources.clone().map(Assets::with_resources);
+        prefabs.prepare_animations(assets.as_ref())?;
         let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
             animations: prefab_animations,
@@ -4178,9 +4193,7 @@ id = "camera"
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
-    #[test]
-    fn fast_and_heavy_prefabs_animate_independently_and_respawn_with_fresh_state() {
-        const PREFAB: &str = r#"
+    const ANIMATED_PREFAB: &str = r#"
 [[assets]]
 path = "/hero.fbx"
 [[assets]]
@@ -4193,6 +4206,13 @@ model = "/hero.fbx"
 clips = ["/bend.fbx"]
 default_motion = "bend"
 "#;
+    const HERO_FBX: &[u8] =
+        include_bytes!("../../engine/engine-assets/tests/fixtures/skin_chain_bare.fbx");
+    const BEND_FBX: &[u8] =
+        include_bytes!("../../engine/engine-assets/tests/fixtures/bend_clip.fbx");
+
+    #[test]
+    fn fast_and_heavy_prefabs_animate_independently_and_respawn_with_fresh_state() {
         const SPAWNER: &str = r#"
 local S = {}
 function S:on_update(dt)
@@ -4210,18 +4230,10 @@ end
 return S
 "#;
         for heavy in [false, true] {
-            let assets = TempAssets::new(&[(BALL, PREFAB), ("spawner.lua", SPAWNER)]);
+            let assets = TempAssets::new(&[(BALL, ANIMATED_PREFAB), ("spawner.lua", SPAWNER)]);
             let root = assets.parent.join("Assets");
-            std::fs::write(
-                root.join("hero.fbx"),
-                include_bytes!("../../engine/engine-assets/tests/fixtures/skin_chain_bare.fbx"),
-            )
-            .unwrap();
-            std::fs::write(
-                root.join("bend.fbx"),
-                include_bytes!("../../engine/engine-assets/tests/fixtures/bend_clip.fbx"),
-            )
-            .unwrap();
+            std::fs::write(root.join("hero.fbx"), HERO_FBX).unwrap();
+            std::fs::write(root.join("bend.fbx"), BEND_FBX).unwrap();
             let mut play = if heavy {
                 start_heavy(
                     HEAVY_SCENE,
@@ -4442,6 +4454,14 @@ return Pad
 
     /// Запускает Play со сценой `source`; тяжёлые префабы из `catalog` грузятся из `assets`.
     fn start_heavy(source: &str, assets: &TempAssets, catalog: &PrefabCatalogFile) -> PlaySession {
+        try_start_play(source, assets, catalog).unwrap()
+    }
+
+    fn try_start_play(
+        source: &str,
+        assets: &TempAssets,
+        catalog: &PrefabCatalogFile,
+    ) -> Result<PlaySession, String> {
         let document = document(source);
         let handle = assets.handle();
         let mut read = |path: &str| read_resource_text(&handle, path);
@@ -4465,7 +4485,6 @@ return Pad
             AudioConfig::default(),
             AnimationBridge::default(),
         )
-        .unwrap()
     }
 
     /// Ждёт ответа фоновой загрузки и применяет его, как это делает `step`.
@@ -4629,6 +4648,77 @@ return Hud
             "{events:?}"
         );
         session.stop();
+    }
+
+    #[test]
+    fn broken_animation_assets_reject_fast_prefabs_before_play_starts() {
+        let assets = TempAssets::new(&[(BALL, ANIMATED_PREFAB), ("spawner.lua", SPAWN_ONCE)]);
+        let root = assets.parent.join("Assets");
+        let check_rejected = |path: &str| {
+            let Err(error) = try_start_play(BALL_SCENE, &assets, &PrefabCatalogFile::default())
+            else {
+                panic!("повреждённый префаб не должен зарегистрироваться");
+            };
+            assert!(error.contains(BALL) && error.contains(path), "{error}");
+        };
+        check_rejected("hero.fbx");
+        std::fs::write(root.join("hero.fbx"), HERO_FBX).unwrap();
+        std::fs::write(root.join("bend.fbx"), b"invalid fbx").unwrap();
+        check_rejected("bend.fbx");
+    }
+
+    #[test]
+    fn interrupted_animated_prefab_does_not_read_missing_model_or_return_partial_data() {
+        let assets = TempAssets::new(&[(BALL, ANIMATED_PREFAB)]);
+        let stopped = AtomicBool::new(true);
+        let result = load_heavy_prefab(&assets.handle(), BALL, &stopped);
+        assert!(matches!(result, Err(error) if error == HEAVY_LOAD_INTERRUPTED));
+    }
+
+    #[test]
+    fn broken_animation_assets_cancel_heavy_spawn_and_allow_retry_after_repair() {
+        let script = r#"
+local S = {}
+function S:on_update(dt)
+  if rve.time.frame == 1 or rve.time.frame == 3 then
+    rve.spawn("prefabs/ball.rveprefab", {id="shot"})
+  elseif rve.time.frame == 2 then
+    rve.prefabs.load("prefabs/ball.rveprefab")
+  end
+end
+return S
+"#;
+        let assets = TempAssets::new(&[(BALL, ANIMATED_PREFAB), ("spawner.lua", script)]);
+        let root = assets.parent.join("Assets");
+        std::fs::write(root.join("hero.fbx"), HERO_FBX).unwrap();
+        let mut play = start_heavy(
+            HEAVY_SCENE,
+            &assets,
+            &heavy_catalog(&["/prefabs/ball.rveprefab"]),
+        );
+        play.step(0.1).unwrap();
+        finish_heavy_load(&mut play);
+        assert_eq!(play.host.prefab_status(BALL), Some(PrefabStatus::Failed));
+        assert!(!play.prefab_animations.contains_key(BALL));
+        assert!(!play.heavy.loaded.contains_key(BALL));
+        assert!(play.world.handle("shot").is_none());
+        assert!(play.drain_events().iter().any(|event| event.level
+            == engine_script::ScriptEventLevel::Error
+            && event.message.contains("bend.fbx")));
+
+        std::fs::write(root.join("bend.fbx"), BEND_FBX).unwrap();
+        play.step(0.1).unwrap();
+        finish_heavy_load(&mut play);
+        assert_eq!(play.host.prefab_status(BALL), Some(PrefabStatus::Loaded));
+        play.step(0.1).unwrap();
+        let shot = play.world.handle("shot").unwrap();
+        assert!(
+            play.animation
+                .animator(shot)
+                .unwrap()
+                .time("bend")
+                .is_some()
+        );
     }
 
     #[test]
