@@ -1266,9 +1266,9 @@ impl Script for Probe {
 
 Handle `None` from `wind()` when the host callback or active world is unavailable.
 Runtime wind changes are not saved, reset when the scene changes and are not
-synchronized over the network. Guests built with ABI 35 or newer require a matching host:
+synchronized over the network. Guests require a host with the same or a newer ABI:
 older hosts reject them during loading. The current host accepts guests with
-ABI 3 through 39.
+ABI 3 through 40.
 
 After destruction, reacquire the object by ID. Copying a world position into a local transform requires an untransformed parent or conversion to parent space.
 

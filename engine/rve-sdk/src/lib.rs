@@ -12,6 +12,7 @@ pub mod navigation;
 mod platform;
 /// Call-scoped runtime scene API (ABI 35).
 pub mod scene;
+mod spline;
 pub mod terrain;
 
 /// Version of this SDK crate, as declared in its `Cargo.toml`.
@@ -48,6 +49,7 @@ pub use components::{ComponentError, FogQuality, LightKind, MAX_LOD_READ};
 pub use joint::{HingeMotor, Joint, JointBreak, JointKind};
 pub use math::{Quat, Vec3};
 pub use platform::{FileDialog, FileDialogFilter, FileDialogId, FileDialogKind, FileDialogPoll};
+pub use spline::{Spline, SplineError, SplineKind, SplinePoint, SplineSample};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
@@ -2170,7 +2172,7 @@ impl<'a> Context<'a> {
         scene::Scene { host: self.host }
     }
 
-    /// Returns read-only world-space terrain queries (ABI 39).
+    /// Returns read-only world-space terrain queries (ABI 40).
     pub fn terrain(&self) -> terrain::Terrain<'_> {
         terrain::Terrain { host: self.host }
     }

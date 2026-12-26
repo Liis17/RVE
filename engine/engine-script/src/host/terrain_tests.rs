@@ -11,7 +11,8 @@ local Probe = {}
 function Probe:on_start()
     local a,b = rve.find("a"), rve.find("b")
     local api = rve.terrain
-    local exact = api.is_loaded(a, 4, -2)
+    local p = rve.find("path"):spline_sample(0).position
+    local exact = api.is_loaded(a, p.x, p.z)
     local sample,reason = api.sample(a, 4, -2)
     if exact then
         assert(sample and not sample.approximate and not reason)
@@ -49,8 +50,10 @@ impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         let a = ctx.find("a").unwrap();
         let b = ctx.find("b").unwrap();
+        let path = ctx.find("path").unwrap();
+        let p = path.sample_spline(ctx, 0.).unwrap().unwrap().position;
         let api = ctx.terrain();
-        let exact = api.is_loaded(a, 4., -2.).unwrap();
+        let exact = api.is_loaded(a, p.x.into(), p.z.into()).unwrap();
         if !exact {
             assert_eq!(api.sample(a, 4., -2., false), Err(TerrainError::NotLoaded));
         }
@@ -108,6 +111,13 @@ id="b"
 static=true
 [objects.terrain]
 terrain="ground.rveterrain"
+[[objects]]
+id="path"
+[objects.spline]
+[[objects.spline.points]]
+position=[4,0,-2]
+[[objects.spline.points]]
+position=[5,0,-2]
 [[objects]]
 id="camera"
 [objects.camera]
@@ -193,6 +203,7 @@ fn fractional_seam_uses_only_the_canonical_chunks_residency_and_hash() {
 #[test]
 fn lua_and_rust_agree_on_exact_far_missing_and_invalid_queries() {
     let module = rve_sdk::script_module! {"Probe"=>probe};
+    assert_eq!(module.header.abi_version, 40);
     // SAFETY: the SDK macro returns a process-lifetime descriptor.
     let library = unsafe { crate::ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
     let t = ground();

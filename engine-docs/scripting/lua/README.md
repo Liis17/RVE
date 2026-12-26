@@ -16,6 +16,7 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [Rendering](rendering.md) — Control lights, cameras, environment, volumetric fog, post-processing, screen shaders, LOD, particles and materials.
 - [Terrain surface queries](terrain.md) — Read height, normal and layer weights at a world point.
 - [Navigation](navigation.md) — Find paths over the baked navigation mesh.
+- [Splines](splines.md) — Edit curves of objects and move along them.
 - [Physics](physics.md) — Move bodies and character controllers, inspect overlaps and cast shapes.
 - [UI canvases and elements](ui.md) — Find controls, change their state and receive UI events.
 - [Input and gamepads](input.md) — Read one input snapshot and request bindings, cursor changes or device feedback.
@@ -115,6 +116,7 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`element:get_rect`](ui.md)
 - [`object:get_rigid_body`](physics.md)
 - [`rve.audio.get_spatializer`](audio.md)
+- [`object:get_spline`](splines.md)
 - [`element:get_text`](ui.md)
 - [`object:get_transform`](world-and-objects.md)
 - [`element:get_value`](ui.md)
@@ -219,6 +221,7 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`rve.input.rebind`](input.md)
 - [`rve.console.register`](time-and-console.md)
 - [`object:remove_joint`](physics.md)
+- [`object:remove_spline`](splines.md)
 - [`rve.input.reset_bindings`](input.md)
 - [`rve.dialog.save_file`](platform.md)
 - [`object:screen_shader`](rendering.md)
@@ -278,6 +281,7 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`object:set_sound_param`](audio.md)
 - [`object:set_sound_volume`](audio.md)
 - [`rve.audio.set_spatializer`](audio.md)
+- [`object:set_spline`](splines.md)
 - [`object:set_tag`](world-and-objects.md)
 - [`element:set_text`](ui.md)
 - [`object:set_transform`](world-and-objects.md)
@@ -293,6 +297,12 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`q:slerp`](math.md)
 - [`rve.spawn`](world-and-objects.md)
 - [`rve.physics.sphere_cast`](physics.md)
+- [`object:spline_insert_point`](splines.md)
+- [`object:spline_length`](splines.md)
+- [`object:spline_remove_point`](splines.md)
+- [`object:spline_sample`](splines.md)
+- [`object:spline_sample_distance`](splines.md)
+- [`object:spline_set_point`](splines.md)
 - [`rve.start_coroutine`](time-and-console.md)
 - [`rve.prefabs.state`](world-and-objects.md)
 - [`rve.audio.stop`](audio.md)

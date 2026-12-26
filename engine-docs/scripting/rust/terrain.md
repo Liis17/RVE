@@ -14,7 +14,7 @@ Height and X/Z use double precision in metres. Object translations and the retur
 
 ### Context::terrain
 
-`ctx.terrain()` returns a callback-scoped `rve_sdk::terrain::Terrain<'_>`. Use [ABI 39](abi.md) or later. All result types below are in `rve_sdk::terrain`.
+`ctx.terrain()` returns a callback-scoped `rve_sdk::terrain::Terrain<'_>`. Use [ABI 40](abi.md) or later. All result types below are in `rve_sdk::terrain`.
 
 ### Terrain::sample
 

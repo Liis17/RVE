@@ -29,11 +29,12 @@ use engine_scene::{
     CharacterControllerComponent, ColliderComponent, ColliderShape, ComponentKind,
     DirectionalLightComponent, JointComponent, LAYER_COUNT, LocalTransform, LodMode,
     MAX_MESSAGE_DEPTH, MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS,
-    NetMode, NetRequest, NetTarget, ObjectEdit, ObjectHandle, ParamValue, PeerId,
-    PointLightComponent, PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent,
-    RigidBodyKind, SERVER_PEER_ID, SpotLightComponent, World, joint_problem,
+    MAX_SPLINE_POINTS, NetMode, NetRequest, NetTarget, ObjectEdit, ObjectHandle, ParamValue,
+    PeerId, PointLightComponent, PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent,
+    RigidBodyKind, SERVER_PEER_ID, SplineComponent, SplineError, SplinePoint, SplineSample,
+    SpotLightComponent, World, joint_problem, spline_problem,
 };
-use glam::{EulerRot, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use mlua::{Function, Thread};
 
 /// Состояние одного слота экранного шейдера камеры в очереди транзакции.
@@ -309,6 +310,22 @@ pub(crate) enum QueueMessageError {
     UnknownTarget,
     InvalidName,
     InvalidValue,
+}
+
+/// Правка одной точки сплайна; индексы с нуля.
+#[derive(Clone, Copy)]
+pub(crate) enum SplinePointEdit {
+    /// Индекс, равный числу точек, добавляет точку в конец.
+    Insert(usize, SplinePoint),
+    Set(usize, SplinePoint),
+    Remove(usize),
+}
+
+/// Место на кривой: доля `0..1` или метры от начала.
+#[derive(Clone, Copy)]
+pub(crate) enum SplineParameter {
+    T(f32),
+    Distance(f32),
 }
 
 /// Scratch state reused for each Lua or ABI lifecycle call.
@@ -2890,6 +2907,11 @@ impl ScriptTransaction {
                 .set_mesh_material_path(*handle, path.clone())
                 .map_err(|error| error.to_string())?;
         }
+        for (handle, spline) in &writes.splines {
+            world
+                .set_spline(*handle, spline.clone())
+                .map_err(|error| error.to_string())?;
+        }
         for (handle, playing) in &writes.particles_playing {
             world
                 .set_particles_playing(*handle, *playing)
@@ -2985,7 +3007,9 @@ impl ScriptTransaction {
             && writes
                 .audio_sources
                 .keys()
-                .all(|handle| has(handle, |object| object.audio_source.is_some()));
+                .all(|handle| has(handle, |object| object.audio_source.is_some()))
+            // Сплайн можно создать, поэтому нужен только живой объект.
+            && writes.splines.keys().all(|handle| has(handle, |_| true));
         if fits {
             Ok(())
         } else {
@@ -4627,6 +4651,108 @@ impl ScriptTransaction {
         }
         self.component_writes.fog.insert(handle, fog);
         Ok(())
+    }
+
+    /// Сплайн с учётом заявок этого вызова.
+    pub(crate) fn spline(&self, handle: ObjectHandle) -> Option<&SplineComponent> {
+        match self.component_writes.splines.get(&handle) {
+            Some(pending) => pending.as_ref(),
+            None => self.stored_object(handle)?.spline.as_ref(),
+        }
+    }
+
+    /// Создаёт, заменяет или удаляет (`None`) сплайн живого объекта.
+    pub(crate) fn stage_spline(
+        &mut self,
+        handle: ObjectHandle,
+        spline: Option<SplineComponent>,
+    ) -> Result<(), String> {
+        self.require_writable("spline changes")?;
+        if let Some(problem) = spline.as_ref().and_then(spline_problem) {
+            return Err(problem);
+        }
+        self.component_writes.splines.insert(handle, spline);
+        Ok(())
+    }
+
+    /// Правит одну точку сплайна. Отказ ничего не меняет.
+    pub(crate) fn stage_spline_point(
+        &mut self,
+        handle: ObjectHandle,
+        edit: SplinePointEdit,
+    ) -> Result<(), String> {
+        self.require_writable("spline changes")?;
+        let count = self
+            .spline(handle)
+            .ok_or("object has no spline")?
+            .points
+            .len();
+        let (in_range, point) = match edit {
+            SplinePointEdit::Insert(index, point) => (index <= count, Some(point)),
+            SplinePointEdit::Set(index, point) => (index < count, Some(point)),
+            SplinePointEdit::Remove(index) => (index < count, None),
+        };
+        if !in_range {
+            return Err(format!(
+                "spline point index is out of range: the spline has {count} points"
+            ));
+        }
+        if matches!(edit, SplinePointEdit::Insert(..)) && count >= MAX_SPLINE_POINTS {
+            return Err(format!(
+                "spline cannot have more than {MAX_SPLINE_POINTS} points"
+            ));
+        }
+        if point.is_some_and(|point| point.non_finite_field().is_some()) {
+            return Err("spline point must contain finite numbers".to_owned());
+        }
+        if !self.component_writes.splines.contains_key(&handle) {
+            let current = self.spline(handle).cloned();
+            self.component_writes.splines.insert(handle, current);
+        }
+        if let Some(Some(spline)) = self.component_writes.splines.get_mut(&handle) {
+            match edit {
+                SplinePointEdit::Insert(index, point) => spline.points.insert(index, point),
+                SplinePointEdit::Set(index, point) => spline.points[index] = point,
+                SplinePointEdit::Remove(index) => {
+                    spline.points.remove(index);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Длина сплайна в мире; `None` без компонента или точек. Правки сплайна из этого вызова видны,
+    /// матрица объекта — по последнему коммиту мира, как в `world_position`.
+    pub(crate) fn spline_length(&self, handle: ObjectHandle) -> Result<Option<f32>, String> {
+        self.query_spline(handle, SplineComponent::length)
+    }
+
+    pub(crate) fn sample_spline(
+        &self,
+        handle: ObjectHandle,
+        parameter: SplineParameter,
+    ) -> Result<Option<SplineSample>, String> {
+        self.query_spline(handle, |spline, matrix| match parameter {
+            SplineParameter::T(t) => spline.sample(matrix, t),
+            SplineParameter::Distance(distance) => spline.sample_distance(matrix, distance),
+        })
+    }
+
+    fn query_spline<T>(
+        &self,
+        handle: ObjectHandle,
+        query: impl FnOnce(&SplineComponent, Mat4) -> Result<Option<T>, SplineError>,
+    ) -> Result<Option<T>, String> {
+        let Some(spline) = self.spline(handle) else {
+            return Ok(None);
+        };
+        let Some(matrix) = self
+            .world()
+            .and_then(|world| world.current_world_matrix(handle))
+        else {
+            return Ok(None);
+        };
+        query(spline, matrix).map_err(|error| error.to_string())
     }
 
     /// Общее качество тумана с учётом заявки этого вызова.

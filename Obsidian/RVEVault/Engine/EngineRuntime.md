@@ -209,6 +209,7 @@ Scripts thread регистрирует каждый быстрый шаблон
 - Окна, renderer, проверка Vulkan-устройства, звуковой вывод (`AudioConfig.output = false`) и instance lock не используются. Проверка требований касается только RAM и CPU. Ошибки уходят в stderr без системного диалога, код выхода 3.
 - Скрипты работают фоновым тиком с частотой `[network].tick_hz` вместо `background_tick_hz`. Снимки для renderer не строятся.
 - Вместо render thread работает ответчик ресурсов (`engine/engine-runtime/src/headless.rs`). Он подтверждает загрузку тяжёлых префабов пустыми данными, чтобы `PrefabReply::Ready` приходил и не было зависания. Это проверяется тестом.
+- [[Engine/EngineScene#Сплайн|Сплайны]] работают в headless тем же путём через `ScriptHost`, без кода в runtime.
 - Headless не строит mip-цепочки normal map: `build_normal_chains = !headless` (см. выше про подготовку ресурсов), и сцена, префабы и смена сцены готовятся без них.
 - Остановка: `--frames N` (число тиков скриптов), строка `quit` на stdin (штатный `Shutdown` без прерывания вызовов), фатальная ошибка потока или внешний сигнал завершения (SIGTERM, закрытие консоли), который завершает процесс без `on_destroy`. Ctrl+C игнорируется: `run_player` и `run_server` в начале вызывают `engine_platform::ignore_console_interrupt`.
 - Каталог ресурсов: на macOS, если рядом с исполняемым файлом есть `.app` с `Contents/Resources/Engine`, используется он (`server_release_root`); иначе каталог исполняемого файла.

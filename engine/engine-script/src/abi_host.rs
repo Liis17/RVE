@@ -3,6 +3,7 @@ mod joints;
 mod platform;
 mod scenes;
 mod script_refs;
+mod splines;
 
 use platform::{
     host_file_dialog_open, host_file_dialog_poll, host_window_fullscreen, host_window_screenshot,
@@ -474,8 +475,6 @@ impl<'a> AbiCallContext<'a> {
             scene_wind: Some(host_scene_wind),
             scene_set_wind: Some(host_scene_set_wind),
             nav_find_path: Some(host_nav_find_path),
-            terrain_sample: Some(host_terrain_sample),
-            terrain_is_loaded: Some(host_terrain_is_loaded),
             physics_get_joint: self
                 .transaction
                 .physics_attached()
@@ -490,6 +489,14 @@ impl<'a> AbiCallContext<'a> {
                 .then_some(joints::host_physics_remove_joint),
             physics_get_ccd: self.transaction.physics_attached().then_some(host_get_ccd),
             physics_set_ccd: self.transaction.physics_attached().then_some(host_set_ccd),
+            spline_get: Some(splines::host_spline_get),
+            spline_set: Some(splines::host_spline_set),
+            spline_remove: Some(splines::host_spline_remove),
+            spline_edit_point: Some(splines::host_spline_edit_point),
+            spline_length: Some(splines::host_spline_length),
+            spline_sample: Some(splines::host_spline_sample),
+            terrain_sample: Some(host_terrain_sample),
+            terrain_is_loaded: Some(host_terrain_is_loaded),
         }
     }
 

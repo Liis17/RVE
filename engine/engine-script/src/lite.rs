@@ -1,5 +1,6 @@
 mod component_api;
 mod physics_api;
+mod spline_api;
 
 use crate::actions::{ActionMutation, ActionValue};
 use crate::lifecycle::{ObjectState, PrefabRequest, SpawnArgs};
@@ -3153,6 +3154,7 @@ fn add_physics_object_api(
     active_call: ActiveCall,
 ) -> mlua::Result<()> {
     physics_api::add_component_methods(lua, object, handle, active_call.clone())?;
+    spline_api::add_methods(lua, object, handle, &active_call)?;
     let get_active = active_call.clone();
     object.set(
         "get_velocity",

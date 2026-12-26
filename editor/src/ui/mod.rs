@@ -286,6 +286,7 @@ fn show_workspace(
 
     if !state.scene_view.visible {
         scene_view::terrain_tools::hide(state);
+        scene_view::spline_tools::hide(state);
     }
     if state.editor_modal_open() {
         return; // Other dialogs must not steal input or replace the build modal.

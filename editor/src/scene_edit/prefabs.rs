@@ -597,6 +597,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.network_transform.is_some() {
         base.network_transform = outer.network_transform;
     }
+    if outer.spline.is_some() {
+        base.spline = outer.spline.clone();
+    }
     if outer.ui_canvas.is_some() {
         base.ui_canvas = outer.ui_canvas.clone();
     }
@@ -644,6 +647,7 @@ pub(super) fn is_empty(change: &PrefabOverride) -> bool {
         && change.volumetric_fog.is_none()
         && change.network_identity.is_none()
         && change.network_transform.is_none()
+        && change.spline.is_none()
         && change.ui_canvas.is_none()
         && change.lite_params.is_empty()
         && change.heavy_params.is_empty()
@@ -788,6 +792,11 @@ pub(crate) fn object_override(
     match (base.volumetric_fog, edited.volumetric_fog) {
         (None, None) => {}
         (Some(from), Some(to)) => change.volumetric_fog = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.spline, &edited.spline) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.spline = (to != from).then(|| to.clone()),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (base.network_identity, edited.network_identity) {
@@ -964,6 +973,7 @@ pub enum OverrideField {
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
+    Spline,
     LiteParams(VirtualPath),
     HeavyParams(String),
 }
@@ -1005,6 +1015,7 @@ impl EditorScene {
             OverrideField::NetworkIdentity => change.network_identity.is_some(),
             OverrideField::NetworkTransform => change.network_transform.is_some(),
             OverrideField::UiCanvas => change.ui_canvas.is_some(),
+            OverrideField::Spline => change.spline.is_some(),
             OverrideField::LiteParams(path) => {
                 change.lite_params.iter().any(|params| &params.path == path)
             }
@@ -1058,6 +1069,7 @@ impl EditorScene {
                     OverrideField::NetworkIdentity => change.network_identity = None,
                     OverrideField::NetworkTransform => change.network_transform = None,
                     OverrideField::UiCanvas => change.ui_canvas = None,
+                    OverrideField::Spline => change.spline = None,
                     OverrideField::LiteParams(path) => {
                         change.lite_params.retain(|params| &params.path != path)
                     }
@@ -2873,6 +2885,38 @@ params = { model = { asset = "/models/base-b.fbx" } }
                 .density,
             0.2
         );
+    }
+
+    #[test]
+    fn spline_override_replaces_the_whole_component_and_reverts() {
+        let prefab = "[[objects]]\nid = \"path\"\n[objects.spline]\nkind = \"linear\"\n[[objects.spline.points]]\nposition = [1.0, 0.0, 0.0]\n";
+        let files = Files::with(&[("prefabs/path.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/path.rveprefab"), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        let original = scene.object("path").unwrap().spline.clone().unwrap();
+        scene
+            .edit_object("path", None, |object| {
+                let spline = object.spline.as_mut().unwrap();
+                spline
+                    .points
+                    .push(engine_scene::SplinePoint::new([4.0, 0.0, 0.0]));
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.is_overridden("path", &OverrideField::Spline));
+        assert_eq!(
+            scene.object_override("path").unwrap().spline,
+            scene.object("path").unwrap().spline
+        );
+        assert!(scene.remove_spline("path").is_err());
+        scene.revert_field("path", &OverrideField::Spline).unwrap();
+        assert!(!scene.is_overridden("path", &OverrideField::Spline));
+        assert_eq!(scene.object("path").unwrap().spline, Some(original));
     }
 
     #[test]

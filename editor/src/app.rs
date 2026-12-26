@@ -4599,6 +4599,7 @@ mod tests {
         one.state.scene_view.hide_component_wires = true;
         one.state.scene_view.show_audio_zones = true;
         one.state.scene_view.show_acoustics = true;
+        one.state.scene_view.hide_splines = true;
         one.state.scene_view.debug_view = engine_render::DebugView::Normals;
         one.open_project(&b, false).unwrap();
         assert!(one.state.scene_view.show_grid);
@@ -4614,7 +4615,7 @@ mod tests {
         assert_eq!(two.state.scene_post.exposure.ev, 2.0);
         let view = two.state.scene_view;
         assert!(!view.show_grid && view.show_colliders && view.hide_component_wires);
-        assert!(view.show_audio_zones && view.show_acoustics);
+        assert!(view.show_audio_zones && view.show_acoustics && view.hide_splines);
         assert_eq!(view.debug_view, engine_render::DebugView::Normals);
         assert_eq!(
             two.state.game_view.debug_view,
