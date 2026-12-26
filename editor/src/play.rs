@@ -1801,10 +1801,16 @@ impl PlaySession {
             }
         };
         if let Some(warning) = template.precision_warning() {
+            // У корня префаба пустой id.
+            let message = if warning.object_id.is_empty() {
+                warning.message.clone()
+            } else {
+                format!("объект {}: {}", warning.object_id, warning.message)
+            };
             self.pending_events.push(ScriptEvent {
                 level: engine_script::ScriptEventLevel::Warn,
                 source: warning.source.clone(),
-                message: warning.message.clone(),
+                message,
             });
         }
         // Регистрация компилирует Lua шаблона: зависший top-level chunk прерывает watchdog.
@@ -4523,29 +4529,38 @@ return Hud
 
     #[test]
     fn a_heavy_prefab_with_precise_positions_warns_once_when_it_loads() {
-        let assets = TempAssets::new(&[
-            ("spawner.lua", SPAWN_ONCE),
-            ("prefabs/ball.rveprefab", FAR_BALL_PREFAB),
-        ]);
-        let mut session = start_heavy(
-            HEAVY_SCENE,
-            &assets,
-            &heavy_catalog(&["/prefabs/ball.rveprefab"]),
-        );
-        let mut warnings = 0;
-        session.step(0.1).unwrap();
-        finish_heavy_load(&mut session);
-        for _ in 0..3 {
+        const FAR_BOLT_PREFAB: &str = "[[objects]]\nid = \"ball\"\n[[objects]]\nid = \"bolt\"\nparent = \"ball\"\n[objects.transform]\nposition_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }\n";
+        for (prefab, prefix) in [
+            (FAR_BALL_PREFAB, "используются"),
+            (FAR_BOLT_PREFAB, "объект bolt: используются"),
+        ] {
+            let assets = TempAssets::new(&[
+                ("spawner.lua", SPAWN_ONCE),
+                ("prefabs/ball.rveprefab", prefab),
+            ]);
+            let mut session = start_heavy(
+                HEAVY_SCENE,
+                &assets,
+                &heavy_catalog(&["/prefabs/ball.rveprefab"]),
+            );
+            let mut warnings = Vec::new();
             session.step(0.1).unwrap();
-            warnings += session
-                .drain_events()
-                .iter()
-                .filter(|event| event.message.contains("position_parts"))
-                .count();
+            finish_heavy_load(&mut session);
+            for _ in 0..3 {
+                session.step(0.1).unwrap();
+                warnings.extend(
+                    session
+                        .drain_events()
+                        .into_iter()
+                        .filter(|event| event.message.contains("position_parts")),
+                );
+            }
+            assert_eq!(session.host.prefab_status(BALL), Some(PrefabStatus::Loaded));
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].source, "/prefabs/ball.rveprefab");
+            assert!(warnings[0].message.starts_with(prefix), "{warnings:?}");
+            session.stop();
         }
-        assert_eq!(session.host.prefab_status(BALL), Some(PrefabStatus::Loaded));
-        assert_eq!(warnings, 1);
-        session.stop();
     }
 
     #[test]
