@@ -1,5 +1,6 @@
 //! Базовые типы и функции игрового цикла движка.
 
+pub mod position;
 pub mod profile;
 
 use std::time::{Duration, Instant};
