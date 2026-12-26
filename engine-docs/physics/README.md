@@ -4,7 +4,7 @@ Start with a collider on the floor and a dynamic body above it. Use a character 
 
 ## Concepts
 
-A collider defines geometry. A rigid body determines how the simulation moves it. A character controller handles scripted movement.
+A collider defines geometry. A rigid body determines how the simulation moves it. A character controller supplies a capsule for scripted movement or a [native player or NPC](../scenes/characters.md).
 
 ## Reference
 

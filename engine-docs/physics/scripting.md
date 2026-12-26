@@ -8,6 +8,8 @@ Component reads describe one object. Queries inspect a region now. Pair callback
 
 ## Reference
 
+Direct movement, simple movement, jumping and controller replacement on this page apply to a physics capsule without a native role. On a [Player Controller or NPC Controller](../scenes/characters.md), use [Lua character commands](../scripting/lua/characters.md) or [Rust character commands](../scripting/rust/characters.md).
+
 ### Lua objects
 
 Call these methods with `:` on a live object from `rve.find(id)`. Vectors have finite numeric `x,y,z`. Component settings follow [Simulation](simulation.md). Lua reports invalid arguments and rejected operations as script errors. Check that the object and component still exist before use.

@@ -347,14 +347,14 @@ Returns `object,origin,source`. **Possible failure** — Unknown ID.
 
 ### get_component
 
-`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer")`
+`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer")`
 
 Get one component from an expanded scene object. Requires `read`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer"` | required |
+| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 
 Returns `id,kind,value`. **Possible failure** — Component absent.
 
@@ -654,14 +654,16 @@ Returns `id`. **Possible failure** — Malformed vector.
 
 ### set_component
 
-`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer", value: object, merge?: boolean)`
+`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer", value: object, merge?: boolean)`
 
 Merge component JSON over its current value by default, validate, and store one undoable edit. Requires `edit_scene`.
+
+Create [player and NPC controllers](../scenes/characters.md) in Hierarchy before editing them with this tool. You can add `vision` and `hearing` directly.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
+| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 | `value` | `object` | required |
 | `merge` | `boolean` | true |
 
@@ -751,14 +753,14 @@ Send the assignment, then read it back. To return to the default material, repla
 
 ### remove_component
 
-`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer")`
+`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer")`
 
 Remove a component using its scene command and validation rules. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
+| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 
 Returns `id,removed`. **Possible failure** — Protected component.
 

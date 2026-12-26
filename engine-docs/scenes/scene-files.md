@@ -46,6 +46,7 @@ Describes the agent and the precision of the scene's navigation mesh. An empty t
 | `path` | string | required | Unique virtual file path relative to Assets, written with leading slash |
 | `archive` | string | absent | Packaging group of 1–64 ASCII letters, digits, underscores or hyphens excluding base and shared in any case |
 | `max_instances` | u32 | absent | Positive live instance cap for prefabs only |
+| `auto_character` | bool | false | Allows the builder to omit an unused [character model or clip](../build/archives.md#automatic-character-assets) |
 
 ### `[[objects]]`
 

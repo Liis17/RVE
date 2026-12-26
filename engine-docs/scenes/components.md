@@ -670,12 +670,12 @@ fade_time = 0.1
 
 ### `character_controller`
 
-Use on a non-static object without a collider or rigid body. See [physics](../physics/README.md).
+Use on a non-static root without a collider or rigid body. See [physics](../physics/README.md).
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `radius` | number | 0.35 | Positive capsule radius |
-| `height` | number | 1.1 | Positive capsule height |
+| `height` | number | 1.1 | Positive height of the straight section |
 | `step_height` | number | 0.3 | Nonnegative step limit |
 | `max_slope_deg` | number | 45 | Walkable slope strictly between 0 and 90 degrees |
 | `snap_distance` | number | 0.2 | Nonnegative ground snap |
@@ -695,6 +695,14 @@ use_gravity = true
 step_height = 0.25
 jump_height = 1.4
 ```
+
+### `player_controller` and `npc_controller`
+
+Add one role to a root with `character_controller`. Both support a `locomotion` table and a `profile` linking a child model. The player also requires a separate camera child. See [native characters](characters.md#inspector-and-scene-fields) for fields and defaults.
+
+### `vision` and `hearing`
+
+These [independent sensors](characters.md#independent-sensors) work on objects with or without a controller.
 
 ### `audio_source`
 

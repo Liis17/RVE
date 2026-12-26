@@ -231,6 +231,22 @@ pub fn bindings(&self, context: &str, action: &str, slot: &str) -> Option<Vec<St
 | `action` | `&str` | Required |
 | `slot` | `&str` | Required |
 
+### Context::rebind_analog
+
+Replace the `analog` slot of an axis or vector. Read it with `ctx.input().bindings(context, action, "analog")`. An empty vector means no source. The setter returns false for an unsupported host, an unknown action or a source of the wrong kind.
+
+```rust
+pub fn rebind_analog(&mut self, context: &str, action: &str, source: Option<&str>) -> bool;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `context` | `&str` | Existing context |
+| `action` | `&str` | Existing axis or vector |
+| `source` | `Option<&str>` | [Analog source](../../input/keyboard-and-mouse.md#project-settings) or `None` to clear |
+
+For example, `ctx.rebind_analog("game", "Move", Some("Gamepad2.LeftStick"))` selects the second controller. Use `ctx.rebind` for digital slots and `ctx.reset_bindings()` to restore all project defaults. Changes become visible next frame. With a user save path, [slot overrides](../../input/keyboard-and-mouse.md#user-bindings) persist separately after a successful callback.
+
 ### Input::pressed_inputs
 
 Returns physical inputs whose raw press edge occurred this frame.

@@ -61,8 +61,10 @@ Each `[[instances.overrides]]` needs a distinct `target` in prefab coordinates. 
 
 - `name` replaces or clears the name. `transform` replaces only specified vectors.
 - `mesh_renderer` replaces specified `model`, `texture` or the complete `materials` list. Nested `material` merges individual properties.
-- `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `joint`, `spline`, `spline_mesh`, `trail_renderer`, `audio_source`, `audio_zone`, `acoustic_shape`, `acoustic_probes`, `animator`, `particle_emitter`, `volumetric_fog`, `decal`, `network_identity`, `network_transform` and `ui_canvas` replace whole [components](components.md).
+- `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `player_controller`, `npc_controller`, `vision`, `hearing`, `joint`, `spline`, `spline_mesh`, `trail_renderer`, `audio_source`, `audio_zone`, `acoustic_shape`, `acoustic_probes`, `animator`, `particle_emitter`, `volumetric_fog`, `decal`, `network_identity`, `network_transform` and `ui_canvas` replace whole [components](components.md).
 - `lite_params` entries identify a script by `path` and `heavy_params` entries by `name`. Each merges its `params` keys. References authored inside a prefab must stay local and are remapped for each copy. Overrides can refer to the containing scene. The `connected` field of a `joint` follows the same rule.
+
+The controller's `profile.model` and `player_controller.camera` references follow the instance's child IDs. Each spawned [NPC](characters.md) can have its own skinned model and Animator in both Play and the player. Spawning another instance preserves the animation time of existing copies. Keep camera-bearing player prefabs for placement.
 
 ### `lite_params` and `heavy_params`
 
