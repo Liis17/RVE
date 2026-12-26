@@ -22,8 +22,9 @@ use engine_scene::{
     MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
     ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
-    SceneObject, SceneTransform, SplineComponent, SplineKind, SplinePoint, SpotLightComponent,
-    acoustic_probes_problem, acoustic_shape_problem,
+    SceneObject, SceneTransform, SplineComponent, SplineKind, SplineMeshComponent, SplinePoint,
+    SpotLightComponent, TrailRendererComponent, TrailSource, acoustic_probes_problem,
+    acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
@@ -427,6 +428,12 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(spline) = &object.spline {
         show_spline(ui, state, id, spline);
+    }
+    if let Some(mesh) = &object.spline_mesh {
+        show_spline_mesh(ui, state, id, mesh);
+    }
+    if let Some(trail) = &object.trail_renderer {
+        show_trail_renderer(ui, state, id, trail);
     }
     if let Some(environment) = &object.environment {
         show_environment(ui, state, id, environment);
@@ -4291,6 +4298,271 @@ fn next_spline_point(spline: &SplineComponent) -> SplinePoint {
     point
 }
 
+/// Строка материала ленты. Пустой вариант убирает материал; `Some(None)` — выбран он.
+fn ribbon_material_row(
+    ui: &mut egui::Ui,
+    state: &EditorState,
+    salt: &str,
+    material: Option<&VirtualPath>,
+) -> Option<String> {
+    let mut options = vec![String::new()];
+    options.extend(state.assets_of_kind(AssetKind::Material));
+    ui.label("Material")
+        .on_hover_text("Lit .rvemat; ribbons ignore custom shaders. Empty: white Lit");
+    let choice = asset_picker(
+        ui,
+        salt,
+        material.map_or("", |path| path.as_str()),
+        &options,
+    );
+    ui.end_row();
+    choice
+}
+
+/// Строка цвета ленты с альфой. Возвращает признак выбора в палитре и ответ полей.
+fn ribbon_color_rows(ui: &mut egui::Ui, color: &mut [f32; 4]) -> (bool, egui::Response) {
+    let [red, green, blue, alpha] = color;
+    let mut rgb = [*red, *green, *blue];
+    let (picked, response) = color_row(ui, "Color", &mut rgb);
+    [*red, *green, *blue] = rgb;
+    let alpha = slider_row(ui, "Alpha", egui::Slider::new(alpha, 0.0..=1.0));
+    (picked, response | alpha)
+}
+
+fn show_spline_mesh(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    mesh: &SplineMeshComponent,
+) {
+    let field = OverrideField::SplineMesh;
+    let menu = component_menu(state, id, ComponentKind::SplineMesh);
+    let mut material = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Spline Mesh",
+            icon: component_icon(state, ComponentKind::SplineMesh),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("spline_mesh")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    let mut value = mesh.clone();
+                    material = ribbon_material_row(
+                        ui,
+                        state,
+                        "spline_mesh_material",
+                        mesh.material.as_ref(),
+                    );
+                    ui.label("Visible");
+                    let visible = ui.checkbox(&mut value.visible, "");
+                    ui.end_row();
+                    let size = drag_row(
+                        ui,
+                        "Width",
+                        &mut value.width,
+                        0.01,
+                        f32::MIN_POSITIVE..=f32::MAX,
+                        " m",
+                    ) | drag_row(
+                        ui,
+                        "Segment length",
+                        &mut value.segment_length,
+                        0.01,
+                        0.02..=10.0,
+                        " m",
+                    ) | drag_row(
+                        ui,
+                        "Tile length",
+                        &mut value.tile_length,
+                        0.01,
+                        0.0..=f32::MAX,
+                        " m",
+                    )
+                    .on_hover_text("Metres per texture repeat; 0 stretches it over the ribbon");
+                    let (picked, color) = ribbon_color_rows(ui, &mut value.color);
+                    let apply = |object: &mut SceneObject| object.spline_mesh = Some(value.clone());
+                    commit_picker(state, ui, id, "spline_mesh", picked, apply);
+                    commit(state, id, "spline_mesh", &(visible | size | color), apply);
+                });
+        },
+    );
+    if let Some(material) = material
+        && let Some(material) = chosen_material(state, &material)
+    {
+        let mesh = SplineMeshComponent {
+            material,
+            ..mesh.clone()
+        };
+        state.edit_scene(|scene| scene.set_component(id, Component::SplineMesh(mesh)));
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_spline_mesh(id));
+    }
+    run_menu_action(state, id, ComponentKind::SplineMesh, action);
+}
+
+/// Выбор материала: пустой путь убирает его; `None` — путь некорректен.
+fn chosen_material(state: &mut EditorState, path: &str) -> Option<Option<VirtualPath>> {
+    if path.is_empty() {
+        return Some(None);
+    }
+    parse_path(state, path).map(Some)
+}
+
+const TRAIL_SOURCES: [(TrailSource, &str); 2] = [
+    (TrailSource::Points, "Points"),
+    (TrailSource::Blade, "Blade"),
+];
+
+fn show_trail_renderer(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    trail: &TrailRendererComponent,
+) {
+    let field = OverrideField::TrailRenderer;
+    let menu = component_menu(state, id, ComponentKind::TrailRenderer);
+    let mut material = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Trail Renderer",
+            icon: component_icon(state, ComponentKind::TrailRenderer),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("trail_renderer")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    choice_row(
+                        ui,
+                        state,
+                        id,
+                        "Source",
+                        trail.source,
+                        &TRAIL_SOURCES,
+                        |object, source| {
+                            if let Some(trail) = &mut object.trail_renderer {
+                                trail.source = source;
+                            }
+                        },
+                    );
+                    let mut value = trail.clone();
+                    material =
+                        ribbon_material_row(ui, state, "trail_material", trail.material.as_ref());
+                    ui.label("Emitting");
+                    let mut response = ui.checkbox(&mut value.emitting, "");
+                    ui.end_row();
+                    if trail.source == TrailSource::Blade {
+                        response |= vec3_row(ui, "Blade start", &mut value.blade_start, 0.01, "");
+                        response |= vec3_row(ui, "Blade end", &mut value.blade_end, 0.01, "");
+                    } else {
+                        response |= drag_row(
+                            ui,
+                            "Width",
+                            &mut value.width,
+                            0.005,
+                            f32::MIN_POSITIVE..=f32::MAX,
+                            " m",
+                        );
+                        response |= drag_row(
+                            ui,
+                            "Surface offset",
+                            &mut value.surface_offset,
+                            0.001,
+                            f32::MIN..=f32::MAX,
+                            " m",
+                        );
+                    }
+                    let farthest = value.break_distance.next_down().min(10.0);
+                    response |= drag_row(
+                        ui,
+                        "Min distance",
+                        &mut value.min_distance,
+                        0.005,
+                        0.001..=farthest,
+                        " m",
+                    );
+                    response |= drag_row(
+                        ui,
+                        "Break distance",
+                        &mut value.break_distance,
+                        0.05,
+                        value.min_distance.next_up()..=f32::MAX,
+                        " m",
+                    );
+                    response |= drag_row(
+                        ui,
+                        "Lifetime",
+                        &mut value.lifetime,
+                        0.05,
+                        f32::MIN_POSITIVE..=f32::MAX,
+                        " s",
+                    );
+                    response |= drag_row(
+                        ui,
+                        "Fade time",
+                        &mut value.fade_time,
+                        0.05,
+                        0.0..=value.lifetime,
+                        " s",
+                    );
+                    ui.label("Max points");
+                    response |= ui.add(
+                        egui::DragValue::new(&mut value.max_points)
+                            .range(2..=engine_scene::MAX_TRAIL_POINTS),
+                    );
+                    ui.end_row();
+                    response |= drag_row(
+                        ui,
+                        "Tile length",
+                        &mut value.tile_length,
+                        0.01,
+                        0.0..=f32::MAX,
+                        " m",
+                    )
+                    .on_hover_text("Metres per texture repeat; 0 stretches it over the section");
+                    let (picked, color) = ribbon_color_rows(ui, &mut value.color);
+                    response |= color;
+                    let apply =
+                        |object: &mut SceneObject| object.trail_renderer = Some(value.clone());
+                    commit_picker(state, ui, id, "trail_renderer", picked, apply);
+                    commit(state, id, "trail_renderer", &response, apply);
+                });
+        },
+    );
+    if let Some(material) = material
+        && let Some(material) = chosen_material(state, &material)
+    {
+        let trail = TrailRendererComponent {
+            material,
+            ..trail.clone()
+        };
+        state.edit_scene(|scene| scene.set_component(id, Component::TrailRenderer(trail)));
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_trail_renderer(id));
+    }
+    run_menu_action(state, id, ComponentKind::TrailRenderer, action);
+}
+
 /// Применяет добавление или удаление элемента отдельной записью истории: правка без ключа
 /// объединения не сливается с предыдущим перетаскиванием и завершает его.
 fn commit_list_change(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SceneObject)) {
@@ -6210,6 +6482,8 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::NetworkTransform => object.network_transform.is_some(),
         ScriptComponentKind::UiCanvas => object.ui_canvas.is_some(),
         ScriptComponentKind::Spline => object.spline.is_some(),
+        ScriptComponentKind::SplineMesh => object.spline_mesh.is_some(),
+        ScriptComponentKind::TrailRenderer => object.trail_renderer.is_some(),
         ScriptComponentKind::Script(script) => {
             object
                 .lite_scripts
@@ -6352,6 +6626,24 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
         }
         if object.spline.is_none() && ui.button("Spline").clicked() {
             state.edit_scene(|scene| scene.set_component(id, Component::Spline(default_spline())));
+        }
+        if object.spline_mesh.is_none()
+            && ui
+                .button("Spline Mesh")
+                .on_hover_text("Ribbon along the spline. Adds a Spline when the object has none")
+                .clicked()
+        {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::SplineMesh(SplineMeshComponent::default()))
+            });
+        }
+        if object.trail_renderer.is_none() && ui.button("Trail Renderer").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::TrailRenderer(TrailRendererComponent::default()),
+                )
+            });
         }
         if object.audio_source.is_none() {
             ui.menu_button("Audio Source", |ui| {

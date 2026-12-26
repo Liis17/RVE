@@ -3810,6 +3810,7 @@ fn render_scene_frame(
         terrains: &[],
         fog_volumes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
     });
     let tree_view = tree_preview.as_ref().map(|tree| tree.frame(preview_time));
     let mut scenes = Vec::with_capacity(5);

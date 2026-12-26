@@ -1070,6 +1070,7 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             || object.spot_light.is_some()
             || object.volumetric_fog.is_some()
             || object.particle_emitter.is_some()
+            || object.trail_renderer.is_some()
     }) {
         if world.active_in_hierarchy(object.handle) != Some(true) {
             continue;
@@ -1100,6 +1101,14 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             draw(
                 wires::fog(matrix, fog.size),
                 Color32::from_rgb(176, 196, 222),
+            );
+        }
+        if let Some(trail) = &object.trail_renderer
+            && trail.source == engine_scene::TrailSource::Blade
+        {
+            draw(
+                wires::blade(matrix, trail.blade_start, trail.blade_end),
+                Color32::from_rgb(190, 235, 255),
             );
         }
         if let Some(emitter) = &object.particle_emitter

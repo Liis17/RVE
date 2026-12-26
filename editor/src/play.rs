@@ -1367,6 +1367,7 @@ impl PlaySession {
         };
         // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
         self.world.recalculate_world_matrices();
+        self.world.advance_trails(frame_time.dt);
         self.particle_commands
             .push_tick(&self.world, self.host.drain_particle_commands());
         let particle_dt = self.particle_dt + frame_time.dt;
@@ -2779,6 +2780,38 @@ return Rumble
         session.set_paused(false);
         session.step(0.5).unwrap();
         assert!((rotation_y(&mut session) - 45.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn trail_grows_in_play_freezes_on_pause_and_is_gone_in_a_new_session() {
+        let document = document(
+            "[[assets]]\npath = \"/groove.lua\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n[[objects]]\nid = \"groove\"\n[objects.trail_renderer]\nlifetime = 1.0\nfade_time = 0.5\n[[objects.lite_scripts]]\npath = \"/groove.lua\"\n",
+        );
+        let source = "local S = {}\nfunction S:on_update()\n  self.x = (self.x or 0) + 1\n  if self.x <= 3 then\n    self.object:trail_add_point({x = self.x, y = 0, z = 0}, {x = 0, y = 1, z = 0})\n  end\nend\nreturn S\n";
+        let start = || PlaySession::start(&document, None, |_| Ok(source.to_owned())).unwrap();
+        let points = |session: &PlaySession| {
+            let groove = session.world.handle("groove").unwrap();
+            session.world.object(groove).unwrap().trail.points().len()
+        };
+        let mut session = start();
+        for _ in 0..3 {
+            session.step(0.25).unwrap();
+        }
+        assert_eq!(points(&session), 3);
+        let time = session.world.trail_time();
+        session.set_paused(true);
+        for _ in 0..20 {
+            session.step(0.25).unwrap();
+        }
+        assert_eq!(session.world.trail_time(), time);
+        assert_eq!(points(&session), 3);
+        session.set_paused(false);
+        for _ in 0..6 {
+            session.step(0.25).unwrap();
+        }
+        assert_eq!(points(&session), 0, "след исчезает после паузы");
+        session.stop();
+        assert_eq!(points(&start()), 0);
     }
 
     #[test]
