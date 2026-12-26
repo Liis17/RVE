@@ -36,7 +36,7 @@ fn example(index: usize) -> Loop {
             .nth(index + 1)
             .and_then(|block| block.split("```").next())
             .unwrap()
-            .to_owned()
+            .replace("\r\n", "\n")
     };
     let scene = block(
         include_str!("../../../../../../engine-docs/scenes/ribbons.md"),
