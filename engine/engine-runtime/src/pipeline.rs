@@ -257,6 +257,13 @@ pub(crate) struct GpuSceneTable {
 }
 
 impl GpuSceneTable {
+    pub(crate) fn script_terrains(&self) -> HashMap<String, engine_script::TerrainSnapshot> {
+        self.terrain_streams
+            .iter()
+            .map(|(key, seed)| (key.path.clone(), seed.snapshot()))
+            .collect()
+    }
+
     /// Все экземпляры skinning сцены; рендер освобождает их при завершении.
     pub(crate) fn skin_instance_ids(&self) -> Vec<SkinId> {
         self.skin_instances

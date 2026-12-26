@@ -22,6 +22,7 @@ mod save_migration;
 mod save_writer;
 mod scene_state;
 mod script_refs;
+mod terrain;
 mod timeline;
 mod transaction;
 mod types;
@@ -45,6 +46,7 @@ pub use platform::{FileDialogFilter, FileDialogKind, FileDialogRequest, Platform
 pub use rve_sdk::{Key, MouseButton};
 pub use save_file::{SaveData, decode_save_data, encode_save_data};
 pub use save_migration::{LuaSaveMigration, SaveSchema};
+pub use terrain::{TerrainMiss, TerrainSnapshot};
 pub use types::{
     GamepadRequest, MAX_RUMBLE_SECONDS, RumbleRequest, ScriptCursor, ScriptEvent, ScriptEventLevel,
     ScriptFrameTime, ScriptInput, ScriptParams, ScriptTime, ScriptTransform,

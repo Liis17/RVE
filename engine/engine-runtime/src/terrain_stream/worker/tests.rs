@@ -43,6 +43,98 @@ fn fixture(count: i32) -> (TerrainState, Arc<TerrainChunkFormat>) {
     (TerrainState::new(Arc::new(source)), format)
 }
 
+fn far_for(state: &TerrainState) -> Arc<TerrainFar> {
+    let t = engine_terrain::Terrain::new(state.source.desc.clone()).unwrap();
+    let sources = t
+        .chunks()
+        .map(|(&coord, c)| {
+            (
+                coord,
+                engine_terrain::TerrainFarSource {
+                    file_len: c.encode().unwrap().len() as u64,
+                    content_hash: c.content_hash(),
+                },
+            )
+        })
+        .collect();
+    Arc::new(TerrainFar::from_terrain(&t, None, &sources).unwrap())
+}
+
+#[test]
+fn scripts_see_neighbors_until_evicted_and_release_old_arrays() {
+    let (mut state, _) = fixture(6);
+    let far = far_for(&state);
+    let reader = Reader {
+        fail: false,
+        stale: false,
+    };
+    move_to(&mut state, 0);
+    load(&mut state, &reader);
+    while let Some(decoded) = state.decode_next() {
+        decoded.unwrap();
+    }
+    let old = state.snapshot(&far);
+    let weak = Arc::downgrade(&state.chunks[&at(1)]);
+    assert!(old.is_loaded([0.; 3], 300., 12.));
+    assert!(!old.sample([0.; 3], 300., 12., true).unwrap().approximate);
+    assert_eq!(
+        old.sample([10., 8., 0.], 310., 12., false).unwrap().height,
+        8.
+    );
+    move_to(&mut state, 5);
+    let new = state.snapshot(&far);
+    assert!(old.is_loaded([0.; 3], 300., 12.));
+    assert!(!new.is_loaded([0.; 3], 300., 12.));
+    assert_eq!(
+        new.sample([0.; 3], 300., 12., false),
+        Err(engine_script::TerrainMiss::NotLoaded)
+    );
+    assert!(new.sample([0.; 3], 300., 12., true).unwrap().approximate);
+    drop(old);
+    assert!(weak.upgrade().is_none());
+    load(&mut state, &reader);
+    while let Some(decoded) = state.decode_next() {
+        decoded.unwrap();
+    }
+    let latest = state.snapshot(&far);
+    assert!(latest.is_loaded([0.; 3], 1025., 2.));
+    assert!(!latest.is_loaded([0.; 3], 1024., 2.));
+}
+
+#[test]
+fn seed_exposes_startup_chunks_before_sync_and_isolates_scene_owners() {
+    let reader = Arc::new(Reader {
+        fail: false,
+        stale: false,
+    });
+    let mut table = GpuSceneTable::default();
+    let path = String::from("world.rveterrain");
+    let mut old = None;
+    for owner in [1, 2] {
+        let (mut state, format) = fixture(1);
+        let far = far_for(&state);
+        if owner == 1 {
+            move_to(&mut state, 0);
+            load(&mut state, &reader);
+            state.decode_next().unwrap().unwrap();
+        }
+        let seed = Seed::new(state, far, format, reader.clone());
+        let key = TerrainResourceKey {
+            owner,
+            path: path.clone(),
+        };
+        table.terrain_streams = HashMap::from([(key, seed.clone())]);
+        assert_eq!(
+            table.script_terrains()[&path].is_loaded([0.; 3], 1., 1.),
+            owner == 1
+        );
+        if owner == 1 {
+            old = Some(seed);
+        }
+    }
+    assert!(old.unwrap().snapshot().is_loaded([0.; 3], 1., 1.));
+}
+
 struct Gate(mpsc::Sender<()>, mpsc::Sender<()>);
 impl ChunkReader for Gate {
     fn read(&self, _: &str) -> Result<ChunkRead, ResourceError> {
@@ -67,11 +159,9 @@ fn shutdown_cancels_a_read_without_opening_the_gate() {
     let (state, format) = fixture(1);
     let (entered, waiting) = mpsc::channel();
     let (cancelled, dropped) = mpsc::channel();
-    let active = Active {
-        state,
-        format,
-        reader: Arc::new(Gate(entered, cancelled)),
-    };
+    let far = far_for(&state);
+    let seed = Seed::new(state, far, format, Arc::new(Gate(entered, cancelled)));
+    let active = seed.active.lock().unwrap().take().unwrap();
     let shared = Arc::new(Shared::default());
     let key = TerrainResourceKey {
         owner: 1,
@@ -89,6 +179,7 @@ fn shutdown_cancels_a_read_without_opening_the_gate() {
         owner: 1,
     };
     waiting.recv().unwrap();
+    assert!(!seed.snapshot().is_loaded([0.; 3], 1., 1.));
     drop(worker);
     dropped.recv().unwrap();
 }
@@ -138,6 +229,14 @@ fn failed_or_stale_chunk_stays_far_without_retry() {
         } else {
             load(&mut state, &reader);
             assert!(state.decode_next().unwrap().unwrap_err().stale);
+        }
+        let view = state.snapshot(&far_for(&state));
+        assert!(!view.is_loaded([0.; 3], 1., 1.));
+        let sample = view.sample([0.; 3], 1., 1., true);
+        if fail {
+            assert!(sample.unwrap().approximate);
+        } else {
+            assert_eq!(sample, Err(engine_script::TerrainMiss::NotLoaded));
         }
         assert_eq!(state.counts().failed, 1);
         assert!(state.next_full(&format).is_none());

@@ -944,7 +944,7 @@ fn load_navigation(
                     },
                 },
                 &|path| match &assets.terrains.get(path)?.terrain {
-                    Ground::Streaming(initial) => Some(&initial.far),
+                    Ground::Streaming(initial) => Some(initial.far.as_ref()),
                     Ground::Full(_) => None,
                 },
             )

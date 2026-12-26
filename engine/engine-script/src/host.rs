@@ -1245,6 +1245,14 @@ impl ScriptHost {
         Ok(())
     }
 
+    /// Replaces the read-only CPU terrain view at a tick or scene boundary.
+    pub fn set_terrains(
+        &mut self,
+        terrains: std::collections::HashMap<String, crate::TerrainSnapshot>,
+    ) {
+        self.scene_state.borrow_mut().terrains = terrains;
+    }
+
     /// Задаёт навигационную сетку текущей сцены для `rve.nav` и `ctx.navigation()`; `None` убирает
     /// прежнюю. Вызывающий код меняет её сразу после создания хоста и после успешного
     /// [`Self::replace_scene`]: старые `on_destroy` видят прежнюю сетку, новые `on_start` — новую.

@@ -751,6 +751,7 @@ impl SceneSwitch {
             ctx.time,
         )?;
         ctx.scripts.set_navigation(pending.navigation);
+        ctx.scripts.set_terrains(table.script_terrains());
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
         }

@@ -323,6 +323,7 @@ pub(crate) fn scripts_thread(
     }
     let mut published_cursor = None;
     set_initial_cursor(&mut scripts, &world, &cursor, &mut published_cursor);
+    scripts.set_terrains(gpu_scene.script_terrains());
     scripts.start(&mut world, start_time);
     let mut particle_commands = scripts.drain_particle_commands();
     print_script_events(scripts.drain_events());
@@ -376,6 +377,9 @@ pub(crate) fn scripts_thread(
         timings.publish_if_due(Instant::now());
         if frame_limit.is_some_and(|limit| frame_number >= limit) {
             break;
+        }
+        if !gpu_scene.terrain_streams.is_empty() {
+            scripts.set_terrains(gpu_scene.script_terrains());
         }
         let mut stop_after_physics = false;
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
