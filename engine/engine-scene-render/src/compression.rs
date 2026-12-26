@@ -42,6 +42,10 @@ pub fn prepare(
             (LitMap::Occlusion, layer.height.as_deref()),
         ] {
             if role == LitMap::Normal && !meta.bc5 {
+                // The original normal array is still a required runtime dependency.
+                if let Some(p) = path {
+                    load(p)?;
+                }
                 continue;
             }
             let rgba = if let Some(path) = path {
@@ -180,6 +184,33 @@ fn downsample(src: &[u8], w: usize, h: usize, srgb: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn negative_z_still_validates_the_following_original_normals() {
+        let mut layers = [
+            TerrainLayer::new(0, "a", "a.png"),
+            TerrainLayer::new(1, "b", "b.png"),
+        ];
+        layers[0].normal = Some("negative.png".into());
+        layers[1].normal = Some("damaged.png".into());
+        let error = prepare(
+            &layers,
+            [1, 1],
+            |path| {
+                if path == "damaged.png" {
+                    return Err(path.into());
+                }
+                Ok(TextureData {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![128, 128, 0, 255],
+                })
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "damaged.png");
+    }
+
     #[test]
     fn terrain_preserves_layer_order_defaults_and_negative_z_policy() {
         let mut rock = TerrainLayer::new(14, "rock", "rock.png");

@@ -16,7 +16,7 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 Select a terrain object or its manifest in Inspector. Under **Scene textures**, choose **Compressed** to preview the [player texture formats](../scenes/terrain.md#layer-and-grass-textures) for layers and grass cards. **Original** is the default. Preparation runs in the background and Scene keeps drawing the original until upload finishes. If preparation fails, check the error and click **Retry**.
 
-The choice applies to instances of this manifest in the current scene session. It creates no edit or Undo entry. Game, Play and generator previews keep the original textures. During comparison both material sets occupy GPU memory and share the same chunks.
+The choice applies to instances of this manifest in the current scene session. It creates no edit or Undo entry. Game, Play and generator previews keep the original textures. During comparison both material sets occupy GPU memory and share the same chunks. Identical grass cards share one preview texture. On hardware without a required BC format, a background worker prepares one fallback mip chain at a time. Hiding Scene cancels pending work and releases the comparison materials. Reopening Scene resumes the selected preview.
 
 ### Terrain Generator
 

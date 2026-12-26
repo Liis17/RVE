@@ -1390,6 +1390,7 @@ dependencies = [
 name = "engine-runtime"
 version = "0.74.0"
 dependencies = [
+ "blake3",
  "crash-handler",
  "egui",
  "egui-winit",
@@ -1404,6 +1405,7 @@ dependencies = [
  "engine-nav",
  "engine-nav-scene",
  "engine-network",
+ "engine-pak",
  "engine-physics",
  "engine-platform",
  "engine-project",

@@ -281,6 +281,19 @@ impl Cooker {
         Ok(())
     }
 
+    pub fn layer_dimensions(
+        &self,
+        assets: &Assets,
+        path: &str,
+    ) -> Result<[u32; 2], engine_assets::AssetError> {
+        if self.mode == ModelPreparationMode::Direct {
+            let t = assets.load_texture(path)?;
+            Ok([t.width, t.height])
+        } else {
+            assets.texture_dimensions(path)
+        }
+    }
+
     pub fn terrain(
         &mut self,
         assets: &Assets,

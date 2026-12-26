@@ -105,6 +105,51 @@ pub struct CookedLayer {
     pub mean: [f32; 4],
 }
 
+/// A fallback request leaves the preview cursor on the same slice until its worker replies.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerrainPreviewStep {
+    Uploaded,
+    Complete,
+    DecodeLayer(usize, usize),
+    DecodeCard(usize),
+}
+
+impl CookedLayer {
+    pub(crate) fn chain(&self, role: usize) -> Option<&engine_assets::lit::LitTexture> {
+        [Some(&self.albedo), self.normal.as_ref(), Some(&self.height)][role]
+    }
+
+    /// Build the same fallback chain for runtime uploads and background preview jobs.
+    pub fn decode_slice(
+        &self,
+        role: usize,
+        normal: Option<&[u8]>,
+    ) -> Result<Vec<u8>, crate::RenderError> {
+        match role {
+            0 => Ok(self.albedo.rgba()),
+            1 => {
+                if let Some(t) = &self.normal {
+                    return Ok(t.rgba());
+                }
+                let (w, h) = (self.albedo.width(), self.albedo.height());
+                let neutral;
+                let pixels = if let Some(pixels) = normal {
+                    pixels
+                } else {
+                    neutral = [128, 128, 255, 255].repeat(w as usize * h as usize);
+                    &neutral
+                };
+                Ok(crate::NormalMipChain::build(w, h, pixels)?.into_data())
+            }
+            2 => self
+                .height
+                .red()
+                .ok_or_else(|| invalid_terrain("expected BC4 height chain")),
+            _ => Err(invalid_terrain("invalid terrain map role")),
+        }
+    }
+}
+
 /// Texture maps and sampling parameters for one terrain layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainLayerDesc<'a> {

@@ -36,6 +36,36 @@ pub struct TerrainLayerMap {
     pub height: Option<Vec<u8>>,
 }
 
+impl TerrainLayerMap {
+    /// Only arrays that cannot represent negative Z need the original PNG normal.
+    pub fn from_cooked(
+        cooked: engine_render::CookedLayer,
+        normal: Option<&str>,
+        load: impl FnOnce(&str) -> Result<engine_assets::TextureData, String>,
+    ) -> Result<Self, String> {
+        let normal = if cooked.normal.is_none()
+            && let Some(path) = normal
+        {
+            let t = load(path)?;
+            Some(terrain_normal(
+                TerrainImage {
+                    size: [t.width, t.height],
+                    rgba: &t.rgba,
+                },
+                [cooked.albedo.width(), cooked.albedo.height()],
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            cooked: Some(cooked),
+            albedo: Vec::new(),
+            height: None,
+            normal,
+        })
+    }
+}
+
 /// Terrain maps at a common size, with warnings for source-size mismatches.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainLayerMaps {

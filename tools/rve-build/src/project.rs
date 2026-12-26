@@ -1594,16 +1594,17 @@ fn record_terrain_dependencies(
     let mut size = [0; 2];
     for texture_path in layer_paths {
         let texture_label = format!("/{texture_path}");
-        let texture = sources
-            .assets
-            .load_texture(&texture_label)
+        let [width, height] = walk
+            .preparers
+            .lit
+            .layer_dimensions(sources.assets, &texture_label)
             .map_err(|error| {
                 asset_error(
                     &format!("PNG карты слоя {texture_label} из манифеста /{path}"),
                     error,
                 )
             })?;
-        size = [size[0].max(texture.width), size[1].max(texture.height)];
+        size = [size[0].max(width), size[1].max(height)];
         note_dependency(
             walk.trace.as_deref_mut(),
             owner,

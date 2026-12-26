@@ -115,6 +115,10 @@ impl NormalMipChain {
     pub fn data(&self) -> &[u8] {
         &self.data
     }
+
+    pub(crate) fn into_data(self) -> Vec<u8> {
+        self.data
+    }
 }
 
 impl std::fmt::Debug for NormalMipChain {

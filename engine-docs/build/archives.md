@@ -24,6 +24,8 @@ Loose projects, custom Surface properties, separate metallic and roughness maps,
 
 Graphical exports keep the PNGs and add a versioned table for each manifest under `/rve/lit/terrain/v1/`. The manifest archive owns the layer payloads. Grass cards share the Lit base-color table of their PNG. Both count toward the Lit scene limits above. Server-only exports omit these derived textures.
 
+The builder reads layer dimensions from PNG headers before allocating the common arrays. Both the decoded PNG buffer and the expanded RGBA8 image must fit within 512 MiB each. The builder validates the original normals even when a negative Z prevents BC5 encoding.
+
 The builder uses the scalar Balanced encoder. Check and Explain can reuse the content cache but never write it. Build publishes validated entries atomically. Repeated maps with the same role, dimensions, pixels and recipe are encoded once per run. Changing one source can change the common dimensions and invalidate other layers.
 
 The player checks support separately for each array. It can decode the same mip levels to RGBA8 or R8 when required. Each terrain has a separate 512 MiB limit for its three physical layer arrays, including every layer, default, repeated map and mip in the chosen formats. If fallback exceeds this limit, reduce texture dimensions or layer count.

@@ -438,7 +438,7 @@ pub(crate) struct TerrainPreview {
     _pool: OwnedDescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     arrays: LayerArrays,
-    cards: Vec<(u8, GpuMaterial)>,
+    cards: Vec<(Vec<u8>, GpuMaterial)>,
     next: usize,
     ready: bool,
 }
@@ -705,6 +705,10 @@ fn terrain_push_constants(
     }
 }
 
+fn preview_layer_fallback(direct: [bool; 3], step: usize) -> Option<TerrainPreviewStep> {
+    (!direct[step % 3]).then_some(TerrainPreviewStep::DecodeLayer(step / 3, step % 3))
+}
+
 // Growth replaces the buffer for one frame slot. Even the hidden or still uploading
 // material set must be rebound before the previous buffer is released.
 fn patch_sets<T: Copy>(base: &[T], preview: Option<&[T]>, slot: usize) -> impl Iterator<Item = T> {
@@ -870,7 +874,6 @@ impl Renderer {
                     .preview
                     .as_ref()
                     .filter(|p| p.ready && terrain_frame.compressed_preview);
-                let card_materials = preview.map_or(&resource._card_materials, |p| &p.cards);
                 used_resources[resource_index] = true;
                 if !capture && let Some(buffers) = resource.scatter.get(&(frame_slot, source.view))
                 {
@@ -956,9 +959,19 @@ impl Renderer {
                             if ty.kind != Some(terrain_foliage::FoliageKind::Card) {
                                 continue;
                             }
-                            let Some((_, material)) =
-                                card_materials.iter().find(|(id, _)| *id == ty.id)
-                            else {
+                            let material = match preview {
+                                Some(p) => p
+                                    .cards
+                                    .iter()
+                                    .find(|(ids, _)| ids.contains(&ty.id))
+                                    .map(|(_, m)| m),
+                                None => resource
+                                    ._card_materials
+                                    .iter()
+                                    .find(|(id, _)| *id == ty.id)
+                                    .map(|(_, m)| m),
+                            };
+                            let Some(material) = material else {
                                 continue;
                             };
                             view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
@@ -1395,10 +1408,18 @@ impl Renderer {
         let arrays = self.create_layer_arrays(desc)?;
         let mut max_upload_serial = 0;
         for (index, layer) in desc.layers.iter().enumerate() {
-            if layer.cooked.is_some() {
+            if let Some(cooked) = layer.cooked {
                 for role in 0..3 {
-                    max_upload_serial =
-                        self.upload_layer_slice(&arrays, layer, index as u32, role)?;
+                    let fallback = (!arrays.direct[role])
+                        .then(|| cooked.decode_slice(role, layer.normal))
+                        .transpose()?;
+                    max_upload_serial = self.upload_layer_slice(
+                        &arrays,
+                        layer,
+                        index as u32,
+                        role,
+                        fallback.as_deref(),
+                    )?;
                 }
                 continue;
             }
@@ -1664,36 +1685,17 @@ impl Renderer {
         layer: &TerrainLayerDesc<'_>,
         index: u32,
         role: usize,
+        decoded: Option<&[u8]>,
     ) -> Result<u64, RenderError> {
         let c = layer
             .cooked
             .ok_or_else(|| RenderError::InvalidTerrain("missing terrain chains".into()))?;
-        let decoded;
-        let chain;
-        let neutral;
-        let bytes = if let Some(t) = [Some(&c.albedo), c.normal.as_ref(), Some(&c.height)][role] {
-            if arrays.direct[role] {
-                t.blocks()
-            } else {
-                decoded = if role == 2 {
-                    t.red().ok_or_else(|| {
-                        RenderError::InvalidTerrain("expected BC4 height chain".into())
-                    })?
-                } else {
-                    t.rgba()
-                };
-                &decoded
-            }
+        let bytes = if arrays.direct[role] {
+            c.chain(role)
+                .ok_or_else(|| RenderError::InvalidTerrain("missing compressed layer".into()))?
+                .blocks()
         } else {
-            let [w, h] = arrays.size;
-            let pixels = if let Some(normal) = layer.normal {
-                normal
-            } else {
-                neutral = [128, 128, 255, 255].repeat(w as usize * h as usize);
-                &neutral
-            };
-            chain = NormalMipChain::build(w, h, pixels)?;
-            chain.data()
+            decoded.ok_or_else(|| RenderError::InvalidTerrain("missing fallback chain".into()))?
         };
         self.upload_array_mips(
             &arrays.images[role],
@@ -1808,8 +1810,9 @@ impl Renderer {
         &mut self,
         id: TerrainId,
         desc: &TerrainDesc<'_>,
-        cards: &[(u8, engine_assets::lit::LitTexture)],
-    ) -> Result<bool, RenderError> {
+        cards: &[(Vec<u8>, engine_assets::lit::LitTexture)],
+        decoded: Option<&[u8]>,
+    ) -> Result<TerrainPreviewStep, RenderError> {
         validate_terrain_desc(desc)?;
         let r = self.terrain_resource(id)?;
         if desc.layers[0].cooked.is_none()
@@ -1852,29 +1855,54 @@ impl Renderer {
         if !preview.ready {
             let n = preview.next;
             if n < steps {
+                if decoded.is_none()
+                    && let Some(request) = preview_layer_fallback(preview.arrays.direct, n)
+                {
+                    self.terrain_resource_mut(id)?.preview = Some(preview);
+                    return Ok(request);
+                }
                 let serial = self.upload_layer_slice(
                     &preview.arrays,
                     &desc.layers[n / 3],
                     (n / 3) as u32,
                     n % 3,
+                    decoded,
                 )?;
                 self.terrain_resource_mut(id)?.max_upload_serial = serial;
-            } else if let Some((ty, t)) = cards.get(n - steps) {
-                let texture = self.create_lit_texture(t)?;
+            } else if let Some((types, t)) = cards.get(n - steps) {
+                let (w, h) = (t.width(), t.height());
+                let texture = if let Some(rgba) = decoded {
+                    self.create_color_texture_from_mips(w, h, rgba)?
+                } else if self.supports_sampled_array(
+                    vk::Format::BC7_SRGB_BLOCK,
+                    w,
+                    h,
+                    mip_level_count(w, h),
+                    1,
+                )? {
+                    self.create_lit_texture(t)?
+                } else {
+                    self.terrain_resource_mut(id)?.preview = Some(preview);
+                    return Ok(TerrainPreviewStep::DecodeCard(n - steps));
+                };
                 let material = self.upload_material(&Material {
                     base_color_texture: Some(texture),
                     double_sided: true,
                     ..Default::default()
                 });
                 self.destroy_texture(texture)?;
-                preview.cards.push((*ty, material?));
+                preview.cards.push((types.clone(), material?));
             }
             preview.next += 1;
             preview.ready = preview.next >= steps + cards.len();
         }
         let ready = preview.ready;
         self.terrain_resource_mut(id)?.preview = Some(preview);
-        Ok(ready)
+        Ok(if ready {
+            TerrainPreviewStep::Complete
+        } else {
+            TerrainPreviewStep::Uploaded
+        })
     }
 
     /// True while this terrain is live or waiting for frame/upload completion.
@@ -3109,6 +3137,26 @@ mod tests {
             .is_err()
         );
         assert!(validate_terrain_image_feature_helper_for_test(required, required).is_ok());
+    }
+
+    #[test]
+    fn mixed_preview_formats_request_only_unsupported_slices() {
+        let requests: Vec<_> = (0..6)
+            .filter_map(|step| preview_layer_fallback([false, true, false], step))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                TerrainPreviewStep::DecodeLayer(0, 0),
+                TerrainPreviewStep::DecodeLayer(0, 2),
+                TerrainPreviewStep::DecodeLayer(1, 0),
+                TerrainPreviewStep::DecodeLayer(1, 2),
+            ]
+        );
+        assert_eq!(
+            preview_layer_fallback([true, false, true], 4),
+            Some(TerrainPreviewStep::DecodeLayer(1, 1))
+        );
     }
 
     #[test]

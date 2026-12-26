@@ -1238,7 +1238,7 @@ impl Cooked {
         load: &mut impl FnMut(&str) -> Result<TextureData, String>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<TerrainLayerMaps>, LoadError> {
-        use engine_scene_render::{TerrainLayerMap, terrain_normal};
+        use engine_scene_render::TerrainLayerMap;
         check_scene_interrupted(stop)?;
         let Some(table) = classify_scene_load(
             assets.lit_manifest(path, engine_assets::lit::MAX_LIT_ENTRIES - self.entries),
@@ -1285,33 +1285,13 @@ impl Cooked {
                 has_height,
                 mean,
             };
-            let normal = if !meta.bc5
-                && let Some(source) = &layer.normal
-            {
-                check_scene_interrupted(stop)?;
-                let t = classify_scene_load(
-                    load(source).map_err(|e| format!("/{path} {source}: {e}")),
-                    stop,
-                )?;
-                Some(classify_scene_load(
-                    terrain_normal(
-                        TerrainImage {
-                            size: [t.width, t.height],
-                            rgba: &t.rgba,
-                        },
-                        meta.size,
-                    ),
-                    stop,
-                )?)
-            } else {
-                None
-            };
-            layers.push(TerrainLayerMap {
-                albedo: vec![],
-                height: None,
-                normal,
-                cooked: Some(cooked),
-            });
+            check_scene_interrupted(stop)?;
+            layers.push(classify_scene_load(
+                TerrainLayerMap::from_cooked(cooked, layer.normal.as_deref(), |source| {
+                    load(source).map_err(|e| format!("/{path} {source}: {e}"))
+                }),
+                stop,
+            )?);
         }
         Ok(Some(TerrainLayerMaps {
             size: meta.size,
@@ -6872,6 +6852,103 @@ mod terrain_prepare_tests {
         }
         let document = SceneDocument::parse("scene.rvescene", &source).unwrap();
         World::from_document(&document).unwrap()
+    }
+
+    #[test]
+    fn cooked_terrain_reads_only_declared_chains_and_rejects_damage_or_cancellation() {
+        use engine_assets::lit::{
+            Entry, LitMap, LitTexture, TerrainMaps, manifest_path, payload_path,
+        };
+        use engine_files::VirtualPath;
+        use engine_pak::{ArchiveSetRegistry, ArchiveWriter, WriterOptions};
+        let path = "/ground.rveterrain";
+        let desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/absent.png")]);
+        for corrupt in [false, true] {
+            let project = TempProject::new();
+            let mut files = std::collections::BTreeMap::new();
+            let mut table = b"base\0".to_vec();
+            TerrainMaps {
+                size: [1, 1],
+                bc5: true,
+                layers: vec![(0, false, [0.5; 4])],
+            }
+            .append(&mut table);
+            for map in [LitMap::Base, LitMap::Normal, LitMap::Occlusion] {
+                let n = if map == LitMap::Occlusion { 8 } else { 16 };
+                let mut bytes = LitTexture::new(map, 1, 1, vec![0; n]).unwrap().encode();
+                let hash = *blake3::hash(&bytes).as_bytes();
+                Entry {
+                    part: 0,
+                    map,
+                    blend: false,
+                    hash,
+                }
+                .append(&mut table);
+                if corrupt && map == LitMap::Normal {
+                    bytes[0] ^= 1;
+                }
+                files.insert(payload_path("base", &hash), bytes);
+            }
+            files.insert(manifest_path(path), table);
+            let registry = "/rve/assets.toml";
+            files.insert(registry.into(), Vec::new());
+            let assignments = files
+                .keys()
+                .map(|p| (VirtualPath::parse(p).unwrap(), "base".to_owned()))
+                .collect();
+            let index = ArchiveSetRegistry::new(vec!["base".into()], assignments)
+                .unwrap()
+                .to_toml()
+                .unwrap();
+            files.insert(registry.into(), index.into_bytes());
+            let mut writer =
+                ArchiveWriter::new(std::io::Cursor::new(Vec::new()), WriterOptions::default())
+                    .unwrap();
+            for (p, bytes) in files {
+                writer
+                    .add_local(VirtualPath::parse(&p).unwrap(), bytes.as_slice(), None)
+                    .unwrap();
+            }
+            project.write(
+                "base.rvepak",
+                &writer.finish().unwrap().into_inner().into_inner(),
+            );
+            let mut resources = ResourceSystem::start(ResourceConfig {
+                root: project.root().to_owned(),
+                source_mode: SourceMode::Registry,
+                worker_count: 1,
+                ..ResourceConfig::default()
+            })
+            .unwrap();
+            let assets = Assets::with_resources(resources.handle());
+            let run = |stop: &dyn Fn() -> bool| {
+                super::Cooked::default().terrain(
+                    &assets,
+                    path,
+                    &desc,
+                    &mut |_| panic!("unexpected PNG decode"),
+                    stop,
+                )
+            };
+            let polls = Cell::new(0);
+            assert!(matches!(
+                run(&|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= 4
+                }),
+                Err(LoadError::Interrupted)
+            ));
+            if corrupt {
+                assert!(
+                    matches!(run(&|| false), Err(LoadError::Failed(e)) if e.contains("layer 0 Normal") && e.contains("checksum"))
+                );
+            } else {
+                let maps = run(&|| false).unwrap().unwrap();
+                assert_eq!(maps.layers[0].cooked.as_ref().unwrap().mean, [0.5; 4]);
+                assert!(maps.layers[0].albedo.is_empty());
+            }
+            resources.shutdown().unwrap();
+        }
     }
 
     fn manifest(chunks: Vec<ChunkCoord>) -> String {
