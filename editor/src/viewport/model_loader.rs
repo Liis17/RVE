@@ -94,14 +94,7 @@ impl ModelLoader {
     /// Загружает модели из ресурсов проекта; прежняя очередь сбрасывается.
     pub fn restart(&mut self, assets: Assets) {
         self.restart_with(Arc::new(move |path: &str, cancel: &AtomicBool| {
-            let model = assets
-                .load_model_cancellable(path, cancel)
-                .map_err(|error| error.to_string())?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(format!("{path}: загрузка отменена"));
-            }
-            let normal_chains =
-                build_normal_chains(&model).map_err(|error| format!("{path}: {error}"))?;
+            let (model, normal_chains) = Self::load_geometry(&assets, path, cancel)?;
             let (dependencies, dependency_warning) = match assets
                 .model_source_dependencies(path)
                 .map_err(|error| error.to_string())
@@ -122,6 +115,23 @@ impl ModelLoader {
                 normal_chains,
             })
         }));
+    }
+
+    /// Shared CPU preparation. The preview worker resolves and hashes external files before decoding.
+    pub(crate) fn load_geometry(
+        assets: &Assets,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(Model, HashMap<usize, NormalMipChain>), String> {
+        let model = assets
+            .load_model_cancellable(path, cancel)
+            .map_err(|error| error.to_string())?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(format!("{path}: загрузка отменена"));
+        }
+        let normal_chains =
+            build_normal_chains(&model).map_err(|error| format!("{path}: {error}"))?;
+        Ok((model, normal_chains))
     }
 
     fn restart_with(&mut self, load: LoadFn) {

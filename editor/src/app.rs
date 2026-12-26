@@ -19,6 +19,7 @@ use crate::ui::game_view;
 use crate::ui::preferences::Preferences;
 use crate::ui::scene_view::bounding_sphere;
 use crate::viewport::camera::View;
+use crate::viewport::render::thumbnail::ThumbnailRenderer;
 use crate::viewport::render::{SceneRenderer, render_local_lights};
 use egui_dock::DockState;
 use engine_console::{
@@ -27,9 +28,9 @@ use engine_console::{
 use engine_files::VirtualPath;
 use engine_project::BootstrapReflexMode;
 use engine_render::{
-    DebugView, DirectionalLight, FogVolume, Frame, FrameCamera, FrameStatus, LatencyHandle,
-    LatencyMarker, LowLatencyMode, RenderError, Renderer, RendererConfig, UiImage, UiPrimitive,
-    ViewSettings, ViewportId,
+    CaptureTicket, CapturedImage, DebugView, DirectionalLight, FogVolume, Frame, FrameCamera,
+    FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode, RenderError, Renderer,
+    RendererConfig, UiImage, UiPrimitive, ViewSettings, ViewportId,
 };
 use engine_scene::{CameraSettings, World};
 use engine_script::ScriptLibrary;
@@ -325,7 +326,20 @@ pub struct EditorApp {
     pipeline_cache: Vec<u8>,
 }
 
+fn preview_drawable(window: &Window) -> bool {
+    let size = window.inner_size();
+    size.width > 0 && size.height > 0 && window.is_minimized() != Some(true)
+}
+
+fn take_ticket<K: PartialEq, V>(results: &mut Vec<(K, V)>, ticket: Option<K>) -> Option<V> {
+    let ticket = ticket?;
+    let index = results.iter().position(|(key, _)| *key == ticket)?;
+    Some(results.swap_remove(index).1)
+}
+
 struct GpuState {
+    thumbnail: ThumbnailRenderer,
+    captures: Vec<(CaptureTicket, Result<CapturedImage, RenderError>)>,
     renderer: Renderer,
     scene: SceneRenderer,
     game_ui: engine_ui::game::GameUi<String>,
@@ -605,6 +619,8 @@ impl EditorApp {
         UserSettings::remember_project(&mut self.state.recent_projects, project.root.clone());
         self.state.advance_mcp_generation();
         self.state.save_scene_preferences();
+        self.state.project_previews = Default::default();
+        self.state.asset_tree.clear();
         self.state.project = Some(project);
         self.state.project_replaced();
         self.state.load_scene_preferences();
@@ -613,6 +629,9 @@ impl EditorApp {
         self.watch_project_assets();
         self.refresh_tree_only();
         if let Some(project) = self.state.project.as_ref() {
+            self.state
+                .project_previews
+                .open(&project.root, &self.state.asset_tree);
             self.state
                 .materials
                 .refresh_all(project, &self.state.asset_tree);
@@ -680,6 +699,13 @@ impl EditorApp {
         self.acoustic_bake
             .schedule_after_material_save(|| crate::acoustic_bake::prepare_request(state));
         self.sync_acoustic_bake_state();
+    }
+
+    pub(crate) fn take_capture(
+        &mut self,
+        ticket: Option<CaptureTicket>,
+    ) -> Option<Result<CapturedImage, RenderError>> {
+        take_ticket(&mut self.gpu.as_mut()?.captures, ticket)
     }
 
     /// Renderer и рендер сцены для захвата; `None`, пока окно и renderer не созданы.
@@ -1040,7 +1066,13 @@ impl EditorApp {
     /// Превью, модели или изображения сцены ещё готовятся в фоне: окно должно проснуться,
     /// чтобы показать их.
     fn background_pending(&self) -> bool {
-        self.state.previews.has_pending()
+        (self.state.project_previews.pending()
+            && self.window.as_deref().is_some_and(preview_drawable))
+            || self
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.thumbnail.ticket().is_some())
+            || self.state.previews.has_pending()
             || (self.state.tree_preview.view.visible && self.state.tree_preview.is_building())
             || self.state.model_loader.has_pending()
             || self.acoustic_bake.is_running()
@@ -1107,6 +1139,7 @@ impl EditorApp {
     }
 
     fn apply_asset_changes(&mut self, changes: AssetChanges) {
+        self.state.project_previews.changed(&changes);
         let scene_file_changed = self
             .state
             .scene
@@ -2510,6 +2543,10 @@ impl EditorApp {
                 Action::ImportFiles(files) => self.import(&files),
                 Action::RefreshTree => self.refresh_tree_only(),
                 Action::AssetsRelocated => {
+                    self.state.project_previews.changed(&AssetChanges {
+                        rescan: true,
+                        ..Default::default()
+                    });
                     self.invalidate_relocated_assets();
                     self.refresh_tree_only();
                     if let Some(project) = &self.state.project {
@@ -2671,6 +2708,26 @@ impl EditorApp {
         let (Some(gpu), Some(egui_state)) = (&mut self.gpu, &mut self.egui_state) else {
             return Ok(());
         };
+        if preview_drawable(window)
+            && !self
+                .state
+                .project
+                .as_ref()
+                .is_some_and(|project| self.preferences.clearing_previews(&project.root))
+        {
+            let request = self
+                .state
+                .project_previews
+                .poll(&self.egui_ctx, &mut self.state.log);
+            gpu.thumbnail.poll(
+                &mut gpu.renderer,
+                None,
+                self.state.project_previews.pending(),
+            );
+            if let Some(request) = request {
+                gpu.thumbnail.begin(&mut gpu.renderer, request);
+            }
+        }
         self.state
             .previews
             .upload(&mut gpu.renderer, &mut self.bridge, &mut self.state.log)?;
@@ -2925,8 +2982,10 @@ impl EditorApp {
             renderer, scene, ..
         } = gpu;
         let mut terrain_generate = std::mem::take(&mut self.state.terrain_generate);
+        let thumbnail = gpu.thumbnail.frame();
         let result = render_scene_frame(
             renderer,
+            thumbnail.as_ref().map(|(id, frame)| (*id, frame)),
             scene,
             &mut self.state,
             &mut terrain_generate,
@@ -2935,6 +2994,9 @@ impl EditorApp {
         );
         self.state.terrain_generate = terrain_generate;
         let (status, shading_animating) = result?;
+        if status == FrameStatus::Presented && thumbnail.is_some() {
+            gpu.thumbnail.presented();
+        }
         if !self.state.material_preview.visible {
             if let Some(texture) = self.state.material_preview_texture.take() {
                 self.bridge.unregister(texture);
@@ -3326,6 +3388,7 @@ fn sync_animation_frame(
 /// Кадр с видимыми панелями Scene и Game. Без мира сцены рисуется только интерфейс.
 fn render_scene_frame(
     renderer: &mut Renderer,
+    thumbnail: Option<(ViewportId, &Frame<'_>)>,
     scene: &mut SceneRenderer,
     state: &mut EditorState,
     terrain_generate: &mut crate::terrain_generate::TerrainGenerateManager,
@@ -3361,7 +3424,7 @@ fn render_scene_frame(
         && preview_size.is_none()
         && tree_preview.is_none()
     {
-        return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
+        return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
     }
     let scene_material_drag = if state.is_playing() || scene_size.is_none() {
         None
@@ -3409,7 +3472,8 @@ fn render_scene_frame(
         placement_bounds,
     ) = {
         let Some(mut parts) = state.frame_parts() else {
-            return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
+            return render_ui_only(renderer, ui, thumbnail, window_clear)
+                .map(|status| (status, false));
         };
         scene.sync_assets(
             renderer,
@@ -3586,7 +3650,7 @@ fn render_scene_frame(
                 play.restore_particle_dt(particle_dt);
             }
         }
-        return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
+        return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
     };
     let capture_camera = capture_frame
         .as_ref()
@@ -3832,6 +3896,9 @@ fn render_scene_frame(
     if let (Some(frame), Some(viewport)) = (&tree_view, scene.tree_preview.viewport) {
         scenes.push((viewport, frame));
     }
+    if let Some(view) = thumbnail {
+        scenes.push(view);
+    }
     let drawn = scenes
         .iter()
         .map(|(viewport, _)| *viewport)
@@ -3917,11 +3984,11 @@ fn game_view_pointer(
 fn render_ui_only(
     renderer: &mut Renderer,
     primitives: &[UiPrimitive<'_>],
-    drawn: &[ViewportId],
+    thumbnail: Option<(ViewportId, &Frame<'_>)>,
     window_clear: [f32; 4],
 ) -> Result<FrameStatus, RenderError> {
-    let filtered = visible_primitives(primitives, drawn);
-    renderer.render_frame_with_ui(&[], &filtered, window_clear)
+    let filtered = visible_primitives(primitives, &[]);
+    renderer.render_frame_with_ui(thumbnail.as_slice(), &filtered, window_clear)
 }
 
 impl WindowHandler for EditorApp {
@@ -3996,6 +4063,8 @@ impl WindowHandler for EditorApp {
         ));
         self.latency = renderer.latency_handle();
         self.gpu = Some(GpuState {
+            thumbnail: Default::default(),
+            captures: Vec::new(),
             renderer,
             scene,
             game_ui: engine_ui::game::GameUi::default(),
@@ -4165,6 +4234,19 @@ impl WindowHandler for EditorApp {
             self.user_settings.appearance = appearance;
             self.save_settings();
             window.request_redraw();
+        }
+        // Both clients consume the same readback queue, including when MCP is disabled.
+        if let Some(gpu) = &mut self.gpu {
+            gpu.captures.extend(gpu.renderer.take_captures());
+            let result = take_ticket(&mut gpu.captures, gpu.thumbnail.ticket());
+            if gpu.thumbnail.ticket().is_some() && result.is_none() && !preview_drawable(window) {
+                self.state.project_previews.suspend_capture();
+            }
+            gpu.thumbnail.poll(
+                &mut gpu.renderer,
+                result,
+                self.state.project_previews.pending(),
+            );
         }
         let previous_mcp_status = self.mcp_host.status().clone();
         self.mcp_host.apply_settings(
@@ -4413,6 +4495,7 @@ impl WindowHandler for EditorApp {
     }
 
     fn close_requested(&mut self) -> bool {
+        self.state.project_previews.background();
         if self.state.terrain_generate.modal_open() {
             self.state.terrain_generate.close();
         }
@@ -4425,6 +4508,10 @@ impl WindowHandler for EditorApp {
     }
 
     fn exiting(&mut self) {
+        self.state.project_previews.clear();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.thumbnail.poll(&mut gpu.renderer, None, false);
+        }
         self.state.stop_pad_preset_test();
         if let Some(mut process) = self.state.play_process.take() {
             process.shutdown(play_process::SHUTDOWN_GRACE);
@@ -4562,6 +4649,16 @@ fn numpad_command(code: KeyCode, ctrl: bool) -> Option<ViewCommand> {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
+
+    #[test]
+    fn dispatches_simultaneous_capture_results_to_their_owners() {
+        let mut results = vec![(17, Ok("MCP")), (42, Err("thumbnail"))];
+        assert_eq!(take_ticket(&mut results, None), None);
+        assert_eq!(take_ticket(&mut results, Some(8)), None);
+        assert_eq!(take_ticket(&mut results, Some(42)), Some(Err("thumbnail")));
+        assert_eq!(take_ticket(&mut results, Some(17)), Some(Ok("MCP")));
+        assert!(results.is_empty());
+    }
 
     /// Проект без `bootstrap.rves`: окно восстановления, затем Repair или открытие без изменений.
     fn project_without_bootstrap(name: &str) -> PathBuf {

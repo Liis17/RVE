@@ -398,6 +398,7 @@ pub struct EditorState {
     /// Компонент, скопированный в Inspector для вставки в объекты.
     pub component_clipboard: Option<Component>,
     pub previews: PreviewCache,
+    pub project_previews: crate::previews::ProjectPreviews,
     /// Иконки папок для плиток панели Project.
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
@@ -575,6 +576,7 @@ impl EditorState {
             project_filter: String::new(),
             component_clipboard: None,
             previews: PreviewCache::default(),
+            project_previews: Default::default(),
             icons: IconCache::default(),
             viewport_texture: None,
             placement_preview_bounds: None,
@@ -1134,8 +1136,17 @@ impl EditorState {
         self.build.is_some() || self.build_settings.is_some()
     }
 
+    pub fn preview_modal_open(&self) -> bool {
+        self.project_previews.modal_open()
+            && self.recovery_prompt.is_none()
+            && !self.player_build_modal_open()
+            && !self.terrain_generate.modal_open()
+    }
+
     pub fn editor_modal_open(&self) -> bool {
-        self.player_build_modal_open() || self.terrain_generate.modal_open()
+        self.player_build_modal_open()
+            || self.terrain_generate.modal_open()
+            || self.preview_modal_open()
     }
 
     /// Есть ли несохранённые правки сцены, UI-документа, дерева или списка тяжёлых префабов.

@@ -41,11 +41,29 @@ pub struct Preferences {
     #[cfg(any(windows, test))]
     pub(crate) backdrop: crate::window_backdrop::Session,
     cache_job: Option<CacheJob>,
+    clear: Option<(PathBuf, Vec<usize>)>,
     /// Отчёт и проект, к которому он относится.
     cache_report: Option<(PathBuf, CacheReport)>,
 }
 
 impl Preferences {
+    pub fn clearing_previews(&self, root: &std::path::Path) -> bool {
+        self.cache_job
+            .as_ref()
+            .is_some_and(|job| job.clearing_previews(root))
+    }
+
+    pub(super) fn start_cache_clear(&mut self, previews: &mut crate::previews::ProjectPreviews) {
+        if let Some((root, indices)) = self.clear.take() {
+            if indices
+                .iter()
+                .any(|&i| PROJECT_CACHES[i].dir == crate::project_cache::PREVIEW_DIR)
+            {
+                previews.clear();
+            }
+            self.cache_job = Some(CacheJob::start(root, indices));
+        }
+    }
     pub fn appearance(&self) -> crate::settings::AppearanceSettings {
         self.appearance
     }
@@ -405,13 +423,13 @@ fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &Prefer
         }
     });
     if !context.cache_locked {
-        ui.label("Caches are rebuilt on the next script compile or game build.");
+        ui.label("Previews rebuild on project open or asset changes. Other caches rebuild on the next build.");
     }
     if let Some(error) = report.and_then(|report| report.error.as_deref()) {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
     if let Some(indices) = clear {
-        preferences.cache_job = Some(CacheJob::start(root.clone(), indices));
+        preferences.clear = Some((root.clone(), indices));
     }
 }
 

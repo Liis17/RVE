@@ -1,0 +1,333 @@
+//! A pass owns its hash memo and a single outstanding request to the render thread.
+use super::cache::{self, Entry, Index};
+use super::project::{Event, Prepared, RenderRequest, Surface};
+use crate::viewport::image_loader::{DecodedImage, normal_texture_chain};
+use crate::viewport::model_loader::ModelLoader;
+use crate::viewport::render::slot_texture_role;
+use engine_assets::Assets;
+use engine_files::VirtualPath;
+use engine_render::{CapturedImage, TextureRole};
+use engine_scene::{MaterialAsset, ShaderAsset, ShaderSchema};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(super) struct Pass {
+    pub root: PathBuf,
+    pub retained: Index,
+    pub pending: BTreeSet<String>,
+    pub pngs: Vec<String>,
+    pub visible: Arc<Mutex<Vec<String>>>,
+    pub cancel: Arc<AtomicBool>,
+    pub events: flume::Sender<Event>,
+}
+
+struct Inputs {
+    assets: Assets,
+    hashes: HashMap<String, Result<String, String>>,
+    png_set: String,
+    stamps: HashMap<String, (u64, std::time::SystemTime)>,
+}
+
+impl Inputs {
+    fn file(&self, path: &str) -> Result<PathBuf, String> {
+        let path = VirtualPath::parse(path).map_err(|e| e.to_string())?;
+        let mut file = self.assets.root().to_owned();
+        for part in path.as_str().split('/') {
+            file.push(part);
+            match file.symlink_metadata() {
+                Ok(meta) if crate::project_cache::is_link(&meta) => {
+                    return Err(format!("{path}: linked asset"));
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("{path}: {e}"));
+                }
+                _ => {}
+            }
+        }
+        Ok(file)
+    }
+
+    fn stamp(&self, path: &str) -> Result<(u64, std::time::SystemTime), String> {
+        let meta = self
+            .file(path)?
+            .metadata()
+            .map_err(|e| format!("{path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{path}: expected a regular asset file"));
+        }
+        Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
+    }
+
+    // Catch a write during preparation/readback, before the watcher's debounce expires.
+    fn unchanged(&self, path: &str, entry: &Entry) -> bool {
+        std::iter::once(path)
+            .chain(entry.dependencies.keys().map(String::as_str))
+            .all(|key| {
+                self.stamp(key)
+                    .is_ok_and(|stamp| self.stamps.get(key) == Some(&stamp))
+            })
+    }
+
+    fn hash(&mut self, path: &str) -> Result<String, String> {
+        if let Some(result) = self.hashes.get(path) {
+            return result.clone();
+        }
+        self.stamps.insert(path.to_owned(), self.stamp(path)?);
+        let file = self.file(path)?;
+        let result = (|| -> io::Result<String> {
+            let mut input = std::fs::File::open(file)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = [0; 65536];
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hasher.finalize().to_hex().to_string())
+        })()
+        .map_err(|e| format!("{path}: {e}"));
+        self.hashes.insert(path.to_owned(), result.clone());
+        result
+    }
+
+    fn matches(&mut self, path: &str, old: &Entry) -> bool {
+        if !old.valid(path) || self.hash(path).as_ref() != Ok(&old.source) {
+            return false;
+        }
+        if super::project::fbx(path) {
+            let lod = format!("{path}.lod.toml");
+            if self
+                .file(&lod)
+                .and_then(|p| p.try_exists().map_err(|e| e.to_string()))
+                .ok()
+                != Some(old.dependencies.contains_key(&lod))
+            {
+                return false;
+            }
+            if old.png_set.as_ref() != Some(&self.png_set) {
+                let Ok(paths) = self.assets.model_dependencies(path) else {
+                    return false;
+                };
+                let actual: BTreeSet<_> = paths.iter().map(|p| p.trim_start_matches('/')).collect();
+                let recorded = old
+                    .dependencies
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|p| *p != lod)
+                    .collect();
+                if actual != recorded {
+                    return false;
+                }
+            }
+        }
+        old.dependencies
+            .iter()
+            .all(|(dep, expected)| self.hash(dep).as_ref() == Ok(expected))
+    }
+
+    fn prepare(&mut self, path: &str, cancel: &AtomicBool) -> Result<(Entry, Prepared), String> {
+        let source = self.hash(path)?;
+        let mut dependencies = BTreeMap::new();
+        let mut png_set = None;
+        let item = if super::project::fbx(path) {
+            let sidecar = format!("{path}.lod.toml");
+            if self
+                .file(&sidecar)?
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                dependencies.insert(sidecar.clone(), self.hash(&sidecar)?);
+            }
+            for dep in self
+                .assets
+                .model_dependencies(path)
+                .map_err(|e| e.to_string())?
+            {
+                let dep = dep.trim_start_matches('/');
+                dependencies.insert(dep.to_owned(), self.hash(dep)?);
+            }
+            let (model, chains) = ModelLoader::load_geometry(&self.assets, path, cancel)?;
+            png_set = Some(self.png_set.clone());
+            Prepared::Model(Box::new(model), chains)
+        } else {
+            let text = |file| std::fs::read_to_string(file).map_err(|e| e.to_string());
+            let asset =
+                MaterialAsset::parse(path, &text(self.file(path)?)?).map_err(|e| e.to_string())?;
+            let shader = if let Some(dep) = &asset.shader {
+                let dep = dep.as_str();
+                dependencies.insert(dep.to_owned(), self.hash(dep)?);
+                Some(ShaderAsset::parse(dep, &text(self.file(dep)?)?).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let schema = shader
+                .as_ref()
+                .map_or_else(ShaderSchema::lit, ShaderAsset::layout);
+            let resolved = asset.resolve(&schema);
+            let mut textures = Vec::new();
+            for (slot, entry) in resolved.textures.iter().enumerate() {
+                let Some((dep, space)) = entry else { continue };
+                let dep = dep.as_str();
+                dependencies.insert(dep.to_owned(), self.hash(dep)?);
+                let data = self.assets.load_texture(dep).map_err(|e| e.to_string())?;
+                let role = slot_texture_role(&schema, slot);
+                let image = match role {
+                    TextureRole::Normal => normal_texture_chain(&data)?,
+                    TextureRole::Color => DecodedImage::Texture(data),
+                };
+                textures.push((slot, *space, role, image));
+            }
+            Prepared::Material(Box::new(Surface {
+                resolved,
+                schema,
+                shader: shader.as_ref().map(crate::materials::surface_source),
+                textures,
+            }))
+        };
+        Ok((Entry::new(source, dependencies, png_set), item))
+    }
+}
+
+fn next(pending: &mut BTreeSet<String>, visible: &Mutex<Vec<String>>) -> Option<String> {
+    if let Ok(priority) = visible.lock() {
+        for path in priority.iter() {
+            if let Some(path) = pending.take(path) {
+                return Some(path);
+            }
+        }
+    }
+    pending.pop_first()
+}
+
+impl Pass {
+    fn send(&self, event: Event) -> bool {
+        !self.cancel.load(Ordering::Acquire) && self.events.send(event).is_ok()
+    }
+
+    fn capture(&self, item: Prepared) -> Result<CapturedImage, String> {
+        let (reply, rx) = flume::bounded(1);
+        if !self.send(Event::Render(RenderRequest {
+            item,
+            reply,
+            cancel: self.cancel.clone(),
+        })) {
+            return Err("cancelled".into());
+        }
+        rx.recv()
+            .map_err(|_| "preview capture cancelled".to_owned())?
+    }
+
+    fn process(&self, inputs: &mut Inputs, path: &str, index: &mut Index) -> Result<bool, String> {
+        let old = index.remove(path);
+        if let Some(mut old) = old
+            && inputs.matches(path, &old)
+            && cache::load(&self.root, path, &old).is_ok()
+        {
+            let changed = old
+                .png_set
+                .as_ref()
+                .is_some_and(|set| *set != inputs.png_set);
+            if changed {
+                old.png_set = Some(inputs.png_set.clone());
+            }
+            self.send(Event::Ready(path.to_owned(), old.clone(), None));
+            index.insert(path.to_owned(), old);
+            return Ok(changed);
+        }
+        let (mut entry, item) = inputs.prepare(path, &self.cancel)?;
+        let image = self.capture(item)?;
+        if !inputs.unchanged(path, &entry) {
+            return Err("asset changed during capture".into());
+        }
+        let bytes = entry.encode(path, &image)?;
+        let fallback = match cache::save_image(&self.root, &entry, &bytes, &self.cancel) {
+            Ok(()) => {
+                index.insert(path.to_owned(), entry.clone());
+                None
+            }
+            Err(e) => {
+                self.send(Event::Error(format!("{}: {e}", self.root.display())));
+                Some(image)
+            }
+        };
+        self.send(Event::Ready(path.to_owned(), entry, fallback));
+        Ok(true)
+    }
+
+    pub fn run(mut self) {
+        let mut index = match cache::index(&self.root) {
+            Ok(index) => index,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.send(Event::Error(format!("preview-cache/index.json: {e}")));
+                }
+                Index::new()
+            }
+        };
+        // An interrupted pass may have already delivered cards before its index checkpoint.
+        // Carry those entries forward so pruning cannot remove their images.
+        let mut dirty = false;
+        index.retain(|p, _| {
+            let keep = self.pending.contains(p)
+                || self.retained.get(p).is_some_and(|e| !e.image.is_empty());
+            dirty |= !keep;
+            keep
+        });
+        for (path, entry) in std::mem::take(&mut self.retained) {
+            if !entry.image.is_empty() && index.get(&path) != Some(&entry) {
+                index.insert(path, entry);
+                dirty = true;
+            }
+        }
+        let mut inputs = Inputs {
+            assets: Assets::new(self.root.join("Assets")),
+            hashes: HashMap::new(),
+            stamps: HashMap::new(),
+            png_set: cache::hash(self.pngs.join("\0").as_bytes()),
+        };
+        let total = self.pending.len();
+        let mut writes = 0;
+        while let Some(path) = next(&mut self.pending, &self.visible) {
+            if !self.send(Event::Checking(
+                path.clone(),
+                total - self.pending.len() - 1,
+                total,
+            )) {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.process(&mut inputs, &path, &mut index)
+            }))
+            .unwrap_or_else(|_| Err("preview preparation failed".into()));
+            if self.cancel.load(Ordering::Acquire) {
+                return;
+            }
+            match result {
+                Ok(true) => {
+                    dirty = true;
+                    writes += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    dirty = true;
+                    self.send(Event::Error(format!("{path}: {error}")));
+                }
+            }
+            if writes >= 32 && !self.pending.is_empty() {
+                let _ = cache::publish(&self.root, &index, &self.cancel, false);
+                writes = 0;
+            }
+        }
+        if dirty && let Err(e) = cache::publish(&self.root, &index, &self.cancel, true) {
+            self.send(Event::Error(format!("preview-cache: {e}")));
+        }
+        self.send(Event::Done);
+    }
+}

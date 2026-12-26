@@ -172,6 +172,7 @@ pub(crate) fn replace_tree(state: &mut EditorState, tree: Vec<AssetEntry>) {
     {
         select_current_folder(state);
     }
+    state.project_previews.tree_changed(&tree);
     state.asset_tree = tree;
 }
 
@@ -858,18 +859,24 @@ fn tile(
         );
         painter.rect_filled(well, 4, colors.shelf);
         let image_rect = egui::Rect::from_center_size(well.center(), egui::Vec2::splat(46.0));
-        let preview = (!entry.is_dir
-            && matches!(
-                AssetKind::of(&entry.path),
-                AssetKind::Texture | AssetKind::Hdr
-            ))
-        .then(|| {
-            let project = state.project.as_ref();
-            state.previews.get(&entry.path, || {
-                project.and_then(|project| project.assets_dir.resolve(&entry.path).ok())
+        let preview = if !entry.is_dir
+            && let Some(id) = state.project_previews.get(&entry.path)
+        {
+            Some(id)
+        } else {
+            (!entry.is_dir
+                && matches!(
+                    AssetKind::of(&entry.path),
+                    AssetKind::Texture | AssetKind::Hdr
+                ))
+            .then(|| {
+                let project = state.project.as_ref();
+                state.previews.get(&entry.path, || {
+                    project.and_then(|project| project.assets_dir.resolve(&entry.path).ok())
+                })
             })
-        })
-        .flatten();
+            .flatten()
+        };
         let icon = if entry.is_dir {
             folder_icon(&entry.name, !entry.children.is_empty())
         } else {
