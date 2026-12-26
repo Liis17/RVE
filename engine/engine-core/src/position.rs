@@ -2,6 +2,8 @@
 
 const SECTOR: f64 = 1024.0;
 const HALF: f64 = SECTOR / 2.0;
+const LAST_OFFSET: f32 = (HALF as f32).next_down();
+const ROUND_UP_THRESHOLD: f64 = (LAST_OFFSET as f64 + HALF) / 2.0;
 const SPAN: f64 = (u32::MAX as f64 + 1.0) * SECTOR;
 
 /// Точка мира. По каждой оси центр сектора `i32` находится на отметке
@@ -73,7 +75,8 @@ impl WorldPosition {
             let remainder = distance - whole * SECTOR;
             let mut sector = i64::from(self.sector[i]) + whole as i64;
             let offset = f64::from(self.offset[i]);
-            let mut local = offset + remainder;
+            let sum = offset + remainder;
+            let mut local = sum;
 
             // Сумма может округлиться до −512 даже при выходе за нижнюю границу.
             // Вычитание большего по модулю отрицательного слагаемого из −512
@@ -88,7 +91,16 @@ impl WorldPosition {
 
             // Проверяем индекс и до округления, и после возможного переноса.
             self.sector[i] = i32::try_from(sector).ok()?;
-            self.offset[i] = local as f32;
+            // На пороге округления к +512 сумма в f64 могла округлиться вверх.
+            // Вычитание большего по модулю слагаемого из исходной суммы точно
+            // и выявляет потерю даже после перехода в предыдущий сектор.
+            self.offset[i] = if local == ROUND_UP_THRESHOLD
+                && (offset < sum - remainder || remainder < sum - offset)
+            {
+                LAST_OFFSET
+            } else {
+                local as f32
+            };
             if self.offset[i] == HALF as f32 {
                 self.sector[i] = self.sector[i].checked_add(1)?;
                 self.offset[i] = -HALF as f32;
@@ -136,6 +148,37 @@ mod tests {
             let (sectors, offsets) = point.parts();
             assert_eq!(WorldPosition::from_parts(sectors, offsets), Some(point));
             assert_eq!(point.translated([0.0; 3]), Some(point));
+        }
+    }
+
+    #[test]
+    fn rounding_threshold_at_the_last_sector() {
+        let point = WorldPosition::from_parts([i32::MAX, 0, 0], [LAST, 0.0, 0.0]).unwrap();
+        let mid = 0.000_015_258_789_062_5_f64;
+        assert_eq!(point.translated([mid.next_down(), 0.0, 0.0]), Some(point));
+        assert_eq!(point.translated([mid, 0.0, 0.0]), None);
+        assert_eq!(point.translated([mid.next_up(), 0.0, 0.0]), None);
+
+        let near_center =
+            WorldPosition::from_parts([i32::MAX, 0, 0], [-1.0e-15, 0.0, 0.0]).unwrap();
+        assert_eq!(near_center.translated([512.0 - mid, 0.0, 0.0]), Some(point));
+    }
+
+    #[test]
+    fn rounding_threshold_from_both_sides_of_a_sector_boundary() {
+        let before = WorldPosition::from_parts([0; 3], [LAST, 2.5, -3.0]).unwrap();
+        let boundary = WorldPosition::from_parts([1, 0, 0], [-512.0, 2.5, -3.0]).unwrap();
+        let mid = 0.000_015_258_789_062_5_f64;
+        for (point, shift) in [(boundary, -mid), (before, mid)] {
+            assert_eq!(
+                point.translated([shift.next_down(), 0.0, 0.0]),
+                Some(before)
+            );
+            assert_eq!(point.translated([shift, 0.0, 0.0]), Some(boundary));
+            assert_eq!(
+                point.translated([shift.next_up(), 0.0, 0.0]),
+                Some(boundary)
+            );
         }
     }
 
