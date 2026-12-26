@@ -20,10 +20,7 @@ impl Renderer {
                     "environment descriptor layout отсутствует",
                 ))?,
         ];
-        let push_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            .offset(0)
-            .size(32)];
+        let push_ranges = [super::scene_push_range(true)];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push_ranges);
@@ -412,10 +409,7 @@ impl Renderer {
 
     pub(crate) fn create_mesh_pipeline(&mut self) -> Result<(), RenderError> {
         let device = self.device()?.clone();
-        let push_constant_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            .offset(0)
-            .size(PUSH_CONSTANTS_SIZE as u32)];
+        let push_constant_ranges = [super::scene_push_range(false)];
         let set_layouts = [
             self.frame_set_layout()?,
             self.material_set_layout()?,

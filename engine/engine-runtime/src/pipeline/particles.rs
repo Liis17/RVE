@@ -5,13 +5,13 @@ use engine_scene::world::ParticleCommand;
 
 /// Создаёт текстуры эмиттеров и декалей тяжёлого префаба и их описания. Объекты с одним путём текстуры
 /// делят её. При ошибке созданные текстуры уничтожаются.
-pub(crate) fn create_prefab_particles(
+pub(crate) fn create_prefab_render_resources(
     renderer: &mut Renderer,
     assets: &PreparedMaterialAssets,
     particles: &[Option<ParticleSource>],
     decals: &[(usize, crate::scene::DecalSource)],
-) -> Result<PrefabParticles, RenderError> {
-    let mut out = PrefabParticles::default();
+) -> Result<PrefabRenderResources, RenderError> {
+    let mut out = PrefabRenderResources::default();
     let mut cache = crate::scene::GpuTextureCache::default();
     let view = MaterialAssetView::from_prefab(assets, None);
     let built = (|| -> Result<(), RenderError> {
@@ -35,13 +35,13 @@ pub(crate) fn create_prefab_particles(
     match built {
         Ok(()) => Ok(out),
         Err(error) => {
-            release_prefab_particles(renderer, out.textures);
+            release_prefab_render_resources(renderer, out.textures);
             Err(error)
         }
     }
 }
 
-pub(crate) fn release_prefab_particles(renderer: &mut Renderer, textures: Vec<TextureId>) {
+pub(crate) fn release_prefab_render_resources(renderer: &mut Renderer, textures: Vec<TextureId>) {
     for texture in textures {
         if let Err(error) = renderer.destroy_texture(texture) {
             log::error!("текстура префаба не освобождена: {error}");

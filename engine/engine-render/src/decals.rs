@@ -20,6 +20,84 @@ const TEXTURES: usize = 4;
 const FLOATS: usize = 4 + LIMIT * 20;
 type Matrix = [[f32; 4]; 4];
 
+/// Per-joint bounds in homogeneous coordinates. A vertex with weights summing to s
+/// lies in the convex hull of its influencing joints applied to s * (position, 1).
+/// skin.comp keeps unweighted vertices in place and does not normalize the weights.
+#[derive(Default)]
+pub(crate) struct SkinBounds {
+    joints: std::collections::BTreeMap<Option<u32>, JointBounds>,
+}
+
+struct JointBounds {
+    min: [f32; 4],
+    max: [f32; 4],
+}
+
+impl SkinBounds {
+    pub(crate) fn new(vertices: &[Vertex], influences: &[SkinVertex]) -> Self {
+        let mut bounds = Self::default();
+        for (v, skin) in vertices.iter().zip(influences) {
+            let sum = skin.weights.iter().sum::<f32>();
+            let [x, y, z] = v.position;
+            let point = [x, y, z, 1.].map(|c| if sum > 0. { c * sum } else { c });
+            if !point.iter().all(|c| c.is_finite()) {
+                return Self::default();
+            }
+            let mut include = |joint| {
+                let b = bounds.joints.entry(joint).or_insert(JointBounds {
+                    min: point,
+                    max: point,
+                });
+                for (i, c) in point.into_iter().enumerate() {
+                    b.min[i] = b.min[i].min(c);
+                    b.max[i] = b.max[i].max(c);
+                }
+            };
+            if sum == 0. {
+                include(None);
+            } else {
+                for (index, weight) in skin.joints.iter().zip(skin.weights) {
+                    if weight > 0. {
+                        include(Some(*index));
+                    }
+                }
+            }
+        }
+        bounds
+    }
+
+    fn posed(&self, palette: &[Matrix]) -> Option<LocalBounds> {
+        if self.joints.is_empty() {
+            return None;
+        }
+        let mut bounds = LocalBounds {
+            min: [f32::INFINITY; 3],
+            max: [f32::NEG_INFINITY; 3],
+        };
+        for (&joint, b) in &self.joints {
+            let m = match joint {
+                Some(i) => palette.get(i as usize)?,
+                None => &IDENTITY_MATRIX,
+            };
+            for axis in 0..3 {
+                let (mut lo, mut hi) = (0., 0.);
+                for (i, col) in m.iter().enumerate() {
+                    let a = col[axis] * b.min[i];
+                    let z = col[axis] * b.max[i];
+                    lo += a.min(z);
+                    hi += a.max(z);
+                }
+                if !lo.is_finite() || !hi.is_finite() {
+                    return None;
+                }
+                bounds.min[axis] = bounds.min[axis].min(lo);
+                bounds.max[axis] = bounds.max[axis].max(hi);
+            }
+        }
+        Some(bounds)
+    }
+}
+
 struct Projector {
     decal: Decal,
     inverse: Matrix,
@@ -165,8 +243,13 @@ impl Plan {
                 }
                 let mesh = renderer.meshes.get(draw.mesh.0)?.as_ref()?;
                 let tree = tree_stream(material, mesh).is_some();
-                let bounds = if tree || draw.skin.is_some() {
+                let bounds = if tree {
                     None
+                } else if let Some(skin) = draw.skin {
+                    mesh.skin.as_ref().and_then(|mesh| {
+                        mesh.decal_bounds
+                            .posed(frame.joint_palettes.get(skin.palette as usize)?)
+                    })
                 } else {
                     mesh.bounds
                 };
@@ -379,13 +462,7 @@ impl Renderer {
                 .ok_or(RenderError::InvalidState("missing environment layout"))?,
             set,
         ];
-        let ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            .size(if terrain {
-                32
-            } else {
-                PUSH_CONSTANTS_SIZE as u32
-            })];
+        let ranges = [pipelines::scene_push_range(terrain)];
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&sets)
             .push_constant_ranges(&ranges);
@@ -598,6 +675,57 @@ mod tests {
         }
         assert_eq!(list.data[19], 2.);
         assert_eq!(list.data[20], -1.);
+    }
+
+    #[test]
+    fn moving_skin_receives_only_nearby_decals_before_the_texture_limit() {
+        let bounds = SkinBounds::new(
+            &[Vertex::default()],
+            &[SkinVertex {
+                joints: [0; 4],
+                weights: [1., 0., 0., 0.],
+            }],
+        );
+        let mut plan = Plan::default();
+        for i in 0..5 {
+            let mut d = decal();
+            d.model[3][0] = i as f32 * 0.4 - 0.8;
+            d.size = [0.2; 3];
+            d.texture = Some(TextureId(i));
+            plan.projectors.push(projector(d).unwrap());
+        }
+        for (x, texture) in [(-0.8, 0), (0.8, 4)] {
+            let mut pose = IDENTITY_MATRIX;
+            pose[3][0] = x;
+            let receiver = bounds.posed(&[pose]).unwrap();
+            let list = plan.list(0, Some((IDENTITY_MATRIX, receiver))).unwrap();
+            assert_eq!(plan.lists[list].data[0], 1.);
+            assert_eq!(plan.lists[list].textures[0], TextureId(texture));
+        }
+    }
+
+    #[test]
+    fn skin_bounds_include_unweighted_vertices_and_non_unit_weights() {
+        let vertices = [
+            Vertex {
+                position: [-3., 0., 0.],
+                ..Default::default()
+            },
+            Vertex::default(),
+        ];
+        let skin = [
+            SkinVertex::default(),
+            SkinVertex {
+                joints: [0, 1, 0, 0],
+                weights: [1., 1., 0., 0.],
+            },
+        ];
+        let bounds = SkinBounds::new(&vertices, &skin);
+        let mut pose = IDENTITY_MATRIX;
+        pose[3][0] = 2.;
+        assert!(bounds.posed(&[pose]).is_none());
+        let posed = bounds.posed(&[pose, pose]).unwrap();
+        assert_eq!((posed.min[0], posed.max[0]), (-3., 4.));
     }
 
     #[test]

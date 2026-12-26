@@ -12,18 +12,19 @@ pub(crate) struct DecalSource {
 impl RenderAssetSet {
     pub(super) fn decal_source(
         &self,
+        object: &str,
         decal: &engine_scene::DecalComponent,
     ) -> Result<DecalSource, String> {
         let path = decal.material.as_str();
         let asset = self
             .material_assets
             .get(path)
-            .ok_or_else(|| format!("decal: missing material /{path}"))?
+            .ok_or_else(|| format!("{object}: decal: missing material /{path}"))?
             .as_ref()
-            .map_err(|error| format!("decal /{path}: {error}"))?;
+            .map_err(|error| format!("{object}: decal /{path}: {error}"))?;
         let resolved = asset
             .resolve_decal()
-            .map_err(|error| format!("decal /{path}: {error}"))?;
+            .map_err(|error| format!("{object}: decal /{path}: {error}"))?;
         let texture = resolved.textures[0]
             .as_ref()
             .map(|(p, _)| p.as_str().to_owned());
@@ -34,7 +35,9 @@ impl RenderAssetSet {
                 .scene
                 .contains_key(&(name.clone(), LitMap::Base))
         {
-            return Err(format!("decal /{path}: missing base color texture /{name}"));
+            return Err(format!(
+                "{object}: decal /{path}: missing base color texture /{name}"
+            ));
         }
         Ok(DecalSource {
             base_color: resolved.lit.expect("resolved built-in Lit").base_color,
@@ -55,10 +58,10 @@ impl RenderAssetSet {
             .iter()
             .enumerate()
             .filter_map(|(index, object)| {
-                object
-                    .decal
-                    .as_ref()
-                    .map(|d| self.decal_source(d).map(|source| (index, source)))
+                object.decal.as_ref().map(|d| {
+                    self.decal_source(&object.id, d)
+                        .map(|source| (index, source))
+                })
             })
             .collect()
     }

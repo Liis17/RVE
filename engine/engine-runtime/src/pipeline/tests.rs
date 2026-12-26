@@ -1193,6 +1193,58 @@ fn snapshots_take_probes_only_from_the_current_scene() {
 }
 
 #[test]
+fn player_probe_bake_tracks_static_decals_and_receiver_layers_only() {
+    let mut state = super::backend::ProbeDecals::default();
+    let mut snapshot = empty_snapshot();
+    let object = motion_test_handles().2;
+    let model = glam::Mat4::IDENTITY.to_cols_array_2d();
+    snapshot.object_motion.insert(
+        object,
+        super::ObjectMotion {
+            model,
+            draw_range: 0..1,
+        },
+    );
+    snapshot.draws.push(DrawCommand {
+        layer: 0,
+        is_static: true,
+        wetness: None,
+        ripple_strength: None,
+        mesh: fake_mesh_id(1),
+        material: None,
+        model,
+        previous_model: None,
+        lod_level: 0,
+        mesh_lod: 0,
+        casts_shadow: true,
+        skin: None,
+    });
+    snapshot.decals.push(engine_render::Decal {
+        model,
+        size: [1.; 3],
+        base_color: [1.; 3],
+        texture: None,
+        texture_scale: 1.,
+        layer_mask: 1,
+        is_static: false,
+    });
+    assert!(!state.changed(&snapshot));
+    snapshot.decals[0].is_static = true;
+    assert!(state.changed(&snapshot));
+    assert!(!state.changed(&snapshot));
+    snapshot.draws[0].layer = 1;
+    assert!(state.changed(&snapshot));
+    snapshot.draws[0].lod_level = 1;
+    let mut moving = snapshot.decals[0];
+    moving.is_static = false;
+    snapshot.decals.push(moving);
+    assert!(!state.changed(&snapshot));
+    snapshot.decals.remove(0);
+    assert!(state.changed(&snapshot));
+    assert!(!state.changed(&snapshot));
+}
+
+#[test]
 fn spawned_decals_use_template_indices_but_keep_scene_order_until_despawn() {
     let document = SceneDocument::parse(
         "scene.rvescene",

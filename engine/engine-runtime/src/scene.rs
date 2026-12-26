@@ -837,7 +837,8 @@ fn prepare_scene_with_loaders_interruptible(
                 check_scene_interrupted(interrupted)?;
                 decals.push((
                     object.handle,
-                    set.decal_source(decal).map_err(LoadError::Failed)?,
+                    set.decal_source(&object.id, decal)
+                        .map_err(LoadError::Failed)?,
                 ));
             }
         }
@@ -6141,7 +6142,7 @@ distance = 10.0
         };
         let error = prepare(true).err().unwrap();
         assert!(
-            error.contains("mark.png") && error.contains("mark.rvemat"),
+            error.contains("mark.png") && error.contains("mark.rvemat") && error.contains("child"),
             "{error}"
         );
         assert!(prepare(false).unwrap().decals.is_empty());
