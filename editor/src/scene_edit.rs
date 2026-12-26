@@ -3134,7 +3134,6 @@ pub fn default_environment() -> EnvironmentComponent {
     }
 }
 
-/// Добавляет в список ресурсов сцены все пути, на которые ссылаются компоненты объекта.
 /// Материалы ленты сплайна и следа.
 fn ribbon_materials<'a>(
     mesh: &'a Option<engine_scene::SplineMeshComponent>,
@@ -3145,6 +3144,7 @@ fn ribbon_materials<'a>(
     mesh.into_iter().chain(trail)
 }
 
+/// Добавляет в список ресурсов сцены все пути, на которые ссылаются компоненты объекта.
 fn register_object_assets(
     document: &mut SceneDocument,
     object: &SceneObject,

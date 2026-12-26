@@ -17,8 +17,8 @@ use std::collections::HashMap;
 const MAX_SPLINE_SECTIONS: usize = 4096;
 /// Наибольшее число частей кривой между соседними точками клинка.
 const MAX_BLADE_PARTS: f64 = 8.0;
-/// Косинус половины поворота, при котором скос ширины достигает двойного. Круче лента
-/// заканчивается прямым срезом и начинается заново.
+/// Косинус половины поворота, при котором скос ширины достигает двойного. Круче лента ставит
+/// в вершине поворота два прямых сечения, и угол между ними закрывает клин.
 const MIN_MITER_COSINE: f32 = 0.5;
 /// Из U вычитается целое число таких блоков повторов: точность `f32` не падает, а сдвиг
 /// остаётся целым и после умножения на дробный масштаб текстур материала.
@@ -457,27 +457,39 @@ struct PathSample {
     alpha: f32,
 }
 
-/// Направление и нормаль сечений дуги по движению середины клинка. Без движения или при движении
-/// вдоль клинка сечение берёт прежние значения.
+/// Направление и нормаль сечений дуги по более быстрой кромке. Без движения или при движении
+/// вдоль клинка сечение берёт прежние значения. Если кромки идут навстречу, как у посоха вокруг
+/// середины, какая из них быстрее — случайность, поэтому сторона нормали держится прежней.
 fn oriented(samples: &[PathSample]) -> Vec<Section> {
-    let middle = |sample: &PathSample| sample.edges[0].midpoint(sample.edges[1]);
-    let basis = |index: usize| {
+    let basis = |index: usize, last: Option<Vec3>| {
         let sample = &samples[index];
         let before = &samples[index.saturating_sub(1)];
         let after = &samples[(index + 1).min(samples.len() - 1)];
-        let tangent = direction(middle(before), middle(after))?;
+        let [start, end] = [0, 1].map(|edge| after.edges[edge] - before.edges[edge]);
+        let faster = if start.length_squared() > end.length_squared() {
+            start
+        } else {
+            end
+        };
+        let tangent = faster.try_normalize()?;
         let blade = direction(sample.edges[0], sample.edges[1])?;
         let normal = blade.cross(tangent);
-        (normal.length_squared() > 1e-6).then(|| (tangent, normal.normalize()))
+        let normal = (normal.length_squared() > 1e-6).then(|| normal.normalize())?;
+        let flipped = start.dot(end) < 0.0 && last.is_some_and(|last| last.dot(normal) < 0.0);
+        Some(if flipped {
+            (-tangent, -normal)
+        } else {
+            (tangent, normal)
+        })
     };
-    let Some(mut previous) = (0..samples.len()).find_map(basis) else {
+    let Some(mut previous) = (0..samples.len()).find_map(|index| basis(index, None)) else {
         return Vec::new();
     };
     samples
         .iter()
         .enumerate()
         .map(|(index, sample)| {
-            previous = basis(index).unwrap_or(previous);
+            previous = basis(index, Some(previous.1)).unwrap_or(previous);
             Section {
                 edges: sample.edges,
                 tangent: previous.0,

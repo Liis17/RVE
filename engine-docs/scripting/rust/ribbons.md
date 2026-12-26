@@ -194,7 +194,6 @@ The same calls in [Lua](../lua/ribbons.md).
 
 ## Pitfalls
 
-- Turning `emitting` off and on in one callback leaves the trail on. Call `break_trail` to split it.
 - Without `break_trail` a lost contact is joined to the next one when they are closer than `break_distance`.
 - Keep the groove on its own object. Removing an object removes its trail at once.
 

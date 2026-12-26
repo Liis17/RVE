@@ -240,6 +240,54 @@ fn fast_swing_is_a_smooth_arc_at_any_frame_rate() {
     );
 }
 
+/// Посох крутится вокруг середины вдали от начала координат: середина стоит, лента есть.
+#[test]
+fn a_staff_spinning_around_its_middle_keeps_one_normal() {
+    let (mut world, a) = world(
+        "[objects.trail_renderer]\nsource = \"blade\"\nblade_start = [0.0, 0.0, -1.0]\n\
+         blade_end = [0.0, 0.0, 1.0]\nlifetime = 1.0\nfade_time = 0.5\n",
+    );
+    for frame in 0..40 {
+        let transform = LocalTransform {
+            position: Vec3::new(700.0, 3.0, -900.0),
+            rotation_deg: Vec3::Y * (frame as f32 * 13.0),
+            ..LocalTransform::default()
+        };
+        world.set_local_transform(a, transform).unwrap();
+        world.recalculate_world_matrices();
+        world.advance_trails(TICK);
+    }
+    let geometry = build(&world);
+    assert_finite(&geometry);
+    assert!(geometry.vertices.len() > 80);
+    let side = geometry.vertices[0].normal[1];
+    assert!(side.abs() > 0.999);
+    assert!(
+        geometry
+            .vertices
+            .iter()
+            .all(|vertex| vertex.normal[1] * side > 0.99)
+    );
+}
+
+#[test]
+fn the_ribbon_returns_together_with_its_spline() {
+    let (mut world, a) = world(&format!("{ROAD}[objects.spline_mesh]\n"));
+    let mut builder = RibbonBuilder::default();
+    let mut draws = |world: &World| {
+        builder
+            .build(world, |_| RibbonMaterials::default())
+            .draws
+            .len()
+    };
+    let spline = world.object(a).unwrap().spline.clone();
+    assert_eq!(draws(&world), 1);
+    world.set_spline(a, None).unwrap();
+    assert_eq!(draws(&world), 0);
+    world.set_spline(a, spline).unwrap();
+    assert_eq!(draws(&world), 1);
+}
+
 #[test]
 fn resting_blade_draws_nothing_and_repeated_builds_match() {
     let (mut world, _) =

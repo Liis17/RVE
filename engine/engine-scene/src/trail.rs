@@ -117,7 +117,7 @@ impl TrailState {
             self.open = true;
             self.provisional = false;
         } else {
-            if self.provisional {
+            if self.provisional && !self.leaves_rest(settings, edges) {
                 self.points.pop_back();
             }
             if let Some(fixed) = self.points.back() {
@@ -130,6 +130,15 @@ impl TrailState {
         while self.points.len() > settings.max_points as usize {
             self.points.pop_front();
         }
+    }
+
+    /// Источник уходит с места, где стоял дольше непрозрачной части срока. Тогда временная точка
+    /// остаётся опорной: от старой взмах начинался бы уже погасшим.
+    fn leaves_rest(&self, settings: &TrailRendererComponent, edges: [Vec3; 2]) -> bool {
+        let count = self.points.len();
+        let (fixed, last) = (&self.points[count - 2], &self.points[count - 1]);
+        travelled(fixed.edges, edges) >= f64::from(settings.min_distance)
+            && last.born - fixed.born > f64::from(settings.lifetime - settings.fade_time)
     }
 
     /// Удаляет истёкшие точки. Точка держится, пока не истекла следующая в участке: конец ленты

@@ -432,11 +432,15 @@ impl World {
             .collect()
     }
 
-    /// Записывает объекты, у которых действующая активность отличается от `before`.
+    /// Записывает объекты, у которых действующая активность отличается от `before`, и рвёт их
+    /// следы: скрытие и показ между шагами следа иначе остались бы незамеченными.
     fn record_activity(&mut self, before: &[(ObjectHandle, bool)]) {
         for &(handle, was_active) in before {
             if self.active_in_hierarchy(handle) != Some(was_active) {
                 self.activity_changes.push(handle);
+                if let Some(index) = self.dense(handle) {
+                    self.objects[index].trail.break_section();
+                }
             }
         }
     }

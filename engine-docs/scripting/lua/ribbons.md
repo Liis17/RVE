@@ -144,7 +144,6 @@ The same calls in [Rust](../rust/ribbons.md).
 ## Pitfalls
 
 - Lowering `lifetime` below the current `fade_time` is an error. Pass both in one call.
-- Turning `emitting` off and on in one callback leaves the trail on. Call `trail_break` to split it.
 - Without `trail_break` a lost contact is joined to the next one when they are closer than `break_distance`.
 - Keep the groove on its own object. Removing an object removes its trail at once.
 

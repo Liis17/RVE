@@ -150,8 +150,8 @@ pub fn trail_problem(trail: &TrailRendererComponent) -> Option<String> {
         "blade_start и blade_end не должны совпадать"
     } else if !positive(trail.width) {
         "width должен быть конечным и больше нуля"
-    } else if !trail.surface_offset.is_finite() {
-        "surface_offset должен быть конечным"
+    } else if !non_negative(trail.surface_offset) {
+        "surface_offset должен быть конечным и не отрицательным"
     } else if !MIN_DISTANCE_RANGE.contains(&trail.min_distance) {
         "min_distance должен быть в 0.001..=10"
     } else if !trail.break_distance.is_finite() || trail.break_distance <= trail.min_distance {

@@ -95,6 +95,7 @@ fn invalid_components_are_rejected() {
         "[objects.spline_mesh]\nprofile = \"tube\"",
         "[objects.spline_mesh]\nmaterial = \"/m/missing.rvemat\"",
         "[objects.trail_renderer]\nwidth = -1.0",
+        "[objects.trail_renderer]\nsurface_offset = -0.1",
         "[objects.trail_renderer]\nmin_distance = 0.0",
         "[objects.trail_renderer]\nbreak_distance = 0.05",
         "[objects.trail_renderer]\nlifetime = 0.0",
@@ -269,6 +270,39 @@ fn blade_follows_the_object_and_rests_without_growing() {
     assert_eq!(sections(&world, sword), [vec![3.0, 3.0]]);
     let command = TrailCommand::add_point(Vec3::ZERO, Vec3::Y).unwrap();
     assert!(world.apply_trail_command(sword, command).is_err());
+}
+
+#[test]
+fn a_swing_after_a_rest_starts_from_a_fresh_point() {
+    let (mut world, sword) = trail_world("source = \"blade\"\nlifetime = 0.3\nfade_time = 0.1\n");
+    let step = 1.0 / 30.0;
+    for _ in 0..150 {
+        move_to(&mut world, sword, Vec3::ZERO, step);
+    }
+    move_to(&mut world, sword, Vec3::X, step);
+    let trail = points(&world, sword);
+    let [.., rest, last] = trail.as_slice() else {
+        panic!("{trail:?}");
+    };
+    assert_eq!((rest.edges[0], last.edges[0]), (Vec3::ZERO, Vec3::X));
+    assert!((last.born - rest.born - f64::from(step)).abs() < 1e-6);
+}
+
+#[test]
+fn hiding_between_steps_breaks_the_section() {
+    let mut world = world(
+        "[[objects]]\nid = \"hand\"\n[[objects]]\nid = \"sword\"\nparent = \"hand\"\n[objects.trail_renderer]\nsource = \"blade\"\nbreak_distance = 5.0\n",
+    );
+    let hand = world.handle("hand").unwrap();
+    let sword = world.handle("sword").unwrap();
+    let step = 1.0 / 60.0;
+    move_to(&mut world, sword, Vec3::ZERO, step);
+    move_to(&mut world, sword, Vec3::X, step);
+    world.set_active(hand, false).unwrap();
+    world.set_active(hand, true).unwrap();
+    move_to(&mut world, sword, Vec3::X * 2.0, step);
+    move_to(&mut world, sword, Vec3::X * 3.0, step);
+    assert_eq!(sections(&world, sword), [vec![0.0, 1.0], vec![2.0, 3.0]]);
 }
 
 #[test]

@@ -4483,7 +4483,7 @@ fn show_trail_renderer(
                             "Surface offset",
                             &mut value.surface_offset,
                             0.001,
-                            f32::MIN..=f32::MAX,
+                            0.0..=f32::MAX,
                             " m",
                         );
                     }
