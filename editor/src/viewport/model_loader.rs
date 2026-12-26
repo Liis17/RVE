@@ -25,7 +25,7 @@ pub struct LoadedModel {
 
 /// Строит mip-цепочки для индексов `normal_texture` материалов модели. Ошибка построения —
 /// ошибка загрузки модели, как и ошибка разбора.
-fn build_normal_chains(model: &Model) -> Result<HashMap<usize, NormalMipChain>, String> {
+pub(crate) fn build_normal_chains(model: &Model) -> Result<HashMap<usize, NormalMipChain>, String> {
     let mut chains = HashMap::new();
     for index in model
         .meshes
@@ -94,14 +94,7 @@ impl ModelLoader {
     /// Загружает модели из ресурсов проекта; прежняя очередь сбрасывается.
     pub fn restart(&mut self, assets: Assets) {
         self.restart_with(Arc::new(move |path: &str, cancel: &AtomicBool| {
-            let model = assets
-                .load_model_cancellable(path, cancel)
-                .map_err(|error| error.to_string())?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(format!("{path}: загрузка отменена"));
-            }
-            let normal_chains =
-                build_normal_chains(&model).map_err(|error| format!("{path}: {error}"))?;
+            let (model, normal_chains) = Self::load_geometry(&assets, path, cancel)?;
             let (dependencies, dependency_warning) = match assets
                 .model_source_dependencies(path)
                 .map_err(|error| error.to_string())
@@ -122,6 +115,22 @@ impl ModelLoader {
                 normal_chains,
             })
         }));
+    }
+
+    fn load_geometry(
+        assets: &Assets,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(Model, HashMap<usize, NormalMipChain>), String> {
+        let model = assets
+            .load_model_cancellable(path, cancel)
+            .map_err(|error| error.to_string())?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(format!("{path}: загрузка отменена"));
+        }
+        let normal_chains =
+            build_normal_chains(&model).map_err(|error| format!("{path}: {error}"))?;
+        Ok((model, normal_chains))
     }
 
     fn restart_with(&mut self, load: LoadFn) {

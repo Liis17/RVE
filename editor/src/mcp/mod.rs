@@ -304,7 +304,7 @@ fn execute_call(
                 "permission '{}' is disabled",
                 call.permission.flag()
             )))
-        } else if state.editor_modal_open()
+        } else if state.build_or_terrain_modal_open()
             && call.permission != Permission::Read
             && !matches!(
                 call.name,
@@ -337,7 +337,11 @@ fn execute_call(
         && call.name != "acoustic_bake_status"
         && call.name != "navigation_bake_status"
     {
-        app.mcp_state_mut().log.info(format!("[MCP] {}", call.name));
+        let state = app.mcp_state_mut();
+        // Allowed edits can enqueue actions or start Play. Keep the UI gate from
+        // dropping them while the preview worker continues in the background.
+        state.project_previews.background();
+        state.log.info(format!("[MCP] {}", call.name));
     }
     match app.mcp_execute_tool(call.name, call.arguments, permissions) {
         Ok(value) => ToolResult::json(value),
@@ -637,6 +641,92 @@ mod tests {
                 .entries()
                 .any(|entry| entry.message.starts_with("[MCP]"))
         );
+        clean(parent, app);
+    }
+
+    #[test]
+    fn preview_dialog_allows_authorized_mcp_edits_and_play_checks() {
+        let (parent, mut app) = fixture_app();
+        let state = app.mcp_state_mut();
+        let project = state.project.as_mut().unwrap();
+        project.settings.heavy_scripts = Some("HeavyScripts".into());
+        let root = project.root.clone();
+        std::fs::write(root.join("Assets/test.rvemat"), "").unwrap();
+        let tree = project.assets_dir.list().unwrap();
+        let generation = state.mcp_generation;
+        let execute = |app: &mut EditorApp, name: &str, permission, permissions, args| {
+            execute_pending(
+                name,
+                &args,
+                permission,
+                permissions,
+                generation,
+                Instant::now() + Duration::from_secs(2),
+                app,
+            )
+            .unwrap()
+        };
+        app.mcp_state_mut().project_previews.open(&root, &tree);
+        assert!(app.mcp_state_mut().editor_modal_open());
+        let args = json!({"path":"test.txt","content":"ok"});
+        assert!(
+            execute(
+                &mut app,
+                "write_text_file",
+                Permission::Assets,
+                Permissions::default(),
+                args.clone()
+            )
+            .is_error
+        );
+        assert!(
+            !execute(
+                &mut app,
+                "editor_status",
+                Permission::Read,
+                Permissions::default(),
+                json!({})
+            )
+            .is_error
+        );
+        assert!(app.mcp_state_mut().editor_modal_open());
+        let permissions = Permissions {
+            assets: true,
+            play: true,
+            ..Permissions::default()
+        };
+        assert!(
+            !execute(
+                &mut app,
+                "write_text_file",
+                Permission::Assets,
+                permissions,
+                args
+            )
+            .is_error
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Assets/test.txt")).unwrap(),
+            "ok"
+        );
+        assert!(!app.mcp_state_mut().editor_modal_open());
+        assert!(app.mcp_state_mut().project_previews.pending());
+        app.mcp_state_mut().project_previews.open(&root, &tree);
+        let play = execute(
+            &mut app,
+            "play_start",
+            Permission::Play,
+            permissions,
+            json!({}),
+        );
+        assert!(
+            play.is_error
+                && play.content[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("enable the Build permission")
+        );
+        assert!(app.mcp_state_mut().scripts_job.is_none());
         clean(parent, app);
     }
 

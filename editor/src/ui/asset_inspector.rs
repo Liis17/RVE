@@ -2001,6 +2001,7 @@ pub(super) fn save_material(state: &mut EditorState, path: &str, material: Mater
     match project.save_material(&path_value, &material) {
         Ok(()) => {
             state.materials.mark_material_saved(path, material);
+            state.project_previews.saved(path);
         }
         Err(error) => state.log.error(error),
     }
@@ -2017,7 +2018,10 @@ pub(super) fn apply_material_history(state: &mut EditorState, path: &str, redo: 
         return;
     };
     match project.save_material(&virtual_path, &material) {
-        Ok(()) => state.materials.accept_history(path, material, redo),
+        Ok(()) => {
+            state.materials.accept_history(path, material, redo);
+            state.project_previews.saved(path);
+        }
         Err(error) => state.log.error(error),
     }
 }
