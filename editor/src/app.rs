@@ -3522,7 +3522,16 @@ fn render_scene_frame(
             &scene_frame.terrains,
             parts.log,
         )?;
-        let scene_terrain_frames = scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
+        let mut scene_terrain_frames =
+            scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
+        scene.sync_compression(
+            renderer,
+            parts.project,
+            parts.scene,
+            parts.compression,
+            playing,
+            &mut scene_terrain_frames,
+        );
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
@@ -4324,7 +4333,8 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
-        let terrain_preview_pending = self.state.terrain_generate.needs_poll();
+        let terrain_preview_pending =
+            self.state.terrain_generate.needs_poll() || self.state.compression.pending();
         let selected = self.state.scene.as_ref().and_then(|s| {
             let object = s.selected_object()?;
             let entry = s.terrain_for_object(&object.id)?;

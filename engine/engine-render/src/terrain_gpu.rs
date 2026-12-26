@@ -425,6 +425,24 @@ struct TerrainFar {
     chunks: BTreeMap<[i32; 2], TerrainFarChunk>,
 }
 
+struct LayerArrays {
+    images: [Arc<DeviceImage>; 3],
+    formats: [vk::Format; 3],
+    direct: [bool; 3],
+    params: HostBuffer,
+    size: [u32; 2],
+    count: usize,
+}
+
+pub(crate) struct TerrainPreview {
+    _pool: OwnedDescriptorPool,
+    sets: Vec<vk::DescriptorSet>,
+    arrays: LayerArrays,
+    cards: Vec<(u8, GpuMaterial)>,
+    next: usize,
+    ready: bool,
+}
+
 pub(crate) struct TerrainResource {
     _card_materials: Vec<(u8, GpuMaterial)>,
     scatter: BTreeMap<(usize, TemporalViewId), terrain_foliage::gpu::ScatterBuffers>,
@@ -438,12 +456,10 @@ pub(crate) struct TerrainResource {
     pub(crate) chunk_foliage: DeviceImage,
     pub(crate) foliage_types: Vec<terrain_foliage::FoliageType>,
     pub(crate) foliage_parts: Vec<[u32; 4]>,
-    _layer_albedo: DeviceImage,
-    _layer_normals: DeviceImage,
-    _layer_heights: DeviceImage,
     _material_sampler: OwnedTerrainSampler,
     pub(crate) _chunk_sampler: OwnedTerrainSampler,
-    _layer_params: HostBuffer,
+    _arrays: LayerArrays,
+    preview: Option<Box<TerrainPreview>>,
     pub(crate) chunk_tables: Vec<HostBuffer>,
     pub(crate) patch_tables: Vec<GrowingBuffer>,
     chunk_table_bytes: Vec<u8>,
@@ -689,6 +705,12 @@ fn terrain_push_constants(
     }
 }
 
+// Growth replaces the buffer for one frame slot. Even the hidden or still uploading
+// material set must be rebound before the previous buffer is released.
+fn patch_sets<T: Copy>(base: &[T], preview: Option<&[T]>, slot: usize) -> impl Iterator<Item = T> {
+    std::iter::once(base[slot]).chain(preview.map(|sets| sets[slot]))
+}
+
 fn write_terrain_patch_table_descriptor(
     device: &ash::Device,
     set: vk::DescriptorSet,
@@ -834,6 +856,11 @@ impl Renderer {
                             "TerrainId does not belong to renderer".to_owned(),
                         )
                     })?;
+                let preview = resource
+                    .preview
+                    .as_ref()
+                    .filter(|p| p.ready && terrain_frame.compressed_preview);
+                let card_materials = preview.map_or(&resource._card_materials, |p| &p.cards);
                 used_resources[resource_index] = true;
                 if let Some(buffers) = resource.scatter.get(&(frame_slot, source.view)) {
                     buffers._card.update_wind(
@@ -919,7 +946,7 @@ impl Renderer {
                                 continue;
                             }
                             let Some((_, material)) =
-                                resource._card_materials.iter().find(|(id, _)| *id == ty.id)
+                                card_materials.iter().find(|(id, _)| *id == ty.id)
                             else {
                                 continue;
                             };
@@ -1050,7 +1077,8 @@ impl Renderer {
                 if selected_patches.is_empty() {
                     continue;
                 }
-                let descriptor_set = resource.descriptor_set(frame_slot);
+                let descriptor_set =
+                    preview.map_or(resource.descriptor_set(frame_slot), |p| p.sets[frame_slot]);
                 let view_projection =
                     multiply_4x4(source.frame.camera.projection, source.frame.camera.view);
                 let pass =
@@ -1189,11 +1217,13 @@ impl Renderer {
                 let buffer = resource.patch_tables[frame_slot].buffer.as_ref().ok_or(
                     RenderError::InvalidState("terrain patch table buffer отсутствует"),
                 )?;
-                write_terrain_patch_table_descriptor(
-                    &device,
-                    resource.descriptor_set(frame_slot),
-                    buffer,
-                );
+                for set in patch_sets(
+                    &resource.descriptor_sets,
+                    resource.preview.as_ref().map(|p| p.sets.as_slice()),
+                    frame_slot,
+                ) {
+                    write_terrain_patch_table_descriptor(&device, set, buffer);
+                }
                 drop(previous);
             }
         }
@@ -1351,48 +1381,16 @@ impl Renderer {
         let far =
             self.create_terrain_far(desc, &format, &mut table[desc.chunk_capacity as usize..])?;
 
-        let layer_extent = vk::Extent2D {
-            width: layer_size[0],
-            height: layer_size[1],
-        };
-        let layer_count = desc.layers.len() as u32;
-        let mip_levels = mip_level_count(layer_size[0], layer_size[1]);
-        let layer_usage = vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST;
-        let layer_range = color_mip_subresource_range(0, mip_levels);
-        let mut layer_albedo = DeviceImage::new_array_without_layer_views(
-            &instance,
-            &device,
-            self.physical_device,
-            layer_extent,
-            vk::Format::R8G8B8A8_SRGB,
-            layer_usage,
-            layer_range,
-            layer_count,
-        )?;
-        let mut layer_normals = DeviceImage::new_array_without_layer_views(
-            &instance,
-            &device,
-            self.physical_device,
-            layer_extent,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            layer_range,
-            layer_count,
-        )?;
-        let mut layer_heights = DeviceImage::new_array_without_layer_views(
-            &instance,
-            &device,
-            self.physical_device,
-            layer_extent,
-            vk::Format::R8_UNORM,
-            layer_usage,
-            layer_range,
-            layer_count,
-        )?;
-        let mut layer_infos = Vec::with_capacity(desc.layers.len());
+        let arrays = self.create_layer_arrays(desc)?;
+        let mut max_upload_serial = 0;
         for (index, layer) in desc.layers.iter().enumerate() {
+            if layer.cooked.is_some() {
+                for role in 0..3 {
+                    max_upload_serial =
+                        self.upload_layer_slice(&arrays, layer, index as u32, role)?;
+                }
+                continue;
+            }
             let fallback_normal;
             let normal = if let Some(normal) = layer.normal {
                 normal
@@ -1410,70 +1408,27 @@ impl Renderer {
             };
             let normal_chain = NormalMipChain::build(layer_size[0], layer_size[1], normal)?;
             self.upload_terrain_layer(
-                &mut layer_albedo,
+                &arrays.images[0],
                 index as u32,
                 layer_size,
                 layer.albedo,
                 TerrainArrayRole::Color,
             )?;
             self.upload_terrain_layer(
-                &mut layer_normals,
+                &arrays.images[1],
                 index as u32,
                 layer_size,
                 normal_chain.data(),
                 TerrainArrayRole::MipChain,
             )?;
             self.upload_terrain_layer(
-                &mut layer_heights,
+                &arrays.images[2],
                 index as u32,
                 layer_size,
                 height,
                 TerrainArrayRole::Height,
             )?;
-            layer_infos.push(TerrainLayerInfo {
-                tiling: layer.tiling,
-                roughness: layer.roughness,
-                variation: layer.variation,
-                height: layer.height.is_some(),
-                mean_albedo: terrain::average_srgb_rgba8(layer.albedo)?,
-            });
         }
-
-        let header = TerrainParamsHeader {
-            values: [
-                desc.height_blend_depth,
-                desc.triplanar_threshold,
-                layer_count as f32,
-                variation_projections_flag(desc.variation_projections),
-            ],
-        };
-        let mut params = Vec::with_capacity(
-            TERRAIN_LAYER_PARAMS_HEADER_SIZE
-                + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>(),
-        );
-        append_pod(&mut params, &header);
-        for layer in &layer_infos {
-            append_pod(
-                &mut params,
-                &terrain::TerrainLayerGpu {
-                    tiling: layer.tiling,
-                    roughness: layer.roughness,
-                    variation: terrain_variation_code(layer.variation),
-                    has_height: u32::from(layer.height),
-                    mean_albedo: layer.mean_albedo,
-                },
-            );
-        }
-        for _ in desc.layers.len()..MAX_TERRAIN_LAYERS {
-            append_pod(&mut params, &terrain::TerrainLayerGpu::default());
-        }
-        let layer_params = HostBuffer::new(
-            &instance,
-            &device,
-            self.physical_device,
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-            &params,
-        )?;
         let material_sampler = OwnedTerrainSampler::new(
             &device,
             &material_sampler_info(self.texture_sampler_anisotropy),
@@ -1507,76 +1462,20 @@ impl Renderer {
                 &[0; TERRAIN_PATCH_ENTRY_SIZE],
             )?;
         }
-        let set_layout = self.terrains.set_layout.ok_or(RenderError::InvalidState(
-            "terrain descriptor layout отсутствует",
-        ))?;
-        let pool_sizes = [
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(11 * FRAMES_IN_FLIGHT as u32),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::SAMPLER)
-                .descriptor_count(2 * FRAMES_IN_FLIGHT as u32),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(FRAMES_IN_FLIGHT as u32),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(2 * FRAMES_IN_FLIGHT as u32),
-        ];
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(FRAMES_IN_FLIGHT as u32)
-            .pool_sizes(&pool_sizes);
-        let descriptor_pool = OwnedDescriptorPool::new(&device, &pool_info)?;
-        let layouts = [set_layout; FRAMES_IN_FLIGHT];
-        let allocate = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(descriptor_pool.handle)
-            .set_layouts(&layouts);
-        let descriptor_sets = unsafe { device.allocate_descriptor_sets(&allocate) }?;
-        let images = [
-            (&chunk_heights, vk::ImageLayout::GENERAL),
-            (&chunk_normals, vk::ImageLayout::GENERAL),
-            (&chunk_weights_0, vk::ImageLayout::GENERAL),
-            (&chunk_weights_1, vk::ImageLayout::GENERAL),
-            (&layer_albedo, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-            (&layer_normals, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-            (&layer_heights, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-        ];
-        // Without far data no record sets `far`, so the bindings only need compatible images.
-        let far_images = match &far {
-            Some(far) => [&far.heights, &far.normals, &far.weights_0, &far.weights_1],
-            None => [
+        let (descriptor_pool, descriptor_sets) = self.layer_sets(
+            &arrays,
+            [
                 &chunk_heights,
                 &chunk_normals,
                 &chunk_weights_0,
                 &chunk_weights_1,
             ],
-        };
-        for (frame_slot, set) in descriptor_sets.iter().copied().enumerate() {
-            self.write_terrain_set(
-                set,
-                &images,
-                material_sampler.handle,
-                chunk_sampler.handle,
-                &layer_params,
-                &chunk_tables[frame_slot],
-                patch_tables[frame_slot]
-                    .buffer
-                    .as_ref()
-                    .expect("patch table initialized"),
-            )?;
-            for (binding, image) in (12..).zip(far_images) {
-                let info = [vk::DescriptorImageInfo::default()
-                    .image_view(image.view)
-                    .image_layout(vk::ImageLayout::GENERAL)];
-                let write = [vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(binding)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&info)];
-                unsafe { device.update_descriptor_sets(&write, &[]) };
-            }
-        }
+            far.as_ref(),
+            &material_sampler,
+            &chunk_sampler,
+            &chunk_tables,
+            &patch_tables,
+        )?;
         let mut foliage_types = desc.foliage_types.clone();
         let foliage_parts = terrain_foliage::mesh::resolve(self, &mut foliage_types);
         if terrain_foliage::mesh::has_tree_parts(self, &foliage_types) {
@@ -1597,12 +1496,10 @@ impl Renderer {
             foliage_types,
             foliage_parts,
             scatter: BTreeMap::new(),
-            _layer_albedo: layer_albedo,
-            _layer_normals: layer_normals,
-            _layer_heights: layer_heights,
             _material_sampler: material_sampler,
             _chunk_sampler: chunk_sampler,
-            _layer_params: layer_params,
+            _arrays: arrays,
+            preview: None,
             chunk_tables,
             patch_tables,
             chunk_table_bytes: vec![
@@ -1616,11 +1513,357 @@ impl Renderer {
             far,
             chunks: BTreeMap::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
-            max_upload_serial: 0,
+            max_upload_serial,
             last_read_frame_serial: 0,
         };
         self.terrains.resources.push(Some(resource));
         Ok(TerrainId(self.terrains.resources.len() - 1))
+    }
+
+    fn create_layer_arrays(&self, desc: &TerrainDesc<'_>) -> Result<LayerArrays, RenderError> {
+        let instance = self.instance()?.clone();
+        let device = self.device()?.clone();
+        let layer_size = desc.layers[0].size;
+        let [w, h] = layer_size;
+        let layer_count = desc.layers.len() as u32;
+        let levels = mip_level_count(w, h);
+        let cooked = desc.layers[0].cooked;
+        let bc5 = cooked.is_some_and(|m| m.normal.is_some());
+        let mut formats = [
+            vk::Format::R8G8B8A8_SRGB,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::R8_UNORM,
+        ];
+        let mut direct = [false; 3];
+        if cooked.is_some() {
+            for (i, format) in [
+                vk::Format::BC7_SRGB_BLOCK,
+                vk::Format::BC5_UNORM_BLOCK,
+                vk::Format::BC4_UNORM_BLOCK,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if (i != 1 || bc5)
+                    && self.supports_sampled_array(format, w, h, levels, layer_count)?
+                {
+                    direct[i] = true;
+                    formats[i] = format;
+                } else if !self.supports_sampled_array(formats[i], w, h, levels, layer_count)? {
+                    return Err(RenderError::Unsupported(format!(
+                        "unsupported terrain array fallback {:?}",
+                        formats[i]
+                    )));
+                }
+            }
+            engine_assets::lit::terrain_map_bytes(layer_size, desc.layers.len(), direct)
+                .map_err(RenderError::InvalidTerrain)?;
+        }
+        let create = |i: usize| {
+            let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+            if cooked.is_none() && i != 1 {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC
+            }
+            DeviceImage::new_array_without_layer_views(
+                &instance,
+                &device,
+                self.physical_device,
+                vk::Extent2D {
+                    width: w,
+                    height: h,
+                },
+                formats[i],
+                usage,
+                color_mip_subresource_range(0, levels),
+                layer_count,
+            )
+            .map(Arc::new)
+        };
+        let images = [create(0)?, create(1)?, create(2)?];
+        let mut layer_infos = Vec::new();
+        for layer in desc.layers {
+            let (height, mean_albedo) = if let Some(c) = layer.cooked {
+                (c.has_height, c.mean)
+            } else {
+                (
+                    layer.height.is_some(),
+                    terrain::average_srgb_rgba8(layer.albedo)?,
+                )
+            };
+            layer_infos.push(TerrainLayerInfo {
+                tiling: layer.tiling,
+                roughness: layer.roughness,
+                variation: layer.variation,
+                height,
+                mean_albedo,
+            });
+        }
+        let header = TerrainParamsHeader {
+            values: [
+                desc.height_blend_depth,
+                desc.triplanar_threshold,
+                if bc5 {
+                    -(layer_count as f32)
+                } else {
+                    layer_count as f32
+                },
+                variation_projections_flag(desc.variation_projections),
+            ],
+        };
+        let mut params = Vec::with_capacity(
+            TERRAIN_LAYER_PARAMS_HEADER_SIZE
+                + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>(),
+        );
+        append_pod(&mut params, &header);
+        for layer in &layer_infos {
+            append_pod(
+                &mut params,
+                &terrain::TerrainLayerGpu {
+                    tiling: layer.tiling,
+                    roughness: layer.roughness,
+                    variation: terrain_variation_code(layer.variation),
+                    has_height: u32::from(layer.height),
+                    mean_albedo: layer.mean_albedo,
+                },
+            );
+        }
+        for _ in desc.layers.len()..MAX_TERRAIN_LAYERS {
+            append_pod(&mut params, &terrain::TerrainLayerGpu::default());
+        }
+        let layer_params = HostBuffer::new(
+            &instance,
+            &device,
+            self.physical_device,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            &params,
+        )?;
+        Ok(LayerArrays {
+            images,
+            formats,
+            direct,
+            params: layer_params,
+            size: layer_size,
+            count: desc.layers.len(),
+        })
+    }
+
+    fn upload_layer_slice(
+        &mut self,
+        arrays: &LayerArrays,
+        layer: &TerrainLayerDesc<'_>,
+        index: u32,
+        role: usize,
+    ) -> Result<u64, RenderError> {
+        let c = layer
+            .cooked
+            .ok_or_else(|| RenderError::InvalidTerrain("missing terrain chains".into()))?;
+        let decoded;
+        let chain;
+        let neutral;
+        let bytes = if let Some(t) = [Some(&c.albedo), c.normal.as_ref(), Some(&c.height)][role] {
+            if arrays.direct[role] {
+                t.blocks()
+            } else {
+                decoded = if role == 2 {
+                    t.red().ok_or_else(|| {
+                        RenderError::InvalidTerrain("expected BC4 height chain".into())
+                    })?
+                } else {
+                    t.rgba()
+                };
+                &decoded
+            }
+        } else {
+            let [w, h] = arrays.size;
+            let pixels = if let Some(normal) = layer.normal {
+                normal
+            } else {
+                neutral = [128, 128, 255, 255].repeat(w as usize * h as usize);
+                &neutral
+            };
+            chain = NormalMipChain::build(w, h, pixels)?;
+            chain.data()
+        };
+        self.upload_array_mips(
+            &arrays.images[role],
+            index,
+            arrays.formats[role],
+            arrays.size,
+            bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_sets(
+        &self,
+        arrays: &LayerArrays,
+        chunks: [&DeviceImage; 4],
+        far: Option<&TerrainFar>,
+        material_sampler: &OwnedTerrainSampler,
+        chunk_sampler: &OwnedTerrainSampler,
+        chunk_tables: &[HostBuffer],
+        patch_tables: &[GrowingBuffer],
+    ) -> Result<(OwnedDescriptorPool, Vec<vk::DescriptorSet>), RenderError> {
+        let device = self.device()?;
+        let set_layout = self.terrains.set_layout.ok_or(RenderError::InvalidState(
+            "terrain descriptor layout отсутствует",
+        ))?;
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(11 * FRAMES_IN_FLIGHT as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(2 * FRAMES_IN_FLIGHT as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(FRAMES_IN_FLIGHT as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(2 * FRAMES_IN_FLIGHT as u32),
+        ];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(FRAMES_IN_FLIGHT as u32)
+            .pool_sizes(&pool_sizes);
+        let descriptor_pool = OwnedDescriptorPool::new(device, &pool_info)?;
+        let layouts = [set_layout; FRAMES_IN_FLIGHT];
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool.handle)
+            .set_layouts(&layouts);
+        let descriptor_sets = unsafe { device.allocate_descriptor_sets(&allocate) }?;
+        let images = [
+            (chunks[0], vk::ImageLayout::GENERAL),
+            (chunks[1], vk::ImageLayout::GENERAL),
+            (chunks[2], vk::ImageLayout::GENERAL),
+            (chunks[3], vk::ImageLayout::GENERAL),
+            (
+                arrays.images[0].as_ref(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ),
+            (
+                arrays.images[1].as_ref(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ),
+            (
+                arrays.images[2].as_ref(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ),
+        ];
+        // Without far data no record sets `far`, so the bindings only need compatible images.
+        let far_images = match far {
+            Some(far) => [&far.heights, &far.normals, &far.weights_0, &far.weights_1],
+            None => [chunks[0], chunks[1], chunks[2], chunks[3]],
+        };
+        for (frame_slot, set) in descriptor_sets.iter().copied().enumerate() {
+            self.write_terrain_set(
+                set,
+                &images,
+                material_sampler.handle,
+                chunk_sampler.handle,
+                &arrays.params,
+                &chunk_tables[frame_slot],
+                patch_tables[frame_slot]
+                    .buffer
+                    .as_ref()
+                    .expect("patch table initialized"),
+            )?;
+            for (binding, image) in (12..).zip(far_images) {
+                let info = [vk::DescriptorImageInfo::default()
+                    .image_view(image.view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                let write = [vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&info)];
+                unsafe { device.update_descriptor_sets(&write, &[]) };
+            }
+        }
+        Ok((descriptor_pool, descriptor_sets))
+    }
+
+    pub fn clear_terrain_preview(&mut self, id: TerrainId) -> Result<(), RenderError> {
+        let r = self.terrain_resource_mut(id)?;
+        if let Some(old) = r.preview.take() {
+            let serial = r.max_upload_serial;
+            self.retired
+                .retire(RetiredResource::TerrainPreview(old), serial);
+        }
+        Ok(())
+    }
+
+    /// One array slice or card per editor frame. The original sets remain available to Game.
+    pub fn advance_terrain_preview(
+        &mut self,
+        id: TerrainId,
+        desc: &TerrainDesc<'_>,
+        cards: &[(u8, engine_assets::lit::LitTexture)],
+    ) -> Result<bool, RenderError> {
+        validate_terrain_desc(desc)?;
+        let r = self.terrain_resource(id)?;
+        if desc.layers[0].cooked.is_none()
+            || desc.layers.len() != r._arrays.count
+            || desc.layers[0].size != r._arrays.size
+        {
+            return Err(RenderError::InvalidTerrain(
+                "preview layer layout changed".into(),
+            ));
+        }
+        let mut preview = if let Some(p) = self.terrain_resource_mut(id)?.preview.take() {
+            p
+        } else {
+            let r = self.terrain_resource(id)?;
+            let arrays = self.create_layer_arrays(desc)?;
+            let (pool, sets) = self.layer_sets(
+                &arrays,
+                [
+                    &r.chunk_heights,
+                    &r.chunk_normals,
+                    &r.chunk_weights_0,
+                    &r.chunk_weights_1,
+                ],
+                r.far.as_ref(),
+                &r._material_sampler,
+                &r._chunk_sampler,
+                &r.chunk_tables,
+                &r.patch_tables,
+            )?;
+            Box::new(TerrainPreview {
+                _pool: pool,
+                sets,
+                arrays,
+                cards: vec![],
+                next: 0,
+                ready: false,
+            })
+        };
+        let steps = desc.layers.len() * 3;
+        if !preview.ready {
+            let n = preview.next;
+            if n < steps {
+                let serial = self.upload_layer_slice(
+                    &preview.arrays,
+                    &desc.layers[n / 3],
+                    (n / 3) as u32,
+                    n % 3,
+                )?;
+                self.terrain_resource_mut(id)?.max_upload_serial = serial;
+            } else if let Some((ty, t)) = cards.get(n - steps) {
+                let texture = self.create_lit_texture(t)?;
+                let material = self.upload_material(&Material {
+                    base_color_texture: Some(texture),
+                    double_sided: true,
+                    ..Default::default()
+                });
+                self.destroy_texture(texture)?;
+                preview.cards.push((*ty, material?));
+            }
+            preview.next += 1;
+            preview.ready = preview.next >= steps + cards.len();
+        }
+        let ready = preview.ready;
+        self.terrain_resource_mut(id)?.preview = Some(preview);
+        Ok(ready)
     }
 
     /// True while this terrain is live or waiting for frame/upload completion.
@@ -2059,7 +2302,7 @@ impl Renderer {
 
     fn upload_terrain_layer(
         &self,
-        image: &mut DeviceImage,
+        image: &DeviceImage,
         layer: u32,
         size: [u32; 2],
         data: &[u8],
@@ -2387,6 +2630,11 @@ fn validate_terrain_device_support(
         ),
     ];
     for (format, required) in requirements {
+        if desc.layers[0].cooked.is_some()
+            && matches!(format, vk::Format::R8G8B8A8_SRGB | vk::Format::R8_UNORM)
+        {
+            continue;
+        }
         let properties =
             unsafe { instance.get_physical_device_format_properties(physical_device, format) };
         validate_terrain_format_features(properties.optimal_tiling_features, required, format)?;
@@ -2441,6 +2689,9 @@ fn validate_terrain_device_support(
             false,
         ),
     ] {
+        if !is_chunk && desc.layers[0].cooked.is_some() {
+            continue;
+        }
         let [width, height] = if is_chunk {
             [TERRAIN_CHUNK_EXTENT; 2]
         } else {
@@ -2847,6 +3098,15 @@ mod tests {
             .is_err()
         );
         assert!(validate_terrain_image_feature_helper_for_test(required, required).is_ok());
+    }
+
+    #[test]
+    fn patch_growth_rebinds_game_and_scene_only_in_the_reusable_frame_slot() {
+        assert_eq!(
+            patch_sets(&[1, 2], Some(&[11, 12]), 1).collect::<Vec<_>>(),
+            [2, 12]
+        );
+        assert_eq!(patch_sets(&[1, 2], None, 0).collect::<Vec<_>>(), [1]);
     }
 
     #[test]

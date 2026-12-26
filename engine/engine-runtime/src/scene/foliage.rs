@@ -147,19 +147,29 @@ pub(super) fn upload(
             Some(TerrainFoliageKind::Card) => {
                 let path = VirtualPath::parse(source.texture.as_ref().unwrap()).unwrap();
                 let path = path.as_str().to_owned();
-                let data = &assets.textures[&path];
-                let texture = get_or_insert_gpu(
-                    &mut texture_cache.scene,
-                    (path.clone(), TextureColorSpace::Srgb, TextureRole::Color),
-                    || {
-                        renderer.create_texture_with_color_space(
-                            data.width,
-                            data.height,
-                            &data.rgba,
-                            TextureColorSpace::Srgb,
-                        )
-                    },
-                )?;
+                let texture = if let Some((key, t)) = assets.normal_chains.cooked.get(
+                    "",
+                    &MaterialTextureSource::Scene(path.clone()),
+                    Some(LitMap::Base),
+                ) {
+                    get_or_insert_gpu(&mut texture_cache.cooked, key, || {
+                        renderer.create_lit_texture(t)
+                    })?
+                } else {
+                    let data = &assets.textures[&path];
+                    get_or_insert_gpu(
+                        &mut texture_cache.scene,
+                        (path.clone(), TextureColorSpace::Srgb, TextureRole::Color),
+                        || {
+                            renderer.create_texture_with_color_space(
+                                data.width,
+                                data.height,
+                                &data.rgba,
+                                TextureColorSpace::Srgb,
+                            )
+                        },
+                    )?
+                };
                 target.texture = Some(texture);
                 texture_dependencies.insert(texture);
             }

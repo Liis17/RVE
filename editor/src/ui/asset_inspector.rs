@@ -201,6 +201,12 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
         return;
     };
 
+    let playing = state.is_playing();
+    let entries = state.scene.as_ref().unwrap().terrains();
+    let slot = entries.slot_for_path(path).unwrap();
+    state
+        .compression
+        .inspector(ui, (entries.registry_id, slot), playing);
     ui.horizontal(|ui| {
         ui.label(if dirty {
             "Unsaved terrain changes"

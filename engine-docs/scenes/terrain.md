@@ -8,6 +8,12 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 
 For read-only surface queries in world space, see [Lua](../scripting/lua/terrain.md) and [Rust](../scripting/rust/terrain.md).
 
+### Layer and grass textures
+
+The largest width and largest height across all layer maps determine the shared array dimensions. The builder uses bilinear resampling, normalizes normals and reads the red channel for blend height. Albedo variation uses the mean linear color measured before compression. Missing normal and height maps use neutral values. A missing height map keeps height blending disabled for that layer.
+
+[Player archives](../build/archives.md#terrain-data) store albedo and grass cards as BC7 sRGB with linear alpha, blend heights as BC4 and tangent normals as BC5 XY. The shader reconstructs positive Z before rotation. A negative Z after resampling keeps the whole terrain normal array on the original RGBA path. Every compressed texture includes mips down to 1×1. Terrain geometry, elevation, weights, foliage placement, far data and mesh billboards are unchanged.
+
 ### Chunk streaming
 
 The player and separate-process Play load full chunks around the active camera. At greater distances the surface uses a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor, embedded Play and dedicated server keep the whole terrain loaded.

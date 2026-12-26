@@ -4,6 +4,8 @@ Parent: [[Index]]
 
 `engine/engine-scene-render/src/model.rs` переносит цвет, маску и данные ветра [[Engine/EngineTree]] в renderer. Растительность тирейна принимает .rvetree наравне с FBX и glTF.
 
+Функции подготовки карт в engine/engine-scene-render/src/compression.rs доступны с feature compression только сборщику и редактору. После приведения к общему размеру они измеряют линейный цвет, подставляют нейтральные карты и кодируют полные цепочки BC7, BC5 и BC4. Отрицательный Z отключает BC5 на всём тирейне.
+
 ## Назначение
 
 `engine-scene-render` переводит CPU-контракты `engine-scene` и `engine-terrain` в типы `engine-render`. Загрузку исходных данных и срок жизни GPU-ресурсов контролирует вызывающий код. `create_model_mesh` создаёт меш и прикрепляет карточку листопада при необходимости.

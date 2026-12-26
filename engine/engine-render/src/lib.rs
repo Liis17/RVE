@@ -96,10 +96,10 @@ pub use post::{
 };
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
 pub use terrain::{
-    MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_FAR_STEP,
-    TERRAIN_FAR_VERTICES, TERRAIN_PALETTE_SLOTS, TerrainChunkData, TerrainDesc,
+    CookedLayer, MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS,
+    TERRAIN_FAR_STEP, TERRAIN_FAR_VERTICES, TERRAIN_PALETTE_SLOTS, TerrainChunkData, TerrainDesc,
     TerrainFarChunkData, TerrainFrame, TerrainId, TerrainLayerDesc, TerrainTileVariation,
-    TerrainVariationProjections,
+    TerrainVariationProjections, average_srgb_rgba8,
 };
 pub use terrain_gpu::{PreparedTerrainChunk, TerrainChunkFormat};
 use terrain_gpu::{

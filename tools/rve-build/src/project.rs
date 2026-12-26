@@ -1526,6 +1526,15 @@ fn record_terrain_dependencies(
                 walk.preparers.lit.dependency(path, &dependency);
             }
             if extensions == ["png"] {
+                if foliage.kind == Some(engine_terrain::TerrainFoliageKind::Card) {
+                    walk.preparers.lit.dependency(path, &dependency);
+                    walk.preparers
+                        .lit
+                        .roles
+                        .entry(dependency.clone())
+                        .or_default()
+                        .insert(engine_assets::lit::LitMap::Base);
+                }
                 sources
                     .assets
                     .load_texture(&format!("/{dependency}"))
@@ -1582,9 +1591,10 @@ fn record_terrain_dependencies(
         }
     }
 
+    let mut size = [0; 2];
     for texture_path in layer_paths {
         let texture_label = format!("/{texture_path}");
-        sources
+        let texture = sources
             .assets
             .load_texture(&texture_label)
             .map_err(|error| {
@@ -1593,6 +1603,7 @@ fn record_terrain_dependencies(
                     error,
                 )
             })?;
+        size = [size[0].max(texture.width), size[1].max(texture.height)];
         note_dependency(
             walk.trace.as_deref_mut(),
             owner,
@@ -1610,7 +1621,9 @@ fn record_terrain_dependencies(
             walk,
         )?;
     }
-    Ok(())
+    walk.preparers
+        .lit
+        .terrain(sources.assets, path, terrain.desc(), size)
 }
 
 fn read_asset_text(

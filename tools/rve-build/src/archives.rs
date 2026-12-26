@@ -1211,6 +1211,40 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         let registry =
             build_project_archives(&project, &output, BuildCompression::default(), None).unwrap();
         let archive = Archive::open_file(output.join("scene-main.rvepak")).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: output.clone(),
+            source_mode: SourceMode::Registry,
+            ..Default::default()
+        })
+        .unwrap();
+        let assets = Assets::with_resources(resources.handle());
+        let source = "/terrain/island.rveterrain";
+        assert!(assets.lit_manifest(source, 2).is_err());
+        let table = assets.lit_manifest(source, 3).unwrap().unwrap();
+        let meta = table.terrain.unwrap();
+        assert_eq!(meta.size, [2, 2]);
+        assert!(meta.bc5 && !meta.layers[0].1);
+        assert_eq!(table.owner, "scene-main");
+        for e in &table.entries {
+            let tex = assets.lit_payload(&table.owner, e, usize::MAX).unwrap();
+            assert_eq!(tex.levels().count(), 2);
+            assert!(assets.lit_payload("wrong-owner", e, usize::MAX).is_err());
+        }
+        let card = assets
+            .lit_manifest("/textures/grass.png", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.entries[0].map, engine_assets::lit::LitMap::Base);
+        resources.shutdown().unwrap();
+        let check = crate::project::prepare_project_for_check(root.path()).unwrap();
+        assert_eq!(check.assignments, project.assignments);
+        let server = crate::project::prepare_project_for_server_build(root.path()).unwrap();
+        assert!(
+            !server
+                .assignments
+                .keys()
+                .any(|p| p.as_str().starts_with("rve/lit/"))
+        );
         for path in [
             "/textures/grass.png",
             "/rock.fbx",

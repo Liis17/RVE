@@ -269,6 +269,10 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         render_desc.cell_size *= self.cell_multiplier as f32;
         render_desc.lod_base_distance *= self.cell_multiplier as f32;
         let mut resources = FoliageGpuResources::default();
+        // A layer PNG reload also replaces the GPU terrain backing the compression preview.
+        resources
+            .dependencies
+            .extend(crate::terrain_compression::sources(desc).map(str::to_owned));
         let result = (|| {
             for (source, target) in desc
                 .foliage_types
@@ -1789,6 +1793,32 @@ impl SceneRenderer {
         }
         Ok(())
     }
+    pub fn sync_compression(
+        &self,
+        renderer: &mut Renderer,
+        project: &OpenProject,
+        scene: &EditorScene,
+        preview: &mut crate::terrain_compression::Preview,
+        playing: bool,
+        frames: &mut [TerrainFrame],
+    ) {
+        preview.sync(
+            renderer,
+            project,
+            scene.terrains(),
+            |key| {
+                let gpu = self.terrains.get(&key)?;
+                let entry = scene.terrains().by_slot(key.1)?;
+                (!playing
+                    && self.terrains.suspended != Some(key)
+                    && !entry.manifest_render_dirty()
+                    && !self.terrains.uploads.contains_key(&key))
+                .then_some(gpu.id)
+            },
+            frames,
+        );
+    }
+
     pub fn scene_terrain_frames(
         &self,
         scene: &EditorScene,
@@ -1803,6 +1833,7 @@ impl SceneRenderer {
         )
         .into_iter()
         .map(|(id, origin, casts_shadow)| TerrainFrame {
+            compressed_preview: false,
             id,
             origin,
             casts_shadow,
@@ -1861,6 +1892,7 @@ impl SceneRenderer {
         }
         Ok(terrain_draws(&self.terrains, scene.terrains(), instances)
             .map(|(id, instance)| TerrainFrame {
+                compressed_preview: false,
                 id,
                 origin: instance.origin,
                 casts_shadow: instance.casts_shadow,

@@ -1,11 +1,11 @@
 [package]
 name = "rve-build"
-version = "0.39.0"
+version = "0.40.0"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-texture-compressor = { version = "=0.2.4", default-features = false }
+engine-scene-render = { path = "../../engine/engine-scene-render", features = ["compression"] }
 engine-audio = { path = "../../engine/engine-audio", default-features = false }
 engine-assets = { path = "../../engine/engine-assets" }
 blake3.workspace = true

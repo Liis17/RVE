@@ -1032,57 +1032,72 @@ fn prepare_terrain_assets(
             )));
         }
 
-        let layer_paths = desc
-            .layers
-            .iter()
-            .flat_map(|layer| {
-                [
-                    Some(layer.albedo.as_str()),
-                    layer.normal.as_deref(),
-                    layer.height.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-            })
-            .collect::<BTreeSet<_>>();
-        for texture_path in layer_paths {
-            check_scene_interrupted(interrupted)?;
-            if !set.textures.contains_key(texture_path) {
-                let texture = classify_scene_load(load_texture(texture_path), interrupted)
-                    .map_err(|error| match error {
-                        LoadError::Interrupted => LoadError::Interrupted,
-                        LoadError::Failed(message) => {
-                            LoadError::Failed(format!("{texture_path}: {message}"))
-                        }
-                    })?;
-                set.textures.insert(texture_path.to_owned(), texture);
-            }
-        }
-
-        let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
-            let texture = set.textures.get(texture_path).ok_or_else(|| {
-                LoadError::Failed(format!(
-                    "{label}: terrain texture {texture_path} was not loaded"
-                ))
-            })?;
-            Ok(TerrainImage {
-                size: [texture.width, texture.height],
-                rgba: &texture.rgba,
-            })
+        let prepared_maps = if graphical {
+            set.cooked.terrain(
+                &Assets::with_resources(resources.clone()),
+                &path,
+                &desc,
+                load_texture,
+                interrupted,
+            )?
+        } else {
+            None
         };
-        let layers = desc
-            .layers
-            .iter()
-            .map(|layer| {
-                Ok(TerrainLayerImages {
-                    albedo: image(&layer.albedo)?,
-                    normal: layer.normal.as_deref().map(image).transpose()?,
-                    height: layer.height.as_deref().map(image).transpose()?,
+        let layer_maps = if let Some(maps) = prepared_maps {
+            maps
+        } else {
+            let layer_paths = desc
+                .layers
+                .iter()
+                .flat_map(|layer| {
+                    [
+                        Some(layer.albedo.as_str()),
+                        layer.normal.as_deref(),
+                        layer.height.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
                 })
-            })
-            .collect::<Result<Vec<_>, LoadError>>()?;
-        let layer_maps = terrain_layer_maps(&layers)
-            .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+                .collect::<BTreeSet<_>>();
+            for texture_path in layer_paths {
+                check_scene_interrupted(interrupted)?;
+                if !set.textures.contains_key(texture_path) {
+                    let texture = classify_scene_load(load_texture(texture_path), interrupted)
+                        .map_err(|error| match error {
+                            LoadError::Interrupted => LoadError::Interrupted,
+                            LoadError::Failed(message) => {
+                                LoadError::Failed(format!("{texture_path}: {message}"))
+                            }
+                        })?;
+                    set.textures.insert(texture_path.to_owned(), texture);
+                }
+            }
+
+            let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
+                let texture = set.textures.get(texture_path).ok_or_else(|| {
+                    LoadError::Failed(format!(
+                        "{label}: terrain texture {texture_path} was not loaded"
+                    ))
+                })?;
+                Ok(TerrainImage {
+                    size: [texture.width, texture.height],
+                    rgba: &texture.rgba,
+                })
+            };
+            let layers = desc
+                .layers
+                .iter()
+                .map(|layer| {
+                    Ok(TerrainLayerImages {
+                        albedo: image(&layer.albedo)?,
+                        normal: layer.normal.as_deref().map(image).transpose()?,
+                        height: layer.height.as_deref().map(image).transpose()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, LoadError>>()?;
+            terrain_layer_maps(&layers)
+                .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?
+        };
         check_scene_interrupted(interrupted)?;
         for warning in &layer_maps.warnings {
             log::warn!("[terrain] {label}: {warning}");
@@ -1213,6 +1228,96 @@ impl Cooked {
             MaterialTextureSource::Scene(s) => self.scene.get(&(s.clone(), map)),
         }?;
         Some((*id, self.payloads.get(id)?))
+    }
+
+    fn terrain(
+        &mut self,
+        assets: &Assets,
+        path: &str,
+        desc: &TerrainDesc,
+        load: &mut impl FnMut(&str) -> Result<TextureData, String>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<TerrainLayerMaps>, LoadError> {
+        use engine_scene_render::{TerrainLayerMap, terrain_normal};
+        check_scene_interrupted(stop)?;
+        let Some(table) = classify_scene_load(
+            assets.lit_manifest(path, engine_assets::lit::MAX_LIT_ENTRIES - self.entries),
+            stop,
+        )?
+        else {
+            return Ok(None);
+        };
+        let invalid =
+            || LoadError::Failed(format!("/{path}: terrain map table does not match layers"));
+        let meta = table.terrain.ok_or_else(invalid)?;
+        if !meta
+            .layers
+            .iter()
+            .map(|(id, h, _)| (*id, *h))
+            .eq(desc.layers.iter().map(|l| (l.id, l.height.is_some())))
+        {
+            return Err(invalid());
+        }
+        self.entries += table.entries.len();
+        let mut records = table.entries.iter();
+        let mut layers = Vec::new();
+        for (layer, (_, has_height, mean)) in desc.layers.iter().zip(meta.layers) {
+            let mut next = || {
+                check_scene_interrupted(stop)?;
+                let entry = records.next().ok_or_else(invalid)?;
+                classify_scene_load(
+                    self.verify(&table.owner, entry, |limit| {
+                        assets.lit_payload(&table.owner, entry, limit)
+                    })
+                    .map_err(|e| format!("/{path} layer {} {:?}: {e}", layer.id, entry.map)),
+                    stop,
+                )?;
+                let t = &self.payloads[&entry.hash];
+                if [t.width(), t.height()] != meta.size {
+                    return Err(invalid());
+                }
+                Ok(t.clone())
+            };
+            let cooked = engine_render::CookedLayer {
+                albedo: next()?,
+                normal: meta.bc5.then(&mut next).transpose()?,
+                height: next()?,
+                has_height,
+                mean,
+            };
+            let normal = if !meta.bc5
+                && let Some(source) = &layer.normal
+            {
+                check_scene_interrupted(stop)?;
+                let t = classify_scene_load(
+                    load(source).map_err(|e| format!("/{path} {source}: {e}")),
+                    stop,
+                )?;
+                Some(classify_scene_load(
+                    terrain_normal(
+                        TerrainImage {
+                            size: [t.width, t.height],
+                            rgba: &t.rgba,
+                        },
+                        meta.size,
+                    ),
+                    stop,
+                )?)
+            } else {
+                None
+            };
+            layers.push(TerrainLayerMap {
+                albedo: vec![],
+                height: None,
+                normal,
+                cooked: Some(cooked),
+            });
+        }
+        Ok(Some(TerrainLayerMaps {
+            size: meta.size,
+            layers,
+            warnings: vec![],
+        }))
     }
 
     fn verify(

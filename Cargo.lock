@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "engine-assets"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64",
  "bcdec_rs",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.42.0"
+version = "0.43.0"
 dependencies = [
  "ash",
  "engine-assets",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.72.0"
+version = "0.73.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1443,8 +1443,9 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
+ "blake3",
  "engine-assets",
  "engine-files",
  "engine-physics",
@@ -1452,6 +1453,7 @@ dependencies = [
  "engine-scene",
  "engine-terrain",
  "glam",
+ "texture-compressor",
 ]
 
 [[package]]
@@ -4243,7 +4245,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "blake3",
  "engine-assets",
@@ -4257,6 +4259,7 @@ dependencies = [
  "engine-render",
  "engine-resources",
  "engine-scene",
+ "engine-scene-render",
  "engine-script",
  "engine-terrain",
  "libc",
@@ -4264,7 +4267,6 @@ dependencies = [
  "rve-sdk",
  "serde",
  "serde_json",
- "texture-compressor",
  "toml",
  "windows-sys 0.61.2",
 ]
@@ -4281,7 +4283,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "base64",
  "blake3",
