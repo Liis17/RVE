@@ -20,6 +20,7 @@ pub(crate) struct SceneState {
     pub(crate) request: Option<String>,
     /// Запрос штатного завершения приложения, принятый успешным callback.
     pub(crate) quit_requested: bool,
+    pub(crate) terrains: std::collections::HashMap<String, crate::TerrainSnapshot>,
     /// Навигационная сетка текущей сцены.
     pub(crate) navigation: Option<Arc<NavGraph>>,
 }

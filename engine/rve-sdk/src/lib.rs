@@ -13,6 +13,7 @@ mod platform;
 /// Call-scoped runtime scene API (ABI 35).
 pub mod scene;
 mod spline;
+pub mod terrain;
 
 /// Version of this SDK crate, as declared in its `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2169,6 +2170,11 @@ impl<'a> Context<'a> {
     /// Returns call-scoped runtime scene access (ABI 35).
     pub fn scene(&self) -> scene::Scene<'_> {
         scene::Scene { host: self.host }
+    }
+
+    /// Returns read-only world-space terrain queries (ABI 40).
+    pub fn terrain(&self) -> terrain::Terrain<'_> {
+        terrain::Terrain { host: self.host }
     }
 
     /// Returns call-scoped access to the navigation mesh of the current scene (ABI 36).

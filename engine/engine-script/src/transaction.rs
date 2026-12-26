@@ -3318,6 +3318,42 @@ impl ScriptTransaction {
         self.scene_state = state;
     }
 
+    pub(crate) fn terrain_query(
+        &mut self,
+        handle: ObjectHandle,
+        x: f64,
+        z: f64,
+    ) -> Result<crate::terrain::TerrainQuery, rve_sdk::terrain::TerrainError> {
+        use rve_sdk::terrain::TerrainError;
+        if !x.is_finite() || !z.is_finite() {
+            return Err(TerrainError::InvalidPoint);
+        }
+        if self.object_access(handle) != ObjectState::Alive {
+            return Err(TerrainError::InvalidObject);
+        }
+        let object = self
+            .stored_object(handle)
+            .ok_or(TerrainError::InvalidObject)?;
+        let component = object.terrain.as_ref().ok_or(TerrainError::InvalidObject)?;
+        // Terrain components are immutable roots. Do not expose a previous scene during creation.
+        let snapshot = self
+            .writable()
+            .then(|| {
+                self.scene_state
+                    .borrow()
+                    .terrains
+                    .get(component.terrain.as_str())
+                    .cloned()
+            })
+            .flatten();
+        Ok(crate::terrain::TerrainQuery {
+            snapshot,
+            origin: object.transform.position.to_array(),
+            x,
+            z,
+        })
+    }
+
     pub(crate) fn navigation(&self) -> Option<Arc<engine_nav::NavGraph>> {
         self.scene_state.borrow().navigation.clone()
     }

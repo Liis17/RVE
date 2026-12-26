@@ -135,6 +135,7 @@ fn watch(shared: &WatchdogShared, fire: &dyn Fn(), limit: Duration) {
 #[derive(Default)]
 pub struct PlayPrefabs {
     terrain_shapes: ShapeCache,
+    script_terrains: std::collections::HashMap<String, engine_script::TerrainSnapshot>,
     templates: BTreeMap<String, Arc<PrefabTemplate>>,
     catalog: PrefabCatalog,
     /// Исходники lite-скриптов шаблонов; без них `register_prefab` не скомпилирует класс.
@@ -156,22 +157,30 @@ impl PlayPrefabs {
         terrains: &crate::terrain_edit::EditorTerrains,
     ) -> Result<(), String> {
         let mut shapes = ShapeCache::default();
+        let mut snapshots = std::collections::HashMap::new();
         for object in world.objects() {
             let Some(component) = &object.terrain else {
                 continue;
             };
+            let path = component.terrain.as_str();
+            let Some(terrain) = terrains.by_path(path) else {
+                if component.collides {
+                    return Err(format!("terrain {path:?} is not loaded in the editor"));
+                }
+                continue;
+            };
+            snapshots
+                .entry(path.to_owned())
+                .or_insert_with(|| engine_script::TerrainSnapshot::Full(terrain.terrain_arc()));
             if !component.collides {
                 continue;
             }
-            let path = component.terrain.as_str();
-            let terrain = terrains
-                .by_path(path)
-                .ok_or_else(|| format!("terrain {path:?} is not loaded in the editor"))?;
             shapes
                 .insert_terrain(path, terrain.terrain())
                 .map_err(|error| error.to_string())?;
         }
         self.terrain_shapes = shapes;
+        self.script_terrains = snapshots;
         Ok(())
     }
 
@@ -973,6 +982,7 @@ impl PlaySession {
         let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
             mut terrain_shapes,
+            script_terrains,
             templates,
             catalog,
             mut sources,
@@ -1006,6 +1016,7 @@ impl PlaySession {
             },
         )
         .map_err(|error| error.to_string())?;
+        host.set_terrains(script_terrains);
         host.set_enabled_scenes(&enabled_scenes)?;
         host.set_fixed_step_config(
             physics_settings.fixed_hz,
@@ -1661,6 +1672,7 @@ impl PlaySession {
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
         // Старые скрипты уже получили on_destroy с прежней сеткой, новые ещё не запускались.
         self.host.set_navigation(navigation);
+        self.host.set_terrains(prefabs.script_terrains);
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
         }
@@ -1693,7 +1705,7 @@ impl PlaySession {
             physics.warnings = warnings;
         }
         self.pending_ui_images
-            .push((format!("play:scene:{path}"), prefabs.ui_images().clone()));
+            .push((format!("play:scene:{path}"), prefabs.ui.images));
         self.world.recalculate_world_matrices();
         if let Some(audio) = &mut self.audio {
             audio.bridge.scene_replaced(&self.world, &sound_events);
@@ -2305,6 +2317,23 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .height_at(0.25, 0.25)
             .unwrap();
         assert!(expected > original_height);
+        let mut no_collision = editor.view().clone();
+        for object in &mut no_collision.objects {
+            if let Some(component) = &mut object.terrain {
+                component.collides = false;
+            }
+        }
+        let mut play = PlayPrefabs::default();
+        play.prepare_terrain_physics(
+            &World::from_document(&no_collision).unwrap(),
+            editor.terrains(),
+        )
+        .unwrap();
+        let surface = play.script_terrains["memory.rveterrain"]
+            .sample([0.; 3], 0.25, 0.25, false)
+            .unwrap();
+        assert_eq!(surface.height, expected);
+        assert!(!surface.approximate);
         let document = editor.view().clone();
         let world = World::from_document(&document).unwrap();
         let mut prefabs = PlayPrefabs::default();

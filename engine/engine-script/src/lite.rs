@@ -574,6 +574,7 @@ pub(crate) fn create_lua(
     rve.set("destroy", destroy_function(&lua, active_call.clone())?)?;
     rve.set("scene", scene_table(&lua, active_call.clone())?)?;
     rve.set("app", app_table(&lua, active_call.clone())?)?;
+    rve.set("terrain", terrain_table(&lua, active_call.clone())?)?;
     rve.set("nav", nav_table(&lua, active_call.clone())?)?;
     rve.set("prefabs", prefabs_table(&lua, active_call.clone())?)?;
     rve.set("send", send_function(&lua, active_call.clone())?)?;
@@ -5973,6 +5974,78 @@ fn scene_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
         })?,
     )?;
     Ok(scene)
+}
+
+fn terrain_table(lua: &Lua, active: ActiveCall) -> mlua::Result<Table> {
+    fn coordinate(v: Value) -> mlua::Result<f64> {
+        match v {
+            Value::Number(n) => Ok(n),
+            Value::Integer(n) => Ok(n as f64),
+            _ => Err(LuaError::runtime("rve.terrain expects numeric X and Z")),
+        }
+    }
+    fn query(
+        lua: &Lua,
+        active: &ActiveCall,
+        object: Table,
+        x: Value,
+        z: Value,
+    ) -> mlua::Result<crate::terrain::TerrainQuery> {
+        let handle = object_handle_of(lua, &object)?
+            .ok_or_else(|| LuaError::runtime("rve.terrain expects a terrain object"))?;
+        let (x, z) = (coordinate(x)?, coordinate(z)?);
+        with_active_call(active, |tx| {
+            tx.terrain_query(handle, x, z).map_err(LuaError::runtime)
+        })
+    }
+    let terrain = lua.create_table()?;
+    let loaded = active.clone();
+    terrain.set(
+        "is_loaded",
+        lua.create_function(move |lua, (object, x, z): (Table, Value, Value)| {
+            Ok(query(lua, &loaded, object, x, z)?.is_loaded())
+        })?,
+    )?;
+    terrain.set(
+        "sample",
+        lua.create_function(
+            move |lua, (object, x, z, allow): (Table, Value, Value, Value)| {
+                let allow = match allow {
+                    Value::Nil => false,
+                    v => lua_boolean(v, "rve.terrain.sample allow_approximate")?,
+                };
+                let surface = match query(lua, &active, object, x, z)?.sample(allow) {
+                    Ok(s) => s,
+                    Err(miss) => {
+                        return Ok((
+                            None,
+                            Some(match miss {
+                                crate::TerrainMiss::Outside => "outside",
+                                crate::TerrainMiss::NotLoaded => "not_loaded",
+                            }),
+                        ));
+                    }
+                };
+                let table = lua.create_table()?;
+                table.set("height", surface.height)?;
+                table.set("approximate", surface.approximate)?;
+                table.set(
+                    "normal",
+                    vector_table(lua, surface.normal.as_vec3().to_array())?,
+                )?;
+                let layers = lua.create_table()?;
+                for (id, weight) in surface.layers {
+                    let layer = lua.create_table()?;
+                    layer.set("id", id)?;
+                    layer.set("weight", weight)?;
+                    layers.push(layer)?;
+                }
+                table.set("layers", layers)?;
+                Ok((Some(table), None))
+            },
+        )?,
+    )?;
+    Ok(terrain)
 }
 
 /// `rve.nav`: `find_path(from, to)` возвращает `{status, points}` либо `nil` и причину отказа.
