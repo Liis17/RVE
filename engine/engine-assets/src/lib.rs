@@ -30,6 +30,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Версия крейта (SemVer).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -281,11 +282,14 @@ impl Error for AssetError {
     }
 }
 
+type ReadHashes = HashMap<String, blake3::Hash>;
+
 /// Каталог ресурсов и загрузка файлов из него.
 #[derive(Clone, Debug)]
 pub struct Assets {
     root: PathBuf,
     resources: Option<ResourceHandle>,
+    read_hashes: Option<Arc<Mutex<ReadHashes>>>,
 }
 
 impl Assets {
@@ -293,6 +297,7 @@ impl Assets {
         Self {
             root: root.into(),
             resources: None,
+            read_hashes: None,
         }
     }
 
@@ -301,6 +306,7 @@ impl Assets {
         Self {
             root: resources.root().to_owned(),
             resources: Some(resources),
+            read_hashes: None,
         }
     }
 
@@ -366,6 +372,24 @@ impl Assets {
     /// Дерево генерируется из параметров файла и не требует features `fbx` и `gltf`.
     pub fn load_model(&self, asset_path: &str) -> Result<Model, AssetError> {
         self.load_model_cancellable(asset_path, &AtomicBool::new(false))
+    }
+
+    /// Like [`Self::load_model_cancellable`], with BLAKE3 hashes of the exact bytes read
+    /// by this load, including external textures and LOD settings. Keys start with `/`.
+    /// Reading different revisions of one file in the same load fails.
+    pub fn load_model_with_hashes(
+        &self,
+        asset_path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(Model, HashMap<String, blake3::Hash>), AssetError> {
+        let hashes = Arc::new(Mutex::new(HashMap::new()));
+        let tracked = Self {
+            read_hashes: Some(hashes.clone()),
+            ..self.clone()
+        };
+        let model = tracked.load_model_cancellable(asset_path, cancel)?;
+        let hashes = std::mem::take(&mut *hashes.lock().unwrap());
+        Ok((model, hashes))
     }
 
     /// Как [`Self::load_model`], но разбор прерывается с [`AssetError::Cancelled`], как только
@@ -808,15 +832,28 @@ impl Assets {
     }
 
     fn read_asset(&self, asset_path: &str, path: &Path) -> Result<Vec<u8>, AssetError> {
-        let Some(resources) = &self.resources else {
-            return read_legacy(&self.root, path);
+        let bytes = if let Some(resources) = &self.resources {
+            resources
+                .read_all(asset_path)
+                .and_then(|request| request.wait())
+                .map_err(|error| map_resource_error(path, error))?
+        } else {
+            read_legacy(&self.root, path)?
         };
-        let request = resources
-            .read_all(asset_path)
-            .map_err(|error| map_resource_error(path, error))?;
-        request
-            .wait()
-            .map_err(|error| map_resource_error(path, error))
+        if let Some(hashes) = &self.read_hashes {
+            let hash = blake3::hash(&bytes);
+            let previous = hashes
+                .lock()
+                .unwrap()
+                .insert(virtual_asset_path(asset_path), hash);
+            if previous.is_some_and(|old| old != hash) {
+                return Err(AssetError::Decode {
+                    path: path.to_owned(),
+                    message: "asset changed during model load".into(),
+                });
+            }
+        }
+        Ok(bytes)
     }
 
     fn read_model_asset(&self, asset_path: &str, path: &Path) -> Result<Vec<u8>, AssetError> {
@@ -3972,6 +4009,41 @@ mod tests {
             tangent_from_layers([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
             [0.0; 4]
         );
+    }
+
+    #[cfg(feature = "fbx")]
+    #[test]
+    fn model_hashes_cover_only_files_used_by_this_load() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = TempAssets::new("model-hashes");
+        let fbx = quad_fbx(Some("../texture/paint.png"));
+        let png = rgba_png();
+        let lod = b"[[levels]]\nscreen_size=0.5\nratio=0.5\nmax_error=0.1";
+        temp.write("model/test.fbx", fbx.as_bytes());
+        temp.write("model/test.fbx.lod.toml", lod);
+        temp.write("model/paint.png", b"unused fallback");
+        temp.write("texture/paint.png", &png);
+        let assets = temp.assets();
+        let cancel = AtomicBool::new(false);
+        let (model, hashes) = assets
+            .load_model_with_hashes("model/test.fbx", &cancel)
+            .unwrap();
+        assert_eq!(model, assets.load_model("/model/test.fbx").unwrap());
+        assert_eq!(
+            hashes,
+            HashMap::from([
+                ("/model/test.fbx".into(), blake3::hash(fbx.as_bytes())),
+                ("/model/test.fbx.lod.toml".into(), blake3::hash(lod)),
+                ("/texture/paint.png".into(), blake3::hash(&png)),
+            ])
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            assets.load_model_with_hashes("model/test.fbx", &cancel),
+            Err(AssetError::Cancelled { .. })
+        ));
     }
 
     #[cfg(feature = "fbx")]

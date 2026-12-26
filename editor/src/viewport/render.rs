@@ -1,5 +1,6 @@
 //! Подготовка кадра сцены: GPU-кэш ресурсов и команды отрисовки.
 
+pub mod thumbnail;
 use crate::asset_watch::AssetChanges;
 use crate::console::ConsoleLog;
 use crate::materials::MaterialLibrary;
@@ -2602,15 +2603,7 @@ impl SceneRenderer {
                 .get(&(texture_path.as_str().to_owned(), render_space, role))
                 .copied()
                 .flatten();
-            if schema.builtin_lit {
-                if let Some(property) = schema.properties.iter().find(|property| {
-                    property.property.kind == ShaderPropertyKind::Texture && property.slot == slot
-                }) {
-                    set_lit_texture(&mut material, &property.property.name, texture_id);
-                }
-            } else if let Some(target) = material.user_textures.get_mut(slot) {
-                *target = texture_id;
-            }
+            bind_asset_texture(&mut material, &schema, slot, texture_id);
             let revision = self
                 .texture_revisions
                 .get(&(texture_path.as_str().to_owned(), render_space, role))
@@ -4990,7 +4983,7 @@ fn resolved_asset_material(resolved: &ResolvedMaterialAsset, shader: Option<Shad
 }
 
 /// Роль текстуры слота шаблона: `Normal` только у `normal_texture` встроенного Lit.
-fn slot_texture_role(schema: &engine_scene::ShaderSchema, slot: usize) -> TextureRole {
+pub(crate) fn slot_texture_role(schema: &engine_scene::ShaderSchema, slot: usize) -> TextureRole {
     let is_lit_normal = schema.builtin_lit
         && schema.properties.iter().any(|property| {
             property.property.kind == ShaderPropertyKind::Texture
@@ -5004,6 +4997,22 @@ fn slot_texture_role(schema: &engine_scene::ShaderSchema, slot: usize) -> Textur
     }
 }
 
+fn bind_asset_texture(
+    material: &mut Material,
+    schema: &engine_scene::ShaderSchema,
+    slot: usize,
+    texture_id: Option<TextureId>,
+) {
+    if schema.builtin_lit {
+        if let Some(property) = schema.properties.iter().find(|property| {
+            property.property.kind == ShaderPropertyKind::Texture && property.slot == slot
+        }) {
+            set_lit_texture(material, &property.property.name, texture_id);
+        }
+    } else if let Some(target) = material.user_textures.get_mut(slot) {
+        *target = texture_id;
+    }
+}
 fn set_lit_texture(material: &mut Material, name: &str, texture: Option<TextureId>) {
     if let Some(target) = lit_texture_field(material, name) {
         *target = texture;
