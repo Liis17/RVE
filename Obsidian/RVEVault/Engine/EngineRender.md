@@ -464,3 +464,7 @@ GPU particles share `shaders/scene_wind.glsl` with foliage. `ParticleEmitterDesc
 ## Terrain resource retirement query
 
 `Renderer::terrain_resource_allocated(TerrainId)` reports whether the ID is live or still present in the retirement queue. `destroy_terrain` removes the resource from the live table immediately, but the query stays true until all frame slots and its upload serial complete. Unknown and fully released IDs return false; IDs are append-only and are not reused within a renderer. Retired terrain entries retain their ID alongside their resource. The query does not wait for the GPU; callers poll it across frames to budget replacement allocations. Engine-render is 0.35.0 for this additional API. Queue tests verify independent resource identity and both frame/upload completion without a GPU.
+
+## Текстуры Lit в релизе
+
+`Renderer::create_lit_texture` проверяет textureCompressionBC и поддержку конкретного формата, размеров и mip. При отсутствии поддержки bcdec_rs распаковывает уровни в RGBA8. Оба пути копируют готовые уровни через staging с передачей владения очередями. В обычных и bindless материалах parameters.w равен 2 для восстановления Z из XY до применения normal_scale. MipSource::BaseLevel и MipSource::AllLevels задают копии и барьеры независимо от роли карты. Готовые уровни не требуют TRANSFER_SRC.

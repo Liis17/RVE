@@ -140,7 +140,8 @@ mod tests {
 
         assert_eq!(tree(root.path()), before, "проверка не должна писать файлы");
         assert!(text.contains("сцен 2"), "{text}");
-        assert!(text.contains("ресурсов 11"), "{text}");
+        // Eleven originals plus the shared FBX Lit table and its base-color KTX2.
+        assert!(text.contains("ресурсов 13"), "{text}");
         for archive in ["base", "shared", "props", "scene-main"] {
             assert!(text.contains(&format!("архив {archive}:")), "{text}");
         }

@@ -447,6 +447,7 @@ fn material_keeps_alpha_mode_cutoff_factors_and_normal_scale() {
         assert_eq!(
             model.meshes[0].material,
             ModelMaterial {
+                lit_slots: [None; 5],
                 base_color: [0.5, 0.25, 1.0],
                 metallic: 0.75,
                 roughness: 0.5,

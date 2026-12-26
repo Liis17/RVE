@@ -216,6 +216,16 @@ pub(crate) fn build_project_archives(
         );
     }
     if project.model_preparation_mode == ModelPreparationMode::Build
+        && let Err(error) = crate::models::prune_cache_at(
+            &project.project_dir.join(".rve/texture-cache"),
+            "ktx2",
+            MODEL_CACHE_LIMIT_BYTES,
+            |p| fs::remove_file(p),
+        )
+    {
+        eprintln!("Lit cache: {error}");
+    }
+    if project.model_preparation_mode == ModelPreparationMode::Build
         && let Err(error) = prune_audio_cache(&project.project_dir, AUDIO_CACHE_LIMIT_BYTES)
     {
         eprintln!(
@@ -665,6 +675,35 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn lit_scene_keeps_png_and_inherits_its_archive() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-lit-scene").unwrap();
+        create_demo_like_project(root.path());
+        let scene = root.path().join("Assets/scenes/main.rvescene");
+        let source = fs::read_to_string(&scene).unwrap().replace(
+            "[objects.mesh_renderer]",
+            r#"[objects.mesh_renderer]
+ texture = "/textures/main-only.png""#,
+        );
+        fs::write(&scene, source).unwrap();
+        let project = prepare_project(root.path()).unwrap();
+        let original = VirtualPath::parse("/textures/main-only.png").unwrap();
+        let table =
+            VirtualPath::parse(&engine_assets::lit::manifest_path(original.as_str())).unwrap();
+        assert_eq!(project.assignments[&original], project.assignments[&table]);
+        assert_eq!(
+            fs::read(&project.files[&original]).unwrap(),
+            fs::read(root.path().join("Assets/textures/main-only.png")).unwrap()
+        );
+        assert!(
+            project
+                .files
+                .keys()
+                .any(|p| p.as_str().starts_with("rve/lit/v1/scene-main/")
+                    && p.as_str().ends_with(".ktx2"))
+        );
+    }
+
+    #[test]
     fn distribution_archive_contains_ready_model_at_its_original_path() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-ready-model").unwrap();
         create_demo_like_project(project_root.path());
@@ -793,12 +832,64 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
             .unwrap();
         assert!(is_prebuilt_model(&bytes));
         assert_eq!(
-            Assets::with_resources(handle)
+            Assets::with_resources(handle.clone())
                 .load_model("/models/wall.gltf")
                 .unwrap(),
             expected
         );
+        let player = Assets::with_resources(handle);
+        assert!(
+            player
+                .lit_manifest("/textures/wall.png", 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(player.lit_manifest("/models/wall.gltf", 0).is_err());
+        let table = player
+            .lit_manifest("/models/wall.gltf", usize::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.entries.len(), 2);
+        let probes = std::cell::Cell::new(0);
+        let stopped = player.lit_model("/models/wall.gltf", &table.entries, &|| {
+            probes.set(probes.get() + 1);
+            probes.get() > 2 + table.entries.len()
+        });
+        assert!(matches!(
+            stopped,
+            Err(engine_assets::AssetError::Cancelled { .. })
+        ));
+        assert!(
+            player
+                .lit_payload(&table.owner, &table.entries[0], 1)
+                .is_err()
+        );
+        let cooked = player
+            .lit_model("/models/wall.gltf", &table.entries, &|| false)
+            .unwrap();
+        assert!(cooked.textures.is_empty());
+        for e in &table.entries {
+            let t = player.lit_payload(&table.owner, e, usize::MAX).unwrap();
+            assert_eq!(t.map(), e.map);
+            let len = t.blocks().len();
+            assert!(player.lit_payload(&table.owner, e, len).is_ok());
+            assert!(player.lit_payload(&table.owner, e, len - 1).is_err());
+        }
         resources.shutdown().unwrap();
+        let manifest =
+            VirtualPath::parse(&engine_assets::lit::manifest_path("models/wall.gltf")).unwrap();
+        let cold = fs::read(&project.files[&manifest]).unwrap();
+        let warm = prepare_project(root.path()).unwrap();
+        assert_eq!(cold, fs::read(&warm.files[&manifest]).unwrap());
+        write_png(&assets.join("textures/wall.png"), 1, 1, [218, 35, 85, 255]);
+        let changed = prepare_project(root.path()).unwrap();
+        assert_ne!(cold, fs::read(&changed.files[&manifest]).unwrap());
+        let source = VirtualPath::parse("/models/wall.gltf").unwrap();
+        assert_eq!(
+            fs::read(&project.files[&source]).unwrap(),
+            fs::read(&changed.files[&source]).unwrap()
+        );
+        assert_eq!(project.assignments[&source], project.assignments[&manifest]);
 
         fs::write(
             &model,
