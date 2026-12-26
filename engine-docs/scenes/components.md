@@ -448,6 +448,13 @@ The stripe example affects layers 0 and 2. To leave gaps in the stripe, use a ba
 
 Decals affect lighting and screen-space reflections. Only static projectors contribute to reflection probe captures. Masked and transparent surfaces, particles and separately rendered terrain foliage do not receive decals.
 
+- **Limits.** One receiver, a model part or a terrain patch, takes up to 16 projectors with up to 4 different textures. Projectors without a texture do not use a texture slot. The count includes every projector in view whose mask matches and whose box touches the receiver's bounds, so a floor made of one large mesh counts all the marks on it. Above either limit the receiver loses all its decals, and the log repeats a warning while this lasts.
+- **Depth.** The object sits at the center of the box, so half of `size.z` reaches to each side of the surface. Surfaces are not rejected by angle: a side face inside the box gets a stretched image, and a deep box can mark the back of a thin wall. Keep the depth just large enough for the bumps of the surface.
+- **Layers.** The mask tests the `layer` of the object that owns the mesh or terrain. Children do not inherit it. By default a decal also marks characters and debris inside its box.
+- **Temporary marks.** Do not set `static = true` on marks that appear and disappear. In a scene with reflection probes, adding, changing or removing a static projector captures all probes again.
+
+To place marks from a script, see [Leave a crack at the impact point](../physics/scripting.md#leave-a-crack-at-the-impact-point).
+
 ### `volumetric_fog`
 
 Fills a box centered on the object. The object's rotation and scale affect the box. See [volumetric fog](../rendering/volumetric-fog.md).
