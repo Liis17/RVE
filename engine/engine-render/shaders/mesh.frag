@@ -25,7 +25,7 @@ layout(location = 13) flat in uint in_terrain_chunk_slot;
 #ifndef DEPTH_ONLY
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec2 out_velocity;
-#ifdef SSR_MRT
+#ifdef rve_ssr_mrt
 layout(location = 2) out vec4 ssr_normal;
 layout(location = 3) out vec4 ssr_factor;
 layout(location = 4) out vec4 ssr_fallback;
@@ -1293,7 +1293,7 @@ void surface(inout Surface s) { }
 // Depth variants keep the surface above and define their own main.
 #ifndef DEPTH_ONLY
 void main() {
-#ifdef SSR_MRT
+#ifdef rve_ssr_mrt
     ssr_normal = vec4(0.0);
     ssr_factor = vec4(0.0);
     ssr_fallback = vec4(0.0);
@@ -1543,7 +1543,7 @@ void main() {
 #ifdef TREE
     if (RVE_MATERIAL.tree_parameters.x > 0.5) {
         indirect_specular *= LEAF_SPECULAR;
-#ifdef SSR_MRT
+#ifdef rve_ssr_mrt
         base_factor *= LEAF_SPECULAR;
 #endif
     }
@@ -1563,7 +1563,7 @@ void main() {
         vec2 film_brdf = textureLod(sampler2D(brdf_lut, brdf_sampler),
             vec2(ripple_nv, FILM_ROUGHNESS), 0.0).rg;
         indirect_diffuse *= through;
-#ifdef SSR_MRT
+#ifdef rve_ssr_mrt
         base_factor *= through;
 #endif
         indirect_specular = through * indirect_specular
@@ -1577,11 +1577,11 @@ void main() {
     float screen_ao = texelFetch(ao_image, ao_pixel, 0).r;
     indirect_diffuse *= screen_ao;
     indirect_specular *= screen_ao;
-#ifdef SSR_MRT
+#ifdef rve_ssr_mrt
     base_factor *= screen_ao;
 #endif
 #endif
-#ifdef SSR_MRT
+#ifdef rve_ssr_mrt
     ssr_normal = vec4(normalize(mat3(frame.view) * normal), effective_roughness);
     ssr_factor = vec4(base_factor * surface_data.occlusion, 1.0);
     ssr_fallback = vec4(prefiltered * ssr_factor.rgb, 1.0);

@@ -113,7 +113,7 @@ pub(crate) fn compile_surface_variant(
         FRAGMENT_TEMPLATE.to_owned()
     };
     let template = if mrt {
-        template.replacen("#version 450", "#version 450\n#define SSR_MRT 1", 1)
+        template.replacen("#version 450", "#version 450\n#define rve_ssr_mrt 1", 1)
     } else {
         template
     };
@@ -198,9 +198,9 @@ fn inject_surface_source(
                     "#define {} (RVE_USER_VALUES[{}]{})\n",
                     property.name, property.slot, swizzle
                 ));
+                undefs.push_str(&format!("#undef {}\n", property.name));
             }
         }
-        undefs.push_str(&format!("#undef {}\n", property.name));
     }
     let prefix = &template[..marker];
     let suffix = &template[marker + INSERTION_MARKER.len()..];
@@ -381,6 +381,29 @@ mod tests {
         ];
         for bindless in [false, true] {
             compile_surface_shader_for(&source, bindless).unwrap();
+        }
+    }
+
+    #[test]
+    fn texture_named_ssr_mrt_keeps_the_template_outputs() {
+        let mut shader = source(
+            SurfaceLighting::Lit,
+            "void surface(inout Surface s) { s.albedo *= sample_SSR_MRT(s.uv).rgb; }",
+        );
+        shader.properties = vec![SurfaceProperty {
+            name: "SSR_MRT".to_owned(),
+            kind: SurfacePropertyKind::Texture,
+            slot: 0,
+            color_space: Some(TextureColorSpace::Srgb),
+            fallback: SurfaceTextureFallback::White,
+        }];
+        let (generated, ..) = inject_surface_source(FRAGMENT_TEMPLATE, &shader).unwrap();
+        assert!(!generated.contains("#undef SSR_MRT"));
+        for bindless in [false, true] {
+            let mrt = compile_surface_variant(&shader, bindless, true).unwrap();
+            let regular = compile_surface_shader_for(&shader, bindless).unwrap();
+            assert_ne!(mrt.opaque, regular.opaque);
+            assert_ne!(mrt.mask, regular.mask);
         }
     }
 

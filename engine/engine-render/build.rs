@@ -693,7 +693,9 @@ fn main() {
                 .insert("BINDLESS".to_owned(), "1".to_owned());
         }
         if mrt {
-            shader_options.defines.insert("SSR_MRT".into(), "1".into());
+            shader_options
+                .defines
+                .insert("rve_ssr_mrt".into(), "1".into());
         }
         shader_options.defines.extend(
             defines
