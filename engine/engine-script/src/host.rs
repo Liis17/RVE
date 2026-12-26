@@ -1420,6 +1420,8 @@ impl ScriptHost {
             .map(|object| object.id.clone())
             .collect();
         self.retire_bodies(world, &doomed);
+        // Не переносим в новую сцену команды из on_disable/on_destroy старой.
+        let queued_characters = self.transaction.characters.queue.len();
         self.call_destroy_instances(world, &doomed, time);
         // Проверка и план выполнены выше на копии с теми же слотами: отказ здесь означает ошибку
         // в инварианте, а не в данных сцены. Экземпляры новой сцены уже созданы, поэтому
@@ -1448,7 +1450,7 @@ impl ScriptHost {
             self.actions = actions;
             self.deferred_player_input = None;
         }
-        self.reset_characters(world);
+        self.reset_characters(world, queued_characters);
         self.scene_state.borrow_mut().current = scene_name.to_owned();
         Ok(replacement)
     }
@@ -1629,6 +1631,7 @@ impl ScriptHost {
         if self.started || self.destroyed {
             return;
         }
+        self.sync_player_control(world, true);
         self.started = true;
         self.frame_time = frame_time;
         let time = ScriptTime {
@@ -1772,7 +1775,7 @@ impl ScriptHost {
         self.due_coroutines.clear();
         self.remove_all_commands();
         self.release_all_pending(world);
-        self.reset_characters(world);
+        self.reset_characters(world, 0);
         self.process_save_acknowledgements();
         if let Some(writer) = self.save_writer.take() {
             let generation = self.save_generation();

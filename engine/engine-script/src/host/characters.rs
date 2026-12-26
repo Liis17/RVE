@@ -53,13 +53,14 @@ enum Look {
 }
 
 impl Control {
-    fn command(&mut self, command: CharacterCommand) {
+    fn command(&mut self, command: CharacterCommand, motor: &mut Locomotion) {
         match command {
             CharacterCommand::Move(direction) => self.movement = Some(direction.with_y(0.0)),
             CharacterCommand::Run(run) => self.run = run,
             CharacterCommand::Crouch(crouch) => self.crouch = crouch,
             CharacterCommand::Jump => self.jump = true,
             CharacterCommand::Stop => {
+                motor.cancel_windup();
                 self.movement = Some(Vec3::ZERO);
                 self.jump = false;
                 self.run = false;
@@ -74,8 +75,8 @@ impl Control {
 }
 
 impl ScriptHost {
-    pub(super) fn reset_characters(&mut self, world: &World) {
-        self.transaction.characters = CharacterData::default();
+    pub(super) fn reset_characters(&mut self, world: &World, queued_before_teardown: usize) {
+        let mut queue = std::mem::take(&mut self.transaction.characters).queue;
         if self.destroyed {
             if self.characters.controlled.is_some() {
                 self.cursor = ScriptCursor::default();
@@ -83,12 +84,23 @@ impl ScriptHost {
             self.characters = Characters::default();
             return;
         }
+        // cancel_requests_of уже освободил резервы удалённых владельцев.
+        // Сохраняем порядок команд для ещё загружающихся префабов.
+        queue.truncate(queued_before_teardown);
+        queue.retain(|request| match request {
+            Request::Command(h, command) => {
+                world.is_reserved(*h)
+                    && command
+                        .target()
+                        .is_none_or(|t| world.is_alive(t) || world.is_reserved(t))
+            }
+            Request::Noise(_) => false,
+        });
+        self.transaction.characters.queue = queue;
         self.characters.invalidate_objects();
         self.characters.npcs.clear();
         self.characters.players.clear();
-        if self.characters.controlled.take().is_some() {
-            self.cursor = world.active_camera_cursor().into();
-        }
+        self.sync_player_control(world, true);
         self.characters.animation.clear();
         self.characters.bodies.retain(|&handle, body| {
             if !world.is_alive(handle) {
@@ -102,7 +114,36 @@ impl ScriptHost {
         });
     }
 
+    // При загрузке назначаем курсор до on_start. Дальше не перезаписываем
+    // настройки скриптов и Esc, пока не сменился управляемый игрок.
+    pub(super) fn sync_player_control(&mut self, world: &World, loading: bool) {
+        let player = world.object(world.active_camera()).and_then(|camera| {
+            let parent = camera.parent?;
+            let player = world.object(parent)?.player_controller.as_deref()?;
+            (player.camera == camera.id).then_some(parent)
+        });
+        let controlled = player.filter(|&parent| {
+            let net = self.net.borrow();
+            world.active_in_hierarchy(world.active_camera()) == Some(true)
+                && local_motor(world, &net, parent)
+                && net.mode() != NetMode::Server
+                && net
+                    .object(parent)
+                    .and_then(|state| state.owner)
+                    .is_none_or(|owner| Some(owner) == net.local_peer())
+        });
+        if self.characters.controlled != controlled || (loading && player.is_some()) {
+            self.cursor = if player.is_some() && controlled.is_none() {
+                ScriptCursor::default()
+            } else {
+                world.active_camera_cursor().into()
+            };
+            self.characters.controlled = controlled;
+        }
+    }
+
     pub(super) fn update_characters(&mut self, world: &mut World, dt: f32) {
+        self.sync_player_control(world, false);
         self.transaction.characters.events.clear();
         if !dt.is_finite() || dt <= 0.0 {
             self.characters.fresh_input = false;
@@ -295,38 +336,11 @@ impl Characters {
         data.statuses.clear();
         if self.handles.is_empty() && !self.sensors && data.queue.is_empty() {
             data.perception = Default::default();
-            if self.controlled.take().is_some() {
-                host.cursor = world.active_camera_cursor().into();
-            }
             return;
         }
         world.recalculate_world_matrices();
         let input = host.player_input();
-        let controlled = world.object(world.active_camera()).and_then(|camera| {
-            let parent = camera.parent?;
-            let player = world.object(parent)?.player_controller.as_deref()?;
-            let net = host.net.borrow();
-            (player.camera == camera.id
-                && world.active_in_hierarchy(camera.handle) == Some(true)
-                && local_motor(world, &net, parent)
-                && net.mode() != NetMode::Server
-                && net
-                    .object(parent)
-                    .and_then(|state| state.owner)
-                    .is_none_or(|owner| Some(owner) == net.local_peer()))
-            .then_some(parent)
-        });
-        if self.controlled != controlled {
-            if self.controlled.is_some()
-                && controlled.is_none()
-                && world.object(world.active_camera()).and_then(|o| o.parent) == self.controlled
-            {
-                host.cursor = ScriptCursor::default();
-            } else if self.controlled.is_some() {
-                host.cursor = world.active_camera_cursor().into();
-            }
-            self.controlled = controlled;
-        }
+        let controlled = self.controlled;
         let data = &mut host.transaction.characters;
         let mut overflow = false;
         let mut commands = data.commands(world, &host.physics.borrow(), &mut overflow);
@@ -378,11 +392,11 @@ impl Characters {
                             next
                         }
                         CharacterCommand::Move(_) | CharacterCommand::Stop => {
-                            control.command(command);
+                            control.command(command, &mut body.motor);
                             NpcCommand::Stop
                         }
                         _ => {
-                            control.command(command);
+                            control.command(command, &mut body.motor);
                             continue;
                         }
                     };
@@ -432,7 +446,7 @@ impl Characters {
                     if let CharacterCommand::Camera(next) = command {
                         mode = next;
                     } else {
-                        control.command(command);
+                        control.command(command, &mut body.motor);
                     }
                 }
                 if mode != player.mode && mode == PlayerCameraMode::FirstPerson {

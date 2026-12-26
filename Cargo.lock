@@ -1247,6 +1247,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-locomotion"
+version = "0.1.0"
+dependencies = [
+ "engine-physics",
+ "engine-scene",
+ "glam",
+]
+
+[[package]]
 name = "engine-mcp"
 version = "0.2.0"
 dependencies = [
@@ -1256,15 +1265,6 @@ dependencies = [
  "getrandom 0.4.3",
  "serde_json",
  "tiny_http",
-]
-
-[[package]]
-name = "engine-locomotion"
-version = "0.1.0"
-dependencies = [
- "engine-physics",
- "engine-scene",
- "glam",
 ]
 
 [[package]]

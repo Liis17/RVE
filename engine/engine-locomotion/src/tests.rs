@@ -143,6 +143,37 @@ fn suspension_keeps_the_capsule_but_drops_momentum_and_queued_jump() {
 }
 
 #[test]
+fn cancelling_windup_rearms_jump_but_does_not_change_a_flight() {
+    let mut actor = Locomotion::new(mika(), 0.0, true);
+    let mut rig = Rig::new([floor(0.0)]);
+    let jump = Intent {
+        jump: true,
+        direction: Vec3::X,
+        ..Default::default()
+    };
+    assert_eq!(
+        tick(&mut actor, &mut rig, jump, 60).state,
+        MotionState::Windup
+    );
+    actor.cancel_windup();
+    assert_eq!(
+        tick(&mut actor, &mut rig, jump, 60).state,
+        MotionState::Windup
+    );
+    let mut events = Vec::new();
+    for _ in 0..90 {
+        let frame = tick(&mut actor, &mut rig, Intent::default(), 60);
+        events.extend(frame.events.into_iter().map(|e| e.kind));
+        if !frame.grounded {
+            let before = actor;
+            actor.cancel_windup();
+            assert_eq!(actor, before);
+        }
+    }
+    assert_eq!(events, [EventKind::Jump, EventKind::LightLanding]);
+}
+
+#[test]
 fn one_jump_survives_substeps_and_lands_audibly_at_all_frame_rates() {
     for hz in [30, 60, 144] {
         let mut actor = Locomotion::new(mika(), 0.0, true);

@@ -195,6 +195,13 @@ impl Locomotion {
         };
     }
 
+    /// Отменяет подготовку к прыжку до толчка, не меняя скорость в полёте.
+    pub fn cancel_windup(&mut self) {
+        if self.windup.take().is_some() {
+            self.jump_held = false;
+        }
+    }
+
     pub fn yaw_deg(&self) -> f32 {
         self.yaw_deg
     }

@@ -27,6 +27,13 @@ id="other"
 [objects.camera]
 "#;
 
+fn locked_player() -> String {
+    PLAYER.replace(
+        "active=true",
+        "active=true\ncursor={hide_on_start=true,lock_on_start=true}",
+    )
+}
+
 fn scene(text: &str) -> World {
     let doc = SceneDocument::parse(
         "characters.rvescene",
@@ -163,6 +170,74 @@ fn jump_and_view_are_edges_even_with_pause_and_multiple_fixed_callbacks() {
         0.84
     );
     assert!(host.drain_physics_commands().is_empty());
+}
+
+#[test]
+fn stop_cancels_windup_in_command_order_for_both_roles() {
+    let (mut host, mut world, player) = setup(
+        r#"
+[[objects]]
+id="guard"
+[objects.transform]
+position=[3.0,0.9,0.0]
+[objects.character_controller]
+[objects.npc_controller]
+"#,
+    );
+    let actors = [player, world.handle("guard").unwrap()];
+    let commands = |host: &mut ScriptHost, world: &mut World, list: &[CharacterCommand]| {
+        callback(host, world, |tx| {
+            for h in actors {
+                for command in list {
+                    tx.character_command(h, command.clone()).unwrap();
+                }
+            }
+            true
+        });
+    };
+    use CharacterCommand::{Jump, Stop};
+    use engine_locomotion::MotionState;
+    step(&mut host, &mut world, 0.02);
+    commands(&mut host, &mut world, &[Jump]);
+    step(&mut host, &mut world, 0.04);
+    for h in actors {
+        assert_eq!(
+            host.transaction.character_frame(h).unwrap().state,
+            MotionState::Windup
+        );
+    }
+    commands(&mut host, &mut world, &[Stop]);
+    for _ in 0..4 {
+        step(&mut host, &mut world, 0.04);
+        for h in actors {
+            assert_eq!(
+                host.transaction.character_frame(h).unwrap().state,
+                MotionState::Grounded
+            );
+            assert!(host.transaction.character_events(h).is_empty());
+        }
+    }
+    commands(&mut host, &mut world, &[Jump, Stop]);
+    step(&mut host, &mut world, 0.04);
+    for h in actors {
+        assert_eq!(
+            host.transaction.character_frame(h).unwrap().state,
+            MotionState::Grounded
+        );
+    }
+    commands(&mut host, &mut world, &[Stop, Jump]);
+    step(&mut host, &mut world, 0.11);
+    for h in actors {
+        assert_eq!(
+            host.transaction.character_frame(h).unwrap().state,
+            MotionState::Rising
+        );
+    }
+    commands(&mut host, &mut world, &[Stop]);
+    step(&mut host, &mut world, 0.04);
+    for h in actors {
+        assert!(host.transaction.character_frame(h).unwrap().velocity.y > 0.0);
+    }
 }
 
 #[test]
@@ -538,25 +613,38 @@ position=[0.0,0.86,2.0]
     assert_eq!(host.characters.bodies.len(), 1);
 }
 
-#[test]
-fn patrol_survives_heavy_spawn_but_not_cancelled_reservations() {
-    use crate::npc::PatrolStop;
-    const PATH: &str = "guard.rveprefab";
-    let mut world = scene(PLAYER);
+const GUARD_PATH: &str = "guard.rveprefab";
+
+fn heavy_host(world: &World, sources: &BTreeMap<String, String>) -> ScriptHost {
     let mut options = ScriptLoadOptions::default();
     options.prefabs.insert(
-        PATH,
+        GUARD_PATH,
         PrefabSpec {
             kind: PrefabKind::Heavy,
             max_instances: None,
         },
     );
-    let mut host =
-        ScriptHost::load_with_options(&world, "level", &BTreeMap::new(), None, options).unwrap();
+    ScriptHost::load_with_options(world, "level", sources, None, options).unwrap()
+}
+
+fn register_guard(host: &mut ScriptHost, world: &World) {
+    let path = VirtualPath::parse(GUARD_PATH).unwrap();
+    let template = PrefabTemplate::load(&path, &mut |_: &VirtualPath| Ok(
+        "[[objects]]\nid='guard'\n[objects.transform]\nposition=[4.0,0.9,0.0]\n[objects.character_controller]\n[objects.npc_controller]\n".to_owned()
+    )).unwrap();
+    host.register_prefab(world, GUARD_PATH, Arc::new(template), &BTreeMap::new())
+        .unwrap();
+}
+
+#[test]
+fn patrol_survives_heavy_spawn_but_not_cancelled_reservations() {
+    use crate::npc::PatrolStop;
+    let mut world = scene(PLAYER);
+    let mut host = heavy_host(&world, &BTreeMap::new());
     let mut handles = Vec::new();
     callback(&mut host, &mut world, |tx| {
         for _ in 0..3 {
-            let handle = tx.spawn(PATH, SpawnArgs::default()).unwrap();
+            let handle = tx.spawn(GUARD_PATH, SpawnArgs::default()).unwrap();
             tx.character_command(
                 handle,
                 CharacterCommand::Navigate(NpcCommand::Patrol(vec![PatrolStop {
@@ -575,12 +663,7 @@ fn patrol_survives_heavy_spawn_but_not_cancelled_reservations() {
     step(&mut host, &mut world, 0.02);
     assert!(world.is_reserved(handles[0]));
     assert!(!world.is_reserved(handles[1]));
-    let path = VirtualPath::parse(PATH).unwrap();
-    let template = PrefabTemplate::load(&path, &mut |_: &VirtualPath| Ok(
-        "[[objects]]\nid='guard'\n[objects.transform]\nposition=[4.0,0.9,0.0]\n[objects.character_controller]\n[objects.npc_controller]\n".to_owned()
-    )).unwrap();
-    host.register_prefab(&world, PATH, Arc::new(template), &BTreeMap::new())
-        .unwrap();
+    register_guard(&mut host, &world);
     step(&mut host, &mut world, 0.02);
     assert!(world.is_alive(handles[0]));
     attach(&mut host, &world);
@@ -604,8 +687,87 @@ fn patrol_survives_heavy_spawn_but_not_cancelled_reservations() {
 }
 
 #[test]
+fn scene_replacement_keeps_only_commands_for_surviving_heavy_spawns() {
+    let mut world = scene(
+        r#"
+[[assets]]
+path="/keep.lua"
+[[assets]]
+path="/old.lua"
+[[objects]]
+id="director"
+keep_on_load=true
+[[objects.lite_scripts]]
+path="/keep.lua"
+[[objects]]
+id="vanishing"
+[[objects.lite_scripts]]
+path="/old.lua"
+[[objects]]
+id="menu"
+[objects.camera]
+"#,
+    );
+    let sources = BTreeMap::from([
+        (
+            "keep.lua".into(),
+            r#"return {on_start=function()
+            local guard = rve.spawn("guard.rveprefab", {id="staying"})
+            guard:character_stop()
+            guard:character_move(0,0,-1)
+            local old = rve.find("vanishing")
+            guard:look_at_object(old)
+            guard:watch(old)
+            guard:chase(old)
+            guard:emit_noise(10)
+        end}"#
+                .into(),
+        ),
+        (
+            "old.lua".into(),
+            r#"return {
+            on_start=function()
+                rve.spawn("guard.rveprefab", {id="cancelled"}):character_move(1,0,0)
+            end,
+            on_destroy=function()
+                rve.emit_noise(0,0,0,10)
+            end
+        }"#
+            .into(),
+        ),
+    ]);
+    let mut host = heavy_host(&world, &sources);
+    step(&mut host, &mut world, 0.02);
+    let events = host.drain_events();
+    assert!(events.is_empty(), "{events:?}");
+    let staying = host.lifecycle.borrow().pending_ids["staying"];
+    let cancelled = host.lifecycle.borrow().pending_ids["cancelled"];
+    assert!(world.is_reserved(staying) && world.is_reserved(cancelled));
+    host.replace_scene(
+        &mut world,
+        scene(PLAYER),
+        &BTreeMap::new(),
+        "next",
+        ScriptTime::default(),
+    )
+    .unwrap();
+    let events = host.drain_events();
+    assert!(events.is_empty(), "{events:?}");
+    assert!(world.is_reserved(staying) && !world.is_reserved(cancelled));
+    assert_eq!(host.transaction.characters.queue.len(), 2);
+    register_guard(&mut host, &world);
+    step(&mut host, &mut world, 0.02);
+    attach(&mut host, &world);
+    step(&mut host, &mut world, 0.1);
+    assert!(host.transaction.characters.queue.is_empty());
+    assert_eq!(world.handle("staying"), Some(staying));
+    assert!(world.world_position(staying).unwrap().z < -0.1);
+    assert!(world.handle("cancelled").is_none());
+}
+
+#[test]
 fn remote_owner_does_not_get_a_second_motor_or_local_input() {
-    let mut world = scene(&PLAYER.replace(
+    let mut world = scene(&locked_player().replace(
         "[objects.character_controller]",
         "[objects.network_identity]\nauthority='owner'\n[objects.character_controller]",
     ));
@@ -625,9 +787,14 @@ fn remote_owner_does_not_get_a_second_motor_or_local_input() {
     step(&mut host, &mut world, 0.1);
     assert!(host.transaction.character_frame(h).is_none());
     assert_eq!(world.world_position(h).unwrap().z, 0.0);
+    assert_eq!(host.cursor(), ScriptCursor::default());
     host.set_object_net(h, NetId::scene(5).unwrap(), Some(1));
     step(&mut host, &mut world, 0.1);
     assert!(world.world_position(h).unwrap().z < -0.1);
+    assert!(host.cursor().locked);
+    host.set_object_net(h, NetId::scene(5).unwrap(), Some(2));
+    step(&mut host, &mut world, 0.02);
+    assert_eq!(host.cursor(), ScriptCursor::default());
     host.replace_scene(
         &mut world,
         scene(PLAYER),
@@ -710,15 +877,26 @@ fn entering_game_from_actionless_menu_enables_default_player_input() {
     assert!(host.characters.handles.is_empty());
     host.replace_scene(
         &mut world,
-        scene(PLAYER),
+        scene(&locked_player()),
         &BTreeMap::new(),
         "game",
         ScriptTime::default(),
     )
     .unwrap();
     attach(&mut host, &world);
-    host.set_input(input(&[Key::W]));
+    let mut movement = input(&[Key::W]);
+    movement.add_mouse_delta(100.0, 0.0);
+    host.set_input(movement);
     step(&mut host, &mut world, 0.1);
+    assert!(host.cursor().locked && !host.cursor().visible);
+    assert_ne!(
+        world
+            .local_transform(world.handle("player").unwrap())
+            .unwrap()
+            .rotation_deg
+            .y,
+        0.0
+    );
     assert!(
         world
             .world_position(world.handle("player").unwrap())
@@ -726,4 +904,46 @@ fn entering_game_from_actionless_menu_enables_default_player_input() {
             .z
             < -0.1
     );
+}
+
+#[test]
+fn player_camera_cursor_is_set_before_start_and_only_when_control_changes() {
+    let mut world = scene(&format!(
+        r#"
+[[assets]]
+path="/cursor.lua"
+{}
+[[objects]]
+id="script"
+[[objects.lite_scripts]]
+path="/cursor.lua"
+"#,
+        locked_player()
+    ));
+    let sources = BTreeMap::from([(
+        "cursor.lua".into(),
+        r#"return {on_start=function()
+        assert(rve.input.cursor_locked() and not rve.input.cursor_visible())
+        rve.input.set_cursor_locked(false)
+        rve.input.set_cursor_visible(true)
+    end}"#
+            .into(),
+    )]);
+    let mut host = ScriptHost::load(&world, "game", &sources, None).unwrap();
+    attach(&mut host, &world);
+    for _ in 0..2 {
+        step(&mut host, &mut world, 0.02);
+        assert_eq!(host.cursor(), ScriptCursor::default());
+    }
+    let events = host.drain_events();
+    assert!(events.is_empty(), "{events:?}");
+    world
+        .set_active_camera(world.handle("other").unwrap())
+        .unwrap();
+    step(&mut host, &mut world, 0.02);
+    world
+        .set_active_camera(world.handle("eyes").unwrap())
+        .unwrap();
+    step(&mut host, &mut world, 0.02);
+    assert!(host.cursor().locked && !host.cursor().visible);
 }
