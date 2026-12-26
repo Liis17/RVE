@@ -135,12 +135,7 @@ fn messages(host: &mut ScriptHost) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn lua_and_rust_agree_on_exact_far_missing_and_invalid_queries() {
-    let module = rve_sdk::script_module! {"Probe"=>probe};
-    // SAFETY: the SDK macro returns a process-lifetime descriptor.
-    let library = unsafe { crate::ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
-    let t = ground();
+fn far_grid(t: &Terrain) -> Arc<TerrainFar> {
     let sources = t
         .chunks()
         .map(|(&c, chunk)| {
@@ -153,7 +148,55 @@ fn lua_and_rust_agree_on_exact_far_missing_and_invalid_queries() {
             )
         })
         .collect();
-    let far = Arc::new(TerrainFar::from_terrain(&t, None, &sources).unwrap());
+    Arc::new(TerrainFar::from_terrain(t, None, &sources).unwrap())
+}
+
+#[test]
+fn fractional_seam_uses_only_the_canonical_chunks_residency_and_hash() {
+    use crate::TerrainMiss;
+    for index in [1, -1] {
+        let left = ChunkCoord::new(index - 1, 0);
+        let right = ChunkCoord::new(index, 0);
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(7, "grass", "grass.png")]);
+        desc.chunks = vec![left, right];
+        desc.cell_size = 0.3;
+        let origin = [100., 0., 0.];
+        let x = f64::from(origin[0]) + f64::from(index * 256) * desc.cell_size;
+        let t = Terrain::new(desc).unwrap();
+        let far = far_grid(&t);
+        let view = |loaded, stale| TerrainSnapshot::Streaming {
+            far: far.clone(),
+            chunks: Arc::new([(loaded, Arc::new(t.chunk(loaded).unwrap().clone()))].into()),
+            stale: Arc::new(if stale {
+                [left].into()
+            } else {
+                Default::default()
+            }),
+        };
+        let a = view(left, false);
+        assert!(a.is_loaded(origin, x, 1.));
+        assert!(!a.sample(origin, x, 1., true).unwrap().approximate);
+        let b = view(right, false);
+        assert!(!b.is_loaded(origin, x, 1.));
+        assert_eq!(b.sample(origin, x, 1., false), Err(TerrainMiss::NotLoaded));
+        assert!(b.sample(origin, x, 1., true).unwrap().approximate);
+        let stale = view(right, true);
+        assert_eq!(
+            stale.sample(origin, x, 1., true),
+            Err(TerrainMiss::NotLoaded)
+        );
+        assert!(!stale.is_loaded(origin, x.next_down(), 1.));
+        assert!(stale.is_loaded(origin, x.next_up(), 1.));
+    }
+}
+
+#[test]
+fn lua_and_rust_agree_on_exact_far_missing_and_invalid_queries() {
+    let module = rve_sdk::script_module! {"Probe"=>probe};
+    // SAFETY: the SDK macro returns a process-lifetime descriptor.
+    let library = unsafe { crate::ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
+    let t = ground();
+    let far = far_grid(&t);
     for (label, snapshot) in [
         ("exact", Some(TerrainSnapshot::Full(t))),
         (

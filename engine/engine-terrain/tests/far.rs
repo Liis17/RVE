@@ -78,6 +78,39 @@ fn full_palette_uses_ids_instead_of_slot_order() {
 }
 
 #[test]
+fn fractional_world_edges_keep_their_owner_and_distinguish_adjacent_floats() {
+    use engine_terrain::SurfacePoint;
+    let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+    desc.cell_size = 0.3;
+    let c = ChunkCoord::new(0, 0);
+    desc.chunks = vec![c];
+    let t = Terrain::new(desc).unwrap();
+    let far = full(&t);
+    for offset in [100., -100.] {
+        let size = far.cell_size();
+        let edge = f64::from(offset) + CHUNK_CELLS as f64 * size;
+        let inside = f64::from(offset) + 1.;
+        for along_x in [true, false] {
+            let point = |axis| {
+                let (x, z) = if along_x {
+                    (axis, inside)
+                } else {
+                    (inside, axis)
+                };
+                SurfacePoint::locate([offset, 0., offset], x, z, size, far.height_step(), |k| {
+                    k == c
+                })
+            };
+            let p = point(edge).expect("the last vertex belongs to the outer edge");
+            assert!(!p.exact(t.chunk(c).unwrap()).unwrap().approximate);
+            assert!(p.approximate(far.chunk(c).unwrap()).unwrap().approximate);
+            assert!(point(edge.next_down()).is_some());
+            assert!(point(edge.next_up()).is_none());
+        }
+    }
+}
+
+#[test]
 fn world_samples_choose_manifest_cell_before_residency() {
     use engine_terrain::SurfacePoint;
     let terrain = terrain(&BLOCK);

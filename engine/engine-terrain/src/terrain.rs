@@ -43,8 +43,8 @@ impl SurfacePoint {
         step: f64,
         contains: impl Fn(ChunkCoord) -> bool,
     ) -> Option<Self> {
-        let (gx, fx) = grid_coordinate(x - f64::from(origin[0]), size)?;
-        let (gz, fz) = grid_coordinate(z - f64::from(origin[2]), size)?;
+        let (gx, fx) = surface_coordinate(x, origin[0], size)?;
+        let (gz, fz) = surface_coordinate(z, origin[2], size)?;
         for (cx, u) in adjacent_cells(gx, fx).into_iter().flatten() {
             let Some((x, lx)) = crate::global_cell_location(cx) else {
                 continue;
@@ -1606,8 +1606,27 @@ fn point_rect(x: i64, z: i64) -> Result<GridRect, TerrainError> {
     ))
 }
 
+fn surface_coordinate(world: f64, origin: f32, cell_size: f64) -> Option<(i64, f64)> {
+    let origin = f64::from(origin);
+    let grid = (world - origin) / cell_size;
+    let nearest = grid.round();
+    let edge = origin + nearest * cell_size;
+    // Inverting the translation and scale can round a seam or its neighbors
+    // onto the wrong side. Only the reconstructed world coordinate is a seam.
+    split_grid_coordinate(if world == edge {
+        nearest
+    } else if world < edge {
+        grid.min(nearest.next_down())
+    } else {
+        grid.max(nearest.next_up())
+    })
+}
+
 fn grid_coordinate(world: f64, cell_size: f64) -> Option<(i64, f64)> {
-    let grid = world / cell_size;
+    split_grid_coordinate(world / cell_size)
+}
+
+fn split_grid_coordinate(grid: f64) -> Option<(i64, f64)> {
     if !grid.is_finite() || grid < i64::MIN as f64 || grid >= i64::MAX as f64 {
         return None;
     }
