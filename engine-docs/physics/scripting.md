@@ -1219,6 +1219,102 @@ fn create(_: &Params) -> Result<Box<dyn Script>, String> { Ok(Box::new(Sensor(fa
 rve_sdk::export_scripts! { "Sensor" => create, }
 ```
 
+### Leave a crack at the impact point
+
+Cast a ray from the striking object along its local −Z and put a [decal](../scenes/components.md#decal) on the first surface of the floor layer. Give that layer a name in `project.rveproject`.
+
+```toml
+[layers]
+names = ["Default", "UI", "Floor"]
+```
+
+Set `layer = 2` on every object that should crack, including walls and terrain. The object needs both a visible surface and a collider. Leave characters and debris on other layers. Bit 2 of a mask has the value 4. The script uses it to find the surface and the decal uses it to skip everything else inside the box.
+
+Save the mark as `Assets/prefabs/crack.rveprefab`. The material needs a base color texture with a transparent background.
+
+```toml
+[[assets]]
+path = "/materials/crack.rvemat"
+
+[[objects]]
+id = "crack"
+[objects.decal]
+size = [1.0, 1.0, 0.2]
+material = "/materials/crack.rvemat"
+layer_mask = 4
+```
+
+Declare the prefab in the scene. When a new mark exceeds `max_instances`, the oldest one is removed. Twelve marks leave room for four other decals on the same floor.
+
+```toml
+[[assets]]
+path = "/prefabs/crack.rveprefab"
+max_instances = 12
+```
+
+Attach the script to an object aimed at the surface, for example an empty child of a camera or weapon. It strikes twice a second. Replace the timer with your attack event. `raycast_all` sorts hits by distance and accepts a layer mask, unlike the single `raycast`. `look_rotation` points local +Z along the normal, so the decal projects into the surface. The top of the image follows the striker's local +Y. Pass another direction along the surface to turn the crack with the swing. In Lua, math functions return userdata, while queries and spawn options take plain tables, hence the two helpers.
+
+```lua
+local Strike = {}
+local FLOOR = 4
+local function vec(v) return rve.vec3(v.x, v.y, v.z) end
+local function xyz(v) return {x=v.x, y=v.y, z=v.z} end
+
+function Strike:on_start()
+  self.wait = 0
+end
+function Strike:on_update(dt)
+  self.wait = self.wait - dt
+  if self.wait > 0 then return end
+  self.wait = 0.5
+  local striker = rve.find(self.object.id)
+  local turn = rve.quat(vec(striker:get_world_rotation()))
+  local hit = rve.physics.raycast_all(striker:get_world_position(),
+    xyz(turn * rve.vec3(0,0,-1)), 3, {layer_mask=FLOOR})[1]
+  if not hit then return end
+  local facing = rve.look_rotation(vec(hit.normal), turn * rve.vec3(0,1,0))
+  local crack = rve.spawn("/prefabs/crack.rveprefab",
+    {position=hit.point, rotation=xyz(rve.quat_to_euler(facing))})
+  crack:destroy(8)
+end
+return Strike
+```
+
+```rust
+use rve_sdk::{Context, Params, Quat, QueryOptions, Script, SpawnOptions, Vec3};
+const FLOOR: u32 = 4;
+fn vec([x, y, z]: [f32; 3]) -> Vec3 { Vec3::new(x, y, z) }
+fn array(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+struct Strike(f32);
+impl Script for Strike {
+    fn on_update(&mut self, ctx: &mut Context<'_>, dt: f32) {
+        self.0 -= dt;
+        if self.0 > 0.0 { return; }
+        self.0 = 0.5;
+        let striker = ctx.object();
+        let (Some(origin), Some(angles)) =
+            (striker.world_position(ctx), striker.world_rotation(ctx)) else { return };
+        let turn = Quat::from_euler(vec(angles));
+        let aim = turn.rotate_vec3(Vec3::new(0.0, 0.0, -1.0));
+        let opts = QueryOptions { layer_mask: FLOOR, ..Default::default() };
+        let Ok(hits) = ctx.physics().raycast_all(origin, array(aim), 3.0, opts)
+            else { return };
+        let Some(hit) = hits.first() else { return };
+        let facing = Quat::look_rotation(vec(hit.normal), turn.rotate_vec3(Vec3::Y));
+        let opts = SpawnOptions::new()
+            .position(hit.point)
+            .rotation_deg(array(facing.to_euler()));
+        if let Some(crack) = ctx.spawn("/prefabs/crack.rveprefab", &opts) {
+            crack.destroy(ctx, 8.0);
+        }
+    }
+}
+fn create(_: &Params) -> Result<Box<dyn Script>, String> { Ok(Box::new(Strike(0.0))) }
+rve_sdk::export_scripts! { "Strike" => create, }
+```
+
+To mark a surface from `on_collision_enter` on the striking body, use `contact.point` and the reversed `contact.normal`, because that normal points from the body into the surface. Check the layer of `other` first.
+
 ## Pitfalls
 
 A jump needs gravity and a grounded controller. A query miss is a valid result. Handle rejected queries separately before treating a path as clear.
