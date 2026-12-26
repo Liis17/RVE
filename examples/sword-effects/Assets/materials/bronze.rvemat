@@ -1,0 +1,4 @@
+[properties]
+base_color = [0.62, 0.33, 0.12]
+metallic = 0.85
+roughness = 0.38

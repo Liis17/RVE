@@ -394,6 +394,11 @@ MoltenVK (Apache-2.0).
 сцена, поэтому она лежит в `shared`. F6 (`SceneCycle`) переключает `physics` и `second`; корневой `scene-tour-guide` с `keep_on_load` переносит Lua и Rust ScriptRef демонстрацию между ними, а `second` раскрывает экземпляр `satellite.rveprefab`. CI собирает проект без графического запуска; фактический Vulkan runtime
 требует совместимое устройство.
 
+`examples/sword-effects/` — отдельный проект без `heavy_scripts` с одной сценой `main`: следы,
+меш-частицы и трещина-декаль из быстрого префаба. Шкалу задаёт `scripts/scenario.lua`, модели и текстуры
+создаёт `generate_assets.py` побайтно одинаково. Тесты `sword_effects_demo_*` в `editor/src/play.rs`
+проигрывают файлы примера без GPU с шагом 1/30, 1/60 и 1/144.
+
 Исходники: `tools/rve-build/src/main.rs`, `cli.rs`, `error.rs`, `project.rs`, `models.rs`, `audio.rs`,
 `archives.rs`, `check.rs`, `explain.rs`, `trace.rs`, `player.rs`, `sdk.rs`, `ico.rs`,
 `platform.rs`, `temporary.rs`.
