@@ -249,6 +249,8 @@ pub(crate) struct GpuSceneTable {
     pub screen_shaders: HashMap<String, engine_render::ScreenShaderId>,
     /// LUT цветокоррекции камер по каноническому пути `.cube`; живут как экранные шейдеры.
     pub color_luts: HashMap<String, ColorLutId>,
+    /// Полные CPU-ресурсы сервера и пустые манифесты без потока подгрузки.
+    pub full_terrains: HashMap<String, engine_script::TerrainSnapshot>,
     /// Один GPU-ресурс на virtual path; объекты сцены ссылаются на общую запись.
     pub terrain_streams: HashMap<TerrainResourceKey, crate::terrain_stream::Seed>,
     pub terrains: HashMap<String, (TerrainResourceKey, TerrainId)>,
@@ -261,6 +263,7 @@ impl GpuSceneTable {
         self.terrain_streams
             .iter()
             .map(|(key, seed)| (key.path.clone(), seed.snapshot()))
+            .chain(self.full_terrains.clone())
             .collect()
     }
 

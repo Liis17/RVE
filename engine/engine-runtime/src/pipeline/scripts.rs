@@ -647,7 +647,10 @@ pub(crate) fn scripts_thread(
                 }
                 Ok(Some(upload)) => scene_switch.accept(SceneUploadReply {
                     generation: upload.generation,
-                    result: Ok(Box::default()),
+                    result: Ok(Box::new(GpuSceneTable {
+                        full_terrains: upload.assets.full_terrains(),
+                        ..Default::default()
+                    })),
                 }),
                 // Устаревшее поколение уже заменено более новым запросом; его результат отброшен.
                 Ok(None) => {}

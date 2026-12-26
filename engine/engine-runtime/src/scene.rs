@@ -93,8 +93,25 @@ pub(crate) struct PreparedRenderAssets {
     pub normal_chains: NormalChains,
 }
 
+impl PreparedRenderAssets {
+    pub(crate) fn full_terrains(&self) -> HashMap<String, engine_script::TerrainSnapshot> {
+        self.terrains
+            .iter()
+            .filter_map(|(path, prepared)| {
+                let Ground::Full(terrain) = &prepared.terrain else {
+                    return None;
+                };
+                Some((
+                    path.clone(),
+                    engine_script::TerrainSnapshot::Full(terrain.clone()),
+                ))
+            })
+            .collect()
+    }
+}
+
 pub(crate) enum Ground {
-    Full(Terrain),
+    Full(Arc<Terrain>),
     Streaming(Box<crate::terrain_stream::Initial>),
 }
 
@@ -1150,7 +1167,7 @@ fn prepare_terrain_assets(
             let terrain = Terrain::from_parts(desc, chunks)
                 .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
 
-            Ground::Full(terrain)
+            Ground::Full(Arc::new(terrain))
         };
         prepared.insert(
             path,
@@ -2885,6 +2902,7 @@ pub(crate) fn upload_scene(
         }
 
         let mut table = GpuSceneTable {
+            full_terrains: assets.full_terrains(),
             environments: assets.environments.clone(),
             animation_clips: assets.clips.clone(),
             ui_scene_owners: HashSet::from([0]),
@@ -6174,6 +6192,12 @@ distance = 10.0
                 .unwrap();
             assert_eq!(sync.object_for_body(hit.body), Some(ground));
             let expected = terrain.height_at(x, 10.25).unwrap() + 5.;
+            let views = prepared.render_assets.full_terrains();
+            let sample = views["terrain/island.rveterrain"]
+                .sample([4., 5., 6.], x + 4., 16.25, true)
+                .unwrap();
+            assert!(!sample.approximate);
+            assert_eq!(sample.height, expected);
             assert!(
                 (f64::from(hit.point.y) - expected).abs() < 1e-3,
                 "{hit:?} expected {expected}"
