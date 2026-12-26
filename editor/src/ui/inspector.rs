@@ -31,7 +31,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
-    if let Some(path) = state.inspected_asset.clone() {
+    if state.viewer.is_none()
+        && let Some(path) = state.inspected_asset.clone()
+    {
         super::asset_inspector::show(ui, state, &path);
         return;
     }
@@ -749,7 +751,7 @@ fn show_prefab_bar(ui: &mut egui::Ui, state: &mut EditorState, id: &str) {
             state.edit_scene(|scene| scene.revert_override(id));
         }
         if ui.button("Open Prefab").clicked() {
-            state.action(Action::OpenScene(Some(prefab.clone())));
+            state.action(Action::OpenAsset(prefab.clone()));
         }
     });
     ui.separator();

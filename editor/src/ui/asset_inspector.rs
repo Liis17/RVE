@@ -933,7 +933,11 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
     match kind {
         AssetKind::Scene | AssetKind::Prefab => {
             if ui.button("Open").clicked() {
-                state.action(Action::OpenScene(Some(path.to_owned())));
+                state.action(if kind == AssetKind::Prefab {
+                    Action::OpenAsset(path.to_owned())
+                } else {
+                    Action::OpenScene(Some(path.to_owned()))
+                });
             }
         }
         AssetKind::Ui => {

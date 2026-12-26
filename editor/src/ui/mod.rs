@@ -2,6 +2,7 @@
 
 pub(crate) mod appearance;
 pub mod asset_inspector;
+pub mod asset_viewer;
 pub mod console;
 pub(crate) mod context_menu;
 pub(crate) mod debug_view;
@@ -136,7 +137,10 @@ pub(super) fn scene_camera_input(
                 memory.surrender_focus(id);
             }
         });
-        if let Some(path) = dock.find_tab(&Tab::Scene) {
+        if let Some(path) = dock
+            .find_tab(&Tab::AssetViewer)
+            .or_else(|| dock.find_tab(&Tab::Scene))
+        {
             dock.set_focused_node_and_surface(path.node_path());
         }
     }
@@ -262,9 +266,10 @@ fn show_workspace(
             dock.push_to_first_leaf(Tab::MaterialPreview);
         }
     }
-    state.tree_editor_active = dock
-        .find_active_focused()
-        .is_some_and(|(_, tab)| *tab == Tab::TreeEditor);
+    state.tree_editor_active = (state.viewing_tree() && !state.ui_authoring)
+        || dock
+            .find_active_focused()
+            .is_some_and(|(_, tab)| *tab == Tab::TreeEditor);
     state.tree_preview.view.visible = false;
     if !state.scene_camera_flying {
         toolbar::handle_shortcuts(ui.ctx(), state);
@@ -296,10 +301,15 @@ fn show_workspace(
             let _ = dock.set_active_tab(path);
         }
     }
-    state.ui_authoring = dock.find_tab(&Tab::UiEditor).is_some_and(|path| {
-        dock.leaf(path.node_path())
-            .is_ok_and(|leaf| leaf.active == path.tab && !leaf.collapsed)
-    }) && state.ui_document.is_some();
+    let visible = |tab| {
+        dock.find_tab(&tab).is_some_and(|path| {
+            dock.leaf(path.node_path())
+                .is_ok_and(|leaf| leaf.active == path.tab && !leaf.collapsed)
+        })
+    };
+    state.ui_authoring = visible(Tab::UiEditor)
+        && state.ui_document.is_some()
+        && (!visible(Tab::AssetViewer) || state.ui_editor_active);
     toolbar::show_with_mcp(ui, state, dock, preferences, mcp_settings);
     show_status_bar(ui, state);
 
@@ -749,10 +759,17 @@ fn show_unsaved_prompt(ctx: &egui::Context, state: &mut EditorState) {
         return;
     };
     let name = state
-        .scene
+        .viewer
         .as_ref()
-        .and_then(|scene| scene.path())
-        .map_or("untitled", |path| path.as_str())
+        .filter(|_| state.viewer_dirty())
+        .map(|v| v.path.as_str())
+        .or_else(|| {
+            state
+                .main_scene()
+                .and_then(|s| s.path())
+                .map(|p| p.as_str())
+        })
+        .unwrap_or("untitled")
         .to_owned();
     egui::Modal::new(egui::Id::new("unsaved_changes")).show(ctx, |ui| {
         ui.set_max_width(360.0);

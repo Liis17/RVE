@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.46.0"
+version = "0.46.1"
 dependencies = [
  "ash",
  "engine-assets",
@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.112.0"
+version = "0.113.0"
 dependencies = [
  "base64",
  "blake3",
