@@ -1,0 +1,293 @@
+//! Мировые координаты в метрах с независимыми секторами по осям XYZ.
+
+const SECTOR: f64 = 1024.0;
+const HALF: f64 = SECTOR / 2.0;
+const SPAN: f64 = (u32::MAX as f64 + 1.0) * SECTOR;
+
+/// Точка мира. По каждой оси центр сектора `i32` находится на отметке
+/// `сектор × 1024` м, локальное смещение `f32` лежит в [−512, 512) м.
+/// Сектор не зависит от разбиения тирейна на чанки.
+///
+/// Ввод в метрах и перенос возвращают `None` для всей точки, если хотя бы
+/// одна компонента не конечна, результат выходит за пределы мира или
+/// округление смещения потребовало бы перехода за последний сектор.
+/// Каждый перенос заново округляет смещение до `f32`.
+///
+/// ```
+/// use engine_core::position::WorldPosition;
+///
+/// let origin = WorldPosition::from_meters([511.75, -512.0, 0.0]).unwrap();
+/// let point = origin.translated([0.25, 0.0, -2.0]).unwrap();
+/// assert_eq!(point.parts(), ([1, 0, 0], [-512.0, -512.0, -2.0]));
+/// assert_eq!(point.relative_to(origin), [0.25, 0.0, -2.0]);
+/// assert_eq!(origin.relative_to(point), [-0.25, 0.0, 2.0]);
+/// assert!(point.translated([0.0, f64::INFINITY, 0.0]).is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldPosition {
+    sector: [i32; 3],
+    offset: [f32; 3],
+}
+
+impl WorldPosition {
+    /// Разбивает мировые метры на сектора и смещения. Допустимые границы
+    /// по каждой оси до округления — [`i32::MIN × 1024 − 512`, `i32::MAX × 1024 + 512`).
+    pub fn from_meters(meters: [f64; 3]) -> Option<Self> {
+        Self {
+            sector: [0; 3],
+            offset: [0.0; 3],
+        }
+        .translated(meters)
+    }
+
+    /// Принимает канонические части без нормализации. Возвращает `None`,
+    /// если хотя бы одно смещение вне [−512, 512) м или равно NaN.
+    pub fn from_parts(sector: [i32; 3], offset: [f32; 3]) -> Option<Self> {
+        offset
+            .iter()
+            .all(|&v| (-HALF..HALF).contains(&f64::from(v)))
+            .then_some(Self { sector, offset })
+    }
+
+    /// Возвращает номера секторов и смещения в метрах для точного восстановления.
+    pub fn parts(self) -> ([i32; 3], [f32; 3]) {
+        (self.sector, self.offset)
+    }
+
+    /// Возвращает абсолютные метры. На краях мира `f64` может потерять часть
+    /// смещения и даже округлить позицию до исключённой верхней границы.
+    /// Тогда [`Self::from_meters`] вернёт `None`. Для точного обмена служит [`Self::parts`].
+    pub fn to_meters(self) -> [f64; 3] {
+        std::array::from_fn(|i| f64::from(self.sector[i]) * SECTOR + f64::from(self.offset[i]))
+    }
+
+    /// Переносит точку на `delta` метров. При ошибке на любой оси возвращает `None`.
+    pub fn translated(mut self, delta: [f64; 3]) -> Option<Self> {
+        for (i, distance) in delta.into_iter().enumerate() {
+            if !distance.is_finite() || distance.abs() >= SPAN {
+                return None;
+            }
+
+            // Остаток сохраняет знак и малые отрицательные сдвиги около нуля.
+            let whole = (distance / SECTOR).trunc();
+            let remainder = distance - whole * SECTOR;
+            let mut sector = i64::from(self.sector[i]) + whole as i64;
+            let offset = f64::from(self.offset[i]);
+            let mut local = offset + remainder;
+
+            // Сумма может округлиться до −512 даже при выходе за нижнюю границу.
+            // Вычитание большего по модулю отрицательного слагаемого из −512
+            // вблизи границы точно, поэтому сравниваем второе с оставшимся запасом.
+            if offset.max(remainder) < -HALF - offset.min(remainder) {
+                sector -= 1;
+                local += SECTOR;
+            } else if local >= HALF {
+                sector += 1;
+                local -= SECTOR;
+            }
+
+            // Проверяем индекс и до округления, и после возможного переноса.
+            self.sector[i] = i32::try_from(sector).ok()?;
+            self.offset[i] = local as f32;
+            if self.offset[i] == HALF as f32 {
+                self.sector[i] = self.sector[i].checked_add(1)?;
+                self.offset[i] = -HALF as f32;
+            }
+        }
+        Some(self)
+    }
+
+    /// Возвращает вектор `self − origin` в метрах без вычитания абсолютных координат.
+    pub fn relative_to(self, origin: Self) -> [f64; 3] {
+        std::array::from_fn(|i| {
+            let sectors = i64::from(self.sector[i]) - i64::from(origin.sector[i]);
+            let local = f64::from(self.offset[i]) - f64::from(origin.offset[i]);
+            sectors as f64 * SECTOR + local
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorldPosition;
+
+    const LAST: f32 = 512.0_f32.next_down();
+    const MIN_METERS: f64 = i32::MIN as f64 * 1024.0 - 512.0;
+    const END_METERS: f64 = i32::MAX as f64 * 1024.0 + 512.0;
+    const TRAVEL: f64 = 4_294_967_295.0 * 1024.0;
+
+    #[test]
+    fn canonical_boundaries_and_neighbors() {
+        for (meters, sector, offset) in [
+            (0.0, 0, 0.0),
+            (f64::from(-512.0_f32.next_up()), -1, LAST.next_down()),
+            ((-512.0_f64).next_down(), 0, -512.0),
+            (-512.0, 0, -512.0),
+            ((-512.0_f64).next_up(), 0, -512.0),
+            (f64::from(-LAST), 0, -LAST),
+            (f64::from(LAST), 0, LAST),
+            (512.0_f64.next_down(), 1, -512.0),
+            (512.0, 1, -512.0),
+            (512.0_f64.next_up(), 1, -512.0),
+            (f64::from(512.0_f32.next_up()), 1, -LAST.next_down()),
+        ] {
+            let point = WorldPosition::from_meters([meters, -2.5, 3.75]).unwrap();
+            assert_eq!(point.parts(), ([sector, 0, 0], [offset, -2.5, 3.75]));
+            let (sectors, offsets) = point.parts();
+            assert_eq!(WorldPosition::from_parts(sectors, offsets), Some(point));
+            assert_eq!(point.translated([0.0; 3]), Some(point));
+        }
+    }
+
+    #[test]
+    fn crosses_one_or_many_sectors_in_both_directions() {
+        let start = WorldPosition::from_meters([511.75, -512.0, 0.0]).unwrap();
+        let delta = [0.5, -0.5, 10_240.25];
+        let end = start.translated(delta).unwrap();
+        assert_eq!(end.parts(), ([1, -1, 10], [-511.75, 511.5, 0.25]));
+        assert_eq!(end.relative_to(start), delta);
+        let reverse = delta.map(|v| -v);
+        assert_eq!(start.relative_to(end), reverse);
+        assert_eq!(end.translated(reverse), Some(start));
+    }
+
+    #[test]
+    fn rejects_invalid_components_and_overflow_on_each_axis() {
+        let point = WorldPosition::from_parts([1, 2, 3], [1.0, 2.0, 3.0]).unwrap();
+        for axis in 0..3 {
+            for bad in [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                -512.0_f32.next_up(),
+                512.0,
+            ] {
+                let mut offset = [0.0; 3];
+                offset[axis] = bad;
+                assert!(WorldPosition::from_parts([0; 3], offset).is_none());
+            }
+            for bad in [
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::MAX,
+                f64::MIN,
+                MIN_METERS.next_down(),
+                END_METERS,
+            ] {
+                let mut meters = [2.0; 3];
+                meters[axis] = bad;
+                assert!(WorldPosition::from_meters(meters).is_none());
+                let origin = WorldPosition::from_meters([0.0; 3]).unwrap();
+                assert!(origin.translated(meters).is_none());
+            }
+            for (sector, offset, delta) in [
+                (i32::MIN, -512.0, -0.000_001),
+                (i32::MIN, -512.0, -f64::EPSILON),
+                (i32::MIN, -1.0e-15, -512.0),
+                (i32::MAX, LAST, 0.000_02),
+                (i32::MAX, LAST, 1.0),
+            ] {
+                let (mut sectors, mut offsets) = point.parts();
+                sectors[axis] = sector;
+                offsets[axis] = offset;
+                let edge = WorldPosition::from_parts(sectors, offsets).unwrap();
+                let mut shift = [123.0; 3];
+                shift[axis] = delta;
+                assert!(edge.translated(shift).is_none());
+                assert_eq!(edge.parts(), (sectors, offsets));
+            }
+        }
+    }
+
+    #[test]
+    fn lower_limit_allows_inward_motion_and_rejects_any_outward_motion() {
+        let min = WorldPosition::from_meters([MIN_METERS, 13.5, -7.0]).unwrap();
+        assert_eq!(min.parts(), ([i32::MIN, 0, 0], [-512.0, 13.5, -7.0]));
+        assert_eq!(min.translated([-0.000_001, 0.0, 0.0]), None);
+        assert_eq!(min.translated([0.000_001, 0.0, 0.0]), Some(min));
+        let inside = min.translated([0.25, 0.0, 0.0]).unwrap();
+        assert_eq!(inside.relative_to(min), [0.25, 0.0, 0.0]);
+        let far = WorldPosition::from_parts([i32::MAX, 0, 0], [0.25, 13.5, -7.0]).unwrap();
+        assert_eq!(far.relative_to(min), [TRAVEL + 512.25, 0.0, 0.0]);
+        assert_eq!(min.relative_to(far), [-TRAVEL - 512.25, 0.0, 0.0]);
+        assert_eq!(far.translated(min.relative_to(far)), Some(min));
+    }
+
+    #[test]
+    fn only_parts_round_trip_exactly_at_the_upper_limit() {
+        let point = WorldPosition::from_parts([i32::MAX, -3, 5], [LAST, 3.25, -2.0]).unwrap();
+        let meters = point.to_meters();
+        assert_eq!(meters, [END_METERS, -3068.75, 5118.0]);
+        assert_eq!(WorldPosition::from_meters(meters), None);
+        let (sectors, offsets) = point.parts();
+        assert_eq!(WorldPosition::from_parts(sectors, offsets), Some(point));
+        assert!(WorldPosition::from_meters([END_METERS.next_down(); 3]).is_some());
+    }
+
+    #[test]
+    fn full_sector_span_preserves_offset_bits_in_both_directions() {
+        for offset in [LAST, -LAST] {
+            let offsets = [offset, -3.25, 7.5];
+            let min = WorldPosition::from_parts([i32::MIN, 2, -1], offsets).unwrap();
+            let max = WorldPosition::from_parts([i32::MAX, 2, -1], offsets).unwrap();
+            for (start, end, distance) in [(min, max, TRAVEL), (max, min, -TRAVEL)] {
+                let shift = [distance, 0.0, 0.0];
+                let moved = start.translated(shift).unwrap();
+                assert_eq!(moved, end);
+                assert_eq!(moved.parts().1.map(f32::to_bits), offsets.map(f32::to_bits));
+                assert_eq!(end.relative_to(start), shift);
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_negative_shift_survives_at_an_extreme_sector() {
+        let start = WorldPosition::from_parts([i32::MAX; 3], [0.0; 3]).unwrap();
+        let shift = [-1.0e-15, -0.000_001, 0.000_001];
+        let end = start.translated(shift).unwrap();
+        assert_eq!(end.to_meters(), start.to_meters());
+        assert_eq!(end.relative_to(start), shift.map(|v| f64::from(v as f32)));
+    }
+
+    fn assert_close(actual: [f64; 3], expected: [f64; 3], tolerance: f64) {
+        for (value, reference) in actual.into_iter().zip(expected) {
+            assert!(
+                (value - reference).abs() <= tolerance,
+                "{value} vs {reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn centimeter_motion_at_world_scale_and_across_nearest_boundaries() {
+        for center in [0.0, 10_000_000.0, -10_000_000.0] {
+            for fraction in [0.0, 0.123_456, -0.987_654, 127.765_432, -255.123_457] {
+                check_centimeter_motion(center + fraction);
+            }
+        }
+        for boundary in [-9_999_872.0, -512.0, 512.0, 9_999_872.0] {
+            check_centimeter_motion(boundary - 0.005);
+            check_centimeter_motion(boundary + 0.005);
+        }
+        for far in [-10_000_000.0, 10_000_000.0] {
+            for step in [-0.01, 0.01] {
+                assert_eq!(far as f32, (far + step) as f32);
+            }
+        }
+    }
+
+    fn check_centimeter_motion(meters: f64) {
+        let start = WorldPosition::from_meters([meters; 3]).unwrap();
+        assert_close(start.to_meters(), [meters; 3], 0.000_02);
+        for step in [-0.01, 0.01] {
+            let expected = [meters + step; 3];
+            let end = WorldPosition::from_meters(expected).unwrap();
+            assert_close(end.to_meters(), expected, 0.000_02);
+            assert_close(end.relative_to(start), [step; 3], 0.000_04);
+            let moved = start.translated([step; 3]).unwrap();
+            assert_close(moved.to_meters(), expected, 0.000_04);
+            assert_close(moved.relative_to(start), [step; 3], 0.000_04);
+        }
+    }
+}

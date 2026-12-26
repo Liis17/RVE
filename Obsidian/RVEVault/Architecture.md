@@ -71,7 +71,7 @@ RVE — workspace игрового движка на Rust. `engine-runtime` со
 
 ## Компоненты
 
-- [[Engine/EngineCore]] — `Time`, независимый от остальных крейтов.
+- [[Engine/EngineCore]] — `Time`, профилирование и `position::WorldPosition` без внешних зависимостей. Секторные координаты пока доступны только как математический тип. В [[Engine/EngineScene]] поле `SceneTransform.position` по-прежнему хранит `[f32; 3]`.
 - [[Engine/EngineWindow]] — цикл окна на winit.
 - [[Engine/EnginePlatform]] — общий интерфейс и отдельные адаптеры Windows/macOS.
 - [[Engine/EngineRender]] — Vulkan renderer, независимый от конкретной оконной библиотеки.
