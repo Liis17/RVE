@@ -86,6 +86,7 @@ pub(crate) struct LoadedPrefab {
     pub levels: Vec<Option<ObjectModel>>,
     /// Эмиттеры объектов шаблона; элемент `i` относится к объекту `i`.
     pub particles: Vec<Option<ParticleSource>>,
+    pub decals: Vec<(usize, crate::scene::DecalSource)>,
 }
 
 /// Запросы к render thread, кроме управления окном.
@@ -160,6 +161,7 @@ pub(crate) struct PrefabReadyOf<M, Mt> {
     pub gpu: Vec<Vec<Vec<(M, Mt)>>>,
     /// Описания эмиттеров по объектам шаблона; их текстуры живут, пока токен не освобождён.
     pub particles: Vec<Option<ParticleEmitterDesc>>,
+    pub decals: Vec<(usize, engine_scene_render::DecalMaterial)>,
     pub cpu: PrefabCpu,
 }
 
@@ -1030,6 +1032,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             token: token_key,
             gpu: gpu_objects,
             particles: Vec::new(),
+            decals: Vec::new(),
             cpu,
         }))
     }
@@ -1231,6 +1234,7 @@ pub(crate) fn load_prefab(
         }),
         levels: prepared.levels,
         particles: prepared.particles,
+        decals: prepared.decals,
     })
 }
 
@@ -1760,6 +1764,7 @@ mod tests {
             }),
             levels,
             particles: Vec::new(),
+            decals: Vec::new(),
         }
     }
 

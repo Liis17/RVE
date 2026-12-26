@@ -279,6 +279,7 @@ impl TerrainShowcase {
 
     pub fn frame(&self) -> Option<TerrainFrame> {
         Some(TerrainFrame {
+            layer: 0,
             id: self.resource?,
             origin: TERRAIN_ORIGIN,
             casts_shadow: true,

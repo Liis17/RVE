@@ -171,6 +171,8 @@ pub struct TerrainFarChunkData<'a> {
 /// A terrain instance submitted with a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainFrame {
+    /// Receiver layer index (0..32).
+    pub layer: u8,
     /// Renderer-owned terrain identifier.
     pub id: TerrainId,
     /// World-space translation of the terrain grid.
@@ -2389,6 +2391,7 @@ mod tests {
     #[test]
     fn terrain_frame_validation_checks_ids_and_finite_origins() {
         let valid = [TerrainFrame {
+            layer: 0,
             id: TerrainId(1),
             origin: [0.0, -2.0, 3.0],
             casts_shadow: true,

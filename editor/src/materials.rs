@@ -141,6 +141,35 @@ impl MaterialLibrary {
         self.materials.get(path)
     }
 
+    pub fn decal_material(
+        &self,
+        path: &str,
+    ) -> Result<engine_scene::ResolvedMaterialAsset, String> {
+        let cached = self
+            .material(path)
+            .ok_or_else(|| format!("{path}: материал отсутствует"))?;
+        if cached.draft.is_none()
+            && let Some(error) = &cached.error
+        {
+            return Err(error.clone());
+        }
+        cached
+            .effective_asset()
+            .ok_or_else(|| format!("{path}: нет данных материала"))?
+            .resolve_decal()
+    }
+
+    pub fn decal_paths(&self) -> Vec<engine_files::VirtualPath> {
+        let mut paths: Vec<_> = self
+            .materials
+            .keys()
+            .filter(|path| self.decal_material(path).is_ok())
+            .filter_map(|path| engine_files::VirtualPath::parse(path).ok())
+            .collect();
+        paths.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        paths
+    }
+
     pub fn shader(&self, path: &str) -> Option<&CachedShader> {
         self.shaders.get(path)
     }
@@ -389,6 +418,36 @@ mod tests {
         assert_eq!(source.properties[0].slot, 0);
         assert_eq!(source.properties[0].kind, SurfacePropertyKind::Color);
         assert_eq!(source.properties[1].kind, SurfacePropertyKind::Texture);
+    }
+
+    #[test]
+    fn decal_picker_excludes_custom_shaders_and_failed_reloads() {
+        let mut library = MaterialLibrary::default();
+        for path in ["z.rvemat", "a.rvemat", "custom.rvemat", "broken.rvemat"] {
+            library.materials.insert(
+                path.to_owned(),
+                CachedMaterial {
+                    asset: Some(MaterialAsset::default()),
+                    draft: None,
+                    revision: 1,
+                    error: (path == "broken.rvemat").then(|| "broken".to_owned()),
+                    history: MaterialHistory::default(),
+                },
+            );
+        }
+        library.set_material_draft(
+            "custom.rvemat",
+            MaterialAsset {
+                shader: Some(engine_files::VirtualPath::parse("custom.rveshader").unwrap()),
+                ..MaterialAsset::default()
+            },
+        );
+        let paths = library.decal_paths();
+        assert_eq!(
+            paths.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            ["a.rvemat", "z.rvemat"]
+        );
+        assert!(library.decal_material("missing.rvemat").is_err());
     }
 
     #[test]

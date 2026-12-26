@@ -11,6 +11,7 @@ use crate::acoustics::{
 use crate::animation::{AnimatorComponent, validate_animator_fields};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
+use crate::decal::{DecalComponent, validate_decal};
 use crate::document::{
     CameraComponent, CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
     DocumentKind, EnvironmentComponent, MaterialAlphaMode, MaterialOverride, ParamValue,
@@ -108,6 +109,8 @@ pub struct PrefabOverride {
     pub volumetric_fog: Option<VolumetricFogComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_probe: Option<ReflectionProbeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decal: Option<DecalComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,6 +401,13 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override volumetric_fog: у объекта нет volumetric_fog")?;
         *target = fog;
+    }
+    if let Some(decal) = &change.decal {
+        let target = object
+            .decal
+            .as_mut()
+            .ok_or("override decal: у объекта нет decal")?;
+        *target = decal.clone();
     }
     if let Some(probe) = change.reflection_probe {
         let target = object
@@ -896,6 +906,9 @@ pub(crate) fn validate_instances(
             }
             if let Some(fog) = &change.volumetric_fog {
                 validate_volumetric_fog(source, id, fog)?;
+            }
+            if let Some(decal) = &change.decal {
+                validate_decal(source, id, assets, decal)?;
             }
             if let Some(probe) = &change.reflection_probe {
                 validate_reflection_probe(source, id, probe)?;

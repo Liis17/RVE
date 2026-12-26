@@ -675,6 +675,52 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn decal_only_material_packs_its_png_and_lit_payload() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-decal-scene").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            r#"
+[[assets]]
+path = "/stamp.rvemat"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "stamp"
+[objects.decal]
+size = [1.0, 1.0, 1.0]
+material = "/stamp.rvemat"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            assets.join("stamp.rvemat"),
+            "[properties]\nbase_color_texture = '/textures/stamp.png'\n",
+        )
+        .unwrap();
+        write_png(&assets.join("textures/stamp.png"), 8, 8, [22, 64, 120, 128]);
+        let project = prepare_project(root.path()).unwrap();
+        for asset in [
+            "/stamp.rvemat",
+            "/textures/stamp.png",
+            "/rve/lit/v1/textures/stamp.png.maps",
+        ] {
+            let path = VirtualPath::parse(asset).unwrap();
+            assert_eq!(project.assignments[&path], "scene-main");
+            assert!(project.files.contains_key(&path));
+        }
+        assert!(
+            project
+                .files
+                .keys()
+                .any(|path| path.as_str().starts_with("rve/lit/v1/scene-main/")
+                    && path.as_str().ends_with(".ktx2"))
+        );
+    }
+
+    #[test]
     fn lit_scene_keeps_png_and_inherits_its_archive() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-lit-scene").unwrap();
         create_demo_like_project(root.path());

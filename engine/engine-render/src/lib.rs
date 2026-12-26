@@ -45,6 +45,8 @@ mod bloom;
 mod clusters;
 mod color_lut;
 mod culling;
+mod decals;
+pub use decals::Decal;
 mod exposure;
 mod filters;
 mod fog;
@@ -212,6 +214,10 @@ macro_rules! material_shader {
     };
 }
 
+const DECAL_OPAQUE: MaterialShader = material_shader!("mesh.frag.opaque.decal");
+const DECAL_TREE: MaterialShader = material_shader!("mesh.frag.tree.opaque.decal");
+const DECAL_SSR_OPAQUE: MaterialShader = material_shader!("mesh.frag.opaque.ssr.decal");
+const DECAL_SSR_TREE: MaterialShader = material_shader!("mesh.frag.tree.opaque.ssr.decal");
 const SSR_OPAQUE_SHADER: MaterialShader = material_shader!("mesh.frag.opaque.ssr");
 const SSR_MASK_SHADER: MaterialShader = material_shader!("mesh.frag.mask.ssr");
 const SSR_TREE_OPAQUE_SHADER: MaterialShader = material_shader!("mesh.frag.tree.opaque.ssr");
@@ -362,6 +368,7 @@ pub struct Renderer {
     ao_pipelines: Option<AoPipelines>,
     /// Hi-Z и тест видимости для occlusion culling видов.
     occlusion_pipelines: Option<OcclusionPipelines>,
+    decals: decals::State,
     ssr: ssr::State,
     fog_pipelines: Option<FogPipelines>,
     /// 3D-шум тумана; создаётся при первом кадре с объёмами.

@@ -73,6 +73,7 @@ impl Drop for Renderer {
         self.skin_instances.clear();
         // Эмиттеры частиц держат буферы, наборы и текстуры; освобождаем их до мешей и device.
         if let Some(device) = self.device.as_ref() {
+            self.decals.destroy(device);
             self.particles.destroy(device);
             self.cull_pipelines.destroy(device);
             self.scatter_pipelines.destroy(device);
@@ -338,6 +339,7 @@ impl Renderer {
         leak_option!(builtin_user_uniform);
         leak_option!(bindless);
         leak_option!(brdf_image);
+        std::mem::forget(std::mem::take(&mut self.decals));
         std::mem::forget(std::mem::take(&mut self.probes));
         leak_vec!(environments);
         leak_option!(shadow_image);

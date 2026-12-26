@@ -1785,6 +1785,7 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
             particles: &[],
             terrains: &[],
             fog_volumes: &[],
+            decals: &[],
             reflection_probes: &[],
             particle_step: 0.0,
             clear_color: [0.0; 4],
@@ -2277,6 +2278,7 @@ fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
     let draw = |mesh, casts_shadow| DrawCommand {
+        layer: 0,
         is_static: false,
         wetness: None,
         ripple_strength: None,
@@ -2306,6 +2308,7 @@ fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
 #[test]
 fn shadow_culling_uses_the_current_cascade_frustum() {
     let draw = DrawCommand {
+        layer: 0,
         is_static: false,
         wetness: None,
         ripple_strength: None,
@@ -2355,6 +2358,7 @@ fn shadow_array_has_four_depth_layers_and_tracks_sample_layout_dependencies() {
 #[test]
 fn draw_validation_rejects_unknown_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        layer: 0,
         is_static: false,
         wetness: None,
         ripple_strength: None,
@@ -2623,6 +2627,7 @@ fn wetness_distinguishes_a_real_height_map_from_fallback_and_runtime_override() 
         (Some(1.0), 2.0),
     ] {
         let draw = DrawCommand {
+            layer: 0,
             is_static: false,
             wetness: value,
             ..instance_draw(IDENTITY, None)
@@ -2662,12 +2667,14 @@ fn water_ripple_uses_a_distinct_slot_without_changing_instance_stride_or_custom_
     let draws = [
         instance_draw(IDENTITY, None),
         DrawCommand {
+            layer: 0,
             is_static: false,
             wetness: Some(0.5),
             ripple_strength: Some(0.0),
             ..instance_draw(IDENTITY, None)
         },
         DrawCommand {
+            layer: 0,
             is_static: false,
             wetness: Some(0.5),
             ripple_strength: Some(1.0),
@@ -2860,6 +2867,7 @@ fn foliage_requests_the_depth_prepass_except_in_overdraw_view() {
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {
+        layer: 0,
         is_static: false,
         wetness: None,
         ripple_strength: None,
@@ -3011,6 +3019,7 @@ fn derivative_tangent_basis_maps_v_down_texels_and_preserves_mirrored_orientatio
 #[test]
 fn draw_validation_rejects_destroyed_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        layer: 0,
         is_static: false,
         wetness: None,
         ripple_strength: None,
@@ -3284,6 +3293,7 @@ fn push_constants_hold_lod_and_shadow_layer() {
 
 fn instance_draw(model: [[f32; 4]; 4], previous_model: Option<[[f32; 4]; 4]>) -> DrawCommand {
     DrawCommand {
+        layer: 0,
         is_static: false,
         wetness: None,
         ripple_strength: None,
@@ -3340,6 +3350,7 @@ fn instances_carry_the_material_record_index_outside_the_normal_matrix() {
 #[test]
 fn draws_of_different_materials_share_a_batch_only_with_a_common_set() {
     let key = |set| super::SceneDrawKey {
+        decal: None,
         pipeline: vk::Pipeline::null(),
         material_set: vk::DescriptorSet::from_raw(set),
         vertex_buffers: [vk::Buffer::null(); 2],
@@ -3356,6 +3367,14 @@ fn draws_of_different_materials_share_a_batch_only_with_a_common_set() {
     };
     assert_eq!(counts([1, 1, 1]), [3]);
     assert_eq!(counts([1, 2, 1]), [1, 1, 1]);
+    let instances = [1, 1, 2, 1].map(|set| super::SceneDrawKey {
+        decal: Some((vk::PipelineLayout::null(), vk::DescriptorSet::from_raw(set))),
+        ..key(1)
+    });
+    let runs = batch_draws(instances.into_iter().enumerate())
+        .map(|batch| (batch.first, batch.count))
+        .collect::<Vec<_>>();
+    assert_eq!(runs, [(0, 2), (2, 1), (3, 1)]);
 }
 
 #[test]
@@ -3485,6 +3504,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
         reflection_probes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
@@ -3597,6 +3617,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
         reflection_probes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
@@ -3670,6 +3691,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
                     particles: &[],
                     terrains: &[],
                     fog_volumes: &[],
+                    decals: &[],
                     reflection_probes: &[],
                     particle_step: 0.0,
                     clear_color: [0.0; 4],
@@ -3707,6 +3729,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
         reflection_probes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
@@ -3744,6 +3767,7 @@ fn frame_uniforms_reject_more_than_four_shadow_cascades() {
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
         reflection_probes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],

@@ -488,6 +488,7 @@ impl Renderer {
             .map_err(|error| RenderError::InvalidShader(error.to_string()))?;
         let pipelines = self.create_surface_pipelines(&compiled, false)?;
         self.surface_shaders.push(Some(GpuSurfaceShader {
+            retired_decals: Vec::new(),
             source: source.clone(),
             ssr: None,
             device: self.device()?.clone(),
@@ -508,9 +509,18 @@ impl Renderer {
                 RenderError::InvalidShader("ShaderId не принадлежит renderer".to_owned())
             })?;
         validate_shader_destroyable(live.references)?;
-        let resource = self.surface_shaders[shader.0].take().ok_or_else(|| {
+        let mut resource = self.surface_shaders[shader.0].take().ok_or_else(|| {
             RenderError::InvalidShader("ShaderId не принадлежит renderer".to_owned())
         })?;
+        for mrt in [false, true] {
+            if let Some(pair) = self
+                .decals
+                .pipelines
+                .remove(&(decals::Kind::Surface(shader), mrt))
+            {
+                resource.retired_decals.extend(pair);
+            }
+        }
         self.retired
             .retire(RetiredResource::SurfaceShader(Box::new(resource)), 0);
         Ok(())

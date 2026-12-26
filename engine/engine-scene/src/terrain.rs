@@ -41,6 +41,7 @@ fn is_true(value: &bool) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainInstance {
     pub object: ObjectHandle,
+    pub layer: u8,
     pub path: VirtualPath,
     pub origin: [f32; 3],
     pub casts_shadow: bool,

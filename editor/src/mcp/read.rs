@@ -359,6 +359,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             (object.mesh_renderer.is_some(), "mesh_renderer"),
             (object.lod_group.is_some(), "lod_group"),
             (object.directional_light.is_some(), "directional_light"),
+            (object.decal.is_some(), "decal"),
             (object.reflection_probe.is_some(), "reflection_probe"),
             (object.point_light.is_some(), "point_light"),
             (object.spot_light.is_some(), "spot_light"),
@@ -405,6 +406,7 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "mesh_renderer": object.mesh_renderer,
         "lod_group": object.lod_group,
         "directional_light": object.directional_light,
+        "decal": object.decal,
         "reflection_probe": object.reflection_probe,
         "point_light": object.point_light,
         "spot_light": object.spot_light,
@@ -475,6 +477,9 @@ fn component_sample() -> SceneObject {
         }),
         lod_group: Some(LodGroup::default()),
         directional_light: Some(default_light()),
+        decal: Some(crate::scene_edit::default_decal(virtual_path(
+            "materials/example.rvemat",
+        ))),
         reflection_probe: Some(crate::scene_edit::default_probe()),
         point_light: Some(PointLightComponent::default()),
         spot_light: Some(SpotLightComponent::default()),
@@ -515,7 +520,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 25] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 26] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -523,6 +528,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 25] {
         (ComponentKind::MeshRenderer, "mesh_renderer"),
         (ComponentKind::LodGroup, "lod_group"),
         (ComponentKind::DirectionalLight, "directional_light"),
+        (ComponentKind::Decal, "decal"),
         (ComponentKind::ReflectionProbe, "reflection_probe"),
         (ComponentKind::PointLight, "point_light"),
         (ComponentKind::SpotLight, "spot_light"),
@@ -553,6 +559,7 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::MeshRenderer(value) => serde_json::to_value(value),
         Component::LodGroup(value) => serde_json::to_value(value),
         Component::DirectionalLight(value) => serde_json::to_value(value),
+        Component::Decal(value) => serde_json::to_value(value),
         Component::ReflectionProbe(value) => serde_json::to_value(value),
         Component::PointLight(value) => serde_json::to_value(value),
         Component::SpotLight(value) => serde_json::to_value(value),

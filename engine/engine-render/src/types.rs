@@ -231,6 +231,8 @@ impl Default for Material {
 /// `None` выбирает встроенный белый dielectric материал.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawCommand {
+    /// Receiver layer index (0..32).
+    pub layer: u8,
     /// Объект с неизменным transform для запекания отражений.
     pub is_static: bool,
     /// Per-instance Lit override: streamed each frame without rebuilding a GPU material.
@@ -438,6 +440,8 @@ pub struct Frame<'a> {
     pub terrains: &'a [TerrainFrame],
     /// Объёмы тумана вида; рисуются только при `DebugView::Lit`, ближайшие `MAX_FOG_VOLUMES`.
     pub fog_volumes: &'a [FogVolume],
+    /// Active projectors in stable compositing order, including off-camera bake inputs.
+    pub decals: &'a [Decal],
     pub reflection_probes: &'a [ReflectionProbe],
 }
 

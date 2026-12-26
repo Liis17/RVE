@@ -2,10 +2,11 @@
 
 use super::*;
 
-/// Ресурсы эмиттеров тяжёлого префаба на render thread.
+/// Ресурсы декалей и эмиттеров тяжёлого префаба на render thread.
 #[derive(Default)]
 pub(crate) struct PrefabParticles {
     pub(crate) textures: Vec<TextureId>,
+    pub(crate) decals: Vec<(usize, engine_scene_render::DecalMaterial)>,
     /// Отдаются с `PrefabReady` и затем обнуляются.
     pub(crate) descs: Option<Vec<Option<ParticleEmitterDesc>>>,
 }
@@ -369,8 +370,9 @@ impl RenderBackend for VulkanBackend {
         let particles = std::mem::take(&mut prefab.particles);
         let created = match create_prefab_particles(
             &mut self.renderer,
-            &prefab.material_assets.textures,
+            &prefab.material_assets,
             &particles,
+            &prefab.decals,
         ) {
             Ok(created) => created,
             Err(error) => {
@@ -399,6 +401,7 @@ impl RenderBackend for VulkanBackend {
                 PrefabReply::Ready(ready) => {
                     if let Some(entry) = self.prefab_particles.get_mut(&ready.token) {
                         ready.particles = entry.descs.take().unwrap_or_default();
+                        ready.decals = std::mem::take(&mut entry.decals);
                     }
                 }
                 PrefabReply::Failed { token, .. } => {
@@ -649,6 +652,7 @@ impl RenderBackend for VulkanBackend {
             particles: &particles,
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            decals: &snapshot.decals,
             reflection_probes: &snapshot.reflection_probes,
             particle_step,
         };
@@ -797,6 +801,7 @@ impl RenderBackend for VulkanBackend {
             particles: &[],
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            decals: &snapshot.decals,
             reflection_probes: &snapshot.reflection_probes,
             particle_step: 0.0,
         };

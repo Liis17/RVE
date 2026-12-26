@@ -3899,6 +3899,7 @@ fn render_scene_frame(
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
         reflection_probes: &[],
         particle_step: 0.0,
     });
@@ -3912,11 +3913,14 @@ fn render_scene_frame(
             models,
             textures,
         ];
-        let changed = parts
+        let mut changed = parts
             .probes
             .inputs
             .replace(inputs)
             .is_some_and(|old| old != inputs);
+        changed |= parts
+            .probes
+            .sync_decals(scene.decals(), &scene_frame, parts.world);
         let waiting = dragging || parts.loader.has_pending() || scene.images_pending();
         for (i, frame) in [scene_view.as_mut(), game_view.as_mut()]
             .into_iter()

@@ -303,6 +303,7 @@ impl GpuMaterial {
 }
 
 pub(crate) struct GpuSurfaceShader {
+    pub(crate) retired_decals: Vec<vk::Pipeline>,
     pub(crate) source: SurfaceShaderSource,
     pub(crate) ssr: Option<SurfacePipelines>,
     pub(crate) device: ash::Device,
@@ -321,6 +322,10 @@ pub(crate) struct SurfacePipelines {
 
 impl Drop for GpuSurfaceShader {
     fn drop(&mut self) {
+        for &pipeline in &self.retired_decals {
+            // SAFETY: retired with the owner after all submitted views finish.
+            unsafe { self.device.destroy_pipeline(pipeline, None) };
+        }
         if let Some(p) = self.ssr {
             for pipeline in [p.opaque, p.opaque_equal, p.mask] {
                 // SAFETY: retired together with this material's standard pipelines.

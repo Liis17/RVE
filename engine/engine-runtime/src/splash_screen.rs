@@ -232,6 +232,7 @@ fn draw(renderer: &mut Renderer, ui: &[UiPrimitive<'_>]) -> Result<(), String> {
         particle_step: 0.0,
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
         reflection_probes: &[],
     };
     renderer

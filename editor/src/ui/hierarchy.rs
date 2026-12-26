@@ -182,6 +182,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             );
             let children = children_map(&scene.view().objects);
             let tree = TreeContext {
+                materials: &state.materials,
                 scene,
                 icons: &state.icons,
                 children: &children,
@@ -249,6 +250,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             }
             commands.extend(super::context_menu::show(&background, || {
                 create_menu(
+                    &state.materials,
                     "",
                     scene.view().objects.iter().any(|o| o.environment.is_some()),
                 )
@@ -260,7 +262,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     }
 }
 
-fn create_menu(parent: &str, has_environment: bool) -> Vec<super::context_menu::Entry<Command>> {
+fn create_menu(
+    materials: &crate::materials::MaterialLibrary,
+    parent: &str,
+    has_environment: bool,
+) -> Vec<super::context_menu::Entry<Command>> {
     use super::context_menu::Entry::*;
     use crate::primitive_assets::Primitive;
     let make = |name, kind| Item(name, Command::CreateChild(kind, parent.to_owned()));
@@ -280,6 +286,10 @@ fn create_menu(parent: &str, has_environment: bool) -> Vec<super::context_menu::
             NewObject::Empty,
         ),
         make("Camera", NewObject::Camera),
+        match materials.decal_paths().into_iter().next() {
+            Some(path) => make("Decal", NewObject::Decal(path)),
+            None => Disabled("Decal", "Requires a built-in Lit material"),
+        },
         Group(
             "Lights",
             vec![
@@ -299,6 +309,7 @@ fn create_menu(parent: &str, has_environment: bool) -> Vec<super::context_menu::
 }
 
 struct TreeContext<'a> {
+    materials: &'a crate::materials::MaterialLibrary,
     scene: &'a EditorScene,
     icons: &'a IconCache,
     children: &'a HashMap<Option<&'a str>, Vec<&'a SceneObject>>,
@@ -480,6 +491,7 @@ impl TreeContext<'_> {
                 Separator,
             ];
             items.extend(create_menu(
+                self.materials,
                 id,
                 self.scene
                     .view()

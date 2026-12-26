@@ -267,6 +267,7 @@ impl LeafFall {
                 let rotation = Quat::from_rotation_y(angle)
                     * Quat::from_rotation_x(0.85 + 0.65 * (angle * 1.7).sin());
                 DrawCommand {
+                    layer: 0,
                     is_static: false,
                     mesh: renderer.leaf_source(leaf.mesh).unwrap().card,
                     material: leaf.material,

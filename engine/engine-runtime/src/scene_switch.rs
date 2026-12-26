@@ -410,7 +410,7 @@ pub(crate) struct SceneGpuIds {
     pub color_luts: HashSet<ColorLutId>,
     pub terrains: HashSet<TerrainResourceKey>,
     pub ui_scene_owners: HashSet<u64>,
-    /// Scene generations that own cached particle textures.
+    /// Scene generations that own cached particle and decal textures.
     pub cache_owners: HashSet<u64>,
 }
 
@@ -449,9 +449,9 @@ impl SceneGpuIds {
         ids.cache_owners
             .extend(table.terrains.values().map(|(key, _)| key.owner));
         ids.cache_owners
-            .extend(table.particle_texture_owners.values().copied());
+            .extend(table.texture_owners.values().copied());
         ids.cache_owners
-            .extend(table.particle_template_owners.values().copied());
+            .extend(table.template_texture_owners.values().copied());
         ids
     }
 
@@ -783,12 +783,13 @@ impl SceneSwitch {
             gpu.joint_counts.remove(object);
         }
         gpu.by_object.extend(rekey(&mut table.by_object, &handles));
+        gpu.decals.extend(rekey(&mut table.decals, &handles));
         gpu.material_sources
             .extend(rekey(&mut table.material_sources, &handles));
         gpu.skin_instances
             .extend(rekey(&mut table.skin_instances, &handles));
-        gpu.particle_texture_owners
-            .extend(rekey(&mut table.particle_texture_owners, &handles));
+        gpu.texture_owners
+            .extend(rekey(&mut table.texture_owners, &handles));
         gpu.joint_counts
             .extend(rekey(&mut table.joint_counts, &handles));
         for (scene_object, desc) in table.particle_descs.drain() {
@@ -804,10 +805,11 @@ impl SceneSwitch {
         // продолжает его видеть. Новые записи того же пути не используются: их GPU-ресурсы не
         // входят в `live` и освобождаются ниже.
         retain_resident(&mut gpu.prefabs, &mut table.prefabs);
+        retain_resident(&mut gpu.decal_templates, &mut table.decal_templates);
         retain_resident(&mut gpu.particle_templates, &mut table.particle_templates);
         retain_resident(
-            &mut gpu.particle_template_owners,
-            &mut table.particle_template_owners,
+            &mut gpu.template_texture_owners,
+            &mut table.template_texture_owners,
         );
         retain_resident(&mut gpu.material_templates, &mut table.material_templates);
         gpu.environments.extend(table.environments);
@@ -1584,7 +1586,7 @@ return Script
             ],
         );
         uploaded
-            .particle_template_owners
+            .template_texture_owners
             .insert("prefabs/stale.rveprefab".to_owned(), 99);
         rig.switch.accept(SceneUploadReply {
             generation: stale.generation,
@@ -1853,6 +1855,32 @@ return Script
         assert_eq!(rig.host.prefab_status(x), Some(PrefabStatus::Resident));
         assert_eq!(rig.names(), sorted(&["c_crate", "camera_c", "hub"]));
         assert_eq!(rig.host.current_scene(), "levels/pc.rvescene");
+    }
+
+    #[test]
+    fn switching_keeps_persistent_decal_bindings_and_releases_only_departing_owners() {
+        let mut rig = Rig::new();
+        let player = rig.world.handle("player").unwrap();
+        let enemy = rig.world.handle("enemy").unwrap();
+        let material = engine_scene_render::DecalMaterial {
+            base_color: [0.1, 0.2, 0.3],
+            texture: None,
+            texture_scale: 1.0,
+        };
+        let mut gpu = GpuSceneTable::default();
+        gpu.decals.extend([(player, material), (enemy, material)]);
+        gpu.texture_owners.extend([(player, 41), (enemy, 42)]);
+        rig.adopt_gpu(gpu);
+        rig.load("levels/b.rvescene").unwrap();
+        assert!(rig.commit().is_empty());
+        assert_eq!(rig.gpu.decals.len(), 1);
+        assert_eq!(rig.gpu.decals[&player], material);
+        let released = rig
+            .released()
+            .into_iter()
+            .flat_map(|ids| ids.cache_owners)
+            .collect::<Vec<_>>();
+        assert_eq!(released, vec![42]);
     }
 
     #[test]

@@ -358,6 +358,15 @@ fn show_menus(
                     state.create_object(&kind, None);
                 }
             }
+            let material = state.materials.decal_paths().into_iter().next();
+            if ui
+                .add_enabled(material.is_some(), egui::Button::new("Decal"))
+                .on_disabled_hover_text("Requires a built-in Lit material")
+                .clicked()
+                && let Some(path) = material
+            {
+                state.create_object(&NewObject::Decal(path), None);
+            }
             let already_has_environment = state.scene.as_ref().is_some_and(|scene| {
                 scene
                     .view()

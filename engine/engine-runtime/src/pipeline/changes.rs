@@ -246,6 +246,7 @@ pub(crate) fn apply_prefab_requests(
             PrefabRequest::Unload(path) => {
                 gpu_scene.prefabs.remove(path);
                 gpu_scene.particle_templates.remove(path);
+                gpu_scene.decal_templates.remove(path);
                 gpu_scene.material_templates.remove(path);
                 gpu_scene.prefab_tokens.remove(path);
                 if let Some(slot) = prefabs.forget(path) {

@@ -266,11 +266,44 @@ impl Default for PadTestSettings {
 pub struct ProbeBakes {
     scene: Option<(bool, u64)>,
     pub inputs: Option<[u64; 4]>,
+    static_decals: Vec<engine_render::Decal>,
+    receivers: Vec<(engine_scene::ObjectHandle, u8)>,
     pub requested: [bool; 2],
     pub status: [engine_render::ProbeStatus; 2],
 }
 
 impl ProbeBakes {
+    // Play can change static projectors and receiver layers without editing the document.
+    pub fn sync_decals(
+        &mut self,
+        decals: &[engine_render::Decal],
+        frame: &engine_scene::SceneFrame,
+        world: &engine_scene::World,
+    ) -> bool {
+        let projectors = decals.iter().copied().filter(|d| d.is_static);
+        let mut changed = self.static_decals.iter().copied().ne(projectors.clone());
+        if changed {
+            self.static_decals.clear();
+            self.static_decals.extend(projectors);
+        }
+        if self.static_decals.is_empty() {
+            self.receivers.clear();
+            return changed;
+        }
+        let receivers = frame
+            .meshes
+            .iter()
+            .filter(|m| world.is_static(m.object) == Some(true))
+            .map(|m| (m.object, m.layer))
+            .chain(frame.terrains.iter().map(|t| (t.object, t.layer)));
+        if self.receivers.iter().copied().ne(receivers.clone()) {
+            self.receivers.clear();
+            self.receivers.extend(receivers);
+            changed = true;
+        }
+        changed
+    }
+
     // The world owns the generation. Only the UI state is local to the editor.
     pub fn sync_scene(&mut self, playing: bool, source: Option<u64>) {
         let scene = source.map(|id| (playing, id));
@@ -1557,6 +1590,32 @@ settings = "/cameras/problem.camerasettings"
             .unwrap(),
         );
         state
+    }
+
+    #[test]
+    fn probe_inputs_track_static_decals_and_receiver_layers_in_play() {
+        let doc = engine_scene::SceneDocument::parse("scene",
+            "[[assets]]\npath='/box.fbx'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='box'\nstatic=true\n[objects.mesh_renderer]\nmodel='/box.fbx'").unwrap();
+        let mut world = World::from_document(&doc).unwrap();
+        let frame = world.build_frame().0;
+        let mut probes = ProbeBakes::default();
+        let mut decal = engine_render::Decal {
+            model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            size: [1.; 3],
+            base_color: [1.; 3],
+            texture: None,
+            texture_scale: 1.,
+            layer_mask: u32::MAX,
+            is_static: false,
+        };
+        assert!(!probes.sync_decals(&[decal], &frame, &world));
+        decal.is_static = true;
+        assert!(probes.sync_decals(&[decal], &frame, &world));
+        assert!(!probes.sync_decals(&[decal], &frame, &world));
+        world.set_layer(frame.meshes[0].object, 31).unwrap();
+        let frame = world.build_frame().0;
+        assert!(probes.sync_decals(&[decal], &frame, &world));
+        assert!(probes.sync_decals(&[], &frame, &world));
     }
 
     #[test]

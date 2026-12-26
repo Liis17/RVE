@@ -398,6 +398,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if object.directional_light.is_some() {
         show_light(ui, state, object);
     }
+    if let Some(decal) = &object.decal {
+        show_decal(ui, state, id, decal.clone());
+    }
     if let Some(probe) = object.reflection_probe {
         show_reflection_probe(ui, state, id, probe);
     }
@@ -1730,6 +1733,103 @@ fn show_light(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) 
         });
     }
     run_menu_action(state, id, ComponentKind::DirectionalLight, action);
+}
+
+fn show_decal(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    mut value: engine_scene::DecalComponent,
+) {
+    let kind = ComponentKind::Decal;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Decal",
+            icon: component_icon(state, kind),
+        },
+        id,
+        mark(state, id, OverrideField::Decal),
+        Some(component_menu(state, id, kind)),
+        true,
+        |ui| {
+            egui::Grid::new("decal").num_columns(2).show(ui, |ui| {
+                ui.label("Material");
+                let previous = value.material.clone();
+                egui::ComboBox::from_id_salt(("decal_material", id))
+                    .selected_text(previous.as_str())
+                    .show_ui(ui, |ui| {
+                        for path in state.materials.decal_paths() {
+                            let label = path.as_str().to_owned();
+                            ui.selectable_value(&mut value.material, path, label);
+                        }
+                    });
+                ui.end_row();
+                if previous != value.material {
+                    state.edit_scene(|scene| {
+                        scene.set_component(id, Component::Decal(value.clone()))
+                    });
+                }
+                let size = size_row(ui, "Size", &mut value.size);
+                commit(state, id, "decal_size", &size, |o| {
+                    o.decal = Some(value.clone())
+                });
+                ui.label("Order");
+                let order = ui.add(egui::DragValue::new(&mut value.order));
+                ui.end_row();
+                commit(state, id, "decal_order", &order, |o| {
+                    o.decal = Some(value.clone())
+                });
+                ui.label("Receiver layers");
+                let names = state
+                    .project
+                    .as_ref()
+                    .map(|p| p.settings.layers.names.as_slice())
+                    .unwrap_or_default();
+                let mask = value.layer_mask;
+                ui.menu_button(format!("{} of 32", mask.count_ones()), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("All").clicked() {
+                            value.layer_mask = u32::MAX;
+                        }
+                        if ui.button("None").clicked() {
+                            value.layer_mask = 0;
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for layer in 0..32_u8 {
+                                let mut included = value.layer_mask & (1 << layer) != 0;
+                                if ui
+                                    .checkbox(&mut included, layer_label(layer, names))
+                                    .changed()
+                                {
+                                    value.layer_mask ^= 1 << layer;
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+                if mask != value.layer_mask {
+                    state.edit_scene(|scene| scene.set_component(id, Component::Decal(value)));
+                }
+            });
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, OverrideField::Decal);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| {
+            scene.edit_object(id, None, |o| {
+                o.decal = None;
+                Ok(())
+            })
+        });
+    }
+    run_menu_action(state, id, kind, action);
 }
 
 fn show_reflection_probe(
@@ -6553,6 +6653,20 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                 )
             });
         }
+        if object.decal.is_none() {
+            let material = state.materials.decal_paths().into_iter().next();
+            if ui
+                .add_enabled(material.is_some(), egui::Button::new("Decal"))
+                .on_disabled_hover_text("Requires a built-in Lit material")
+                .clicked()
+                && let Some(path) = material
+            {
+                state.edit_scene(|scene| {
+                    scene
+                        .set_component(id, Component::Decal(crate::scene_edit::default_decal(path)))
+                });
+            }
+        }
         if object.reflection_probe.is_none() && ui.button("Reflection Probe").clicked() {
             state.edit_scene(|scene| {
                 scene.set_component(
@@ -6653,6 +6767,50 @@ mod tests {
             .camera
             .clone()
             .unwrap()
+    }
+
+    #[test]
+    fn pasted_decal_and_undo_history_follow_material_renames() {
+        let mut state = state();
+        let mut add = |path| {
+            state
+                .edit_scene(|scene| {
+                    scene.create_object(&NewObject::Decal(VirtualPath::parse(path).unwrap()), None)
+                })
+                .unwrap()
+        };
+        let source = add("a.rvemat");
+        let target = add("b.rvemat");
+        run_menu_action(
+            &mut state,
+            &source,
+            ComponentKind::Decal,
+            HeaderAction::Copy,
+        );
+        run_menu_action(
+            &mut state,
+            &target,
+            ComponentKind::Decal,
+            HeaderAction::Paste,
+        );
+        let scene = state.scene.as_mut().unwrap();
+        let remap = crate::asset_refs::PathRemap::new("a.rvemat", "stamp.rvemat");
+        assert!(scene.remap_asset_paths(&remap, false).unwrap());
+        let material = |scene: &EditorScene| {
+            scene
+                .object(&target)
+                .unwrap()
+                .decal
+                .as_ref()
+                .unwrap()
+                .material
+                .clone()
+        };
+        assert_eq!(material(scene).as_str(), "stamp.rvemat");
+        assert!(scene.undo());
+        assert_eq!(material(scene).as_str(), "b.rvemat");
+        assert!(scene.redo());
+        assert_eq!(material(scene).as_str(), "stamp.rvemat");
     }
 
     #[test]

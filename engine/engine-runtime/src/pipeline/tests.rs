@@ -636,6 +636,7 @@ impl RenderBackend for FakeBackend {
                     token: prefab.token,
                     gpu: Vec::new(),
                     particles: Vec::new(),
+                    decals: Vec::new(),
                     cpu: prefab.cpu,
                 }))
             })
@@ -875,6 +876,7 @@ fn empty_snapshot() -> FrameSnapshot {
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        decals: Vec::new(),
         reflection_probes: Vec::new(),
         leaf_obstacles: Vec::new(),
         terrain_output: None,
@@ -930,6 +932,7 @@ fn motion_snapshot(
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        decals: Vec::new(),
         reflection_probes: Vec::new(),
         leaf_obstacles: Vec::new(),
         terrain_output: None,
@@ -1187,6 +1190,80 @@ fn snapshots_take_probes_only_from_the_current_scene() {
     assert!(!probe.sphere);
     assert!(snapshot("").reflection_probes.is_empty());
     assert!(empty_snapshot().reflection_probes.is_empty());
+}
+
+#[test]
+fn spawned_decals_use_template_indices_but_keep_scene_order_until_despawn() {
+    let document = SceneDocument::parse(
+        "scene.rvescene",
+        r#"
+        [[assets]]
+        path = "paint.rvemat"
+        [[objects]]
+        id = "camera"
+        [objects.camera]
+        [[objects]]
+        id = "top"
+        [objects.decal]
+        size = [3.0, 4.0, 5.0]
+        material = "paint.rvemat"
+        order = 1
+        layer_mask = 2147483648
+        [[objects]]
+        id = "bottom"
+        [objects.transform]
+        position = [3.0, 1.0, 4.0]
+        [objects.decal]
+        size = [1.0, 2.0, 3.0]
+        material = "paint.rvemat"
+        order = -1
+    "#,
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let top = world.handle("top").unwrap();
+    let bottom = world.handle("bottom").unwrap();
+    let spawned = SpawnedObject {
+        handle: top,
+        objects: vec![top, bottom],
+        prefab: "paint.rveprefab".into(),
+        template_index: 0,
+        initial_velocity: None,
+    };
+    let paint = |base_color| engine_scene_render::DecalMaterial {
+        base_color,
+        texture: None,
+        texture_scale: 2.0,
+    };
+    let mut gpu = GpuSceneTable::default();
+    gpu.decal_templates.insert(
+        spawned.prefab.clone(),
+        vec![(0, paint([1., 0., 0.])), (1, paint([0., 1., 0.]))],
+    );
+    attach_prefab_material_sources(&mut gpu, &spawned);
+    let mut snapshot = |gpu: &GpuSceneTable| {
+        make_snapshot(
+            world.build_frame().0,
+            &world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::Off,
+        )
+        .unwrap()
+        .decals
+    };
+    let decals = snapshot(&gpu);
+    assert_eq!(decals.len(), 2);
+    assert_eq!(decals[0].base_color, [0., 1., 0.]);
+    assert_eq!(decals[0].model[3], [3., 1., 4., 1.]);
+    assert_eq!(decals[1].layer_mask, 1 << 31);
+    assert_eq!(decals[1].size, [3., 4., 5.]);
+    assert_eq!(decals[1].texture_scale, 2.0);
+    detach_object_render_data(&mut gpu, &[top]);
+    assert_eq!(snapshot(&gpu), decals[..1]);
+    detach_object_render_data(&mut gpu, &[bottom]);
+    assert!(snapshot(&gpu).is_empty());
 }
 
 #[test]
@@ -2836,6 +2913,7 @@ fn headless_reply_to_a_heavy_upload_materializes_the_spawn() {
         material_assets: Arc::new(PreparedMaterialAssets::default()),
         levels: Vec::new(),
         particles: Vec::new(),
+        decals: Vec::new(),
     };
     harness.reply(crate::headless::resource_reply(loaded));
     harness.update();
@@ -5780,6 +5858,7 @@ fn heavy_ready(token: PrefabToken) -> PrefabReply {
         token,
         gpu: Vec::new(),
         particles: Vec::new(),
+        decals: Vec::new(),
         cpu: PrefabCpu {
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
@@ -6229,6 +6308,7 @@ fn prefab_upload_completes_while_the_render_is_paused() {
         material_assets: Arc::new(PreparedMaterialAssets::default()),
         levels: Vec::new(),
         particles: Vec::new(),
+        decals: Vec::new(),
     };
     render
         .resources

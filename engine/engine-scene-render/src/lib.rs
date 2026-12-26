@@ -35,6 +35,30 @@ pub use terrain::{
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Lit albedo and the optional sRGB texture shared by all instances of a decal material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalMaterial {
+    pub base_color: [f32; 3],
+    pub texture: Option<TextureId>,
+    pub texture_scale: f32,
+}
+
+/// Preserve the scene's projector order. Each view culls the full list independently.
+pub fn decal(
+    instance: &engine_scene::DecalInstance,
+    material: DecalMaterial,
+) -> engine_render::Decal {
+    engine_render::Decal {
+        model: instance.model.to_cols_array_2d(),
+        size: instance.decal.size,
+        base_color: material.base_color,
+        texture: material.texture,
+        texture_scale: material.texture_scale,
+        layer_mask: instance.decal.layer_mask,
+        is_static: instance.is_static,
+    }
+}
+
 pub fn reflection_probe(
     probe: &engine_scene::ReflectionProbeInstance,
 ) -> engine_render::ReflectionProbe {

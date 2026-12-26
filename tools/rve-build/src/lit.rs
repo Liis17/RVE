@@ -22,6 +22,7 @@ use std::{
 };
 
 pub(crate) struct Cooker {
+    pub decal_materials: BTreeMap<VirtualPath, String>,
     pub roles: BTreeMap<VirtualPath, BTreeSet<LitMap>>,
     mode: ModelPreparationMode,
     root: PathBuf,
@@ -35,6 +36,7 @@ pub(crate) struct Cooker {
 impl Cooker {
     pub fn new(root: PathBuf, mode: ModelPreparationMode) -> Self {
         Self {
+            decal_materials: BTreeMap::new(),
             roles: BTreeMap::new(),
             mode,
             root,
@@ -52,8 +54,19 @@ impl Cooker {
             .or_default()
             .insert(path.clone());
     }
+    pub fn decals(&mut self, root: &VirtualPath, objects: &[SceneObject]) {
+        for object in objects {
+            if let Some(decal) = &object.decal {
+                self.decal_materials
+                    .entry(decal.material.clone())
+                    .or_insert_with(|| format!("/{root}, объект {}", object.id));
+            }
+        }
+    }
+
     // Runtime prepares all declared materials, but only referenced models and Lit maps.
     pub fn objects(&mut self, root: &VirtualPath, objects: &[SceneObject], assets: &[SceneAsset]) {
+        self.decals(root, objects);
         if self.mode == ModelPreparationMode::Direct {
             return;
         }

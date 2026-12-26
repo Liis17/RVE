@@ -107,21 +107,8 @@ pub(crate) fn compile_surface_variant(
     bindless: bool,
     mrt: bool,
 ) -> Result<CompiledSurfaceShader, ShaderCompileError> {
-    let template = if bindless {
-        FRAGMENT_TEMPLATE.replace(BINDLESS_MARKER, BINDLESS_MATERIAL)
-    } else {
-        FRAGMENT_TEMPLATE.to_owned()
-    };
-    let template = if mrt {
-        template.replacen("#version 450", "#version 450\n#define rve_ssr_mrt 1", 1)
-    } else {
-        template
-    };
-    let (shader, user_start_line, user_end_line) = inject_surface_source(&template, source)?;
-    let lighting_define = match source.lighting {
-        SurfaceLighting::Lit => None,
-        SurfaceLighting::Unlit => Some(("UNLIT", "1")),
-    };
+    let (shader, user_start_line, user_end_line, lighting_define) =
+        surface_template(source, bindless, mrt, false)?;
     let opaque = compile_variant(
         &shader,
         user_start_line,
@@ -151,6 +138,50 @@ pub(crate) fn compile_surface_variant(
         mask,
         blend,
     })
+}
+
+pub(crate) fn compile_decal_surface(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+    mrt: bool,
+) -> Result<Vec<u32>, ShaderCompileError> {
+    let (shader, start, end, lighting) = surface_template(source, bindless, mrt, true)?;
+    compile_variant(&shader, start, end, lighting, None, bindless)
+}
+
+type SurfaceTemplate = (String, usize, usize, Option<(&'static str, &'static str)>);
+
+fn surface_template(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+    mrt: bool,
+    decals: bool,
+) -> Result<SurfaceTemplate, ShaderCompileError> {
+    let template = if bindless {
+        FRAGMENT_TEMPLATE.replace(BINDLESS_MARKER, BINDLESS_MATERIAL)
+    } else {
+        FRAGMENT_TEMPLATE.to_owned()
+    };
+    let template = if mrt {
+        template.replacen("#version 450", "#version 450\n#define rve_ssr_mrt 1", 1)
+    } else {
+        template
+    };
+    let template = if decals {
+        template.replacen(
+            INSERTION_MARKER,
+            "// CUSTOM_SURFACE_INSERTION_POINT\n#define rve_decals 1",
+            1,
+        )
+    } else {
+        template
+    };
+    let (shader, user_start_line, user_end_line) = inject_surface_source(&template, source)?;
+    let lighting_define = match source.lighting {
+        SurfaceLighting::Lit => None,
+        SurfaceLighting::Unlit => Some(("UNLIT", "1")),
+    };
+    Ok((shader, user_start_line, user_end_line, lighting_define))
 }
 
 fn inject_surface_source(
@@ -348,6 +379,11 @@ mod tests {
                 let mrt = compile_surface_variant(&source(lighting, code), bindless, true).unwrap();
                 let variants =
                     compile_surface_shader_for(&source(lighting, code), bindless).unwrap();
+                for (use_mrt, base) in [(true, &mrt), (false, &variants)] {
+                    let projected =
+                        compile_decal_surface(&source(lighting, code), bindless, use_mrt).unwrap();
+                    assert_ne!(projected, base.opaque);
+                }
                 assert_ne!(mrt.opaque, variants.opaque);
                 assert_ne!(mrt.mask, variants.mask);
                 for words in [&variants.opaque, &variants.mask, &variants.blend] {

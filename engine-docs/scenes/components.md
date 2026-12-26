@@ -419,6 +419,35 @@ With `collision`, pieces bounce, lose spin through `friction` and freeze after c
 
 Use models of tens to a few hundred triangles: automatic model LOD does not apply to pieces, they always use the full mesh. Every piece is drawn again for each shadow cascade and shadowed local light, so set `casts_shadow = false` for small crumbs.
 
+### `decal`
+
+Project a marking onto opaque meshes or terrain inside an oriented box. The box follows the object's full transform, including its parents. Projection points along local −Z. The top of the image faces local +Y.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `size` | vec3 | required | Full local width, height and depth. Each value must be positive |
+| `material` | path | required | Declared `.rvemat` using built-in Lit |
+| `order` | i32 | 0 | Higher values draw last. Ties use the full object ID in ascending order |
+| `layer_mask` | u32 | 4294967295 | Bit n enables receiver layer n. Zero disables projection |
+
+```toml
+[objects.decal]
+size = [1.0, 1.0, 0.1]
+material = "/materials/mark.rvemat"
+```
+
+```toml
+[objects.decal]
+size = [2.0, 0.5, 0.1]
+material = "/materials/stripe.rvemat"
+order = 2
+layer_mask = 5
+```
+
+The stripe example affects layers 0 and 2. To leave gaps in the stripe, use a base color texture with transparent pixels. The projector multiplies the texture RGB by `base_color` and blends the result into the receiver's albedo using texture alpha. Without a texture the color covers the whole box. The material's `texture_scales.base_color_texture` controls UV scale.
+
+Decals affect lighting and screen-space reflections. Only static projectors contribute to reflection probe captures. Masked and transparent surfaces, particles and separately rendered terrain foliage do not receive decals.
+
 ### `volumetric_fog`
 
 Fills a box centered on the object. The object's rotation and scale affect the box. See [volumetric fog](../rendering/volumetric-fog.md).
