@@ -45,9 +45,44 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// joint-break callback after the v28 descriptor tail.
 /// Version 38 appends physics_get_ccd and physics_set_ccd without changing the descriptor.
 /// Version 39 appends spline component callbacks after the v38 CCD tail; the descriptor is unchanged.
-/// Version 40 appends spline ribbon and trail callbacks after the v39 spline tail; the descriptor is
+/// Version 40 appends read-only terrain queries after spline_sample without changing the descriptor.
+/// Version 41 appends spline ribbon and trail callbacks after the v40 terrain tail; the descriptor is
 /// unchanged.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 40;
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 41;
+
+pub const RVE_TERRAIN_OK: u32 = 0;
+pub const RVE_TERRAIN_OUTSIDE: u32 = 1;
+pub const RVE_TERRAIN_NOT_LOADED: u32 = 2;
+pub const RVE_TERRAIN_INVALID_OBJECT: u32 = 3;
+pub const RVE_TERRAIN_INVALID_POINT: u32 = 4;
+pub const RVE_TERRAIN_UNAVAILABLE: u32 = 5;
+pub const RVE_TERRAIN_INVALID_ARGUMENT: u32 = 6;
+pub const RVE_TERRAIN_ALLOW_APPROXIMATE: u32 = 1;
+pub const RVE_TERRAIN_APPROXIMATE: u32 = 1;
+pub const RVE_TERRAIN_MAX_LAYERS: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RveTerrainLayer {
+    pub id: u32,
+    pub weight: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RveTerrainSample {
+    pub height: f64,
+    pub normal: [f64; 3],
+    pub flags: u32,
+    pub layer_count: u32,
+    pub layers: [RveTerrainLayer; RVE_TERRAIN_MAX_LAYERS],
+}
+
+/// Writes one sample only on OK. Bit zero permits approximation. Other bits must be zero.
+pub type RveTerrainSampleFn =
+    unsafe extern "C" fn(*mut c_void, u64, f64, f64, u32, *mut RveTerrainSample) -> u32;
+/// Returns OK for exact data, OUTSIDE or NOT_LOADED for false, or an error status.
+pub type RveTerrainIsLoadedFn = unsafe extern "C" fn(*mut c_void, u64, f64, f64) -> u32;
 
 /// Largest number of points [`RveNavFindPathFn`] writes.
 pub const RVE_NAV_MAX_POINTS: u32 = 256;
@@ -1530,7 +1565,7 @@ pub const RVE_TRAIL_BREAK: u32 = 0;
 /// [`RveTrailCommandFn`] removes every point of the trail.
 pub const RVE_TRAIL_CLEAR: u32 = 1;
 
-/// Runtime settings of `spline_mesh`. Appended in ABI v40.
+/// Runtime settings of `spline_mesh`. Appended in ABI v41.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RveSplineMeshValue {
@@ -1541,7 +1576,7 @@ pub struct RveSplineMeshValue {
     pub color: [f32; 4],
 }
 
-/// Runtime settings of `trail_renderer`. Appended in ABI v40.
+/// Runtime settings of `trail_renderer`. Appended in ABI v41.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RveTrailValue {
@@ -1554,26 +1589,26 @@ pub struct RveTrailValue {
     pub color: [f32; 4],
 }
 
-/// Reads `spline_mesh` settings and returns an `RVE_RIBBON_*` code. Appended in ABI v40.
+/// Reads `spline_mesh` settings and returns an `RVE_RIBBON_*` code. Appended in ABI v41.
 pub type RveSplineMeshGetFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, out: *mut RveSplineMeshValue) -> u32;
-/// Stages settings of an existing `spline_mesh`. Appended in ABI v40.
+/// Stages settings of an existing `spline_mesh`. Appended in ABI v41.
 pub type RveSplineMeshSetFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, value: *const RveSplineMeshValue) -> bool;
-/// Reads `trail_renderer` settings and returns an `RVE_RIBBON_*` code. Appended in ABI v40.
+/// Reads `trail_renderer` settings and returns an `RVE_RIBBON_*` code. Appended in ABI v41.
 pub type RveTrailGetFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, out: *mut RveTrailValue) -> u32;
-/// Stages settings of an existing `trail_renderer`. Appended in ABI v40.
+/// Stages settings of an existing `trail_renderer`. Appended in ABI v41.
 pub type RveTrailSetFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, value: *const RveTrailValue) -> bool;
-/// Stages a world-space contact point with its surface normal. Appended in ABI v40.
+/// Stages a world-space contact point with its surface normal. Appended in ABI v41.
 pub type RveTrailAddPointFn = unsafe extern "C" fn(
     ctx: *mut c_void,
     object: u64,
     position: *const [f32; 3],
     normal: *const [f32; 3],
 ) -> bool;
-/// Stages `RVE_TRAIL_BREAK` or `RVE_TRAIL_CLEAR` in the order of the calls. Appended in ABI v40.
+/// Stages `RVE_TRAIL_BREAK` or `RVE_TRAIL_CLEAR` in the order of the calls. Appended in ABI v41.
 pub type RveTrailCommandFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, command: u32) -> bool;
 /// Guest joint-break callback; the event is borrowed for the call. Appended in ABI v37.
@@ -2721,7 +2756,10 @@ pub struct RveHost {
     pub spline_edit_point: Option<RveSplineEditPointFn>,
     pub spline_length: Option<RveSplineLengthFn>,
     pub spline_sample: Option<RveSplineSampleFn>,
-    /// Spline ribbon and trail callbacks; appended in ABI v40.
+    /// ABI 40. Both functions return RVE_TERRAIN_* statuses.
+    pub terrain_sample: Option<RveTerrainSampleFn>,
+    pub terrain_is_loaded: Option<RveTerrainIsLoadedFn>,
+    /// Spline ribbon and trail callbacks; appended in ABI v41.
     pub spline_mesh_get: Option<RveSplineMeshGetFn>,
     pub spline_mesh_set: Option<RveSplineMeshSetFn>,
     pub trail_get: Option<RveTrailGetFn>,
@@ -3874,7 +3912,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3928,7 +3966,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3955,7 +3993,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -4042,7 +4080,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -4113,7 +4151,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -4130,7 +4168,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -4159,7 +4197,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -4175,7 +4213,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -4200,7 +4238,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -4341,7 +4379,7 @@ mod tests {
             offset_of!(super::RveHost, scene_set_wind),
             tail[7] + 6 * pointer
         );
-        assert_eq!(size_of::<super::RveHost>(), tail[7] + 25 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[7] + 27 * pointer);
         assert_eq!(size_of::<super::RveGamepadTouch>(), 12);
         assert_eq!(size_of::<super::RveGamepadDevice>(), 32);
         assert_eq!(offset_of!(super::RveGamepadDevice, touch), 8);
@@ -4353,7 +4391,7 @@ mod tests {
     fn abi35_wind_callbacks_append_after_the_abi34_fog_prefix() {
         use std::mem::{offset_of, size_of};
         let pointer = size_of::<usize>();
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 41);
         assert_eq!(
             offset_of!(super::RveHost, scene_wind),
             offset_of!(super::RveHost, fog_set_quality) + pointer
@@ -4383,7 +4421,7 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
-        assert_eq!(size_of::<super::RveHost>(), tail[5] + 13 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[5] + 15 * pointer);
         assert_eq!(offset_of!(super::RveJointValue, kind), 8);
         assert_eq!(offset_of!(super::RveJointValue, limits_deg), 48);
         assert_eq!(offset_of!(super::RveJointValue, break_torque), 88);
@@ -4419,7 +4457,7 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
-        assert_eq!(size_of::<super::RveHost>(), tail[6] + 7 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[6] + 9 * pointer);
         assert_eq!(size_of::<super::RveSplineInfo>(), 12);
         assert_eq!(size_of::<super::RveSplinePoint>(), 36);
         assert_eq!(offset_of!(super::RveSplinePoint, out_tangent), 24);
@@ -4456,11 +4494,47 @@ mod tests {
     }
 
     #[test]
-    fn abi40_ribbon_callbacks_append_after_the_abi39_spline_tail() {
+    fn abi40_terrain_layout_and_codes_are_stable() {
+        use super::*;
+        use std::mem::{offset_of, size_of};
+        let pointer = size_of::<usize>();
+        let abi39_size = offset_of!(RveHost, spline_sample) + pointer;
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(abi39_size, 1736);
+        assert_eq!(offset_of!(RveHost, terrain_sample), abi39_size);
+        assert_eq!(offset_of!(RveHost, terrain_is_loaded), abi39_size + pointer);
+        assert_eq!(size_of::<RveHost>(), abi39_size + 8 * pointer);
+        assert_eq!(offset_of!(RveTerrainLayer, weight), 8);
+        assert_eq!(size_of::<RveTerrainLayer>(), 16);
+        assert_eq!(offset_of!(RveTerrainSample, normal), 8);
+        assert_eq!(offset_of!(RveTerrainSample, flags), 32);
+        assert_eq!(offset_of!(RveTerrainSample, layer_count), 36);
+        assert_eq!(offset_of!(RveTerrainSample, layers), 40);
+        assert_eq!(size_of::<RveTerrainSample>(), 168);
+        assert_eq!(
+            [
+                RVE_TERRAIN_OK,
+                RVE_TERRAIN_OUTSIDE,
+                RVE_TERRAIN_NOT_LOADED,
+                RVE_TERRAIN_INVALID_OBJECT,
+                RVE_TERRAIN_INVALID_POINT,
+                RVE_TERRAIN_UNAVAILABLE,
+                RVE_TERRAIN_INVALID_ARGUMENT
+            ],
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            [RVE_TERRAIN_ALLOW_APPROXIMATE, RVE_TERRAIN_APPROXIMATE],
+            [1, 1]
+        );
+    }
+
+    #[test]
+    fn abi41_ribbon_callbacks_append_after_the_abi40_terrain_tail() {
         use std::mem::{offset_of, size_of};
         let pointer = size_of::<usize>();
         let tail = [
-            offset_of!(super::RveHost, spline_sample),
+            offset_of!(super::RveHost, terrain_is_loaded),
             offset_of!(super::RveHost, spline_mesh_get),
             offset_of!(super::RveHost, spline_mesh_set),
             offset_of!(super::RveHost, trail_get),
@@ -4491,7 +4565,7 @@ mod tests {
     #[test]
     fn abi36_navigation_callback_ends_the_abi36_prefix() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 41);
         assert_eq!(
             offset_of!(super::RveHost, physics_get_joint),
             offset_of!(super::RveHost, nav_find_path) + size_of::<usize>()
@@ -4524,7 +4598,7 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
-        assert_eq!(size_of::<super::RveHost>(), tail[4] + 21 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[4] + 23 * pointer);
         assert_eq!(size_of::<super::RveFogState>(), 80);
         assert_eq!(offset_of!(super::RveFogState, quality), 72);
         assert_eq!(offset_of!(super::RveFogState, receive_shadows), 76);
@@ -4556,7 +4630,7 @@ mod tests {
     fn abi30_appends_acoustic_callbacks_after_the_abi29_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 40);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 41);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_set_spatializer),

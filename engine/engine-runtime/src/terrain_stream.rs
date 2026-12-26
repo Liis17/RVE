@@ -31,7 +31,7 @@ impl Wake for Notify {
 }
 
 pub(crate) struct Initial {
-    pub far: TerrainFar,
+    pub far: Arc<TerrainFar>,
     pub source: Arc<TerrainSource>,
     pub shapes: Vec<TerrainChunkShape>,
     state: Mutex<Option<TerrainState>>,
@@ -116,7 +116,7 @@ impl Initial {
             shapes.push(shape.map_err(|e| LoadError::Failed(e.message))?);
         }
         Ok(Self {
-            far: files.far,
+            far: Arc::new(files.far),
             source,
             shapes,
             state: Mutex::new(Some(state)),
@@ -149,22 +149,55 @@ impl Initial {
         if !group.is_empty() {
             renderer.set_prepared_terrain_chunks(id, group)?;
         }
-        Ok(Seed(Arc::new(Mutex::new(Some(Active {
+        Ok(Seed::new(
             state,
+            self.far.clone(),
             format,
-            reader: Arc::new(self.reader.clone()),
-        })))))
+            Arc::new(self.reader.clone()),
+        ))
     }
 }
 
+type SharedSnapshot = Arc<Mutex<engine_script::TerrainSnapshot>>;
+
 struct Active {
+    snapshot: SharedSnapshot,
+    far: Arc<TerrainFar>,
     state: TerrainState,
     format: Arc<engine_render::TerrainChunkFormat>,
     reader: Arc<dyn state::ChunkReader>,
 }
 
 #[derive(Clone)]
-pub(crate) struct Seed(Arc<Mutex<Option<Active>>>);
+pub(crate) struct Seed {
+    active: Arc<Mutex<Option<Active>>>,
+    snapshot: SharedSnapshot,
+}
+
+impl Seed {
+    fn new(
+        state: TerrainState,
+        far: Arc<TerrainFar>,
+        format: Arc<engine_render::TerrainChunkFormat>,
+        reader: Arc<dyn state::ChunkReader>,
+    ) -> Self {
+        let snapshot = Arc::new(Mutex::new(state.snapshot(&far)));
+        Self {
+            snapshot: snapshot.clone(),
+            active: Arc::new(Mutex::new(Some(Active {
+                snapshot,
+                far,
+                state,
+                format,
+                reader,
+            }))),
+        }
+    }
+
+    pub fn snapshot(&self) -> engine_script::TerrainSnapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+}
 impl std::fmt::Debug for Seed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Terrain stream")

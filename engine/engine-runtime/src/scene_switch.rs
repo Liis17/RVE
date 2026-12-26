@@ -752,6 +752,7 @@ impl SceneSwitch {
             ctx.time,
         )?;
         ctx.scripts.set_navigation(pending.navigation);
+        ctx.scripts.set_terrains(table.script_terrains());
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
         }
@@ -828,6 +829,7 @@ impl SceneSwitch {
         // Terrain components cannot survive a scene replacement, so the new table owns exactly
         // the terrain resources referenced by the replacement scene.
         gpu.terrain_streams = table.terrain_streams;
+        gpu.full_terrains = table.full_terrains;
         gpu.terrains = table.terrains;
         gpu.terrain_meshes = table.terrain_meshes;
         gpu.leaf_collision_terrains = table.leaf_collision_terrains;

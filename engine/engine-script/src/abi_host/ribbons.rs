@@ -1,4 +1,4 @@
-//! Ленты сплайнов и следы для Rust-скриптов, ABI v40.
+//! Ленты сплайнов и следы для Rust-скриптов, ABI v41.
 
 use super::{AbiCallContext, finish_staged, guarded, live_object};
 use crate::transaction::{SplineMeshValues, TrailValues};

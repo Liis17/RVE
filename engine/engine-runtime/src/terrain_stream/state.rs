@@ -82,7 +82,8 @@ pub(crate) struct TerrainState {
     order: Vec<ChunkCoord>,
     reads: BTreeMap<ChunkCoord, PendingRead>,
     arrived: BTreeMap<ChunkCoord, Vec<u8>>,
-    pub(super) chunks: BTreeMap<ChunkCoord, TerrainChunk>,
+    pub(super) chunks: Arc<BTreeMap<ChunkCoord, Arc<TerrainChunk>>>,
+    stale: Arc<BTreeSet<ChunkCoord>>,
     pub(super) failed: BTreeSet<ChunkCoord>,
     full: BTreeMap<ChunkCoord, FullChunk>,
     /// Чанки, чьи тела уже отправлены физике.
@@ -99,11 +100,23 @@ impl TerrainState {
             order: Vec::new(),
             reads: BTreeMap::new(),
             arrived: BTreeMap::new(),
-            chunks: BTreeMap::new(),
+            chunks: Arc::default(),
+            stale: Arc::default(),
             failed: BTreeSet::new(),
             full: BTreeMap::new(),
             bodies: BTreeSet::new(),
             warned: false,
+        }
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        far: &Arc<engine_terrain::TerrainFar>,
+    ) -> engine_script::TerrainSnapshot {
+        engine_script::TerrainSnapshot::Streaming {
+            far: far.clone(),
+            chunks: self.chunks.clone(),
+            stale: self.stale.clone(),
         }
     }
 
@@ -181,7 +194,7 @@ impl TerrainState {
 
     fn evict(&mut self) {
         let mut chunks = std::mem::take(&mut self.chunks);
-        chunks.retain(|coord, _| self.needs_data(*coord));
+        Arc::make_mut(&mut chunks).retain(|coord, _| self.needs_data(*coord));
         self.chunks = chunks;
     }
 
@@ -248,7 +261,7 @@ impl TerrainState {
         let bytes = self.arrived.remove(&coord)?;
         Some(match self.decode(coord, &bytes) {
             Ok(chunk) => {
-                self.chunks.insert(coord, chunk);
+                Arc::make_mut(&mut self.chunks).insert(coord, Arc::new(chunk));
                 Ok(())
             }
             Err((message, stale)) => Err(self.fail(coord, message, stale)),
@@ -272,7 +285,7 @@ impl TerrainState {
             .source
             .area
             .neighbors(coord)
-            .filter_map(|neighbor| Some((neighbor, self.chunks.get(&neighbor)?)))
+            .filter_map(|neighbor| Some((neighbor, self.chunks.get(&neighbor)?.as_ref())))
             .chain([(coord, &chunk)])
             .collect();
         desc.validate_seams(&neighbors)
@@ -293,12 +306,12 @@ impl TerrainState {
             Ok(shape) => {
                 self.bodies.insert(coord);
                 if !self.region.contains(&coord) {
-                    self.chunks.remove(&coord);
+                    Arc::make_mut(&mut self.chunks).remove(&coord);
                 }
                 Ok(shape)
             }
             Err(error) => {
-                self.chunks.remove(&coord);
+                Arc::make_mut(&mut self.chunks).remove(&coord);
                 Err(self.fail(coord, error.to_string(), false))
             }
         })
@@ -328,13 +341,13 @@ impl TerrainState {
                     .neighbors(coord)
                     .all(|neighbor| self.chunks.contains_key(&neighbor))
         })?;
-        let prepared =
-            terrain_chunk_data_from(&source.desc, coord, |coord| self.chunks.get(&coord)).and_then(
-                |data| {
-                    PreparedTerrainChunk::new(format, data.coord, &data.render_data())
-                        .map_err(|error| error.to_string())
-                },
-            );
+        let prepared = terrain_chunk_data_from(&source.desc, coord, |coord| {
+            self.chunks.get(&coord).map(Arc::as_ref)
+        })
+        .and_then(|data| {
+            PreparedTerrainChunk::new(format, data.coord, &data.render_data())
+                .map_err(|error| error.to_string())
+        });
         Some(match prepared {
             Ok(prepared) => {
                 self.full.insert(coord, FullChunk::Queued);
@@ -386,6 +399,9 @@ impl TerrainState {
     /// Отмечает чанк ошибочным: повторов нет, остаются дальний вид и ожидающая область физики.
     pub(super) fn fail(&mut self, coord: ChunkCoord, message: String, stale: bool) -> ChunkError {
         self.failed.insert(coord);
+        if stale {
+            Arc::make_mut(&mut self.stale).insert(coord);
+        }
         ChunkError {
             coord,
             message: format!("{}: {message}", self.source.files[&coord]),

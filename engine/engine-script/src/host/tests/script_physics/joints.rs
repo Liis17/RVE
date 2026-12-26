@@ -437,11 +437,11 @@ fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
     assert!(scene_loop.world.joint(base).is_none());
 }
 
-/// Дескриптор с ABI v38 не менялся: гость прошлой версии загружается и получает разрыв.
+/// Дескриптор с ABI v38 не менялся: гости прошлых версий загружаются и получают разрыв.
 #[test]
-fn abi38_and_abi39_guests_still_receive_the_joint_break() {
+fn abi38_to_abi40_guests_still_receive_the_joint_break() {
     let current = sdk_module();
-    for abi_version in [38, 39] {
+    for abi_version in [38, 39, 40] {
         let module = Box::leak(Box::new(RveModule {
             header: RveHeader {
                 abi_version,

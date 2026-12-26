@@ -14,6 +14,7 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [Vector and quaternion math](math.md) — Compute directions and rotations with immutable userdata.
 - [Mesh visibility](components.md) — Inspect or toggle a mesh renderer.
 - [Rendering](rendering.md) — Control lights, cameras, environment, volumetric fog, post-processing, screen shaders, LOD, particles and materials.
+- [Terrain surface queries](terrain.md) — Read height, normal and layer weights at a world point.
 - [Navigation](navigation.md) — Find paths over the baked navigation mesh.
 - [Splines](splines.md) — Edit curves of objects and move along them.
 - [Ribbons and trails](ribbons.md) — Draw trails and change the strip of a spline.
@@ -332,6 +333,8 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 
 - [`rve.scene.wind`](world-and-objects.md)
 - [`rve.scene.set_wind`](world-and-objects.md)
+- [`rve.terrain.sample`](terrain.md#rveterrainsample)
+- [`rve.terrain.is_loaded`](terrain.md#rveterrainis_loaded)
 - [`rve.nav.find_path`](navigation.md)
 
 ## Examples

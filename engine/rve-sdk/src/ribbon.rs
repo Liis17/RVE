@@ -1,4 +1,4 @@
-//! Spline ribbon and trail components of an object (ABI v40).
+//! Spline ribbon and trail components of an object (ABI v41).
 
 use crate::abi::{
     RVE_RIBBON_EMPTY, RVE_RIBBON_OK, RVE_TRAIL_BREAK, RVE_TRAIL_CLEAR, RveSplineMeshValue,

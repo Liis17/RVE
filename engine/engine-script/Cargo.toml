@@ -1,6 +1,6 @@
 [package]
 name = "engine-script"
-version = "0.48.0"
+version = "0.49.0"
 edition.workspace = true
 license.workspace = true
 
@@ -15,6 +15,7 @@ engine-nav = { path = "../engine-nav" }
 engine-physics = { path = "../engine-physics" }
 engine-files = { path = "../engine-files" }
 engine-project = { path = "../engine-project" }
+engine-terrain = { path = "../engine-terrain" }
 engine-scene = { path = "../engine-scene" }
 epaint = "=0.36.2"
 glam.workspace = true
@@ -24,6 +25,3 @@ mlua.workspace = true
 rve-sdk = { path = "../rve-sdk" }
 serde.workspace = true
 toml.workspace = true
-
-[dev-dependencies]
-engine-terrain = { path = "../engine-terrain" }

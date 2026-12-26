@@ -29,7 +29,9 @@ fn position(vertex: &RibbonVertex) -> Vec3 {
 fn sections(geometry: &RibbonGeometry) -> Vec<[Vec3; 2]> {
     let vertices = &geometry.vertices;
     vertices
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| [position(&pair[0]), position(&pair[1])])
         .collect()
 }
@@ -68,7 +70,7 @@ fn groove_keeps_width_and_orientation_on_a_slope() {
         assert!((left.dot(normal) - 0.01).abs() < 1e-4);
         assert!((right - left).dot(along).abs() < 1e-4);
     }
-    for pair in geometry.vertices.chunks_exact(2) {
+    for pair in geometry.vertices.as_chunks::<2>().0 {
         let (vertex_normal, tangent) = (
             Vec3::from_array(pair[0].normal),
             Vec3::from_slice(&pair[0].tangent),
@@ -191,7 +193,7 @@ fn separate_contacts_are_never_bridged() {
         contact(&mut world, a, Vec3::X * x, Vec3::Y);
     }
     let geometry = build(&world);
-    for triangle in geometry.indices.chunks_exact(3) {
+    for triangle in geometry.indices.as_chunks::<3>().0 {
         let xs = [0, 1, 2].map(|i| geometry.vertices[triangle[i] as usize].position[0]);
         let gaps = [(1.0, 1.5), (2.5, 8.0)];
         for (from, to) in gaps {

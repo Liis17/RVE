@@ -68,7 +68,7 @@ impl Worker {
 
 /// Mip-цепочка normal map для фонового потока. Ошибка построения (например, нехватка памяти)
 /// идёт тем же путём, что ошибка декодирования: в лог, с сохранением прежней версии.
-fn normal_texture_chain(texture: &TextureData) -> Result<DecodedImage, String> {
+pub(crate) fn normal_texture_chain(texture: &TextureData) -> Result<DecodedImage, String> {
     NormalMipChain::build(texture.width, texture.height, &texture.rgba)
         .map(DecodedImage::NormalTexture)
         .map_err(|error| error.to_string())

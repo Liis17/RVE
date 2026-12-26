@@ -8,7 +8,7 @@ See [ribbons and trails](../../scenes/ribbons.md) for the components and their l
 
 Settings are visible to later calls in the same callback. Points and commands are applied in the order of the calls when the callback ends, after the settings. Up to 256 trail commands fit in one callback. The calls work on a dedicated server, where nothing is drawn.
 
-These methods require script ABI 40. Older hosts reject ABI 40 modules at load time. If a compatible host omits a callback, the corresponding method returns `RibbonError::Unavailable`.
+These methods require script ABI 41. Older hosts reject ABI 41 modules at load time. If a compatible host omits a callback, the corresponding method returns `RibbonError::Unavailable`.
 
 ## Reference
 

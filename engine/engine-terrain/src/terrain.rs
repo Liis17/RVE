@@ -14,6 +14,118 @@ pub struct LayerWeight {
     pub weight: u8,
 }
 
+/// A world-space triangle sample. Layer pairs are sorted by ID.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainSurface {
+    pub height: f64,
+    pub normal: DVec3,
+    pub layers: Vec<(u8, f64)>,
+    pub approximate: bool,
+}
+
+/// Canonical cell chosen before checking which full chunks are resident.
+pub struct SurfacePoint {
+    coord: ChunkCoord,
+    cell: [usize; 2],
+    fraction: [f64; 2],
+    origin_y: f64,
+    size: f64,
+    step: f64,
+}
+
+impl SurfacePoint {
+    /// `contains` must describe manifest coverage, including unloaded chunks.
+    pub fn locate(
+        origin: [f32; 3],
+        x: f64,
+        z: f64,
+        size: f64,
+        step: f64,
+        contains: impl Fn(ChunkCoord) -> bool,
+    ) -> Option<Self> {
+        let (gx, fx) = surface_coordinate(x, origin[0], size)?;
+        let (gz, fz) = surface_coordinate(z, origin[2], size)?;
+        for (cx, u) in adjacent_cells(gx, fx).into_iter().flatten() {
+            let Some((x, lx)) = crate::global_cell_location(cx) else {
+                continue;
+            };
+            for (cz, v) in adjacent_cells(gz, fz).into_iter().flatten() {
+                let Some((z, lz)) = crate::global_cell_location(cz) else {
+                    continue;
+                };
+                let coord = ChunkCoord::new(x, z);
+                if contains(coord) {
+                    return Some(Self {
+                        coord,
+                        cell: [lx.into(), lz.into()],
+                        fraction: [u, v],
+                        origin_y: origin[1].into(),
+                        size,
+                        step,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub fn coord(&self) -> ChunkCoord {
+        self.coord
+    }
+
+    pub fn exact(&self, chunk: &TerrainChunk) -> Option<TerrainSurface> {
+        (chunk.coord() == self.coord).then(|| {
+            self.interpolate(
+                1,
+                chunk.base(),
+                chunk.height_offsets(),
+                chunk.palette(),
+                chunk.vertex_weights(),
+            )
+        })
+    }
+
+    pub(crate) fn interpolate(
+        &self,
+        stride: usize,
+        base: i32,
+        heights: &[u16],
+        palette: &[u8; crate::TERRAIN_PALETTE_SIZE],
+        weights: &[[u8; crate::TERRAIN_PALETTE_SIZE]],
+    ) -> TerrainSurface {
+        let width = CHUNK_CELLS / stride + 1;
+        let [x, z] = self.cell;
+        let i = z / stride * width + x / stride;
+        let [fx, fz] = std::array::from_fn(|axis| {
+            ((self.cell[axis] % stride) as f64 + self.fraction[axis]) / stride as f64
+        });
+        let indices = [i, i + 1, i + width, i + width + 1];
+        let h = indices.map(|j| i64::from(base) + i64::from(heights[j]));
+        let size = self.size * stride as f64;
+        let (dx, dz) = if fx >= fz {
+            (h[1] - h[0], h[3] - h[1])
+        } else {
+            (h[3] - h[2], h[2] - h[0])
+        };
+        let normal = DVec3::new(-dx as f64 * self.step, size, -dz as f64 * self.step).normalize();
+        let mut layers = Vec::new();
+        for (slot, &id) in palette.iter().enumerate() {
+            let w = indices.map(|j| i64::from(weights[j][slot]));
+            let weight = triangle_height(w, fx, fz) / 255.0;
+            if weight > 0.0 {
+                layers.push((id, weight));
+            }
+        }
+        layers.sort_unstable_by_key(|pair| pair.0);
+        TerrainSurface {
+            height: self.origin_y + triangle_height(h, fx, fz) * self.step,
+            normal,
+            layers,
+            approximate: stride != 1,
+        }
+    }
+}
+
 /// A complete CPU-side terrain whose chunk seams and manifest references are validated.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Terrain {
@@ -1494,8 +1606,27 @@ fn point_rect(x: i64, z: i64) -> Result<GridRect, TerrainError> {
     ))
 }
 
+fn surface_coordinate(world: f64, origin: f32, cell_size: f64) -> Option<(i64, f64)> {
+    let origin = f64::from(origin);
+    let grid = (world - origin) / cell_size;
+    let nearest = grid.round();
+    let edge = origin + nearest * cell_size;
+    // Inverting the translation and scale can round a seam or its neighbors
+    // onto the wrong side. Only the reconstructed world coordinate is a seam.
+    split_grid_coordinate(if world == edge {
+        nearest
+    } else if world < edge {
+        grid.min(nearest.next_down())
+    } else {
+        grid.max(nearest.next_up())
+    })
+}
+
 fn grid_coordinate(world: f64, cell_size: f64) -> Option<(i64, f64)> {
-    let grid = world / cell_size;
+    split_grid_coordinate(world / cell_size)
+}
+
+fn split_grid_coordinate(grid: f64) -> Option<(i64, f64)> {
     if !grid.is_finite() || grid < i64::MIN as f64 || grid >= i64::MAX as f64 {
         return None;
     }

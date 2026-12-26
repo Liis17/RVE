@@ -53,6 +53,167 @@ fn full(terrain: &Terrain) -> TerrainFar {
     TerrainFar::from_terrain(terrain, None, &sources(terrain)).unwrap()
 }
 
+#[test]
+fn full_palette_uses_ids_instead_of_slot_order() {
+    let coord = ChunkCoord::new(0, 0);
+    let ids = [10, 7, 4, 9, 1, 3, 6, 8];
+    let count = engine_terrain::CHUNK_VERTICES.pow(2);
+    let chunk = engine_terrain::TerrainChunk::from_parts(
+        coord,
+        vec![0; count],
+        ids,
+        vec![[31, 32, 32, 32, 32, 32, 32, 32]; count],
+        vec![engine_terrain::FoliageCell::EMPTY; CHUNK_CELLS.pow(2)],
+    )
+    .unwrap();
+    let p =
+        engine_terrain::SurfacePoint::locate([0.; 3], 0.25, 0.75, 1., 1., |c| c == coord).unwrap();
+    let layers = p.exact(&chunk).unwrap().layers;
+    assert_eq!(
+        layers.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [1, 3, 4, 6, 7, 8, 9, 10]
+    );
+    assert_eq!(layers[7].1, 31. / 255.);
+    assert!((layers.iter().map(|l| l.1).sum::<f64>() - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn fractional_world_edges_keep_their_owner_and_distinguish_adjacent_floats() {
+    use engine_terrain::SurfacePoint;
+    let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+    desc.cell_size = 0.3;
+    let c = ChunkCoord::new(0, 0);
+    desc.chunks = vec![c];
+    let t = Terrain::new(desc).unwrap();
+    let far = full(&t);
+    for offset in [100., -100.] {
+        let size = far.cell_size();
+        let edge = f64::from(offset) + CHUNK_CELLS as f64 * size;
+        let inside = f64::from(offset) + 1.;
+        for along_x in [true, false] {
+            let point = |axis| {
+                let (x, z) = if along_x {
+                    (axis, inside)
+                } else {
+                    (inside, axis)
+                };
+                SurfacePoint::locate([offset, 0., offset], x, z, size, far.height_step(), |k| {
+                    k == c
+                })
+            };
+            let p = point(edge).expect("the last vertex belongs to the outer edge");
+            assert!(!p.exact(t.chunk(c).unwrap()).unwrap().approximate);
+            assert!(p.approximate(far.chunk(c).unwrap()).unwrap().approximate);
+            assert!(point(edge.next_down()).is_some());
+            assert!(point(edge.next_up()).is_none());
+        }
+    }
+}
+
+#[test]
+fn world_samples_choose_manifest_cell_before_residency() {
+    use engine_terrain::SurfacePoint;
+    let terrain = terrain(&BLOCK);
+    let far = full(&terrain);
+    let size = far.cell_size();
+    let origin = [12.0, -7.0, 32.0];
+    let point = |x: f64, z: f64| {
+        SurfacePoint::locate(
+            origin,
+            12.0 + x * size,
+            32.0 + z * size,
+            size,
+            far.height_step(),
+            |c| far.chunk(c).is_some(),
+        )
+    };
+    let corner = point(0., 0.).unwrap();
+    assert_eq!(corner.coord(), ChunkCoord::new(-1, -1));
+    assert!(
+        corner
+            .exact(terrain.chunk(ChunkCoord::new(0, 0)).unwrap())
+            .is_none()
+    );
+    assert!(point(300., 10.).is_none());
+    assert!(point(-512.01, -100.).is_none());
+    for (x, z) in [
+        (-512., -256.),
+        (-1.25, -2.75),
+        (-1.75, -2.25),
+        (0., 0.),
+        (0., 3.),
+        (256., 256.),
+        (512., 512.),
+    ] {
+        let p = point(x, z).unwrap();
+        let sample = p.exact(terrain.chunk(p.coord()).unwrap()).unwrap();
+        assert!(!sample.approximate);
+        assert_eq!(
+            sample.height,
+            terrain.height_at(x * size, z * size).unwrap() - 7.
+        );
+        assert!((sample.normal - terrain.normal_at(x * size, z * size).unwrap()).length() < 1e-10);
+        let coarse = p.approximate(far.chunk(p.coord()).unwrap()).unwrap();
+        assert!(coarse.approximate);
+        assert!((coarse.normal.length() - 1.).abs() < 1e-12);
+        if x % 4. == 0. && z % 4. == 0. {
+            assert_eq!(sample.height, coarse.height);
+            assert_eq!(sample.layers, coarse.layers);
+        }
+    }
+}
+
+#[test]
+fn both_grids_interpolate_the_same_triangle_for_height_normal_and_layers() {
+    let mut desc = TerrainDesc::new(vec![
+        TerrainLayer::new(7, "a", "a.png"),
+        TerrainLayer::new(2, "b", "b.png"),
+    ]);
+    desc.cell_size = 0.5;
+    desc.height_step = 0.25;
+    let c = ChunkCoord::new(0, 0);
+    desc.chunks = vec![c];
+    let mut t = Terrain::new(desc).unwrap();
+    for stride in [1, 4] {
+        t.write_heights_q(GridRect::new(stride, 0, stride + 1, 1), &[8 * stride])
+            .unwrap();
+        t.set_layer_weight(stride, 0, 7, 255).unwrap();
+    }
+    let far = full(&t);
+    for stride in [1., 4.] {
+        for (x, z) in [(0.75, 0.25), (0.5, 0.5), (0.25, 0.75)] {
+            let p = engine_terrain::SurfacePoint::locate(
+                [0.; 3],
+                x * stride * 0.5,
+                z * stride * 0.5,
+                0.5,
+                0.25,
+                |coord| coord == c,
+            )
+            .unwrap();
+            let s = if stride == 1. {
+                p.exact(t.chunk(c).unwrap())
+            } else {
+                p.approximate(far.chunk(c).unwrap())
+            }
+            .unwrap();
+            if x > z {
+                assert_eq!(s.layers, vec![(2, 0.5), (7, 0.5)]);
+                assert_eq!(s.height, stride);
+            } else {
+                assert_eq!(s.layers, vec![(2, 1.)]);
+                assert_eq!(s.height, 0.);
+            }
+            let n = if x >= z {
+                glam::DVec3::new(-4., 1., 4.).normalize()
+            } else {
+                glam::DVec3::Y
+            };
+            assert!((s.normal - n).length() < 1e-12);
+        }
+    }
+}
+
 const BLOCK: [(i32, i32); 6] = [(-2, -1), (-1, -1), (-1, 0), (0, -1), (0, 0), (1, 1)];
 
 #[test]

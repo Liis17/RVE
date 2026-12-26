@@ -925,6 +925,8 @@ fn host(state: &mut HostState) -> RveHost {
         spline_edit_point: None,
         spline_length: None,
         spline_sample: None,
+        terrain_sample: None,
+        terrain_is_loaded: None,
         spline_mesh_get: None,
         spline_mesh_set: None,
         trail_get: None,
@@ -4678,6 +4680,23 @@ fn scene_wind_is_none_without_callback_or_active_world() {
     }
     abi_host.scene_wind = Some(no_world);
     assert!(crate::scene::Scene { host: &abi_host }.wind().is_none());
+}
+
+#[test]
+fn terrain_queries_require_host_callbacks() {
+    use crate::terrain::{Terrain, TerrainError};
+    let mut state = HostState::default();
+    let abi_host = host(&mut state);
+    let api = Terrain { host: &abi_host };
+    let object = crate::Object { handle: 1 };
+    assert_eq!(
+        api.is_loaded(object, 0., 0.),
+        Err(TerrainError::Unavailable)
+    );
+    assert_eq!(
+        api.sample(object, 0., 0., true),
+        Err(TerrainError::Unavailable)
+    );
 }
 
 #[test]
