@@ -1,5 +1,5 @@
 //! Заявки скриптов на изменение компонентов сцены во время игры: свет, видимость и материал
-//! меш-рендерера, эмиттеры частиц, окружение, объёмный туман, LOD и звуковой источник.
+//! меш-рендерера, эмиттеры частиц, окружение, объёмный туман, LOD, звуковой источник и сплайн.
 //!
 //! Заявки накапливаются в транзакции вызова, проверяются при вызове и применяются `World` при
 //! коммите. Команды эмиттеров частиц (перезапуск, выброс) уходят в очередь хоста: их
@@ -9,7 +9,7 @@ use engine_files::VirtualPath;
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
     AudioSourceComponent, DirectionalLightComponent, FogQuality, ObjectHandle, PointLightComponent,
-    ProceduralSkyComponent, SpotLightComponent, VolumetricFogComponent,
+    ProceduralSkyComponent, SplineComponent, SpotLightComponent, VolumetricFogComponent,
 };
 use std::collections::HashMap;
 
@@ -35,6 +35,8 @@ pub(crate) struct ComponentWrites {
     pub(crate) fog_quality: Option<FogQuality>,
     pub(crate) lod: HashMap<ObjectHandle, (Vec<f32>, Option<f32>)>,
     pub(crate) audio_sources: HashMap<ObjectHandle, AudioSourceComponent>,
+    /// Сплайн целиком; `None` удаляет компонент.
+    pub(crate) splines: HashMap<ObjectHandle, Option<SplineComponent>>,
     pub(crate) particle_commands: Vec<ParticleCommand>,
 }
 
@@ -54,6 +56,7 @@ impl ComponentWrites {
         self.fog_quality = None;
         self.lod.clear();
         self.audio_sources.clear();
+        self.splines.clear();
         self.particle_commands.clear();
     }
 }

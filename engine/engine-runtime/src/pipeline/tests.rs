@@ -2711,6 +2711,82 @@ fn headless_loop_stops_by_itself_after_frame_limit_ticks() {
     assert!(scripts.modules.shutdown().is_empty());
 }
 
+/// Скрипт ведёт объект по сплайну без GPU, окна и физики: два фоновых тика, как в `rve-server`,
+/// затем один обычный кадр, из которого видна позиция.
+#[test]
+fn scripts_move_an_object_along_a_spline_in_the_headless_loop() {
+    const SCENE: &str = r#"
+[[assets]]
+path = "/follow.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+[[objects.lite_scripts]]
+path = "/follow.lua"
+[[objects]]
+id = "track"
+[objects.transform]
+position = [1.0, 2.0, 3.0]
+rotation = [0.0, 30.0, 0.0]
+scale = [3.0, 1.0, 0.5]
+[objects.spline]
+[[objects.spline.points]]
+position = [0.0, 0.0, 0.0]
+[[objects.spline.points]]
+position = [1.0, 1.0, 0.0]
+[[objects.spline.points]]
+position = [2.0, 0.0, 4.0]
+"#;
+    const SCRIPT: &str = r#"
+local Follow = { distance = 0 }
+function Follow:on_update()
+  self.distance = self.distance + 1.25
+  local sample = rve.find("track"):spline_sample_distance(self.distance)
+  self.object:set_world_position(sample.position)
+end
+return Follow
+"#;
+    let world =
+        World::from_document(&SceneDocument::parse("track.rvescene", SCENE).unwrap()).unwrap();
+    let track = world.handle("track").unwrap();
+    let expected = world
+        .spline(track)
+        .unwrap()
+        .sample_distance(world.current_world_matrix(track).unwrap(), 3.0 * 1.25)
+        .unwrap()
+        .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let waits = clock.observe_waits();
+    let scripts = start_test_scripts_configured(
+        world,
+        &[("follow.lua", SCRIPT)],
+        PreparedPrefabs::default(),
+        None,
+        Arc::clone(&clock),
+        None,
+        true,
+    );
+    for background in [true, true, false] {
+        waits.recv_timeout(SIGNAL_TIMEOUT).expect("ожидание тика");
+        if background {
+            clock.advance(Duration::from_millis(100));
+        }
+        scripts
+            .control
+            .send(ScriptControl::Background(background))
+            .unwrap();
+    }
+    let snapshot = scripts.frames.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+    let position = snapshot.camera.position;
+    assert!(
+        (position - expected.position).length() < 1.0e-4,
+        "{position} is not {}",
+        expected.position
+    );
+    shutdown_test_scripts(scripts);
+}
+
 #[test]
 fn headless_reply_to_a_heavy_upload_materializes_the_spawn() {
     let mut harness = HeavyHarness::new(SPAWN_ON_START);

@@ -26,7 +26,7 @@ The pages describe the engine version of the SDK they ship with.
 | [Project](project/README.md) | Project layout, `project.rveproject`, `bootstrap.rves`, splash screens, virtual paths |
 | [Editor](editor/README.md) | Editor panels and workflows, Play mode, the editor MCP server for agents |
 | [Scripting](scripting/README.md) | Script lifecycle, Lua API reference, Rust SDK reference, saves |
-| [Scenes](scenes/README.md) | Scene files, objects and components, prefabs, assets, animation, terrain, navigation |
+| [Scenes](scenes/README.md) | Scene files, objects and components, prefabs, assets, animation, terrain, navigation, splines |
 | [Rendering](rendering/README.md) | Renderer settings, materials and shaders, post-processing, screen shaders, cameras |
 | [Physics](physics/README.md) | Colliders, rigid bodies, physics materials, queries |
 | [Audio](audio/README.md) | Sounds, sound events, mixing, spatial audio, acoustics |

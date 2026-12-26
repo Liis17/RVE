@@ -40,6 +40,9 @@ Focus determines the shortcut target. View changes move the editor camera, also 
 | Escape during terrain preview | Stop preview, retain generator settings window; text/dialog handling takes priority |
 | Escape in generation confirmation | Cancel confirmation; calculation uses its Cancel button and Uploading cannot be cancelled |
 | Escape with a terrain tool | Finish the stroke and switch to None; Undo reverts its edits |
+| Shift+click with spline Edit Points | Insert a point on the curve |
+| Shift while dragging a spline handle | Leave the opposite handle in place |
+| Delete / Escape with spline Edit Points | Delete the selected point / leave the mode |
 | Shift / Alt on UI anchor preset | Also set pivot / position |
 
 **Edit → Scene Navigation** defaults to Auto. Point scrolling orbits, Shift pans, line scrolling zooms. In Trackpad mode swipe to orbit, Shift+swipe to pan, pinch or Mod+swipe to zoom. Mouse forces wheel zoom outside right-button flight.
@@ -57,7 +60,7 @@ Right-click an object or empty space in Hierarchy, an asset or folder in Project
 
 **Post Process** accepts one `.postprocess` file. Drag it from Project onto **Camera** or its Post Process area, or search by path without regard to case. **Current folder** lists direct children of the open Project folder. **Other folders** includes subfolders. **None** restores the default effects. Missing or invalid files use defaults and report an error in Console. Scene keeps depth of field and motion blur disabled.
 
-Closing the editor normally or switching projects saves **View**, all five **Overlays** switches and Camera settings locally per project. Reopening restores them. Wireframe requires GPU support. These controls leave Game, scene files and camera transforms unchanged in the project.
+Closing the editor normally or switching projects saves **View**, all six **Overlays** switches and Camera settings locally per project. Reopening restores them. Wireframe requires GPU support. These controls leave Game, scene files and camera transforms unchanged in the project.
 
 ## Examples
 

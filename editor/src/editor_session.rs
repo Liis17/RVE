@@ -15,6 +15,9 @@ struct ScenePreferences {
     colliders: bool,
     audio_zones: bool,
     acoustics: bool,
+    /// Настройки, сохранённые до появления сплайнов, показывают их.
+    #[serde(default)]
+    hide_splines: bool,
     speed: f32,
     fov: f32,
     post_process: Option<String>,
@@ -32,6 +35,7 @@ impl crate::state::EditorState {
             colliders: view.show_colliders,
             audio_zones: view.show_audio_zones,
             acoustics: view.show_acoustics,
+            hide_splines: view.hide_splines,
             speed: self.camera.speed,
             fov: self.camera.fov_degrees,
             post_process: self.scene_post_path.clone(),
@@ -76,6 +80,7 @@ impl crate::state::EditorState {
         view.show_colliders = settings.colliders;
         view.show_audio_zones = settings.audio_zones;
         view.show_acoustics = settings.acoustics;
+        view.hide_splines = settings.hide_splines;
         self.camera.speed = settings.speed.clamp(*SPEED.start(), *SPEED.end());
         self.camera.fov_degrees = settings.fov.clamp(*FOV.start(), *FOV.end());
         self.scene_post_path = settings.post_process;

@@ -25,6 +25,7 @@ pub mod post_process;
 pub mod prefab;
 pub mod shader_asset;
 pub mod sound_asset;
+pub mod spline;
 pub mod terrain;
 pub mod transform;
 pub mod ui_canvas;
@@ -98,6 +99,10 @@ pub use sound_asset::{
     MAX_SOUND_EVENT_PARAMETERS, SOUND_EVENT_EXTENSION, SoundClipNode, SoundCurve, SoundEvent,
     SoundEventCatalog, SoundLayerNode, SoundModifiers, SoundNode, SoundParameter, SoundRandomNode,
     SoundSwitchCase, SoundSwitchNode, evaluate_curve,
+};
+pub use spline::{
+    MAX_SPLINE_POINTS, SplineComponent, SplineError, SplineKind, SplinePoint, SplineSample,
+    spline_problem,
 };
 pub use terrain::{TerrainComponent, TerrainInstance};
 pub use ui_canvas::UiCanvasComponent;

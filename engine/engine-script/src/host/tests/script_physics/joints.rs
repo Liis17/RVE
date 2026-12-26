@@ -418,7 +418,7 @@ fn sdk_module() -> &'static RveModule {
 
 #[test]
 fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
-    assert_eq!(sdk_module().header.abi_version, 38);
+    assert_eq!(sdk_module().header.abi_version, 39);
     let mut scene_loop = guest_loop(sdk_module());
     let mut messages = Vec::new();
     for _ in 0..4 {
@@ -435,6 +435,34 @@ fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
     );
     let base = scene_loop.handle("base");
     assert!(scene_loop.world.joint(base).is_none());
+}
+
+/// Дескриптор ABI v39 тот же, что у v38: гость прошлой версии загружается и получает разрыв.
+#[test]
+fn abi38_guest_still_receives_the_joint_break() {
+    let current = sdk_module();
+    let module = Box::leak(Box::new(RveModule {
+        header: RveHeader {
+            abi_version: 38,
+            header_size: std::mem::size_of::<RveHeader>() as u32,
+        },
+        scripts: current.scripts,
+        script_count: current.script_count,
+    }));
+    let mut scene_loop = guest_loop(module);
+    let mut messages = Vec::new();
+    for _ in 0..4 {
+        messages.extend(scene_loop.step());
+    }
+    assert_eq!(
+        messages,
+        [
+            "first update",
+            "second update",
+            "first broke true true",
+            "second broke true true",
+        ]
+    );
 }
 
 #[test]
