@@ -84,6 +84,7 @@ pub enum NewObject {
     Empty,
     Camera,
     DirectionalLight,
+    ReflectionProbe,
     PointLight,
     SpotLight,
     Environment,
@@ -105,6 +106,7 @@ pub enum ComponentKind {
     MeshRenderer,
     LodGroup,
     DirectionalLight,
+    ReflectionProbe,
     PointLight,
     SpotLight,
     Environment,
@@ -134,6 +136,7 @@ pub enum Component {
     MeshRenderer(MeshRenderer),
     LodGroup(LodGroup),
     DirectionalLight(DirectionalLightComponent),
+    ReflectionProbe(engine_scene::ReflectionProbeComponent),
     PointLight(PointLightComponent),
     SpotLight(SpotLightComponent),
     Environment(EnvironmentComponent),
@@ -163,6 +166,7 @@ impl Component {
             Self::MeshRenderer(_) => ComponentKind::MeshRenderer,
             Self::LodGroup(_) => ComponentKind::LodGroup,
             Self::DirectionalLight(_) => ComponentKind::DirectionalLight,
+            Self::ReflectionProbe(_) => ComponentKind::ReflectionProbe,
             Self::PointLight(_) => ComponentKind::PointLight,
             Self::SpotLight(_) => ComponentKind::SpotLight,
             Self::Environment(_) => ComponentKind::Environment,
@@ -193,6 +197,7 @@ impl Component {
             ComponentKind::MeshRenderer => Self::MeshRenderer(object.mesh_renderer.clone()?),
             ComponentKind::LodGroup => Self::LodGroup(object.lod_group.clone()?),
             ComponentKind::DirectionalLight => Self::DirectionalLight(object.directional_light?),
+            ComponentKind::ReflectionProbe => Self::ReflectionProbe(object.reflection_probe?),
             ComponentKind::PointLight => Self::PointLight(object.point_light?),
             ComponentKind::SpotLight => Self::SpotLight(object.spot_light?),
             ComponentKind::Environment => Self::Environment(object.environment.clone()?),
@@ -233,6 +238,7 @@ impl Component {
             }),
             ComponentKind::LodGroup => return None,
             ComponentKind::DirectionalLight => Self::DirectionalLight(default_light()),
+            ComponentKind::ReflectionProbe => Self::ReflectionProbe(default_probe()),
             ComponentKind::PointLight => Self::PointLight(PointLightComponent::default()),
             ComponentKind::SpotLight => Self::SpotLight(SpotLightComponent::default()),
             ComponentKind::Environment => Self::Environment(default_environment()),
@@ -292,6 +298,7 @@ impl Component {
             Self::MeshRenderer(value) => object.mesh_renderer = Some(value),
             Self::LodGroup(value) => object.lod_group = Some(value),
             Self::DirectionalLight(value) => object.directional_light = Some(value),
+            Self::ReflectionProbe(value) => object.reflection_probe = Some(value),
             Self::PointLight(value) => object.point_light = Some(value),
             Self::SpotLight(value) => object.spot_light = Some(value),
             Self::Environment(value) => object.environment = Some(value),
@@ -1320,6 +1327,9 @@ impl EditorScene {
             NewObject::Empty => ("object".to_owned(), "Empty".to_owned()),
             NewObject::Camera => ("camera".to_owned(), "Camera".to_owned()),
             NewObject::DirectionalLight => ("light".to_owned(), "Directional Light".to_owned()),
+            NewObject::ReflectionProbe => {
+                ("reflection_probe".to_owned(), "Reflection Probe".to_owned())
+            }
             NewObject::PointLight => ("point_light".to_owned(), "Point Light".to_owned()),
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
@@ -1361,6 +1371,7 @@ impl EditorScene {
                     object.transform.rotation = [50.0, 30.0, 0.0];
                     object.directional_light = Some(default_light());
                 }
+                NewObject::ReflectionProbe => object.reflection_probe = Some(default_probe()),
                 NewObject::PointLight => object.point_light = Some(PointLightComponent::default()),
                 NewObject::SpotLight => object.spot_light = Some(SpotLightComponent::default()),
                 NewObject::Environment => object.environment = Some(default_environment()),
@@ -3071,6 +3082,13 @@ pub fn objects_from_clipboard(text: &str) -> Option<Result<Vec<SceneObject>, Str
     )
 }
 
+pub fn default_probe() -> engine_scene::ReflectionProbeComponent {
+    engine_scene::ReflectionProbeComponent::Box {
+        size: [4.; 3],
+        blend_distance: 0.,
+    }
+}
+
 /// Камера нового объекта или компонента.
 pub fn default_camera() -> CameraComponent {
     CameraComponent::default()
@@ -3551,6 +3569,40 @@ mod tests {
             .unwrap();
         assert_ne!(copied_child.id, child);
         assert_eq!(scene.object(&child).unwrap().parent.as_ref(), Some(&parent));
+    }
+
+    #[test]
+    fn reflection_probe_edits_validate_and_follow_history() {
+        let mut scene = scene();
+        let id = scene
+            .create_object(&NewObject::ReflectionProbe, None)
+            .unwrap();
+        let sphere = |radius| {
+            Component::ReflectionProbe(engine_scene::ReflectionProbeComponent::Sphere {
+                radius,
+                blend_distance: 0.5,
+            })
+        };
+        assert!(scene.set_component(&id, sphere(-1.)).is_err());
+        scene.set_component(&id, sphere(2.)).unwrap();
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object(&id).unwrap().reflection_probe,
+            Some(default_probe())
+        );
+        assert!(scene.redo());
+        scene
+            .edit_object(&id, None, |object| {
+                object.reflection_probe = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.object(&id).unwrap().reflection_probe.is_none());
+        assert!(scene.undo());
+        assert!(matches!(
+            scene.object(&id).unwrap().reflection_probe,
+            Some(engine_scene::ReflectionProbeComponent::Sphere { .. })
+        ));
     }
 
     #[test]

@@ -231,6 +231,8 @@ impl Default for Material {
 /// `None` выбирает встроенный белый dielectric материал.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawCommand {
+    /// Объект с неизменным transform для запекания отражений.
+    pub is_static: bool,
     /// Per-instance Lit override: streamed each frame without rebuilding a GPU material.
     pub wetness: Option<f32>,
     pub ripple_strength: Option<f32>,
@@ -368,6 +370,29 @@ pub struct FrameEnvironment {
     pub skybox: bool,
 }
 
+/// Состояние последнего запекания конкретного вида.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProbeStatus {
+    pub generation: u64,
+    pub ready: usize,
+    pub omitted: usize,
+    pub stale: bool,
+    pub error: Option<String>,
+}
+
+/// CPU-описание в мировых координатах. Ключ действует в пределах поколения сцены.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionProbe {
+    pub scene: u64,
+    pub key: u64,
+    pub center: [f32; 3],
+    /// Нормированные оси по столбцам.
+    pub axes: [[f32; 3]; 3],
+    pub half_extents: [f32; 3],
+    pub sphere: bool,
+    pub blend_distance: f32,
+}
+
 /// Описание кадра для [`Renderer::render_frame`].
 ///
 /// `camera` contains view and projection matrices with Y-up and Vulkan depth `[0, 1]`.
@@ -413,6 +438,7 @@ pub struct Frame<'a> {
     pub terrains: &'a [TerrainFrame],
     /// Объёмы тумана вида; рисуются только при `DebugView::Lit`, ближайшие `MAX_FOG_VOLUMES`.
     pub fog_volumes: &'a [FogVolume],
+    pub reflection_probes: &'a [ReflectionProbe],
 }
 
 /// Настройки масштабирования и обработки цвета одного вида.

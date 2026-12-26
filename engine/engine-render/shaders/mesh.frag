@@ -25,6 +25,11 @@ layout(location = 13) flat in uint in_terrain_chunk_slot;
 #ifndef DEPTH_ONLY
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec2 out_velocity;
+#ifdef rve_ssr_mrt
+layout(location = 2) out vec4 ssr_normal;
+layout(location = 3) out vec4 ssr_factor;
+layout(location = 4) out vec4 ssr_fallback;
+#endif
 #endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
@@ -208,12 +213,22 @@ struct Surface {
 #endif
 };
 
-layout(set = 2, binding = 0) uniform textureCube environment_map;
+layout(set = 2, binding = 0) uniform texture2DArray probe_faces;
 layout(set = 2, binding = 1) uniform sampler environment_sampler;
 layout(set = 2, binding = 2) uniform textureCube irradiance_map;
 layout(set = 2, binding = 3) uniform textureCube prefiltered_map;
 layout(set = 2, binding = 4) uniform texture2D brdf_lut;
 layout(set = 2, binding = 5) uniform sampler brdf_sampler;
+struct ProbeVolume {
+    vec4 center_blend;
+    vec4 axis_x;
+    vec4 axis_y;
+    vec4 axis_z;
+};
+layout(set = 2, binding = 7, std140) uniform ProbeTable {
+    vec4 counts;
+    ProbeVolume volumes[8];
+} probe_table;
 
 #ifdef TERRAIN
 layout(push_constant) uniform TerrainPushConstants {
@@ -235,6 +250,72 @@ vec3 safe_normalize(vec3 value, vec3 fallback) {
         return fallback;
     }
     return value * inversesqrt(length_squared);
+}
+
+// The table is ordered by stable object key. Strict comparisons preserve ties.
+vec4 select_probes(vec3 point) {
+    vec2 weights = vec2(0.0);
+    vec2 slots = vec2(0.0);
+    for (int i = 0; i < int(probe_table.counts.x); ++i) {
+        ProbeVolume p = probe_table.volumes[i];
+        vec3 offset = point - p.center_blend.xyz;
+        vec3 local = offset * mat3(p.axis_x.xyz, p.axis_y.xyz, p.axis_z.xyz);
+        vec3 remaining = vec3(p.axis_x.w, p.axis_y.w, p.axis_z.w) - abs(local);
+        float depth = p.axis_x.w < 0.0 ? p.axis_y.w - length(offset)
+            : min(remaining.x, min(remaining.y, remaining.z));
+        if (depth < 0.0) continue;
+        float weight = p.center_blend.w > 0.0 ? min(depth / p.center_blend.w, 1.0) : 1.0;
+        if (weight > weights.x) {
+            weights = vec2(weight, weights.x);
+            slots = vec2(float(i), slots.x);
+        } else if (weight > weights.y) {
+            weights.y = weight;
+            slots.y = float(i);
+        }
+    }
+    return vec4(slots, weights / max(1.0, weights.x + weights.y));
+}
+
+vec3 sample_probe(int slot, vec3 point, vec3 ray, float lod) {
+    ProbeVolume p = probe_table.volumes[slot];
+    vec3 offset = point - p.center_blend.xyz;
+    float t = 1e30;
+    if (p.axis_x.w < 0.0) {
+        float b = dot(offset, ray);
+        t = -b + sqrt(max(0.0, b*b + p.axis_y.w*p.axis_y.w - dot(offset, offset)));
+    } else {
+        mat3 axes = mat3(p.axis_x.xyz, p.axis_y.xyz, p.axis_z.xyz);
+        vec3 origin = offset * axes;
+        vec3 v = ray * axes;
+        vec3 bounds = vec3(p.axis_x.w, p.axis_y.w, p.axis_z.w);
+        for (int i = 0; i < 3; ++i) {
+            if (v[i] != 0.0) t = min(t, (sign(v[i])*bounds[i] - origin[i]) / v[i]);
+        }
+    }
+    vec3 d = t > 0.0 ? safe_normalize(offset + ray*t, ray) : ray;
+    // Same face order and orientation as prefilter.comp. A 2D array needs no imageCubeArray.
+    vec3 a = abs(d);
+    vec2 uv;
+    int face;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = d.x > 0.0 ? 0 : 1;
+        uv = vec2(-sign(d.x)*d.z, -d.y) / a.x;
+    } else if (a.y >= a.z) {
+        face = d.y > 0.0 ? 2 : 3;
+        uv = vec2(d.x, sign(d.y)*d.z) / a.y;
+    } else {
+        face = d.z > 0.0 ? 4 : 5;
+        uv = vec2(sign(d.z)*d.x, -d.y) / a.z;
+    }
+    return textureLod(sampler2DArray(probe_faces, environment_sampler),
+        vec3(uv*0.5 + 0.5, float(6*slot + face)), lod).rgb;
+}
+
+vec3 probe_radiance(vec4 pair, vec3 fallback, vec3 point, vec3 ray, float lod) {
+    vec3 result = fallback * max(0.0, 1.0 - pair.z - pair.w);
+    if (pair.z > 0.0) result += pair.z * sample_probe(int(pair.x), point, ray, lod);
+    if (pair.w > 0.0) result += pair.w * sample_probe(int(pair.y), point, ray, lod);
+    return result;
 }
 
 float distribution_ggx(float normal_dot_half_input, float alpha) {
@@ -1212,6 +1293,11 @@ void surface(inout Surface s) { }
 // Depth variants keep the surface above and define their own main.
 #ifndef DEPTH_ONLY
 void main() {
+#ifdef rve_ssr_mrt
+    ssr_normal = vec4(0.0);
+    ssr_factor = vec4(0.0);
+    ssr_fallback = vec4(0.0);
+#endif
 #ifdef FOLIAGE_MESH
     if (!foliage_coverage(1.0, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
 #endif
@@ -1445,11 +1531,21 @@ void main() {
     vec2 brdf = texture(
         sampler2D(brdf_lut, brdf_sampler), vec2(normal_dot_view, effective_roughness)
     ).rg;
-    vec3 indirect_diffuse = irradiance * diffuse_color / PI;
-    vec3 indirect_specular = prefiltered * (f0 * brdf.x + brdf.y);
+    // Captures already contain world-space linear HDR lighting, including sky intensity.
+    vec3 global_scale = mix(frame.ambient_color.rgb, vec3(frame.environment_params.x),
+        frame.environment_params.z);
+    vec4 pair = select_probes(in_world_position);
+    prefiltered = probe_radiance(pair, global_scale * prefiltered, in_world_position,
+        reflected, prefilter_lod);
+    vec3 indirect_diffuse = global_scale * irradiance * diffuse_color / PI;
+    vec3 base_factor = f0 * brdf.x + brdf.y;
+    vec3 indirect_specular = prefiltered * base_factor;
 #ifdef TREE
     if (RVE_MATERIAL.tree_parameters.x > 0.5) {
         indirect_specular *= LEAF_SPECULAR;
+#ifdef rve_ssr_mrt
+        base_factor *= LEAF_SPECULAR;
+#endif
     }
 #endif
 #ifdef RVE_LIT_WATER_FILM
@@ -1461,10 +1557,15 @@ void main() {
         vec3 film_reflection = world_to_environment * reflect(-view, ripple_normal);
         vec3 film_environment = textureLod(samplerCube(prefiltered_map, environment_sampler),
             film_reflection, FILM_ROUGHNESS * 5.0).rgb;
+        film_environment = probe_radiance(pair, global_scale * film_environment,
+            in_world_position, reflect(-view, ripple_normal), FILM_ROUGHNESS * 5.0);
         float ripple_nv = max(dot(ripple_normal, view), 1e-4);
         vec2 film_brdf = textureLod(sampler2D(brdf_lut, brdf_sampler),
             vec2(ripple_nv, FILM_ROUGHNESS), 0.0).rg;
         indirect_diffuse *= through;
+#ifdef rve_ssr_mrt
+        base_factor *= through;
+#endif
         indirect_specular = through * indirect_specular
             + coverage * film_environment * (FILM_F0 * film_brdf.x + film_brdf.y);
     }
@@ -1476,13 +1577,16 @@ void main() {
     float screen_ao = texelFetch(ao_image, ao_pixel, 0).r;
     indirect_diffuse *= screen_ao;
     indirect_specular *= screen_ao;
+#ifdef rve_ssr_mrt
+    base_factor *= screen_ao;
 #endif
-    float environment_weight = frame.environment_params.z;
-    vec3 ambient = mix(
-        frame.ambient_color.rgb * (indirect_diffuse + indirect_specular),
-        frame.environment_params.x * (indirect_diffuse + indirect_specular),
-        environment_weight
-    ) * surface_data.occlusion;
+#endif
+#ifdef rve_ssr_mrt
+    ssr_normal = vec4(normalize(mat3(frame.view) * normal), effective_roughness);
+    ssr_factor = vec4(base_factor * surface_data.occlusion, 1.0);
+    ssr_fallback = vec4(prefiltered * ssr_factor.rgb, 1.0);
+#endif
+    vec3 ambient = (indirect_diffuse + indirect_specular) * surface_data.occlusion;
     vec3 emissive = surface_data.emissive;
     vec3 lit_color = ambient + direct + emissive;
     if (debug_view == 5) {

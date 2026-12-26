@@ -99,10 +99,23 @@ pub(crate) fn compile_surface_shader_for(
     source: &SurfaceShaderSource,
     bindless: bool,
 ) -> Result<CompiledSurfaceShader, ShaderCompileError> {
+    compile_surface_variant(source, bindless, false)
+}
+
+pub(crate) fn compile_surface_variant(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+    mrt: bool,
+) -> Result<CompiledSurfaceShader, ShaderCompileError> {
     let template = if bindless {
         FRAGMENT_TEMPLATE.replace(BINDLESS_MARKER, BINDLESS_MATERIAL)
     } else {
         FRAGMENT_TEMPLATE.to_owned()
+    };
+    let template = if mrt {
+        template.replacen("#version 450", "#version 450\n#define rve_ssr_mrt 1", 1)
+    } else {
+        template
     };
     let (shader, user_start_line, user_end_line) = inject_surface_source(&template, source)?;
     let lighting_define = match source.lighting {
@@ -185,9 +198,9 @@ fn inject_surface_source(
                     "#define {} (RVE_USER_VALUES[{}]{})\n",
                     property.name, property.slot, swizzle
                 ));
+                undefs.push_str(&format!("#undef {}\n", property.name));
             }
         }
-        undefs.push_str(&format!("#undef {}\n", property.name));
     }
     let prefix = &template[..marker];
     let suffix = &template[marker + INSERTION_MARKER.len()..];
@@ -332,8 +345,11 @@ mod tests {
         let code = "void surface(inout Surface s) { s.albedo *= tint; s.opacity *= clamp(1.0 - s.position.y * 0.1, 0.0, 1.0); s.normal = rve_perturb_normal(vec3(0.0, 0.0, 1.0)); }";
         for lighting in [SurfaceLighting::Lit, SurfaceLighting::Unlit] {
             for bindless in [false, true] {
+                let mrt = compile_surface_variant(&source(lighting, code), bindless, true).unwrap();
                 let variants =
                     compile_surface_shader_for(&source(lighting, code), bindless).unwrap();
+                assert_ne!(mrt.opaque, variants.opaque);
+                assert_ne!(mrt.mask, variants.mask);
                 for words in [&variants.opaque, &variants.mask, &variants.blend] {
                     assert_eq!(words.first(), Some(&0x0723_0203));
                 }
@@ -365,6 +381,29 @@ mod tests {
         ];
         for bindless in [false, true] {
             compile_surface_shader_for(&source, bindless).unwrap();
+        }
+    }
+
+    #[test]
+    fn texture_named_ssr_mrt_keeps_the_template_outputs() {
+        let mut shader = source(
+            SurfaceLighting::Lit,
+            "void surface(inout Surface s) { s.albedo *= sample_SSR_MRT(s.uv).rgb; }",
+        );
+        shader.properties = vec![SurfaceProperty {
+            name: "SSR_MRT".to_owned(),
+            kind: SurfacePropertyKind::Texture,
+            slot: 0,
+            color_space: Some(TextureColorSpace::Srgb),
+            fallback: SurfaceTextureFallback::White,
+        }];
+        let (generated, ..) = inject_surface_source(FRAGMENT_TEMPLATE, &shader).unwrap();
+        assert!(!generated.contains("#undef SSR_MRT"));
+        for bindless in [false, true] {
+            let mrt = compile_surface_variant(&shader, bindless, true).unwrap();
+            let regular = compile_surface_shader_for(&shader, bindless).unwrap();
+            assert_ne!(mrt.opaque, regular.opaque);
+            assert_ne!(mrt.mask, regular.mask);
         }
     }
 

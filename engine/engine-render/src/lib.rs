@@ -55,6 +55,7 @@ mod particle_gpu;
 mod particles;
 mod post;
 mod screen_shader;
+mod ssr;
 mod terrain;
 mod terrain_gpu;
 mod tree;
@@ -92,7 +93,8 @@ pub use particles::{
 };
 pub use post::{
     AmbientOcclusion, AmbientOcclusionQuality, Bloom, ChromaticAberration, ColorGrading,
-    ColorLutId, DepthOfField, Exposure, ExposureMode, FilmGrain, MotionBlur, PostProcess, Vignette,
+    ColorLutId, DepthOfField, Exposure, ExposureMode, FilmGrain, MotionBlur, PostProcess, Ssr,
+    Vignette,
 };
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
 pub use terrain::{
@@ -210,6 +212,10 @@ macro_rules! material_shader {
     };
 }
 
+const SSR_OPAQUE_SHADER: MaterialShader = material_shader!("mesh.frag.opaque.ssr");
+const SSR_MASK_SHADER: MaterialShader = material_shader!("mesh.frag.mask.ssr");
+const SSR_TREE_OPAQUE_SHADER: MaterialShader = material_shader!("mesh.frag.tree.opaque.ssr");
+const SSR_TREE_MASK_SHADER: MaterialShader = material_shader!("mesh.frag.tree.mask.ssr");
 const MESH_VERTEX_SHADER: MaterialShader = material_shader!("mesh.vert");
 const TERRAIN_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
 const TERRAIN_SHADOW_VERTEX_SHADER: &[u8] =
@@ -356,6 +362,7 @@ pub struct Renderer {
     ao_pipelines: Option<AoPipelines>,
     /// Hi-Z и тест видимости для occlusion culling видов.
     occlusion_pipelines: Option<OcclusionPipelines>,
+    ssr: ssr::State,
     fog_pipelines: Option<FogPipelines>,
     /// 3D-шум тумана; создаётся при первом кадре с объёмами.
     fog_noise: Option<DeviceImage>,
@@ -420,6 +427,7 @@ pub struct Renderer {
     prefilter_pipeline: Option<vk::Pipeline>,
     brdf_image: Option<DeviceImage>,
     environments: Vec<Option<GpuEnvironment>>,
+    probes: ProbeCache,
     shadow_image: Option<DeviceImage>,
     shadow_layout: vk::ImageLayout,
     local_shadow_image: Option<DeviceImage>,
@@ -613,21 +621,22 @@ impl Renderer {
     fn environment_set_for(
         &self,
         environment: Option<FrameEnvironment>,
-    ) -> Result<(vk::DescriptorSet, bool), RenderError> {
+    ) -> Result<(vk::DescriptorSet, Option<vk::DescriptorSet>), RenderError> {
         let id = environment.map_or(EnvironmentId(0), |environment| environment.id);
         let set = self
             .environments
             .get(id.0)
             .and_then(Option::as_ref)
-            .map(|environment| environment.set)
             .ok_or_else(|| {
                 RenderError::InvalidEnvironment(
                     "EnvironmentId не принадлежит renderer или уже удалён".to_owned(),
                 )
             })?;
         Ok((
-            set,
-            environment.is_some_and(|environment| environment.skybox),
+            set.set,
+            environment
+                .is_some_and(|environment| environment.skybox)
+                .then_some(set.sky.set),
         ))
     }
 

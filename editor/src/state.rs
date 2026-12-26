@@ -208,6 +208,7 @@ pub struct FrameParts<'a> {
     pub project: &'a OpenProject,
     pub materials: &'a MaterialLibrary,
     pub models: &'a mut HashMap<String, Arc<Model>>,
+    pub probes: &'a mut ProbeBakes,
     pub loader: &'a mut ModelLoader,
     pub log: &'a mut ConsoleLog,
     /// Мост аниматоров Play; `None` в режиме редактирования.
@@ -261,7 +262,27 @@ impl Default for PadTestSettings {
     }
 }
 
+#[derive(Default)]
+pub struct ProbeBakes {
+    scene: Option<(bool, u64)>,
+    pub inputs: Option<[u64; 4]>,
+    pub requested: [bool; 2],
+    pub status: [engine_render::ProbeStatus; 2],
+}
+
+impl ProbeBakes {
+    // The world owns the generation. Only the UI state is local to the editor.
+    pub fn sync_scene(&mut self, playing: bool, source: Option<u64>) {
+        let scene = source.map(|id| (playing, id));
+        if scene.is_none() || (self.scene.is_some() && self.scene != scene) {
+            *self = Self::default();
+        }
+        self.scene = scene;
+    }
+}
+
 pub struct EditorState {
+    pub probes: ProbeBakes,
     pub dock_pins: crate::layout::DockPins,
     /// Native alpha is effective and this frame has an open, split main dock.
     pub(crate) backdrop_dock_gaps: bool,
@@ -494,6 +515,7 @@ impl EditorState {
             ui_editor_active: false,
             ui_authoring: false,
             ui_editor_rect: None,
+            probes: ProbeBakes::default(),
             mcp_generation: 0,
             mcp_capture: None,
             png_encoder: crate::mcp::capture::PngEncoder::new(),
@@ -852,6 +874,9 @@ impl EditorState {
                         self.log.error(error);
                         self.camera_settings_error_revision = Some(revision);
                     }
+                    if let Some((_, previous)) = &self.edit_world {
+                        world.retain_probe_scene(previous);
+                    }
                     self.edit_world = Some((revision, world));
                 }
                 Err(error) => {
@@ -885,6 +910,7 @@ impl EditorState {
             project: self.project.as_ref()?,
             materials: &self.materials,
             models: &mut self.models,
+            probes: &mut self.probes,
             loader: &mut self.model_loader,
             log: &mut self.log,
             animation,
@@ -1015,6 +1041,7 @@ impl EditorState {
 
     /// Сбрасывает данные, связанные с прежней сценой.
     pub fn scene_replaced(&mut self) {
+        self.probes = ProbeBakes::default();
         self.edit_world = None;
         self.camera_settings_error_revision = None;
         self.gizmo_drag = None;
@@ -1060,6 +1087,8 @@ impl EditorState {
         }
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
+                self.probes = ProbeBakes::default();
+                self.edit_world = None;
                 self.log.info(format!(
                     "/{}: перечитана после изменения на диске",
                     path.as_str()
@@ -1102,6 +1131,8 @@ impl EditorState {
         }
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
+                self.probes = ProbeBakes::default();
+                self.edit_world = None;
                 for warning in warnings {
                     self.log.push(crate::console::LogLevel::Warn, warning);
                 }
@@ -1526,6 +1557,24 @@ settings = "/cameras/problem.camerasettings"
             .unwrap(),
         );
         state
+    }
+
+    #[test]
+    fn probe_bake_requests_do_not_cross_play_or_scene_changes() {
+        let mut state = state_with_scene();
+        state.probes.sync_scene(false, Some(10));
+        state.probes.requested = [true, false];
+        state.probes.sync_scene(false, Some(10));
+        assert!(state.probes.requested[0]);
+        state.probes.sync_scene(true, Some(12));
+        assert!(!state.probes.requested[0]);
+        state.probes.requested = [true, true];
+        state.probes.status[1].generation = 7;
+        state.probes.sync_scene(true, Some(13));
+        assert_eq!(state.probes.requested, [false, false]);
+        assert_eq!(state.probes.status[1].generation, 0);
+        state.scene_replaced();
+        assert!(state.probes.scene.is_none());
     }
 
     fn state_with_scene() -> EditorState {

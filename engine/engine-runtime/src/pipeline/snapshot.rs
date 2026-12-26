@@ -197,6 +197,7 @@ pub(crate) fn make_snapshot(
                     .map(|&instance| SkinBinding { instance, palette })
             });
             draws.push(DrawCommand {
+                is_static: world.is_static(instance.object).unwrap_or(false),
                 wetness: instance.wetness,
                 ripple_strength: instance.ripple_strength,
                 mesh: *mesh,
@@ -255,6 +256,11 @@ pub(crate) fn make_snapshot(
         draws,
         particles,
         fog_volumes,
+        reflection_probes: scene
+            .reflection_probes
+            .iter()
+            .map(engine_scene_render::reflection_probe)
+            .collect(),
         terrain_output: None,
         terrains,
         leaf_obstacles: if leaf_collisions {
@@ -631,6 +637,7 @@ pub fn render_post_process(post: &PostProcessSettings, lut: Option<ColorLutId>) 
             focal_length_mm: dof.focal_length_mm,
             max_blur_px: dof.max_blur_px,
         },
+        ssr: engine_scene_render::ssr(post.ssr),
         motion_blur: engine_render::MotionBlur {
             enabled: motion.enabled,
             shutter_angle_deg: motion.shutter_angle_deg,

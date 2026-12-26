@@ -43,7 +43,7 @@ impl Renderer {
             .as_ref()
             .map_or(self.output_extent, |swapchain| swapchain.extent);
         let render_extent = scaled_extent(output_extent, frame.view.render_scale);
-        let post_frame = PostFrame::new(
+        let mut post_frame = PostFrame::new(
             &view.post,
             frame.debug_view,
             (render_extent.width, render_extent.height),
@@ -68,7 +68,7 @@ impl Renderer {
             .previous_wind(temporal_plan.reset_history);
         let prepared =
             prepare_frame_with_temporal(frame, render_extent, Some(temporal_plan), previous_wind)?;
-        let (environment_set, skybox) = self.environment_set_for(frame.environment)?;
+        let (mut environment_set, skybox) = self.environment_set_for(frame.environment)?;
         if self.output_extent.width == 0 || self.output_extent.height == 0 {
             self.screen_temporal.state.missed();
             return Ok(FrameOutcome {
@@ -112,6 +112,11 @@ impl Renderer {
         self.poll_uploads()?;
         self.flush_uploads()?;
         self.complete_frame_slot(frame_slot);
+        environment_set =
+            self.prepare_probes(TemporalViewId::Screen, frame, frame_slot, environment_set)?;
+        if frame.view.post.ssr_requested(frame.debug_view) {
+            self.ensure_ssr()?;
+        }
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,
@@ -490,6 +495,19 @@ impl Renderer {
             )?;
         }
         if let Some(target) = frame_resources.target.as_mut() {
+            post_frame.plan.ssr = self.ssr.prepare(
+                &instance,
+                &device,
+                self.physical_device,
+                &mut target.scene,
+                &mut self.screen_temporal.ssr,
+                ssr::Request {
+                    plan: temporal_plan,
+                    frame,
+                    serial: frame_serial,
+                    bake: self.probes.generation_for(TemporalViewId::Screen),
+                },
+            )?;
             prepare_fog(
                 &instance,
                 &device,
@@ -754,6 +772,11 @@ impl Renderer {
                         frame.debug_view,
                     ),
                 occlusion: occlusion_pipelines,
+                ssr: post_frame.plan.ssr.then_some(ssr::View {
+                    state: &self.ssr,
+                    settings: frame.view.post.ssr,
+                    projection: frame.camera.projection,
+                }),
                 fog: self.fog_pipelines,
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
                 particles: particle_pass,

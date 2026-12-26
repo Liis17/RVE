@@ -23,7 +23,30 @@ pub struct PostProcessSettings {
     pub chromatic_aberration: ChromaticAberrationSettings,
     pub film_grain: FilmGrainSettings,
     pub depth_of_field: DepthOfFieldSettings,
+    pub ssr: SsrSettings,
     pub motion_blur: MotionBlurSettings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SsrSettings {
+    pub enabled: bool,
+    pub max_distance: f32,
+    pub thickness: f32,
+    pub max_steps: u32,
+    pub roughness_cutoff: f32,
+}
+
+impl Default for SsrSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_distance: 50.,
+            thickness: 0.1,
+            max_steps: 64,
+            roughness_cutoff: 0.6,
+        }
+    }
 }
 
 impl PostProcessSettings {
@@ -55,6 +78,23 @@ impl PostProcessSettings {
                 Err(PostProcessError::new(label, message))
             }
         };
+        let ssr = self.ssr;
+        check(
+            finite_positive(ssr.max_distance),
+            "ssr.max_distance должен быть конечным и > 0",
+        )?;
+        check(
+            finite_positive(ssr.thickness),
+            "ssr.thickness должен быть конечным и > 0",
+        )?;
+        check(
+            (1..=256).contains(&ssr.max_steps),
+            "ssr.max_steps должен быть в [1, 256]",
+        )?;
+        check(
+            finite_positive(ssr.roughness_cutoff) && ssr.roughness_cutoff <= 1.,
+            "ssr.roughness_cutoff должен быть в (0, 1]",
+        )?;
         let exposure = self.exposure;
         check(
             finite_in(exposure.ev, -16.0, 16.0),
@@ -809,6 +849,7 @@ max_blur_px = 24.0
         )
         .unwrap();
         let mut file = PostProcessSettings::default();
+        file.ssr.enabled = true;
         file.exposure.ev = -1.0;
         file.tonemapping.tonemapper = Tonemapper::Neutral;
 
@@ -830,6 +871,30 @@ max_blur_px = 24.0
         assert_eq!(resolved.bloom, BloomSettings::default());
     }
 
+    #[test]
+    fn ssr_tables_round_trip_and_reject_invalid_values() {
+        let parse = |s: &str| PostProcessSettings::parse("camera.postprocess", s);
+        assert_eq!(parse("").unwrap(), parse("[ssr]").unwrap());
+        assert!(!parse("").unwrap().ssr.enabled);
+        let settings = parse(
+            "[ssr]\nenabled=true\nmax_distance=9.0\nthickness=0.02\nroughness_cutoff=1.0\nmax_steps=256",
+        ).unwrap();
+        assert_eq!(parse(&settings.to_toml().unwrap()).unwrap(), settings);
+        for fields in [
+            "foo=1",
+            "max_distance=nan",
+            "max_distance=0.0",
+            "thickness=inf",
+            "thickness=-1.0",
+            "max_steps=0",
+            "max_steps=257",
+            "roughness_cutoff=0.0",
+            "roughness_cutoff=1.1",
+            "roughness_cutoff=nan",
+        ] {
+            assert!(parse(&format!("[ssr]\n{fields}")).is_err(), "{fields}");
+        }
+    }
     #[test]
     fn resolve_without_any_source_returns_defaults() {
         let resolved = resolve_post_process(&CameraSettings::default(), None);

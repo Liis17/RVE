@@ -875,6 +875,7 @@ fn empty_snapshot() -> FrameSnapshot {
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        reflection_probes: Vec::new(),
         leaf_obstacles: Vec::new(),
         terrain_output: None,
         terrains: Vec::new(),
@@ -929,6 +930,7 @@ fn motion_snapshot(
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        reflection_probes: Vec::new(),
         leaf_obstacles: Vec::new(),
         terrain_output: None,
         terrains: Vec::new(),
@@ -1156,6 +1158,35 @@ fn frame_snapshot_preserves_active_camera_view_settings() {
     )
     .unwrap();
     assert_eq!(snapshot.view, settings);
+}
+
+#[test]
+fn snapshots_take_probes_only_from_the_current_scene() {
+    let snapshot = |extra: &str| {
+        let text = format!("[[objects]]\nid='camera'\n[objects.camera]\n{extra}");
+        let mut world =
+            engine_scene::World::from_document(&SceneDocument::parse("test", &text).unwrap())
+                .unwrap();
+        make_snapshot(
+            world.build_frame().0,
+            &world,
+            &GpuSceneTable::default(),
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::Off,
+        )
+        .unwrap()
+    };
+    let first = snapshot(
+        "[[objects]]\nid='room'\n[objects.transform]\nposition=[1.0,2.0,3.0]\nscale=[2.0,3.0,4.0]\n[objects.reflection_probe]\nshape='box'\nsize=[2.0,2.0,2.0]\nblend_distance=0.25",
+    );
+    let probe = first.reflection_probes[0];
+    assert_eq!(probe.center, [1., 2., 3.]);
+    assert_eq!(probe.half_extents, [2., 3., 4.]);
+    assert_eq!(probe.blend_distance, 0.25);
+    assert!(!probe.sphere);
+    assert!(snapshot("").reflection_probes.is_empty());
+    assert!(empty_snapshot().reflection_probes.is_empty());
 }
 
 #[test]

@@ -793,7 +793,17 @@ impl Renderer {
         sources: &[TerrainFrameSource<'_, '_>],
         frame_slot: usize,
     ) -> Result<Vec<TerrainViewDraws>, RenderError> {
-        self.prepare_scatter_resources(sources, frame_slot)?;
+        self.prepare_terrain_geometry(sources, frame_slot, false)
+    }
+    pub(crate) fn prepare_terrain_geometry(
+        &mut self,
+        sources: &[TerrainFrameSource<'_, '_>],
+        frame_slot: usize,
+        capture: bool,
+    ) -> Result<Vec<TerrainViewDraws>, RenderError> {
+        if !capture {
+            self.prepare_scatter_resources(sources, frame_slot)?;
+        }
         let resource_count = self.terrains.resources.len();
         self.terrains
             .patch_records
@@ -835,7 +845,8 @@ impl Renderer {
                         )
                     })?;
                 used_resources[resource_index] = true;
-                if let Some(buffers) = resource.scatter.get(&(frame_slot, source.view)) {
+                if !capture && let Some(buffers) = resource.scatter.get(&(frame_slot, source.view))
+                {
                     buffers._card.update_wind(
                         &resource.foliage_types,
                         source.frame.wind,

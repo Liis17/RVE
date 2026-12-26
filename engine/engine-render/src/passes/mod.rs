@@ -228,6 +228,7 @@ pub(crate) enum DrawPass {
 }
 
 pub(crate) struct ScenePass<'a> {
+    pub(crate) ssr: Option<ssr::View<'a>>,
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) mask_pipeline: vk::Pipeline,
     pub(crate) blend_pipeline: vk::Pipeline,
@@ -241,7 +242,7 @@ pub(crate) struct ScenePass<'a> {
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) frame_set: vk::DescriptorSet,
     pub(crate) environment_set: vk::DescriptorSet,
-    pub(crate) skybox: bool,
+    pub(crate) skybox: Option<vk::DescriptorSet>,
     pub(crate) meshes: &'a [Option<MeshBuffers>],
     pub(crate) materials: &'a [Option<GpuMaterial>],
     pub(crate) surface_shaders: &'a [Option<GpuSurfaceShader>],
