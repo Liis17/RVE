@@ -45,6 +45,8 @@ pub(crate) fn variants(
 pub(crate) struct State {
     pub(crate) variants: HashMap<vk::Pipeline, vk::Pipeline>,
     disabled: bool,
+    variants_ready: bool,
+    allocation_warned: bool,
     hiz: Option<OcclusionPipelines>,
     trace: Pass,
     resolve: Pass,
@@ -153,6 +155,17 @@ impl Pass {
 }
 impl Renderer {
     pub(crate) fn ensure_ssr(&mut self) -> Result<(), RenderError> {
+        // Completed variants may still be used by other slots. Keep them and
+        // retry missing variants on the next frame, never bind an incomplete set.
+        self.ssr.variants_ready = false;
+        match self.prepare_ssr_pipelines() {
+            Ok(()) => self.ssr.variants_ready = self.ssr.hiz.is_some(),
+            Err(error) => self.ssr.allocation_failure(error)?,
+        }
+        Ok(())
+    }
+
+    fn prepare_ssr_pipelines(&mut self) -> Result<(), RenderError> {
         if self.ssr.disabled {
             return Ok(());
         }
@@ -241,21 +254,68 @@ impl State {
             }
         }
     }
+    fn allocation_failure(&mut self, error: RenderError) -> Result<(), RenderError> {
+        if !matches!(
+            error,
+            RenderError::Vulkan(
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                    | vk::Result::ERROR_TOO_MANY_OBJECTS
+                    | vk::Result::ERROR_OUT_OF_POOL_MEMORY
+                    | vk::Result::ERROR_FRAGMENTED_POOL
+                    | vk::Result::ERROR_FRAGMENTATION
+            )
+        ) {
+            return Err(error);
+        }
+        if !self.allocation_warned {
+            eprintln!("SSR allocation failed, using probes and environment lighting: {error}");
+            self.allocation_warned = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare(
+        &mut self,
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical: vk::PhysicalDevice,
+        target: &mut OffscreenTarget,
+        history: &mut History,
+        request: Request<'_>,
+    ) -> Result<bool, RenderError> {
+        let frame = request.frame;
+        if self.variants_ready && frame.view.post.ssr_requested(frame.debug_view) {
+            let extent = request.plan.key.render_extent;
+            let size = vk::Extent2D {
+                width: extent.width,
+                height: extent.height,
+            };
+            let result = self
+                .ensure_target(instance, device, physical, target, size)
+                .and_then(|()| history.prepare(instance, device, physical, target, request));
+            match result {
+                Ok(()) => return Ok(true),
+                Err(error) => self.allocation_failure(error)?,
+            }
+        }
+        // Frame preparation follows the slot fence. Other slots retain their
+        // own Arc to the previous history until their submissions complete.
+        history.discard(&mut target.ssr);
+        Ok(false)
+    }
+
+    fn ensure_target(
         &self,
         instance: &ash::Instance,
         device: &ash::Device,
         physical: vk::PhysicalDevice,
         target: &mut OffscreenTarget,
         size: vk::Extent2D,
-        requested: bool,
-    ) -> Result<bool, RenderError> {
-        let Some(pipelines) = self.hiz.filter(|_| requested) else {
-            target.ssr = None;
-            return Ok(false);
-        };
+    ) -> Result<(), RenderError> {
+        let pipelines = self.hiz.expect("ready SSR pipelines");
         if target.ssr.is_some() {
-            return Ok(true);
+            return Ok(());
         }
         let image = |usage| {
             DeviceImage::new(
@@ -331,7 +391,7 @@ impl State {
             resolve_set: sets[2],
             resolve: None,
         });
-        Ok(true)
+        Ok(())
     }
 }
 fn write_set(
@@ -522,6 +582,36 @@ impl View<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_allocation_failures_allow_ssr_fallback() {
+        let mut state = State::default();
+        for code in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_TOO_MANY_OBJECTS,
+            vk::Result::ERROR_OUT_OF_POOL_MEMORY,
+            vk::Result::ERROR_FRAGMENTED_POOL,
+            vk::Result::ERROR_FRAGMENTATION,
+        ] {
+            state.allocation_failure(RenderError::Vulkan(code)).unwrap();
+            assert!(state.allocation_warned);
+            assert!(!state.disabled);
+        }
+        for code in [
+            vk::Result::ERROR_DEVICE_LOST,
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+        ] {
+            assert!(
+                matches!(state.allocation_failure(RenderError::Vulkan(code)),Err(RenderError::Vulkan(actual)) if actual==code)
+            );
+        }
+        assert!(
+            state
+                .allocation_failure(RenderError::InvalidState("layout"))
+                .is_err()
+        );
+    }
     // One scanline of a projected ray. Independent brute force and hierarchical
     // traversal both evaluate the full reciprocal-depth interval of each cell.
     fn scan(depth: &[f32], hierarchical: bool, budget: usize) -> Option<usize> {

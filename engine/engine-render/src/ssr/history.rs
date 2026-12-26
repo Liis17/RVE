@@ -37,6 +37,11 @@ pub(crate) struct History {
     pending: Option<Stamp>,
 }
 impl History {
+    pub(super) fn discard(&mut self, slot: &mut Option<Target>) {
+        *slot = None;
+        *self = Self::default();
+    }
+
     pub(crate) fn submitted(&mut self) {
         self.last = self.pending.take();
     }
@@ -103,10 +108,7 @@ impl History {
             serial,
             bake,
         } = request;
-        let Some(t) = target.ssr.as_mut() else {
-            *self = Self::default();
-            return Ok(());
-        };
+        let t = target.ssr.as_mut().expect("prepared SSR target");
         let compose = |view| {
             write_set(
                 device,
@@ -246,6 +248,27 @@ mod tests {
         a.submitted();
         assert_eq!(a.last, Some(next));
         assert_eq!(b.last, Some(first()));
+    }
+    #[test]
+    fn fallback_discards_only_the_failed_views_pending_and_submitted_history() {
+        let mut failed = History {
+            last: Some(first()),
+            pending: Some(first()),
+            ..Default::default()
+        };
+        let mut other = History {
+            pending: Some(first()),
+            ..Default::default()
+        };
+        failed.discard(&mut None);
+        assert!(failed.last.is_none());
+        failed.submitted();
+        assert!(failed.last.is_none());
+        other.submitted();
+        assert_eq!(other.last, Some(first()));
+        failed.pending = Some(first());
+        failed.submitted();
+        assert_eq!(failed.last, Some(first()));
     }
     #[test]
     fn discontinuities_reject_history() {

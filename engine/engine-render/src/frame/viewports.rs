@@ -548,14 +548,7 @@ impl Renderer {
                 &device,
                 self.physical_device,
                 &mut target.scene,
-                target.render_extent,
-                frame.view.post.ssr_requested(frame.debug_view),
-            )?;
-            entry.temporal.ssr.prepare(
-                &instance,
-                &device,
-                self.physical_device,
-                &mut target.scene,
+                &mut entry.temporal.ssr,
                 ssr::Request {
                     plan: *plan,
                     frame,
