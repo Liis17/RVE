@@ -35,6 +35,8 @@ pub enum ComponentKind {
     AcousticShape,
     AcousticProbes,
     Spline,
+    SplineMesh,
+    TrailRenderer,
     Script(String),
 }
 
@@ -67,6 +69,8 @@ impl ComponentKind {
             "acoustic_shape" => Self::AcousticShape,
             "acoustic_probes" => Self::AcousticProbes,
             "spline" => Self::Spline,
+            "spline_mesh" => Self::SplineMesh,
+            "trail_renderer" => Self::TrailRenderer,
             _ => return None,
         })
     }
@@ -96,6 +100,8 @@ impl ComponentKind {
             Self::AcousticShape => "acoustic_shape".to_owned(),
             Self::AcousticProbes => "acoustic_probes".to_owned(),
             Self::Spline => "spline".to_owned(),
+            Self::SplineMesh => "spline_mesh".to_owned(),
+            Self::TrailRenderer => "trail_renderer".to_owned(),
             Self::Script(script) => format!("script:{script}"),
         }
     }

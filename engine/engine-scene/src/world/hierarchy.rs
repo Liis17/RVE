@@ -482,6 +482,8 @@ fn component_present(object: &WorldObject, kind: &ComponentKind) -> bool {
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
         ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ComponentKind::Spline => object.spline.is_some(),
+        ComponentKind::SplineMesh => object.spline_mesh.is_some(),
+        ComponentKind::TrailRenderer => object.trail_renderer.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::VolumetricFog => object.volumetric_fog.is_some(),

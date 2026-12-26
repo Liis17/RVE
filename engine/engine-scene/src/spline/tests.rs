@@ -541,3 +541,79 @@ fn scene_replacement_keeps_only_persistent_splines() {
     let handle = world.handle("kept").unwrap();
     assert_eq!(world.spline(handle).unwrap().points.len(), 2);
 }
+/// Тесселяция за один проход даёт те же точки и расстояния, что и точный запрос по расстоянию.
+#[test]
+fn tessellation_matches_distance_samples() {
+    let points = [
+        [0.0, 0.0, 0.0],
+        [2.0, 1.0, 0.0],
+        [3.0, 0.0, 4.0],
+        [3.0, 0.0, 4.0],
+        [-1.0, 2.0, 5.0],
+    ];
+    let matrix = Mat4::from_scale_rotation_translation(
+        Vec3::new(2.0, 0.5, 1.0),
+        glam::Quat::from_rotation_y(0.7),
+        Vec3::new(5.0, -3.0, 1.0),
+    );
+    for kind in SplineKind::ALL {
+        for closed in [false, true] {
+            let spline = SplineComponent {
+                kind,
+                closed,
+                points: points.map(SplinePoint::new).to_vec(),
+            };
+            let length = spline.length(matrix).unwrap().unwrap();
+            let sections = spline.tessellate(matrix, 0.2, 4096).unwrap();
+            assert!((sections.last().unwrap().distance - f64::from(length)).abs() < 1.0e-3);
+            for pair in sections.windows(2) {
+                assert!(pair[1].distance >= pair[0].distance);
+                assert!(
+                    pair[1].position.distance(pair[0].position) <= 0.35,
+                    "{kind:?}"
+                );
+            }
+            for section in &sections[..sections.len() - 1] {
+                let sample = spline
+                    .sample_distance(matrix, section.distance as f32)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    sample.position.distance(section.position) < 1.0e-2,
+                    "{kind:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tessellation_is_bounded_and_handles_degenerate_curves() {
+    let long = SplineComponent {
+        kind: SplineKind::Linear,
+        closed: true,
+        points: (0..MAX_SPLINE_POINTS)
+            .map(|index| SplinePoint::new([index as f32 * 1.0e4, (index % 2) as f32, 0.0]))
+            .collect(),
+    };
+    let sections = long.tessellate(Mat4::IDENTITY, 0.02, 4096).unwrap();
+    assert!(sections.len() <= 4096 && sections.len() > MAX_SPLINE_POINTS);
+    assert_eq!(sections[0].position, sections.last().unwrap().position);
+
+    let mut spline = SplineComponent::default();
+    assert!(
+        spline
+            .tessellate(Mat4::IDENTITY, 0.1, 64)
+            .unwrap()
+            .is_empty()
+    );
+    spline.points = vec![SplinePoint::new([1.0; 3]); 3];
+    let sections = spline.tessellate(Mat4::IDENTITY, 0.1, 64).unwrap();
+    assert!(sections.iter().all(|section| section.distance == 0.0));
+    let huge = Mat4::from_scale(Vec3::splat(f32::MAX));
+    spline.points[1].position = [1.0e10, 0.0, 0.0];
+    assert_eq!(
+        spline.tessellate(huge, 0.1, 64),
+        Err(SplineError::NonFiniteResult)
+    );
+}

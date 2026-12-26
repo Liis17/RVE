@@ -21,6 +21,7 @@ use crate::particles::{
 };
 use crate::physics_material::PhysicsMaterialSettings;
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
+use crate::ribbon::{SplineMeshComponent, TrailRendererComponent, validate_object_ribbons};
 use crate::spline::{SplineComponent, spline_problem};
 use crate::terrain::TerrainComponent;
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
@@ -510,6 +511,7 @@ impl SceneDocument {
             if let Some(problem) = object.spline.as_ref().and_then(spline_problem) {
                 return Err(SceneError::new(source, Some(&object.id), problem));
             }
+            validate_object_ribbons(source, &asset_paths, object)?;
             if let Some(fog) = &object.volumetric_fog {
                 validate_volumetric_fog(source, &object.id, fog)?;
             }
@@ -858,6 +860,10 @@ pub struct SceneObject {
     pub ui_canvas: Option<UiCanvasComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline: Option<SplineComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline_mesh: Option<SplineMeshComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_renderer: Option<TrailRendererComponent>,
     #[serde(default)]
     pub lite_scripts: Vec<LiteScript>,
     #[serde(default)]
@@ -900,6 +906,8 @@ impl Default for SceneObject {
             network_transform: None,
             ui_canvas: None,
             spline: None,
+            spline_mesh: None,
+            trail_renderer: None,
             lite_scripts: Vec::new(),
             heavy_scripts: Vec::new(),
         }

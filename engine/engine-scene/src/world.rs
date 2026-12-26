@@ -24,8 +24,12 @@ use crate::particles::{ParticleEmitterComponent, ParticleRenderMode};
 use crate::physics_material::{resolve_collider_material, resolve_material};
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
+use crate::ribbon::{
+    SplineMeshComponent, TrailRendererComponent, TrailSource, spline_mesh_problem, trail_problem,
+};
 use crate::spline::{SplineComponent, spline_problem};
 use crate::terrain::{TerrainComponent, TerrainInstance};
+use crate::trail::{TrailCommand, TrailState, blade_edges};
 use crate::ui_canvas::UiCanvasComponent;
 use engine_files::VirtualPath;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
@@ -288,6 +292,8 @@ pub struct WorldObject {
     pub network_transform: Option<NetworkTransformComponent>,
     pub ui_canvas: Option<UiCanvasComponent>,
     pub spline: Option<SplineComponent>,
+    pub spline_mesh: Option<SplineMeshComponent>,
+    pub trail_renderer: Option<TrailRendererComponent>,
     pub lite_scripts: Vec<LiteScript>,
     pub heavy_scripts: Vec<HeavyScript>,
     /// Runtime-состояние, которое меняют скрипты: не сохраняется в сцену и при загрузке равно
@@ -300,6 +306,8 @@ pub struct WorldObject {
     pub mesh_material_path: Option<VirtualPath>,
     /// Ревизия материала меш-рендерера: растёт при каждом изменении, которое надо загрузить в GPU.
     pub mesh_material_revision: u64,
+    /// Точки `trail_renderer`; настройки следа их не хранят.
+    pub trail: TrailState,
 }
 
 impl WorldObject {
@@ -502,6 +510,8 @@ pub struct World {
     activity_changes: Vec<ObjectHandle>,
     /// Объекты, у которых сменились материалы меш-рендерера; см. [`World::take_mesh_material_changes`].
     mesh_material_changes: HashSet<ObjectHandle>,
+    /// Часы следов: сумма шагов [`World::advance_trails`].
+    trail_time: f64,
 }
 
 impl World {
@@ -636,6 +646,7 @@ impl World {
             spawn_serial: 0,
             activity_changes: Vec::new(),
             mesh_material_changes: HashSet::new(),
+            trail_time: 0.0,
         };
         let _ = world.build_frame();
         Ok(world)
@@ -844,8 +855,11 @@ impl World {
             if let Some(&root) = previous.prefab_instances.get(&object.handle) {
                 self.prefab_instances.insert(object.handle, root);
             }
-            self.objects.push(object.clone());
+            let mut object = object.clone();
+            // Точки следа лежат в мировых координатах прежней сцены.
+            object.trail = TrailState::default();
             appended.push(object.handle);
+            self.objects.push(object);
         }
         let base = self.objects.len() - appended.len();
         self.topological_order.extend(base..self.objects.len());
@@ -964,6 +978,10 @@ impl World {
                 return Err(error);
             }
         };
+        // Точки следа сохраняемых объектов лежат в мировых координатах прежней сцены.
+        for object in &mut self.objects {
+            object.trail = TrailState::default();
+        }
         let added = self.adopt_objects(&scene);
         if camera_removed {
             self.active_camera = added[scene_camera];
@@ -1458,6 +1476,112 @@ impl World {
         }
         self.objects[index].spline = spline;
         Ok(())
+    }
+
+    /// Лента сплайна объекта; `None`, если её нет или хендл не жив.
+    pub fn spline_mesh(&self, handle: ObjectHandle) -> Option<&SplineMeshComponent> {
+        self.object(handle)?.spline_mesh.as_ref()
+    }
+
+    /// Проверяет и заменяет настройки существующей ленты сплайна.
+    pub fn set_spline_mesh(
+        &mut self,
+        handle: ObjectHandle,
+        mesh: SplineMeshComponent,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        if let Some(problem) = spline_mesh_problem(&mesh) {
+            return Err(self.component_error(index, &problem));
+        }
+        if self.objects[index].spline_mesh.is_none() {
+            return Err(self.component_error(index, "у объекта нет spline_mesh"));
+        }
+        self.objects[index].spline_mesh = Some(mesh);
+        Ok(())
+    }
+
+    /// Настройки следа объекта; `None`, если их нет или хендл не жив.
+    pub fn trail_renderer(&self, handle: ObjectHandle) -> Option<&TrailRendererComponent> {
+        self.object(handle)?.trail_renderer.as_ref()
+    }
+
+    /// Проверяет и заменяет настройки существующего следа. Точки сохраняются.
+    pub fn set_trail_renderer(
+        &mut self,
+        handle: ObjectHandle,
+        trail: TrailRendererComponent,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        if let Some(problem) = trail_problem(&trail) {
+            return Err(self.component_error(index, &problem));
+        }
+        if self.objects[index].trail_renderer.is_none() {
+            return Err(self.component_error(index, "у объекта нет trail_renderer"));
+        }
+        self.objects[index].trail_renderer = Some(trail);
+        Ok(())
+    }
+
+    /// Выполняет команду следа. Добавленная точка получает текущее время часов следов.
+    pub fn apply_trail_command(
+        &mut self,
+        handle: ObjectHandle,
+        command: TrailCommand,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        let now = self.trail_time;
+        let object = &mut self.objects[index];
+        let Some(settings) = &object.trail_renderer else {
+            return Err(self.component_error(index, "у объекта нет trail_renderer"));
+        };
+        match command {
+            TrailCommand::AddPoint { position, normal } => {
+                if settings.source != TrailSource::Points {
+                    return Err(
+                        self.component_error(index, "trail_renderer.source должен быть points")
+                    );
+                }
+                object.trail.push(settings, [position; 2], normal, now);
+            }
+            TrailCommand::Break => object.trail.break_section(),
+            TrailCommand::Clear => object.trail = TrailState::default(),
+        }
+        Ok(())
+    }
+
+    /// Часы следов в секундах; возраст точки — их разность с [`crate::TrailPoint::born`].
+    pub fn trail_time(&self) -> f64 {
+        self.trail_time
+    }
+
+    /// Продвигает следы на масштабированный шаг игры: добавляет точки клинков по мировым матрицам
+    /// последнего пересчёта и удаляет истёкшие. Нулевой шаг не меняет ничего.
+    pub fn advance_trails(&mut self, dt: f32) {
+        if !(dt.is_finite() && dt > 0.0)
+            || self
+                .objects
+                .iter()
+                .all(|object| object.trail_renderer.is_none())
+        {
+            return;
+        }
+        self.trail_time += f64::from(dt);
+        let now = self.trail_time;
+        let active = self.active_flags();
+        for (index, object) in self.objects.iter_mut().enumerate() {
+            let Some(settings) = &object.trail_renderer else {
+                continue;
+            };
+            if !active[index] || !settings.emitting {
+                object.trail.break_section();
+            } else if settings.source == TrailSource::Blade {
+                match blade_edges(settings, self.world_matrices[index]) {
+                    Some(edges) => object.trail.push(settings, edges, Vec3::ZERO, now),
+                    None => object.trail.break_section(),
+                }
+            }
+            object.trail.expire(settings.lifetime, now);
+        }
     }
 
     /// Проверяет character controller существующего объекта без записи.
@@ -2450,6 +2574,8 @@ fn world_object(
         network_transform: object.network_transform,
         ui_canvas: object.ui_canvas.clone(),
         spline: object.spline.clone(),
+        spline_mesh: object.spline_mesh.clone(),
+        trail_renderer: object.trail_renderer.clone(),
         lite_scripts: object.lite_scripts.clone(),
         heavy_scripts: object.heavy_scripts.clone(),
         mesh_visible: true,
@@ -2457,6 +2583,7 @@ fn world_object(
         particles_playing: true,
         mesh_material_path: None,
         mesh_material_revision: 0,
+        trail: TrailState::default(),
     }
 }
 
