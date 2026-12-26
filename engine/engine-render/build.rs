@@ -577,6 +577,68 @@ fn drop_subgroup_barriers(block: &mut naga::Block) {
     }
 }
 
+// Naga 30.0.1 ставит ArrayStride на все массивы, включая Workgroup, где без
+// explicit layout это запрещено VUID-StandaloneSpirv-None-10684.
+fn fix_workgroup_layout(name: &str, words: &mut Vec<u32>) {
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT_NULL: u32 = 46;
+    const OP_VARIABLE: u32 = 59;
+    const OP_STORE: u32 = 62;
+    const OP_DECORATE: u32 = 71;
+    const WORKGROUP: u32 = 4;
+    const ARRAY_STRIDE: u32 = 6;
+
+    let instructions = || {
+        let words = words.as_slice();
+        let mut offset = 5;
+        std::iter::from_fn(move || {
+            let first = *words.get(offset)?;
+            let start = offset;
+            offset += (first >> 16) as usize;
+            Some((start, first & 0xffff, &words[start + 1..offset]))
+        })
+    };
+    let mut remove = Vec::new();
+    for (_, op, args) in instructions() {
+        let (OP_TYPE_POINTER, &[pointer, WORKGROUP, ty]) = (op, args) else {
+            continue;
+        };
+        if !instructions().any(|(_, op, a)| op == OP_TYPE_ARRAY && a[0] == ty) {
+            continue;
+        }
+        // Проверяем реальные модули при сборке. Нельзя снимать stride у типа
+        // буфера или нарушать OpStore нулевого массива, создаваемый Polyfill.
+        let mut variable = None;
+        let mut zero = None;
+        for (start, op, args) in instructions() {
+            match (op, args) {
+                (OP_TYPE_STRUCT, [_, fields @ ..]) if fields.contains(&ty) => {
+                    panic!("{name}: Workgroup array shared with a struct");
+                }
+                (OP_TYPE_POINTER, [_, space, id]) if *id == ty => {
+                    assert_eq!(*space, WORKGROUP, "{name}: shared array pointer");
+                }
+                (OP_VARIABLE, [id, var, WORKGROUP]) if *id == pointer => variable = Some(*var),
+                (OP_CONSTANT_NULL, [id, value]) if *id == ty => zero = Some(*value),
+                (OP_DECORATE, [id, ARRAY_STRIDE, _]) if *id == ty => remove.push(start),
+                _ => {}
+            }
+        }
+        assert!(
+            instructions().any(|(_, op, a)| {
+                op == OP_STORE && Some(a[0]) == variable && Some(a[1]) == zero
+            }),
+            "{name}: missing Workgroup array zero initialization"
+        );
+    }
+    remove.sort_unstable();
+    for start in remove.into_iter().rev() {
+        words.drain(start..start + 4);
+    }
+}
+
 fn main() {
     if env::var_os("CARGO_FEATURE_DLSS").is_some() {
         let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -811,6 +873,19 @@ fn main() {
                     panic!("{name}: {}", error.emit_to_string(&source));
                 })
         };
+        if name == "exposure_histogram.wgsl" {
+            // local_bins и Exposure.histogram имеют один тип. Отделяем его
+            // в IR, чтобы Naga сама создала согласованные указатель и ноль.
+            for (_, var) in module.global_variables.iter_mut() {
+                if var.space == naga::AddressSpace::WorkGroup
+                    && var.name.as_deref() == Some("local_bins")
+                {
+                    let mut ty = module.types[var.ty].clone();
+                    ty.name = Some("WorkgroupHistogram".into());
+                    var.ty = module.types.insert(ty, naga::Span::UNDEFINED);
+                }
+            }
+        }
         for entry_point in &mut module.entry_points {
             drop_subgroup_barriers(&mut entry_point.function.body);
         }
@@ -836,6 +911,9 @@ fn main() {
         };
         let mut words = spv::write_vec(&module, &info, &options, None)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
+        if stage == naga::ShaderStage::Compute {
+            fix_workgroup_layout(name, &mut words);
+        }
         if samples_materials {
             words = bindless_shader::complete_non_uniform_spirv(&words);
         }

@@ -205,6 +205,7 @@ pub(crate) struct DeviceFacts {
     pub(crate) supported_extensions: HashSet<String>,
     pub(crate) graphics_queue_families: Vec<bool>,
     pub(crate) compute_queue_families: Vec<bool>,
+    pub(crate) independent_blend: bool,
     pub(crate) storage_image_extended_formats: bool,
     pub(crate) offscreen_format_features: vk::FormatFeatureFlags,
     pub(crate) velocity_format_features: vk::FormatFeatureFlags,
@@ -257,6 +258,9 @@ pub(crate) fn evaluate_device(
     }
     if !facts.synchronization2 {
         reasons.push("не поддерживается synchronization2".to_owned());
+    }
+    if !facts.independent_blend {
+        reasons.push("не поддерживается independentBlend".to_owned());
     }
     if !facts.storage_image_extended_formats {
         reasons.push("не поддерживается shaderStorageImageExtendedFormats".to_owned());
@@ -336,6 +340,7 @@ pub(crate) fn inspect_device(
     let (
         tessellation_shader,
         fill_mode_non_solid,
+        independent_blend,
         storage_image_extended_formats,
         texture_sampler_anisotropy,
         indirect_instancing,
@@ -347,6 +352,7 @@ pub(crate) fn inspect_device(
         (
             features_2.features.tessellation_shader != vk::FALSE,
             features_2.features.fill_mode_non_solid != vk::FALSE,
+            features_2.features.independent_blend != vk::FALSE,
             features_2.features.shader_storage_image_extended_formats != vk::FALSE,
             sampler_anisotropy(
                 features_2.features.sampler_anisotropy != vk::FALSE,
@@ -421,6 +427,7 @@ pub(crate) fn inspect_device(
                 family.queue_count > 0 && family.queue_flags.contains(vk::QueueFlags::COMPUTE)
             })
             .collect(),
+        independent_blend,
         storage_image_extended_formats,
         offscreen_format_features,
         velocity_format_features,

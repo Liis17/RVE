@@ -324,7 +324,7 @@ pub(crate) fn record_scene(
         .and(target.occlusion.as_ref())
         .and_then(OcclusionTarget::visible_buffer);
     if scene.depth_prepass {
-        if let (Some(pipelines), Some(occlusion)) = (occlusion_pipelines, target.occlusion.as_ref())
+        if let (Some(pipelines), Some(occlusion)) = (occlusion_pipelines, target.occlusion.as_mut())
         {
             occlusion::record_early(
                 device,
