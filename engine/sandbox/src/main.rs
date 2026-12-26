@@ -1479,6 +1479,7 @@ impl WindowHandler for Sandbox {
             fog_volumes: fog_volumes.as_slice(),
             reflection_probes: &[],
             particle_step,
+            ribbons: Default::default(),
         };
         renderer.set_latency_frame(frame_id);
         let status = renderer.render_frame(&frame);

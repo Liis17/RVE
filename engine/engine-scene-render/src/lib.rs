@@ -21,6 +21,7 @@ pub mod foliage;
 pub mod leaves;
 mod model;
 mod particle_commands;
+pub mod ribbon;
 mod terrain;
 
 pub use model::{

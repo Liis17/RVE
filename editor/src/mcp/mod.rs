@@ -469,7 +469,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["transform", "camera", "mesh_renderer", "lod_group", "directional_light", "point_light", "reflection_probe", "spot_light", "environment", "collider", "rigid_body", "character_controller", "joint", "audio_source", "acoustic_shape", "acoustic_probes", "animator", "particle_emitter", "volumetric_fog", "network_identity", "network_transform", "spline"]}
+                    "kind": {"type": "string", "enum": ["transform", "camera", "mesh_renderer", "lod_group", "directional_light", "point_light", "reflection_probe", "spot_light", "environment", "collider", "rigid_body", "character_controller", "joint", "audio_source", "acoustic_shape", "acoustic_probes", "animator", "particle_emitter", "volumetric_fog", "network_identity", "network_transform", "spline", "spline_mesh", "trail_renderer"]}
                 },
                 "required": ["id", "kind"], "additionalProperties": false
             }),

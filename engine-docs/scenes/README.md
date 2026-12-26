@@ -20,6 +20,7 @@ A scene owns objects and declares assets. Prefabs package reusable object hierar
 | [Terrain](terrain.md) | Connect a terrain manifest to its chunks, layers and foliage types. |
 | [Navigation mesh](navigation.md) | Bake the walkable surface and find paths from scripts. |
 | [Splines](splines.md) | Describe curves for paths, cameras and roads. |
+| [Ribbons and trails](ribbons.md) | Draw strips along splines and trails behind moving objects. |
 
 ## Examples
 

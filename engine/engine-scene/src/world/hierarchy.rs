@@ -432,11 +432,15 @@ impl World {
             .collect()
     }
 
-    /// Записывает объекты, у которых действующая активность отличается от `before`.
+    /// Записывает объекты, у которых действующая активность отличается от `before`, и рвёт их
+    /// следы: скрытие и показ между шагами следа иначе остались бы незамеченными.
     fn record_activity(&mut self, before: &[(ObjectHandle, bool)]) {
         for &(handle, was_active) in before {
             if self.active_in_hierarchy(handle) != Some(was_active) {
                 self.activity_changes.push(handle);
+                if let Some(index) = self.dense(handle) {
+                    self.objects[index].trail.break_section();
+                }
             }
         }
     }
@@ -482,6 +486,8 @@ fn component_present(object: &WorldObject, kind: &ComponentKind) -> bool {
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
         ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ComponentKind::Spline => object.spline.is_some(),
+        ComponentKind::SplineMesh => object.spline_mesh.is_some(),
+        ComponentKind::TrailRenderer => object.trail_renderer.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::VolumetricFog => object.volumetric_fog.is_some(),

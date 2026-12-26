@@ -50,6 +50,7 @@ use engine_scene::{
 use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
+use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
 use engine_scene_render::{
     ParticleCommandQueue, TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps,
     create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
@@ -1166,6 +1167,9 @@ pub struct SceneRenderer {
     /// Объекты и материалы частиц-мешей, о пропуске которых уже сообщено.
     reported_particle_parts: HashSet<(ObjectHandle, MaterialId)>,
     particle_step: f32,
+    ribbon_builder: RibbonBuilder,
+    /// Ленты и следы кадра: Scene, Game и захват рисуют одну геометрию.
+    ribbons: RibbonGeometry,
     particle_clock: Option<Instant>,
     particles_playing: Option<bool>,
     playing: bool,
@@ -1323,6 +1327,8 @@ impl SceneRenderer {
             particle_frames: Vec::new(),
             reported_particle_parts: HashSet::new(),
             particle_step: 0.0,
+            ribbon_builder: RibbonBuilder::default(),
+            ribbons: RibbonGeometry::default(),
             particle_clock: None,
             particles_playing: None,
             screen_shaders: HashMap::new(),
@@ -1400,6 +1406,7 @@ impl SceneRenderer {
         for (_, material) in self.asset_materials.drain() {
             renderer.destroy_material(material.id)?;
         }
+        self.ribbons = RibbonGeometry::default();
         self.preview_asset_material = None;
         if let Some((_, _, _, material)) = self.preview_shader_material.take() {
             renderer.destroy_material(material)?;
@@ -3044,6 +3051,18 @@ impl SceneRenderer {
             )?;
             resources.used_object_materials
         };
+        self.ribbons = self.ribbon_builder.build(world, |handle| {
+            let id = |path: Option<&VirtualPath>| {
+                path.and_then(|path| asset_materials.get(path.as_str()))
+                    .map(|(_, id)| *id)
+            };
+            let mesh = world.spline_mesh(handle);
+            let trail = world.trail_renderer(handle);
+            RibbonMaterials {
+                spline_mesh: id(mesh.and_then(|mesh| mesh.material.as_ref())),
+                trail: id(trail.and_then(|trail| trail.material.as_ref())),
+            }
+        });
         let obstacles = std::cell::OnceCell::new();
         let [scene, game, capture] = &mut self.leaves;
         for (simulation, draws, camera, terrains) in [
@@ -3433,6 +3452,7 @@ impl SceneRenderer {
                 || (with_grid && self.scene_drag_resets_history),
             // Симулирует вид, который показывает игру: Scene в редактировании, Game во время Play.
             particles: &self.particle_frames,
+            ribbons: self.ribbons.frame(),
             terrains,
             fog_volumes,
             reflection_probes,

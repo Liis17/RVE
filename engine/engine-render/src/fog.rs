@@ -498,6 +498,7 @@ mod tests {
             reset_history: false,
             particles: &[],
             particle_step: 0.0,
+            ribbons: Default::default(),
             terrains: &[],
             fog_volumes: volumes,
             reflection_probes: &[],

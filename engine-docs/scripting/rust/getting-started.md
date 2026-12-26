@@ -25,7 +25,7 @@ The editor needs the library for Play when a scene or prefab uses heavy scripts.
 
 ### VERSION
 
-`VERSION` identifies the SDK package. The current loader accepts module ABI versions 3 through 40 inclusive and checks layout compatibility. Migration ABI version is 1. Rebuild with the matching SDK if loading fails. A missing callback on an older host can disable individual operations.
+`VERSION` identifies the SDK package. The current loader accepts module ABI versions 3 through 41 inclusive and checks layout compatibility. Migration ABI version is 1. Rebuild with the matching SDK if loading fails. A missing callback on an older host can disable individual operations.
 
 Omit the entire parameter block for unchecked parameters. With a schema the host fills defaults and rejects unknown keys, wrong types and out-of-range numbers before construction. A numeric declaration accepts an inclusive range after the default. Append a quoted editor label after the range or default. Use these declaration forms inside a block.
 

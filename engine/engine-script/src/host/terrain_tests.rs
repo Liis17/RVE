@@ -203,7 +203,7 @@ fn fractional_seam_uses_only_the_canonical_chunks_residency_and_hash() {
 #[test]
 fn lua_and_rust_agree_on_exact_far_missing_and_invalid_queries() {
     let module = rve_sdk::script_module! {"Probe"=>probe};
-    assert_eq!(module.header.abi_version, 40);
+    assert_eq!(module.header.abi_version, 41);
     // SAFETY: the SDK macro returns a process-lifetime descriptor.
     let library = unsafe { crate::ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
     let t = ground();

@@ -439,6 +439,8 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         ComponentKind::ParticleEmitter => scene.remove_particle_emitter(id)?,
         ComponentKind::VolumetricFog => scene.remove_volumetric_fog(id)?,
         ComponentKind::Spline => scene.remove_spline(id)?,
+        ComponentKind::SplineMesh => scene.remove_spline_mesh(id)?,
+        ComponentKind::TrailRenderer => scene.remove_trail_renderer(id)?,
         ComponentKind::NetworkIdentity => scene.remove_network_identity(id)?,
         ComponentKind::NetworkTransform => scene.remove_network_transform(id)?,
         ComponentKind::UiCanvas => scene.edit_object(id, None, |o| {
@@ -639,6 +641,10 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::NetworkTransform => parse!(NetworkTransformComponent, NetworkTransform),
         ComponentKind::UiCanvas => parse!(engine_scene::UiCanvasComponent, UiCanvas),
         ComponentKind::Spline => parse!(engine_scene::SplineComponent, Spline),
+        ComponentKind::SplineMesh => parse!(engine_scene::SplineMeshComponent, SplineMesh),
+        ComponentKind::TrailRenderer => {
+            parse!(engine_scene::TrailRendererComponent, TrailRenderer)
+        }
     }
 }
 
@@ -806,6 +812,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spline(&fixture), None);
+    }
+
+    #[test]
+    fn ribbons_are_merged_validated_and_removed() {
+        let mut fixture = TempProject::new();
+        let created = call(
+            "create_object",
+            &json!({"kind": "empty"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let object = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            scene.object(&id).unwrap().clone()
+        };
+        let set = |kind: &str, merge: bool, value: Value, fixture: &mut TempProject| {
+            call(
+                "set_component",
+                &json!({"id": id, "kind": kind, "merge": merge, "value": value}),
+                &mut fixture.state,
+            )
+        };
+        set("spline_mesh", false, json!({"width": 2.0}), &mut fixture).unwrap();
+        set(
+            "spline_mesh",
+            true,
+            json!({"tile_length": 0.0}),
+            &mut fixture,
+        )
+        .unwrap();
+        let mesh = object(&fixture).spline_mesh.unwrap();
+        assert_eq!((mesh.width, mesh.tile_length), (2.0, 0.0));
+        assert!(object(&fixture).spline.is_some());
+        set("spline_mesh", true, json!({"width": 0.0}), &mut fixture).unwrap_err();
+
+        set(
+            "trail_renderer",
+            false,
+            json!({"source": "blade", "blade_end": [0.0, 1.2, 0.0]}),
+            &mut fixture,
+        )
+        .unwrap();
+        set(
+            "trail_renderer",
+            true,
+            json!({"lifetime": 0.3, "fade_time": 0.2}),
+            &mut fixture,
+        )
+        .unwrap();
+        let expected = engine_scene::TrailRendererComponent {
+            source: engine_scene::TrailSource::Blade,
+            blade_end: [0.0, 1.2, 0.0],
+            lifetime: 0.3,
+            fade_time: 0.2,
+            ..Default::default()
+        };
+        assert_eq!(object(&fixture).trail_renderer, Some(expected.clone()));
+        set(
+            "trail_renderer",
+            true,
+            json!({"max_points": 1}),
+            &mut fixture,
+        )
+        .unwrap_err();
+        set("trail_renderer", true, json!({"points": []}), &mut fixture).unwrap_err();
+        assert_eq!(object(&fixture).trail_renderer, Some(expected));
+
+        for kind in ["trail_renderer", "spline_mesh"] {
+            call(
+                "remove_component",
+                &json!({"id": id, "kind": kind}),
+                &mut fixture.state,
+            )
+            .unwrap();
+        }
+        let object = object(&fixture);
+        assert!(object.trail_renderer.is_none() && object.spline_mesh.is_none());
+        assert!(object.spline.is_some());
     }
 
     #[test]

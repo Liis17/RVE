@@ -6,7 +6,11 @@
 
 layout(location = 0) in vec3 in_normal;
 layout(location = 1) in vec2 in_uv;
+#ifdef RIBBON
+layout(location = 2) in vec4 in_color;
+#else
 layout(location = 2) in vec3 in_color;
+#endif
 layout(location = 3) in vec4 in_shadow_clip[4];
 layout(location = 7) in vec3 in_world_position;
 layout(location = 8) in vec4 in_current_clip;
@@ -24,11 +28,15 @@ layout(location = 13) flat in uint in_terrain_chunk_slot;
 
 #ifndef DEPTH_ONLY
 layout(location = 0) out vec4 out_color;
+#ifdef RIBBON
+vec2 out_velocity; // the ribbon pass has no velocity attachment
+#else
 layout(location = 1) out vec2 out_velocity;
 #ifdef rve_ssr_mrt
 layout(location = 2) out vec4 ssr_normal;
 layout(location = 3) out vec4 ssr_factor;
 layout(location = 4) out vec4 ssr_fallback;
+#endif
 #endif
 #endif
 
@@ -599,6 +607,21 @@ vec3 cascade_color(int index) {
     return vec3(1.0, 0.82, 0.18);
 }
 
+#ifdef RIBBON
+// A tight turn folds the ribbon over and flips the winding, so the side is taken from the normal.
+bool rve_front_facing() {
+    bool orthographic = all(equal(vec3(frame.view_projection[0].w,
+        frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
+    vec3 view = orthographic
+        ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
+        : frame.camera_position.xyz - in_world_position;
+    return dot(view, in_normal) >= 0.0;
+}
+#define RVE_FRONT_FACING rve_front_facing()
+#else
+#define RVE_FRONT_FACING gl_FrontFacing
+#endif
+
 bool rve_tangent_basis(vec3 geometric_normal, out vec3 tangent, out vec3 bitangent) {
     // Производные считаются безусловно до любых ветвлений: dFdx/dFdy требуют uniform control flow.
     vec3 dp1 = dFdx(in_world_position);
@@ -657,7 +680,7 @@ vec3 rve_perturb_normal(vec3 tangent_normal) {
             geometric_normal
         );
     }
-    if (!gl_FrontFacing) {
+    if (!RVE_FRONT_FACING) {
         normal = -normal;
     }
     return normal;
@@ -1235,10 +1258,10 @@ Surface rve_default_surface() {
         }
         tangent_normal.xy *= RVE_MATERIAL.parameters.z;
         normal = rve_perturb_normal(tangent_normal);
-    } else if (!gl_FrontFacing) {
+    } else if (!RVE_FRONT_FACING) {
         normal = -normal;
     }
-    if (!gl_FrontFacing) {
+    if (!RVE_FRONT_FACING) {
         geometric_normal = -geometric_normal;
     }
 #ifdef BILLBOARD_TRANSITION
@@ -1260,7 +1283,7 @@ Surface rve_default_surface() {
 #endif
     Surface result;
     result.uv = uv;
-    result.albedo = base_sample.rgb * RVE_MATERIAL.base_color.rgb * in_color;
+    result.albedo = base_sample.rgb * RVE_MATERIAL.base_color.rgb * in_color.rgb;
 #ifdef RVE_LIT_WATER_FILM
     float fill = in_instance_film.x >= 1.0 ? in_instance_film.x - 1.0 : RVE_MATERIAL.film_parameters.x;
     result.water_coverage = fill;
@@ -1288,6 +1311,10 @@ Surface rve_default_surface() {
     );
     result.occlusion = mix(1.0, occlusion, RVE_MATERIAL.alpha_parameters.w);
     result.emissive = RVE_MATERIAL.emissive.rgb * emissive_sample;
+#ifdef RIBBON
+    result.opacity *= in_color.a;
+    result.emissive *= in_color.rgb;
+#endif
     return result;
 #endif
 }

@@ -3920,6 +3920,7 @@ fn render_scene_frame(
         fog_volumes: &[],
         reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
     });
     let tree_view = tree_preview.as_ref().map(|tree| tree.frame(preview_time));
     let probe_views = [scene.viewport, scene.game_viewport];

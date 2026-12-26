@@ -150,6 +150,13 @@ pub struct SplineSample {
     pub distance: f32,
 }
 
+/// Сечение кривой: точка в мире и расстояние от начала в метрах.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplineSection {
+    pub position: Vec3,
+    pub distance: f64,
+}
+
 /// Контрольные точки кубической Bézier одного сегмента.
 pub type SplineSegment = [DVec3; 4];
 
@@ -193,12 +200,7 @@ impl SplineComponent {
                 let closed = self.is_closed();
                 let before = (closed || index > 0).then(|| position((index + count - 1) % count));
                 let after = (closed || next + 1 < count).then(|| position((next + 1) % count));
-                [
-                    start,
-                    start + catmull_rom_handle(before, start, end),
-                    end + catmull_rom_handle(after, end, start),
-                    end,
-                ]
+                catmull_rom_segment(before, start, end, after)
             }
         }
     }
@@ -273,6 +275,70 @@ impl SplineComponent {
         }
         let u = parameter_at_length(&self.segment(index, matrix), target - before);
         self.sample_at(matrix, index, u, target).map(Some)
+    }
+
+    /// Сечения кривой от начала до конца с шагом около `step` метров за один проход. Сечений не
+    /// больше `max`: при нехватке шаг увеличивается. Замкнутая кривая заканчивается копией первой
+    /// точки. Пустой список, если сегментов нет.
+    pub fn tessellate(
+        &self,
+        matrix: Mat4,
+        step: f32,
+        max: usize,
+    ) -> Result<Vec<SplineSection>, SplineError> {
+        let count = self.segment_count();
+        let segments = (0..count)
+            .map(|index| {
+                let segment = self.segment(index, matrix);
+                (segment, segment_length(&segment))
+            })
+            .collect::<Vec<_>>();
+        let total = segments.iter().map(|(_, length)| length).sum::<f64>();
+        finite(total)?;
+        let Some((first, _)) = segments.first() else {
+            return Ok(Vec::new());
+        };
+        // Округление числа частей вверх добавляет не больше одной части на сегмент.
+        let budget = max.saturating_sub(count + 1).max(1) as f64;
+        let step = f64::from(step).max(total / budget);
+        let mut sections = Vec::with_capacity((total / step) as usize + count + 1);
+        sections.push(SplineSection {
+            position: finite_vector(first[0])?,
+            distance: 0.0,
+        });
+        let width = 1.0 / LENGTH_INTERVALS as f64;
+        let mut before = 0.0;
+        for (segment, length) in &segments {
+            let parts = ((length / step).ceil() as usize).max(1);
+            let (mut interval, mut passed) = (0, 0.0);
+            let mut current = interval_length(segment, 0.0, width);
+            for part in 1..parts {
+                let target = length * part as f64 / parts as f64;
+                while interval + 1 < LENGTH_INTERVALS && passed + current < target {
+                    passed += current;
+                    interval += 1;
+                    let from = interval as f64 * width;
+                    current = interval_length(segment, from, from + width);
+                }
+                let from = interval as f64 * width;
+                let share = if current > 0.0 {
+                    ((target - passed) / current).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let u = from + width * share;
+                sections.push(SplineSection {
+                    position: finite_vector(segment_point(segment, u))?,
+                    distance: before + passed + interval_length(segment, from, u),
+                });
+            }
+            before += length;
+            sections.push(SplineSection {
+                position: finite_vector(segment[3])?,
+                distance: before,
+            });
+        }
+        Ok(sections)
     }
 
     fn single_point(&self, matrix: Mat4) -> Result<Option<SplineSample>, SplineError> {
@@ -362,6 +428,21 @@ impl SplineComponent {
         self.points.insert(index + 1, point);
         index + 1
     }
+}
+
+/// Сегмент centripetal Catmull-Rom между `start` и `end`; `before` и `after` — соседние точки.
+pub fn catmull_rom_segment(
+    before: Option<DVec3>,
+    start: DVec3,
+    end: DVec3,
+    after: Option<DVec3>,
+) -> SplineSegment {
+    [
+        start,
+        start + catmull_rom_handle(before, start, end),
+        end + catmull_rom_handle(after, end, start),
+        end,
+    ]
 }
 
 /// Ручка Bézier у точки `point` в сторону `toward`. Без соседа с другой стороны, в том числе при

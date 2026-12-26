@@ -30,6 +30,7 @@ use engine_scene::{
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
 use engine_scene_render::billboard::Billboard;
 use engine_scene_render::particle_emitter_desc;
+use engine_scene_render::ribbon::RibbonMaterials;
 use engine_scene_render::{
     TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh, create_scene_part,
     model_alpha_mode, model_tree_surface, terrain_chunk_data, terrain_layer_maps,
@@ -79,6 +80,10 @@ pub(crate) struct PreparedRenderAssets {
     pub particles: Vec<(ObjectHandle, ParticleSource)>,
     /// Эмиттеры быстрых префабов по пути. Элемент `i` относится к объекту шаблона `i`.
     pub prefab_particles: BTreeMap<String, Vec<Option<ParticleSource>>>,
+    /// Материалы лент объектов сцены.
+    pub ribbons: Vec<(ObjectHandle, RibbonPaths)>,
+    /// Материалы лент быстрых префабов по пути, см. [`template_ribbon_paths`].
+    pub prefab_ribbons: BTreeMap<String, Vec<Option<RibbonPaths>>>,
     /// Картинки UI сцены (включая быстрые префабы) для загрузки в GPU при старте.
     pub ui_images: BTreeMap<String, Arc<UiImageData>>,
     /// Исходники `.glsl` экранных шейдеров камер по пути. Заполняются только для игрового клиента:
@@ -108,6 +113,35 @@ impl PreparedRenderAssets {
             })
             .collect()
     }
+}
+
+/// Пути `.rvemat` лент объекта: `[spline_mesh, trail_renderer]`.
+pub(crate) type RibbonPaths = [Option<String>; 2];
+
+/// `None`, если ни у одной ленты объекта нет своего материала.
+fn ribbon_paths(
+    spline_mesh: Option<&engine_scene::SplineMeshComponent>,
+    trail: Option<&engine_scene::TrailRendererComponent>,
+) -> Option<RibbonPaths> {
+    let paths = [
+        spline_mesh.and_then(|mesh| mesh.material.as_ref()),
+        trail.and_then(|trail| trail.material.as_ref()),
+    ]
+    .map(|path| path.map(|path| path.as_str().to_owned()));
+    paths.iter().any(Option::is_some).then_some(paths)
+}
+
+/// Материалы лент по объектам шаблона; пустой список, если лент с материалами нет.
+pub(crate) fn template_ribbon_paths(template: &PrefabTemplate) -> Vec<Option<RibbonPaths>> {
+    let paths = template
+        .objects()
+        .iter()
+        .map(|object| ribbon_paths(object.spline_mesh.as_ref(), object.trail_renderer.as_ref()))
+        .collect::<Vec<_>>();
+    if paths.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    paths
 }
 
 pub(crate) enum Ground {
@@ -779,8 +813,17 @@ fn prepare_scene_with_loaders_interruptible(
             particles.push((object.handle, source));
         }
     }
+    let ribbons = world
+        .objects()
+        .iter()
+        .filter_map(|object| {
+            let paths = ribbon_paths(object.spline_mesh.as_ref(), object.trail_renderer.as_ref());
+            Some((object.handle, paths?))
+        })
+        .collect();
     let mut prefab_objects = BTreeMap::new();
     let mut prefab_particles = BTreeMap::new();
+    let mut prefab_ribbons = BTreeMap::new();
     for (path, template) in &prefabs.templates {
         warn_unsupported_prefab_animators(path, template);
         let mut levels = Vec::with_capacity(template.objects().len());
@@ -811,6 +854,10 @@ fn prepare_scene_with_loaders_interruptible(
         }
         prefab_objects.insert(path.clone(), levels);
         prefab_particles.insert(path.clone(), emitters);
+        let ribbons = template_ribbon_paths(template);
+        if !ribbons.is_empty() {
+            prefab_ribbons.insert(path.clone(), ribbons);
+        }
     }
 
     // Все объявленные `.rvemat` готовятся, а не только слоты: скрипт назначает их через set_material.
@@ -920,6 +967,8 @@ fn prepare_scene_with_loaders_interruptible(
             prefabs: prefab_objects,
             particles,
             prefab_particles,
+            ribbons,
+            prefab_ribbons,
             ui_images: BTreeMap::new(),
             normal_chains,
         },
@@ -3192,6 +3241,28 @@ pub(crate) fn upload_scene(
             }
             table.particle_templates.insert(path.clone(), descs);
         }
+        let mut upload_ribbons = |paths: &RibbonPaths| {
+            upload_ribbon_materials(
+                renderer,
+                material_assets,
+                paths,
+                &mut texture_cache,
+                &mut shader_cache,
+                &mut material_cache,
+                &mut error_material,
+                &mut material_dependencies,
+            )
+        };
+        for (handle, paths) in &assets.ribbons {
+            table.ribbons.insert(*handle, upload_ribbons(paths)?);
+        }
+        for (path, objects) in &assets.prefab_ribbons {
+            let materials = objects
+                .iter()
+                .map(|paths| paths.as_ref().map(&mut upload_ribbons).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            table.ribbon_templates.insert(path.clone(), materials);
+        }
         Ok(table)
     })();
     match result {
@@ -3202,6 +3273,7 @@ pub(crate) fn upload_scene(
                 .chain(table.prefabs.values().flatten())
                 .chain(table.terrain_meshes.values())
                 .flat_map(|levels| levels.iter().flatten().map(|(_, material)| *material))
+                .chain(table.ribbon_material_ids())
                 .collect::<HashSet<_>>();
             material_dependencies.retain(|material, _| table_materials.contains(material));
             caches.textures = texture_cache;
@@ -3459,6 +3531,58 @@ pub(crate) fn upload_object_levels(
         levels.push(draws);
     }
     Ok(levels)
+}
+
+/// Модель без геометрии для материалов, которые не принадлежат модели.
+pub(crate) fn empty_model() -> Model {
+    Model {
+        lods: Vec::new(),
+        meshes: Vec::new(),
+        textures: Vec::new(),
+        skeleton: None,
+        animations: Vec::new(),
+    }
+}
+
+/// Материалы лент объекта. Ленты не принадлежат модели, поэтому база — белый Lit без текстур.
+#[allow(clippy::too_many_arguments)]
+fn upload_ribbon_materials(
+    renderer: &mut Renderer,
+    assets: MaterialAssetView<'_>,
+    paths: &RibbonPaths,
+    texture_cache: &mut GpuTextureCache<TextureId>,
+    shader_cache: &mut HashMap<String, Result<ShaderId, String>>,
+    material_cache: &mut HashMap<String, MaterialId>,
+    error_material: &mut Option<MaterialId>,
+    material_dependencies: &mut MaterialDependencyMap,
+) -> Result<RibbonMaterials, RenderError> {
+    let model = empty_model();
+    let mut upload = |path: &Option<String>| {
+        path.as_ref()
+            .map(|path| {
+                upload_material_slot(
+                    renderer,
+                    assets,
+                    path,
+                    &ModelMaterial::default(),
+                    None,
+                    None,
+                    "",
+                    &model,
+                    texture_cache,
+                    shader_cache,
+                    material_cache,
+                    error_material,
+                    Some(material_dependencies),
+                )
+            })
+            .transpose()
+    };
+    let [spline_mesh, trail] = paths;
+    Ok(RibbonMaterials {
+        spline_mesh: upload(spline_mesh)?,
+        trail: upload(trail)?,
+    })
 }
 
 /// Создаёт GPU-материал или возвращает уже созданный для тех же входных данных. Короткоживущие

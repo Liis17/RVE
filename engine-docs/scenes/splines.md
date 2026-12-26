@@ -1,6 +1,6 @@
 # Splines
 
-A spline is a curve through a list of points. Use it for patrol routes, camera paths, moving platforms and roads. Scripts read its length, positions and directions. The game never draws it, only the Scene panel of the editor shows the line.
+A spline is a curve through a list of points. Use it for patrol routes, camera paths, moving platforms and roads. Scripts read its length, positions and directions. The game does not draw the curve itself: add a [`spline_mesh`](ribbons.md) to draw a strip along it. The Scene panel of the editor always shows the line.
 
 ## Concepts
 
@@ -98,4 +98,4 @@ Move an object along either one with the [Lua](../scripting/lua/splines.md#move-
 
 ## See also
 
-[Editing points in Scene](../editor/scene-editing.md#spline-editing) · [Components](components.md#spline) · [Prefabs](prefabs.md)
+[Editing points in Scene](../editor/scene-editing.md#spline-editing) · [Components](components.md#spline) · [Ribbons and trails](ribbons.md) · [Prefabs](prefabs.md)

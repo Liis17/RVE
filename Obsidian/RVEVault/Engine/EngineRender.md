@@ -38,6 +38,7 @@ CookedLayer передаёт готовые цепочки. Для каждог�
 | `engine/engine-render/src/present_fence.rs` | `PresentFences`, `classify_present_result` | Ограниченный пул present fences и классификация результатов `queue_present` для безопасного освобождения swapchain |
 | `engine/engine-render/build.rs` | `SHADERS` | Компиляция встроенного GLSL в SPIR-V через naga в `OUT_DIR`; renderer встраивает результат через `include_bytes!`. Runtime-компиляция Surface GLSL находится в `src/surface_shader.rs` |
 | `engine/engine-render/src/fog.rs`, `engine/engine-render/src/fog_gpu.rs`, `engine/engine-render/shaders/fog.frag`, `engine/engine-render/shaders/fog_resolve.frag` | `FogVolume`, `FogQuality`, `plan_fog`, `FogPipelines`, `FogTarget`, `record_fog` | Объёмный туман: проверка и план вида без Vulkan, raymarching боксов в уменьшенной цели, размытие и увеличение с учётом глубины; см. раздел «Объёмный туман» |
+| `engine/engine-render/src/ribbon.rs`, `engine/engine-render/shaders/ribbon.vert` | `RibbonVertex`, `RibbonDraw`, `RibbonFrame`, `RibbonGroup`, `MAX_RIBBON_VERTICES` | Ленты кадра: проверка, буферы слота, пайплайн и проход |
 | `engine/engine-render/src/screen_shader.rs` | `compile_screen_shader`, `ScreenShaderStage`, `ScreenShaders`, `ScreenShaderPipelines`, `ScreenShaderScratch`, `record_screen_chain` | Пользовательские экранные шейдеры камеры: prelude, компиляция naga без GPU, проверка IR, push constants и проходы; см. [[Engine/EngineScreenShaders]] |
 | `engine/engine-render/Cargo.toml`, `engine/engine-render/build.rs` | feature `dlss`, `RVE_DLSS_SDK` | Windows x64 MSVC DLSS feature связывается с `nvsdk_ngx_s.lib`; runtime SDK DLL не хранится в репозитории |
 | `engine/engine-render/Cargo.toml` | `ash`, `libloading`, `engine-platform`, `raw-window-handle`, зависимость `naga` (шейдеры renderer при сборке, Surface GLSL и пользовательские экранные шейдеры во время работы) | Vulkan bindings, динамический FSR loader, платформенная интеграция, оконные handles без зависимости от winit и сборка шейдеров |
@@ -271,6 +272,17 @@ Renderer один раз при создании устройства выбир
 - Плотность — ослабление в 1/м, шаг интегрируется аналитически. `opacity` ограничивает итоговую долю закрытого фона. Шум берётся в мировых координатах; смещение слоёв считается от `Frame.scene_time` в f64 по модулю периода, поэтому долгая сессия не теряет точность.
 
 Ограничения: velocity нет, поэтому при TAA, FSR и DLSS движущиеся клубы могут оставлять след. Прозрачные меши не пишут depth: туман за стеклом и перед ним рисуется поверх стекла. Частицы рисуются поверх тумана. Проверено на RTX 5070 Ti (Windows) без validation layer: при 1280×720 проход занимает 0.04 мс на Low, 0.15 мс на Medium и 0.59 мс на High (медиана, sandbox). MoltenVK не проверялся.
+
+## Ленты
+
+`Frame.ribbons` несёт готовую мировую геометрию: вершины, индексы и список лент с материалом, группой и центром. Renderer копирует её в буферы кадрового слота и рисует вариантом `mesh.frag` с `RIBBON` в отдельном проходе без записи depth и velocity.
+
+- `RibbonGroup::Surface` рисуется до прозрачных мешей со сдвигом глубины, `RibbonGroup::Blade` — после них. Внутри группы дальние первыми.
+- Смешивание всегда альфа: `Opaque` и `Mask` тоже рисуются как blend, `alpha_cutoff` не действует. Лента не бросает тень.
+- Сторона поверхности берётся из нормали, а не из обхода вершин: на крутом повороте лента складывается и обход меняется.
+- Материал со своим surface shader пропускается с одним предупреждением: у ленты другая раскладка вершин.
+- Без записи velocity временное сглаживание и апскейлеры берут движение фона.
+- Пайплайн создаётся с первой лентой, поэтому сцены без лент не платят за него.
 
 ## GPU-частицы
 
