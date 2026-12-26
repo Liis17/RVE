@@ -333,7 +333,7 @@ echo "$?"  # 0
 
 ### Exit status
 
-Success returns 0. Operational failures such as a failed subprocess or file write return 1. Bad arguments or invalid project inputs return 2. Errors go to stderr prefixed `rve-build:`. Syntax errors also print usage. Set `RVE_BUILD_PROGRESS=1` for stderr lines such as `RVE_BUILD_STAGE:prepare`, followed by applicable stages `scripts`, `runtime`, `assets` and `package`. Compiler diagnostics and warnings may appear separately. For `run`, also handle [runtime exit codes](runtime.md).
+Success returns 0. Operational failures such as a failed subprocess or file write return 1. Bad arguments or invalid project inputs return 2. Errors go to stderr prefixed `rve-build:`. Syntax errors also print usage. Set `RVE_BUILD_PROGRESS=1` for stderr lines such as `RVE_BUILD_STAGE:prepare`, followed by applicable stages `scripts`, `runtime`, `assets` and `package`. Compiler diagnostics and warnings may appear separately. `build`, `check` and `explain` print a stderr warning for every scene or prefab with [precise positions](../scenes/scene-files.md#precise-positions); it does not change the exit status, and archives keep the exact coordinates. For `run`, also handle [runtime exit codes](runtime.md).
 
 ## Examples
 
