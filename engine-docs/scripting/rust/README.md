@@ -15,6 +15,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [Components and animation](components.md) — Read before editing to preserve unrelated fields.
 - [Vectors and rotations](math.md) — Vec3 supports addition, subtraction and scalar multiplication and division.
 - [Audio playback and mixing](audio.md) — Attach an audio source for object playback.
+- [Terrain surface queries](terrain.md) — Read height, normal and layer weights at a world point.
 - [Navigation](navigation.md) — Find paths over the baked navigation mesh.
 - [Physics queries and bodies](physics.md) — A ray uses a world origin, a nonzero direction and a distance.
 - [Input and actions](input.md) — Read pressed and released for transitions and down for held controls.
@@ -201,6 +202,12 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`MouseButton`](input.md#mousebutton)
 - [`MouseButton::from_code`](input.md#mousebuttonfrom_code)
 - [`MouseButton::from_name`](input.md#mousebuttonfrom_name)
+- [`Context::terrain`](terrain.md#contextterrain)
+- [`Terrain::sample`](terrain.md#terrainsample)
+- [`Terrain::is_loaded`](terrain.md#terrainis_loaded)
+- [`TerrainSample`](terrain.md#terrainsample)
+- [`TerrainLayer`](terrain.md#terrainlayer)
+- [`TerrainError`](terrain.md#terrainerror)
 - [`NavError`](navigation.md#naverror)
 - [`Navigation`](navigation.md#navigation-1)
 - [`Navigation::find_path`](navigation.md#navigationfind_path)

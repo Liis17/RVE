@@ -20,8 +20,8 @@ Parent: [[Index]]
 |---|---|
 | `getting-started/`, `project/` | `engine-project`, `editor/templates/new_project`, `examples/demo-game`, [[Engine/SplashScreens]], `engine-files` (виртуальные пути) |
 | `build/` | `tools/rve-build`, `tools/rvepak`, `engine-pak`, `engine-runtime` (layout релиза, коды выхода, отчёты о падении), `rve-player`, `rve-server`, `rve-crash-monitor` |
-| `scripting/` (общие концепции и `rust/`) | `rve-sdk`, `engine-script` (`abi_host`, `library`, lifecycle, сохранения и миграции, timeline, actions) |
-| `scripting/lua/` | `engine-script` (`lite`, `math_lua`, `platform_lua`, `ui_lua`, `net`, `physics`, `nav`) |
+| `scripting/` (общие концепции и `rust/`) | `rve-sdk`, `engine-script` (`abi_host`, `library`, lifecycle, сохранения и миграции, timeline, actions, `terrain.md` для запросов поверхности) |
+| `scripting/lua/` | `engine-script` (`lite`, `math_lua`, `platform_lua`, `ui_lua`, `net`, `physics`, `nav`, `terrain`) |
 | `scenes/` | `engine-scene`, `engine-assets`, `engine-animation`, `engine-terrain`, `engine-nav`, `engine-nav-scene` (`navigation.md`) |
 | `rendering/` | `engine-render` (пользовательские настройки), материалы и шейдеры, `.postprocess`, screen shaders, `.camerasettings` |
 | `physics/` | `engine-physics`, `.rvephysmat` |

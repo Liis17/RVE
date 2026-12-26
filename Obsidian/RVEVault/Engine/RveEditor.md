@@ -714,6 +714,8 @@ MCP `terrain_geo_import` uses the same job and checks: a terrain `path` or `obje
 
 ## Подгрузка чанков в Play
 
+Для [[Engine/EngineScript#Тирейн|запросов скриптов]] `PlayPrefabs::prepare_terrain_physics` сохраняет по одной ссылке на актуальный `EditorTerrain::terrain_arc` для каждого пути независимо от коллизий и `ShapeCache`. Если ресурс отсутствует и коллизии выключены, Play запускается, выборка возвращает `not_loaded`. Новые данные устанавливаются после успешной замены мира.
+
 `editor/src/terrain_edit.rs` сохраняет [[Engine/EngineTerrain#Дальние данные тирейна|дальние данные]] в общей транзакции с манифестом и чанками. Inspector и MCP поддерживают `stream_distance`. Расстояние применяется в [[Engine/EngineRuntime#Тирейн сцены|Play отдельным процессом]]. Редактор и встроенный Play работают со всеми чанками.
 
 ## Навигационная сетка
