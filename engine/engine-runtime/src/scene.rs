@@ -1000,6 +1000,8 @@ fn prepare_terrain_assets(
         }
     }
 
+    // Headless validates each terrain PNG once per scene, without retaining its pixels.
+    let mut headless_sizes = HashMap::new();
     let mut prepared = BTreeMap::new();
     for (path, manifest_path) in manifests {
         check_scene_interrupted(interrupted)?;
@@ -1062,47 +1064,62 @@ fn prepare_terrain_assets(
             let mut size = [0; 2];
             for texture_path in layer_paths {
                 check_scene_interrupted(interrupted)?;
-                if !set.textures.contains_key(texture_path) {
-                    let texture = classify_scene_load(load_texture(texture_path), interrupted)
-                        .map_err(|error| match error {
-                            LoadError::Interrupted => LoadError::Interrupted,
-                            LoadError::Failed(message) => {
-                                LoadError::Failed(format!("{texture_path}: {message}"))
-                            }
-                        })?;
-                    set.textures.insert(texture_path.to_owned(), texture);
+                let [w, h] = if let Some(texture) = set.textures.get(texture_path) {
+                    [texture.width, texture.height]
+                } else if let Some(&dimensions) = headless_sizes.get(texture_path) {
+                    dimensions
+                } else {
+                    let texture = classify_scene_load(
+                        load_texture(texture_path).map_err(|e| format!("{texture_path}: {e}")),
+                        interrupted,
+                    )?;
+                    let dimensions = [texture.width, texture.height];
+                    if graphical {
+                        set.textures.insert(texture_path.to_owned(), texture);
+                    } else {
+                        headless_sizes.insert(texture_path.to_owned(), dimensions);
+                    }
+                    dimensions
+                };
+                size = [size[0].max(w), size[1].max(h)];
+                if graphical {
+                    engine_assets::lit::terrain_map_bytes(size, desc.layers.len(), [false; 3])
+                        .map_err(|e| LoadError::Failed(format!("{label}: {e}")))?;
                 }
-                // Reject impossible original arrays before retaining more distinct sources.
-                let t = &set.textures[texture_path];
-                size = [size[0].max(t.width), size[1].max(t.height)];
-                engine_assets::lit::terrain_map_bytes(size, desc.layers.len(), [false; 3])
-                    .map_err(|e| LoadError::Failed(format!("{label}: {e}")))?;
             }
 
-            let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
-                let texture = set.textures.get(texture_path).ok_or_else(|| {
-                    LoadError::Failed(format!(
-                        "{label}: terrain texture {texture_path} was not loaded"
-                    ))
-                })?;
-                Ok(TerrainImage {
-                    size: [texture.width, texture.height],
-                    rgba: &texture.rgba,
-                })
-            };
-            let layers = desc
-                .layers
-                .iter()
-                .map(|layer| {
-                    Ok(TerrainLayerImages {
-                        albedo: image(&layer.albedo)?,
-                        normal: layer.normal.as_deref().map(image).transpose()?,
-                        height: layer.height.as_deref().map(image).transpose()?,
+            if !graphical {
+                TerrainLayerMaps {
+                    size,
+                    layers: Vec::new(),
+                    warnings: Vec::new(),
+                }
+            } else {
+                let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
+                    let texture = set.textures.get(texture_path).ok_or_else(|| {
+                        LoadError::Failed(format!(
+                            "{label}: terrain texture {texture_path} was not loaded"
+                        ))
+                    })?;
+                    Ok(TerrainImage {
+                        size: [texture.width, texture.height],
+                        rgba: &texture.rgba,
                     })
-                })
-                .collect::<Result<Vec<_>, LoadError>>()?;
-            terrain_layer_maps(&layers)
-                .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?
+                };
+                let layers = desc
+                    .layers
+                    .iter()
+                    .map(|layer| {
+                        Ok(TerrainLayerImages {
+                            albedo: image(&layer.albedo)?,
+                            normal: layer.normal.as_deref().map(image).transpose()?,
+                            height: layer.height.as_deref().map(image).transpose()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, LoadError>>()?;
+                terrain_layer_maps(&layers)
+                    .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?
+            }
         };
         check_scene_interrupted(interrupted)?;
         for warning in &layer_maps.warnings {
@@ -7061,6 +7078,73 @@ mod terrain_prepare_tests {
             .unwrap();
         assert!(terrain.terrain.desc().chunks.is_empty());
         assert_eq!(terrain.layer_maps.size, [1, 1]);
+    }
+
+    #[test]
+    fn headless_validates_shared_pngs_once_without_allocating_render_arrays() {
+        let project = TempProject::new();
+        for (path, width, height) in [("wide.png", 4096, 1), ("tall.png", 1, 4096)] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, width, height);
+                encoder.set_color(png::ColorType::Grayscale);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&[128; 4096])
+                    .unwrap();
+            }
+            project.write(path, &bytes);
+        }
+        let desc = TerrainDesc::new(
+            (0..3)
+                .map(|id| {
+                    let mut layer = TerrainLayer::new(id, format!("Layer {id}"), "/wide.png");
+                    layer.normal = Some("/tall.png".into());
+                    layer
+                })
+                .collect(),
+        );
+        let source = desc.to_toml().unwrap();
+        project.write("one.rveterrain", source.as_bytes());
+        project.write("two.rveterrain", source.as_bytes());
+        let scene = r#"
+            [[assets]]
+            path = "/one.rveterrain"
+            [[assets]]
+            path = "/two.rveterrain"
+            [[objects]]
+            id = "camera"
+            [objects.camera]
+            active = true
+            [[objects]]
+            id = "one"
+            static = true
+            [objects.terrain]
+            terrain = "/one.rveterrain"
+            [[objects]]
+            id = "two"
+            static = true
+            [objects.terrain]
+            terrain = "/two.rveterrain"
+        "#;
+        let world =
+            World::from_document(&SceneDocument::parse("scene.rvescene", scene).unwrap()).unwrap();
+        let assets = Assets::new(project.root());
+        let mut loads = 0;
+        let prepared = prepare(&project, world, |path| {
+            loads += 1;
+            assets.load_texture(path).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(loads, 2);
+        let assets = prepared.render_assets;
+        assert!(assets.textures.is_empty());
+        assert_eq!(assets.full_terrains().len(), 2);
+        for terrain in assets.terrains.values() {
+            assert_eq!(terrain.layer_maps.size, [4096; 2]);
+            assert!(terrain.layer_maps.layers.is_empty());
+        }
     }
 
     #[test]
