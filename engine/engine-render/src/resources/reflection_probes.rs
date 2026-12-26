@@ -454,6 +454,7 @@ impl Renderer {
             prepass_pipeline: None,
             depth_prepass: false,
             occlusion: None,
+            ssr: None,
             fog: None,
             projection_scale: [1.; 2],
             particles: None,

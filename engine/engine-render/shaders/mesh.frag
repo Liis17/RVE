@@ -25,6 +25,11 @@ layout(location = 13) flat in uint in_terrain_chunk_slot;
 #ifndef DEPTH_ONLY
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec2 out_velocity;
+#ifdef SSR_MRT
+layout(location = 2) out vec4 ssr_normal;
+layout(location = 3) out vec4 ssr_factor;
+layout(location = 4) out vec4 ssr_fallback;
+#endif
 #endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
@@ -1288,6 +1293,11 @@ void surface(inout Surface s) { }
 // Depth variants keep the surface above and define their own main.
 #ifndef DEPTH_ONLY
 void main() {
+#ifdef SSR_MRT
+    ssr_normal = vec4(0.0);
+    ssr_factor = vec4(0.0);
+    ssr_fallback = vec4(0.0);
+#endif
 #ifdef FOLIAGE_MESH
     if (!foliage_coverage(1.0, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
 #endif
@@ -1528,10 +1538,14 @@ void main() {
     prefiltered = probe_radiance(pair, global_scale * prefiltered, in_world_position,
         reflected, prefilter_lod);
     vec3 indirect_diffuse = global_scale * irradiance * diffuse_color / PI;
-    vec3 indirect_specular = prefiltered * (f0 * brdf.x + brdf.y);
+    vec3 base_factor = f0 * brdf.x + brdf.y;
+    vec3 indirect_specular = prefiltered * base_factor;
 #ifdef TREE
     if (RVE_MATERIAL.tree_parameters.x > 0.5) {
         indirect_specular *= LEAF_SPECULAR;
+#ifdef SSR_MRT
+        base_factor *= LEAF_SPECULAR;
+#endif
     }
 #endif
 #ifdef RVE_LIT_WATER_FILM
@@ -1549,6 +1563,9 @@ void main() {
         vec2 film_brdf = textureLod(sampler2D(brdf_lut, brdf_sampler),
             vec2(ripple_nv, FILM_ROUGHNESS), 0.0).rg;
         indirect_diffuse *= through;
+#ifdef SSR_MRT
+        base_factor *= through;
+#endif
         indirect_specular = through * indirect_specular
             + coverage * film_environment * (FILM_F0 * film_brdf.x + film_brdf.y);
     }
@@ -1560,6 +1577,14 @@ void main() {
     float screen_ao = texelFetch(ao_image, ao_pixel, 0).r;
     indirect_diffuse *= screen_ao;
     indirect_specular *= screen_ao;
+#ifdef SSR_MRT
+    base_factor *= screen_ao;
+#endif
+#endif
+#ifdef SSR_MRT
+    ssr_normal = vec4(normalize(mat3(frame.view) * normal), effective_roughness);
+    ssr_factor = vec4(base_factor * surface_data.occlusion, 1.0);
+    ssr_fallback = vec4(prefiltered * ssr_factor.rgb, 1.0);
 #endif
     vec3 ambient = (indirect_diffuse + indirect_specular) * surface_data.occlusion;
     vec3 emissive = surface_data.emissive;

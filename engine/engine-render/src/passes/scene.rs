@@ -470,13 +470,31 @@ pub(crate) fn record_scene(
                 stencil: 0,
             },
         });
+    let mrt;
+    let attachments = if scene.ssr.is_some() {
+        let [normal, factor, fallback] = target
+            .ssr
+            .as_ref()
+            .unwrap()
+            .attachments(device, command_buffer);
+        mrt = [
+            color_attachment[0],
+            color_attachment[1],
+            normal,
+            factor,
+            fallback,
+        ];
+        &mrt[..]
+    } else {
+        &color_attachment[..]
+    };
     let rendering_info = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: render_extent,
         })
         .layer_count(1)
-        .color_attachments(&color_attachment)
+        .color_attachments(attachments)
         .depth_attachment(&depth_attachment);
     // SAFETY: the dynamic-rendering attachment view covers the configured render extent.
     unsafe { device.cmd_begin_rendering(command_buffer, &rendering_info) };
@@ -582,6 +600,15 @@ pub(crate) fn record_scene(
         // SAFETY: this matches the preceding dynamic-rendering begin call.
         unsafe { device.cmd_end_rendering(command_buffer) };
         mark_pass(device, command_buffer, scene.timestamps, GpuPass::Skybox);
+    }
+    if let Some(view) = scene.ssr {
+        view.record(
+            device,
+            command_buffer,
+            target,
+            render_extent,
+            scene.temporal_plan.jitter_ndc,
+        );
     }
     if scene.debug_view != DebugView::Overdraw && has_transparent_draws(scene) {
         let color_to_blend = vk::ImageMemoryBarrier2::default()

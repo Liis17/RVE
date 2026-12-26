@@ -245,6 +245,7 @@ pub(crate) struct OffscreenTarget {
     pub(crate) depth_set: vk::DescriptorSet,
     /// Экранный AO цели; создаётся, когда эффект запланирован, и живёт вместе с целью.
     pub(crate) ao: Option<AoTarget>,
+    pub(crate) ssr: Option<ssr::Target>,
     /// Hi-Z и indirect-аргументы occlusion culling; создаются для первого вида с тестом.
     pub(crate) occlusion: Option<OcclusionTarget>,
     /// Уменьшенная цель тумана; создаётся при первом видимом объёме.
@@ -314,6 +315,7 @@ impl OffscreenTarget {
             _depth_pool: depth_pool,
             depth_set,
             ao: None,
+            ssr: None,
             occlusion: None,
             fog: None,
         })

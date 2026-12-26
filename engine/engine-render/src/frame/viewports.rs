@@ -132,6 +132,12 @@ impl Renderer {
             *set =
                 self.prepare_probes(TemporalViewId::Viewport(*viewport), frame, frame_slot, *set)?;
         }
+        if scenes
+            .iter()
+            .any(|(_, frame)| frame.view.post.ssr_requested(frame.debug_view))
+        {
+            self.ensure_ssr()?;
+        }
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,
@@ -516,7 +522,7 @@ impl Renderer {
                 &local_shadow_matrix_bytes(&prepared.local_shadow_matrices)?,
                 &prepared.cluster_bounds,
             )?;
-            let post_frame = PostFrame::new(
+            let mut post_frame = PostFrame::new(
                 &effective_view_settings(frame.view, frame.debug_view).post,
                 frame.debug_view,
                 (target.render_extent.width, target.render_extent.height),
@@ -536,6 +542,14 @@ impl Renderer {
                     ao_set_layout,
                 )?;
             }
+            post_frame.plan.ssr = self.ssr.prepare(
+                &instance,
+                &device,
+                self.physical_device,
+                &mut target.scene,
+                target.render_extent,
+                frame.view.post.ssr_requested(frame.debug_view),
+            )?;
             prepare_fog(
                 &instance,
                 &device,
@@ -917,6 +931,11 @@ impl Renderer {
                                     frame.debug_view,
                                 ),
                             occlusion: occlusion_pipelines,
+                            ssr: post_frame.plan.ssr.then_some(ssr::View {
+                                state: &self.ssr,
+                                settings: frame.view.post.ssr,
+                                projection: frame.camera.projection,
+                            }),
                             fog: fog_pipelines,
                             projection_scale: [
                                 frame.camera.projection[0][0],

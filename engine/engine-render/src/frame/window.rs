@@ -42,7 +42,7 @@ impl Renderer {
             .as_ref()
             .map_or(self.output_extent, |swapchain| swapchain.extent);
         let render_extent = scaled_extent(output_extent, frame.view.render_scale);
-        let post_frame = PostFrame::new(
+        let mut post_frame = PostFrame::new(
             &view.post,
             frame.debug_view,
             (render_extent.width, render_extent.height),
@@ -113,6 +113,9 @@ impl Renderer {
         self.complete_frame_slot(frame_slot);
         environment_set =
             self.prepare_probes(TemporalViewId::Screen, frame, frame_slot, environment_set)?;
+        if frame.view.post.ssr_requested(frame.debug_view) {
+            self.ensure_ssr()?;
+        }
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,
@@ -491,6 +494,14 @@ impl Renderer {
             )?;
         }
         if let Some(target) = frame_resources.target.as_mut() {
+            post_frame.plan.ssr = self.ssr.prepare(
+                &instance,
+                &device,
+                self.physical_device,
+                &mut target.scene,
+                target.render_extent,
+                frame.view.post.ssr_requested(frame.debug_view),
+            )?;
             prepare_fog(
                 &instance,
                 &device,
@@ -749,6 +760,11 @@ impl Renderer {
                         frame.debug_view,
                     ),
                 occlusion: occlusion_pipelines,
+                ssr: post_frame.plan.ssr.then_some(ssr::View {
+                    state: &self.ssr,
+                    settings: frame.view.post.ssr,
+                    projection: frame.camera.projection,
+                }),
                 fog: self.fog_pipelines,
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
                 particles: particle_pass,

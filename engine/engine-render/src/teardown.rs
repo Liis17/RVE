@@ -206,6 +206,7 @@ impl Drop for Renderer {
                 pipelines.destroy(device);
             }
             self.fog_noise = None;
+            self.ssr.destroy(device);
             if let Some(pipelines) = self.occlusion_pipelines.take() {
                 pipelines.destroy(device);
             }

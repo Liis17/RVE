@@ -150,6 +150,15 @@ impl Renderer {
             )
         }?;
         self.terrains.cards.layout = Some(layout);
+        self.build_cards(layout, false)
+    }
+    pub(crate) fn build_cards(
+        &mut self,
+        layout: vk::PipelineLayout,
+        mrt: bool,
+    ) -> Result<(), RenderError> {
+        let device = self.device()?.clone();
+        let mut created = Vec::new();
         let vertex = ShaderModule::new(
             &device,
             include_bytes!(concat!(env!("OUT_DIR"), "/foliage_card.vert.spv")),
@@ -168,7 +177,12 @@ impl Renderer {
         let bindless = self.bindless.is_some();
         let fragment = ShaderModule::new(
             &device,
-            material_shader!("foliage_card.frag").select(bindless),
+            if mrt {
+                material_shader!("foliage_card.frag.ssr")
+            } else {
+                material_shader!("foliage_card.frag")
+            }
+            .select(bindless),
         )?;
         let depth = ShaderModule::new(
             &device,
@@ -211,6 +225,9 @@ impl Renderer {
             let (index, pass) = pass;
             let variant = select(pass, index == 2, false);
             let color = pass == Pass::Opaque;
+            if mrt && !color {
+                continue;
+            }
             let shadow = matches!(pass, Pass::Sun | Pass::Local);
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
@@ -239,7 +256,11 @@ impl Renderer {
                 .depth_write_enable(true)
                 .depth_compare_op(depth_compare(variant));
             let formats = if color {
-                vec![OFFSCREEN_FORMAT, VELOCITY_FORMAT]
+                if mrt {
+                    ssr::FORMATS.to_vec()
+                } else {
+                    vec![OFFSCREEN_FORMAT, VELOCITY_FORMAT]
+                }
             } else {
                 vec![]
             };
@@ -247,7 +268,7 @@ impl Renderer {
                 .iter()
                 .enumerate()
                 .map(|(i, _)| {
-                    vk::PipelineColorBlendAttachmentState::default().color_write_mask(if i == 0 {
+                    vk::PipelineColorBlendAttachmentState::default().color_write_mask(if i != 1 {
                         vk::ColorComponentFlags::RGBA
                     } else {
                         vk::ColorComponentFlags::R | vk::ColorComponentFlags::G
@@ -273,14 +294,24 @@ impl Renderer {
             // SAFETY: live shader modules, layouts and matching rendering formats.
             match unsafe { device.create_graphics_pipelines(self.pipeline_cache()?, &infos, None) }
             {
-                Ok(pipelines) => self.terrains.cards.pipelines.extend(pipelines),
+                Ok(pipelines) => created.extend(pipelines),
                 Err((pipelines, error)) => {
-                    for p in pipelines {
+                    for p in pipelines.into_iter().chain(created) {
                         unsafe { device.destroy_pipeline(p, None) };
                     }
                     return Err(error.into());
                 }
             }
+        }
+        if mrt {
+            self.ssr.variants.extend(
+                self.terrains.cards.pipelines[1..3]
+                    .iter()
+                    .copied()
+                    .zip(created),
+            );
+        } else {
+            self.terrains.cards.pipelines = created;
         }
         Ok(())
     }

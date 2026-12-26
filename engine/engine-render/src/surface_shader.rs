@@ -99,10 +99,23 @@ pub(crate) fn compile_surface_shader_for(
     source: &SurfaceShaderSource,
     bindless: bool,
 ) -> Result<CompiledSurfaceShader, ShaderCompileError> {
+    compile_surface_variant(source, bindless, false)
+}
+
+pub(crate) fn compile_surface_variant(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+    mrt: bool,
+) -> Result<CompiledSurfaceShader, ShaderCompileError> {
     let template = if bindless {
         FRAGMENT_TEMPLATE.replace(BINDLESS_MARKER, BINDLESS_MATERIAL)
     } else {
         FRAGMENT_TEMPLATE.to_owned()
+    };
+    let template = if mrt {
+        template.replacen("#version 450", "#version 450\n#define SSR_MRT 1", 1)
+    } else {
+        template
     };
     let (shader, user_start_line, user_end_line) = inject_surface_source(&template, source)?;
     let lighting_define = match source.lighting {
@@ -332,8 +345,11 @@ mod tests {
         let code = "void surface(inout Surface s) { s.albedo *= tint; s.opacity *= clamp(1.0 - s.position.y * 0.1, 0.0, 1.0); s.normal = rve_perturb_normal(vec3(0.0, 0.0, 1.0)); }";
         for lighting in [SurfaceLighting::Lit, SurfaceLighting::Unlit] {
             for bindless in [false, true] {
+                let mrt = compile_surface_variant(&source(lighting, code), bindless, true).unwrap();
                 let variants =
                     compile_surface_shader_for(&source(lighting, code), bindless).unwrap();
+                assert_ne!(mrt.opaque, variants.opaque);
+                assert_ne!(mrt.mask, variants.mask);
                 for words in [&variants.opaque, &variants.mask, &variants.blend] {
                     assert_eq!(words.first(), Some(&0x0723_0203));
                 }

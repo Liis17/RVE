@@ -30,8 +30,23 @@ impl Renderer {
         let layout = unsafe { device.create_pipeline_layout(&layout_info, None) }?;
         self.terrains.pipeline_layout = Some(layout);
 
+        self.build_terrain_pipelines(layout, false)
+    }
+    pub(crate) fn build_terrain_pipelines(
+        &mut self,
+        layout: vk::PipelineLayout,
+        mrt: bool,
+    ) -> Result<(), RenderError> {
+        let device = self.device()?.clone();
         let main_vertex = ShaderModule::new(&device, TERRAIN_VERTEX_SHADER)?;
-        let main_fragment = ShaderModule::new(&device, TERRAIN_FRAGMENT_SHADER)?;
+        let main_fragment = ShaderModule::new(
+            &device,
+            if mrt {
+                include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.ssr.spv"))
+            } else {
+                TERRAIN_FRAGMENT_SHADER
+            },
+        )?;
         let wireframe_fragment = ShaderModule::new(&device, WIREFRAME_FRAGMENT_SHADER)?;
         let shadow_vertex = ShaderModule::new(&device, TERRAIN_SHADOW_VERTEX_SHADER)?;
         let local_shadow_vertex = ShaderModule::new(&device, TERRAIN_LOCAL_SHADOW_VERTEX_SHADER)?;
@@ -241,6 +256,14 @@ impl Renderer {
                 .layout(layout)
                 .push_next(&mut local_shadow_rendering),
         ];
+        if mrt {
+            let original = self.terrains.pipelines.as_ref().unwrap();
+            let variants = ssr::variants(&device, self.pipeline_cache()?, &infos[..2])?;
+            self.ssr
+                .variants
+                .extend([original.opaque, original.equal].into_iter().zip(variants));
+            return Ok(());
+        }
         let mut pipelines =
             match unsafe { device.create_graphics_pipelines(self.pipeline_cache()?, &infos, None) }
             {
@@ -395,13 +418,16 @@ impl Renderer {
         // SAFETY: device selection checks the required push-constant range before device creation.
         self.pipeline_layout = Some(unsafe { device.create_pipeline_layout(&layout_info, None) }?);
         let bindless = self.bindless.is_some();
-        let pipelines = self.build_mesh_pipelines(&MeshShaders {
-            vertex: MESH_VERTEX_SHADER.select(bindless),
-            opaque: MESH_OPAQUE_FRAGMENT_SHADER.select(bindless),
-            mask: MESH_MASK_FRAGMENT_SHADER.select(bindless),
-            blend: MESH_BLEND_FRAGMENT_SHADER.select(bindless),
-            second_stream_stride: size_of::<Vertex>(),
-        })?;
+        let pipelines = self.build_mesh_pipelines(
+            &MeshShaders {
+                vertex: MESH_VERTEX_SHADER.select(bindless),
+                opaque: MESH_OPAQUE_FRAGMENT_SHADER.select(bindless),
+                mask: MESH_MASK_FRAGMENT_SHADER.select(bindless),
+                blend: MESH_BLEND_FRAGMENT_SHADER.select(bindless),
+                second_stream_stride: size_of::<Vertex>(),
+            },
+            false,
+        )?;
         self.pipeline = Some(pipelines.opaque);
         self.mask_pipeline = Some(pipelines.mask);
         self.blend_pipeline = Some(pipelines.blend);
@@ -424,13 +450,16 @@ impl Renderer {
             .pipeline_layout
             .ok_or(RenderError::InvalidState("pipeline layout отсутствует"))?;
         let bindless = self.bindless.is_some();
-        let scene = self.build_mesh_pipelines(&MeshShaders {
-            vertex: TREE_VERTEX_SHADER.select(bindless),
-            opaque: TREE_OPAQUE_FRAGMENT_SHADER.select(bindless),
-            mask: TREE_MASK_FRAGMENT_SHADER.select(bindless),
-            blend: TREE_BLEND_FRAGMENT_SHADER.select(bindless),
-            second_stream_stride: size_of::<TreeVertex>(),
-        })?;
+        let scene = self.build_mesh_pipelines(
+            &MeshShaders {
+                vertex: TREE_VERTEX_SHADER.select(bindless),
+                opaque: TREE_OPAQUE_FRAGMENT_SHADER.select(bindless),
+                mask: TREE_MASK_FRAGMENT_SHADER.select(bindless),
+                blend: TREE_BLEND_FRAGMENT_SHADER.select(bindless),
+                second_stream_stride: size_of::<TreeVertex>(),
+            },
+            false,
+        )?;
         let shadow =
             |shader| create_shadow_graphics_pipeline(device, cache, layout, shader, true, bindless);
         let shadows = shadow(TREE_SHADOW_VERTEX_SHADER).and_then(|sun| {
@@ -454,6 +483,7 @@ impl Renderer {
     fn build_mesh_pipelines(
         &self,
         shaders: &MeshShaders<'_>,
+        mrt: bool,
     ) -> Result<MeshPipelines, RenderError> {
         let device = self.device()?;
         let vertex_module = ShaderModule::new(device, shaders.vertex)?;
@@ -705,6 +735,22 @@ impl Renderer {
                 .layout(pipeline_layout)
                 .push_next(&mut prepass_rendering_info),
         ];
+        if mrt {
+            let v = ssr::variants(
+                device,
+                self.pipeline_cache()?,
+                &[pipeline_info[0], pipeline_info[1], pipeline_info[4]],
+            )?;
+            return Ok(MeshPipelines {
+                opaque: v[0],
+                mask: v[1],
+                opaque_equal: v[2],
+                prepass: vk::Pipeline::null(),
+                blend: vk::Pipeline::null(),
+                overdraw: vk::Pipeline::null(),
+                wireframe: None,
+            });
+        }
         // SAFETY: shader modules, layout and dynamic-rendering formats are valid for this device.
         let mut pipelines = match unsafe {
             device.create_graphics_pipelines(self.pipeline_cache()?, &pipeline_info, None)
@@ -772,9 +818,80 @@ impl Renderer {
         Ok(created)
     }
 
+    pub(crate) fn ensure_ssr_variants(&mut self) -> Result<(), RenderError> {
+        let bindless = self.bindless.is_some();
+        for tree in [false, true] {
+            let (original, shaders) = if tree {
+                let Some(t) = self.tree_pipelines.as_ref() else {
+                    continue;
+                };
+                (
+                    [t.scene.opaque, t.scene.mask, t.scene.opaque_equal],
+                    MeshShaders {
+                        vertex: TREE_VERTEX_SHADER.select(bindless),
+                        opaque: SSR_TREE_OPAQUE_SHADER.select(bindless),
+                        mask: SSR_TREE_MASK_SHADER.select(bindless),
+                        blend: TREE_BLEND_FRAGMENT_SHADER.select(bindless),
+                        second_stream_stride: size_of::<TreeVertex>(),
+                    },
+                )
+            } else {
+                (
+                    [
+                        self.pipeline.unwrap(),
+                        self.mask_pipeline.unwrap(),
+                        self.opaque_equal_pipeline.unwrap(),
+                    ],
+                    MeshShaders {
+                        vertex: MESH_VERTEX_SHADER.select(bindless),
+                        opaque: SSR_OPAQUE_SHADER.select(bindless),
+                        mask: SSR_MASK_SHADER.select(bindless),
+                        blend: MESH_BLEND_FRAGMENT_SHADER.select(bindless),
+                        second_stream_stride: size_of::<Vertex>(),
+                    },
+                )
+            };
+            if !self.ssr.variants.contains_key(&original[0]) {
+                let p = self.build_mesh_pipelines(&shaders, true)?;
+                self.ssr.variants.extend(original.into_iter().zip([
+                    p.opaque,
+                    p.mask,
+                    p.opaque_equal,
+                ]));
+            }
+        }
+        if let Some(t) = &self.terrains.pipelines
+            && !self.ssr.variants.contains_key(&t.opaque)
+        {
+            self.build_terrain_pipelines(self.terrains.pipeline_layout.unwrap(), true)?;
+        }
+        if let Some(layout) = self.terrains.cards.layout
+            && !self
+                .ssr
+                .variants
+                .contains_key(&self.terrains.cards.pipelines[1])
+        {
+            self.build_cards(layout, true)?;
+        }
+        self.ensure_ssr_foliage()?;
+        for index in 0..self.surface_shaders.len() {
+            let Some(shader) = &self.surface_shaders[index] else {
+                continue;
+            };
+            if shader.ssr.is_some() {
+                continue;
+            }
+            let compiled = surface_shader::compile_surface_variant(&shader.source, bindless, true)
+                .map_err(|e| RenderError::InvalidShader(e.to_string()))?;
+            let pipelines = self.create_surface_pipelines(&compiled, true)?;
+            self.surface_shaders[index].as_mut().unwrap().ssr = Some(pipelines);
+        }
+        Ok(())
+    }
     pub(crate) fn create_surface_pipelines(
         &self,
         compiled: &CompiledSurfaceShader,
+        mrt: bool,
     ) -> Result<SurfacePipelines, RenderError> {
         let device = self.device()?;
         let layout = self
@@ -977,6 +1094,15 @@ impl Renderer {
                 .layout(layout)
                 .push_next(&mut blend_rendering),
         ];
+        if mrt {
+            let v = ssr::variants(device, self.pipeline_cache()?, &create_info[..3])?;
+            return Ok(SurfacePipelines {
+                opaque: v[0],
+                opaque_equal: v[1],
+                mask: v[2],
+                blend: vk::Pipeline::null(),
+            });
+        }
         // SAFETY: these pipelines reuse the validated mesh vertex interface and active render formats.
         let mut pipelines = match unsafe {
             device.create_graphics_pipelines(self.pipeline_cache()?, &create_info, None)

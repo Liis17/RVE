@@ -72,6 +72,7 @@ impl Renderer {
             filter_pipelines: None,
             ao_pipelines: None,
             occlusion_pipelines: None,
+            ssr: Default::default(),
             fog_pipelines: None,
             fog_noise: None,
             opaque_equal_pipeline: None,
