@@ -506,14 +506,42 @@ fn write_buffer_set(device: &ash::Device, set: vk::DescriptorSet, buffers: &Occl
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
 
+fn early_hiz_barrier(
+    image: vk::Image,
+    layout: vk::ImageLayout,
+    levels: u32,
+) -> Option<vk::ImageMemoryBarrier2<'static>> {
+    (layout == vk::ImageLayout::UNDEFINED).then(|| {
+        image_layout_barrier(
+            image,
+            layout,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::NONE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+            color_mip_subresource_range(0, levels),
+        )
+    })
+}
+
 /// Готовит аргументы первой фазы prepass из видимости прошлого кадра цели.
 pub(crate) fn record_early(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
     pipelines: OcclusionPipelines,
-    target: &OcclusionTarget,
+    target: &mut OcclusionTarget,
     instance_base: u32,
 ) {
+    // Общий cull_set уже привязывает всю цепочку Hi-Z в GENERAL даже в режиме MODE_EARLY.
+    if let Some(barrier) = early_hiz_barrier(
+        target.hiz.image,
+        target.hiz_layout,
+        target.mip_extents.len() as u32,
+    ) {
+        pipeline_barrier(device, command_buffer, barrier);
+        target.hiz_layout = barrier.new_layout;
+    }
     // Прошлый кадр цели читал аргументы как indirect и писал их и историю compute-шейдером.
     memory_barrier(
         device,
@@ -751,6 +779,26 @@ mod tests {
 
     fn extent(width: u32, height: u32) -> vk::Extent2D {
         vk::Extent2D { width, height }
+    }
+
+    #[test]
+    fn early_cull_transitions_the_full_hiz_chain_only_on_first_use() {
+        let image = vk::Image::null();
+        let levels = hiz_mip_extents(extent(1280, 720)).len() as u32;
+        let barrier = early_hiz_barrier(image, vk::ImageLayout::UNDEFINED, levels).unwrap();
+        assert_eq!(barrier.old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(barrier.new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(
+            barrier.dst_stage_mask,
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+        );
+        assert_eq!(
+            barrier.dst_access_mask,
+            vk::AccessFlags2::SHADER_SAMPLED_READ
+        );
+        assert_eq!(barrier.subresource_range.base_mip_level, 0);
+        assert_eq!(barrier.subresource_range.level_count, levels);
+        assert!(early_hiz_barrier(image, barrier.new_layout, levels).is_none());
     }
 
     #[test]

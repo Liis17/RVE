@@ -553,6 +553,8 @@ impl Renderer {
             .texture_compression_bc(bc)
             .tessellation_shader(self.capabilities.tessellation_shader)
             .fill_mode_non_solid(self.capabilities.wireframe)
+            // Color and motion vectors use different write masks and blend states.
+            .independent_blend(true)
             .shader_storage_image_extended_formats(true)
             .sampler_anisotropy(self.texture_sampler_anisotropy.is_some())
             .multi_draw_indirect(self.indirect_instancing)

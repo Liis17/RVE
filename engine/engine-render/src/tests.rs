@@ -565,6 +565,7 @@ fn device_report_explains_missing_hdr_blend_support() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::SAMPLED_IMAGE
@@ -590,6 +591,7 @@ fn device_report_rejects_push_constant_limit_below_draw_layout() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -690,6 +692,7 @@ fn device_evaluation_requires_compute_on_the_selected_graphics_queue_and_extende
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![false],
+        independent_blend: false,
         storage_image_extended_formats: false,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -702,6 +705,7 @@ fn device_evaluation_requires_compute_on_the_selected_graphics_queue_and_extende
     };
     let reasons = evaluate_device(&facts, &[]).reasons;
     assert!(reasons.contains(&NO_GRAPHICS_COMPUTE_QUEUE_FAMILY_REASON.to_owned()));
+    assert!(reasons.contains(&"не поддерживается independentBlend".to_owned()));
     assert!(reasons.contains(&"не поддерживается shaderStorageImageExtendedFormats".to_owned()));
     assert!(
         !reasons
@@ -710,6 +714,7 @@ fn device_evaluation_requires_compute_on_the_selected_graphics_queue_and_extende
     );
 
     facts.compute_queue_families[0] = true;
+    facts.independent_blend = true;
     facts.storage_image_extended_formats = true;
     facts.offscreen_format_features &= !vk::FormatFeatureFlags::STORAGE_IMAGE;
     let reasons = evaluate_device(&facts, &[]).reasons;
@@ -794,6 +799,7 @@ fn device_evaluation_accepts_all_shared_requirements() {
         ]),
         graphics_queue_families: vec![false, true],
         compute_queue_families: vec![false, true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -825,6 +831,7 @@ fn device_evaluation_accepts_api_major_version_two() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -868,6 +875,7 @@ fn device_evaluation_reports_each_missing_shared_requirement() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![false, false],
         compute_queue_families: vec![false, false],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
