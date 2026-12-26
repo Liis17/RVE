@@ -11,6 +11,7 @@ path = "src/lib.rs"
 engine-console = { path = "../engine-console" }
 engine-platform = { path = "../engine-platform" }
 engine-gui = { path = "../engine-gui" }
+engine-locomotion = { path = "../engine-locomotion" }
 engine-nav = { path = "../engine-nav" }
 engine-physics = { path = "../engine-physics" }
 engine-files = { path = "../engine-files" }

@@ -309,6 +309,11 @@ fn create_menu(
         Group("3D", models),
         make("Volumetric Fog", NewObject::VolumetricFog),
     ];
+    if parent.is_empty() {
+        for role in crate::scene_edit::CharacterRole::ALL {
+            items.push(make(role.name(), NewObject::Character(role)));
+        }
+    }
     if parent.is_empty() && !has_environment {
         items.push(make("Environment", NewObject::Environment));
     }

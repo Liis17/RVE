@@ -48,8 +48,10 @@ pub(crate) fn apply_activity_changes(
 /// Применяет spawn и destroy, закоммиченные скриптами в фазе: обновляет GPU-таблицу, физику и
 /// звук. Тела удаляются и вставляются до `sync_world_commands`, поэтому позы новых тел не дают
 /// ложных телепортаций. Возвращает корни созданных объектов для сетевого моста.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_world_changes(
     world: &mut World,
+    animation: &mut AnimationBridge,
     scripts: &mut ScriptHost,
     mut physics: Option<&mut PhysicsSceneSync>,
     spawn_physics: &mut SpawnPhysics,
@@ -79,6 +81,7 @@ pub(crate) fn apply_world_changes(
             handle: spawned.handle,
             prefab: spawned.prefab.clone(),
         }));
+        let objects_changed = !changes.spawned.is_empty() || !changes.despawned.is_empty();
         apply_changes(
             world,
             scripts,
@@ -89,6 +92,9 @@ pub(crate) fn apply_world_changes(
             audio.as_deref_mut(),
             changes,
         );
+        if objects_changed {
+            sync_animation(world, gpu_scene, animation);
+        }
     }
 }
 
@@ -111,7 +117,7 @@ pub(crate) fn apply_changes(
         attach_prefab_material_sources(gpu_scene, spawned);
         attach_prefab_ribbons(gpu_scene, spawned);
     }
-    detach_object_render_data(gpu_scene, &changes.despawned);
+    prefabs.release_skins(detach_object_render_data(gpu_scene, &changes.despawned));
     if !changes.despawned.is_empty() {
         prefabs.send_particles(ParticleRequest::Destroy(changes.despawned.clone()));
     }
@@ -245,6 +251,7 @@ pub(crate) fn apply_prefab_requests(
                 }
             }
             PrefabRequest::Unload(path) => {
+                gpu_scene.heavy_animations.remove(path);
                 gpu_scene.prefabs.remove(path);
                 gpu_scene.particle_templates.remove(path);
                 gpu_scene.decal_templates.remove(path);

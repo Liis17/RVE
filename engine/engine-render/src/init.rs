@@ -170,6 +170,7 @@ impl Renderer {
             present_mode: config.present_mode,
             last_warned_present_mode: None,
             frame_serial: 0,
+            shadow_only: None,
             output_extent: vk::Extent2D { width, height },
             swapchain_dirty: true,
             frame_slots_lost: false,

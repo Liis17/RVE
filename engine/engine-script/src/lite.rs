@@ -1,3 +1,4 @@
+mod character_api;
 mod component_api;
 mod physics_api;
 mod ribbon_api;
@@ -37,7 +38,7 @@ use mlua::{
     StdLib, Table, Thread, UserData, UserDataFields, Value, VmState,
 };
 use rve_sdk::abi::{RVE_GAMEPAD_SLOTS, RVE_INPUT_MAX_BINDINGS, RveGamepadState};
-use rve_sdk::{GamepadAxis, GamepadButton, Key, MouseButton, PhysicalInput};
+use rve_sdk::{GamepadAxis, GamepadButton, Key, MouseButton};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -570,6 +571,10 @@ pub(crate) fn create_lua(
     rve.set(
         "active_camera",
         active_camera_function(&lua, active_call.clone())?,
+    )?;
+    rve.set(
+        "emit_noise",
+        character_api::emit_noise(&lua, active_call.clone())?,
     )?;
     rve.set("spawn", spawn_function(&lua, active_call.clone())?)?;
     rve.set("destroy", destroy_function(&lua, active_call.clone())?)?;
@@ -3156,6 +3161,7 @@ fn add_physics_object_api(
 ) -> mlua::Result<()> {
     physics_api::add_component_methods(lua, object, handle, active_call.clone())?;
     spline_api::add_methods(lua, object, handle, &active_call)?;
+    character_api::add_methods(lua, object, handle, &active_call)?;
     ribbon_api::add_methods(lua, object, handle, &active_call)?;
     let get_active = active_call.clone();
     object.set(
@@ -5314,7 +5320,7 @@ fn pressed_inputs_function(lua: &Lua, active_call: ActiveCall) -> mlua::Result<F
     })
 }
 
-fn read_input_array(table: &Table) -> mlua::Result<Vec<PhysicalInput>> {
+fn read_input_array(table: &Table) -> mlua::Result<Vec<String>> {
     let mut inputs = Vec::new();
     for pair in table.clone().pairs::<Value, Value>() {
         let (key, value) = pair?;
@@ -5329,11 +5335,7 @@ fn read_input_array(table: &Table) -> mlua::Result<Vec<PhysicalInput>> {
         let Value::String(value) = value else {
             return Err(LuaError::runtime("input binding names must be strings"));
         };
-        let value = value.to_str()?;
-        let input = PhysicalInput::from_name(value.as_ref()).ok_or_else(|| {
-            LuaError::runtime(format!("unknown physical input {:?}", value.as_ref()))
-        })?;
-        inputs.push((index, input));
+        inputs.push((index, value.to_str()?.to_owned()));
     }
     inputs.sort_by_key(|(index, _)| *index);
     if inputs

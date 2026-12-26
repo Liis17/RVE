@@ -1,0 +1,12 @@
+[package]
+name = "engine-locomotion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-scene = { path = "../engine-scene" }
+glam.workspace = true
+
+[dev-dependencies]
+engine-physics = { path = "../engine-physics" }

@@ -83,6 +83,7 @@ pub(crate) struct VulkanBackend {
     pub(crate) console_viewport: Option<(ViewportId, u32, u32)>,
     /// Экземпляры skinning сцены, которые освобождаются в `release_scene`.
     pub(crate) scene_skin_instances: Vec<SkinId>,
+    spawn_skins: HashMap<ObjectHandle, HashMap<MeshId, SkinId>>,
     /// GPU-ресурсы тирейна по идентификатору владельца сцены и virtual path.
     pub(crate) scene_terrains: HashMap<TerrainResourceKey, TerrainId>,
     /// GPU-ресурсы игрового UI: атлас, картинки по пути и буфер вершин.
@@ -135,6 +136,7 @@ impl VulkanBackend {
             #[cfg(feature = "dev-console")]
             console_viewport: None,
             scene_skin_instances: Vec::new(),
+            spawn_skins: HashMap::new(),
             scene_terrains: HashMap::new(),
             game_ui: GameUi::default(),
             scene_screen_shaders: Vec::new(),
@@ -471,6 +473,44 @@ impl RenderBackend for VulkanBackend {
         self.prefabs.has_pending()
     }
 
+    fn bind_spawn_skins(&mut self, snapshot: &mut FrameSnapshot) -> Result<(), String> {
+        for request in &snapshot.spawned_skins {
+            let draw = &mut snapshot.draws[request.draw];
+            let instance = match self
+                .spawn_skins
+                .entry(request.object)
+                .or_default()
+                .entry(draw.mesh)
+            {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let skin = self
+                        .renderer
+                        .create_skin_instance(draw.mesh)
+                        .map_err(|error| error.to_string())?;
+                    *entry.insert(skin)
+                }
+            };
+            draw.skin = Some(SkinBinding {
+                instance,
+                palette: request.palette,
+            });
+        }
+        Ok(())
+    }
+
+    fn release_spawn_skins(&mut self, objects: &[ObjectHandle]) {
+        for object in objects {
+            if let Some(skins) = self.spawn_skins.remove(object) {
+                for instance in skins.into_values() {
+                    if let Err(error) = self.renderer.destroy_skin_instance(instance) {
+                        log::error!("экземпляр skinning префаба не уничтожен: {error}");
+                    }
+                }
+            }
+        }
+    }
+
     fn release_prefab(&mut self, token: &PrefabToken) {
         self.prefabs.release(&mut self.renderer, token);
         self.prefab_material_assets.remove(token);
@@ -711,6 +751,10 @@ impl RenderBackend for VulkanBackend {
             particle_step,
             ribbons: snapshot.ribbons.frame(),
         };
+        if let Some((start, parts)) = &snapshot.shadow_only {
+            self.renderer
+                .set_shadow_only_draws(None, *start, Arc::clone(parts));
+        }
         let outcome = self
             .renderer
             .render_frame_with_outcome(&frame)
@@ -724,6 +768,7 @@ impl RenderBackend for VulkanBackend {
     }
 
     fn release_scene(&mut self) {
+        self.release_spawn_skins(&self.spawn_skins.keys().copied().collect::<Vec<_>>());
         self.leaves = Default::default();
         self.game_ui.release_all(&mut self.renderer);
         for instance in self.scene_skin_instances.drain(..) {
@@ -896,6 +941,10 @@ impl RenderBackend for VulkanBackend {
             indices: &indices,
         });
         primitives.extend(converted.iter().map(|mesh| mesh.primitive()));
+        if let Some((start, parts)) = &snapshot.shadow_only {
+            self.renderer
+                .set_shadow_only_draws(Some(viewport), *start, Arc::clone(parts));
+        }
         let outcome = self
             .renderer
             .render_frame_with_ui_outcome(&[(viewport, &scene)], &primitives, [0.0, 0.0, 0.0, 1.0])

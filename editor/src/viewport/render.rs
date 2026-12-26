@@ -72,8 +72,8 @@ pub(super) struct GpuModel {
     pub(super) bounds: Option<([f32; 3], [f32; 3])>,
     pub(super) meshes: Vec<(MeshId, Material, MaterialId)>,
     textures: Vec<TextureId>,
-    /// Меши созданы со скином: модель имеет скелет.
-    skinned: bool,
+    /// Части без весов рисуются статически даже при наличии скелета.
+    skinned_parts: engine_scene_render::character::ModelParts,
     /// Число костей скелета; палитра моста должна иметь такую же длину.
     joint_count: u32,
     /// Скелет модели: по нему палитра уровня 0 переводится на модель уровня LOD.
@@ -1059,7 +1059,7 @@ struct SkinnedObject<M = MeshId, S = SkinId> {
     model: String,
     joint_count: u32,
     mesh_ids: Vec<M>,
-    instances: Vec<S>,
+    instances: Vec<Option<S>>,
     /// Уровни LOD: элемент `i` относится к уровню `i + 1`; `None` — модель уровня без скелета
     /// или не загружена.
     lods: Vec<Option<LodSkin<M, S>>>,
@@ -1070,7 +1070,7 @@ struct SkinnedObject<M = MeshId, S = SkinId> {
 struct LodSkin<M = MeshId, S = SkinId> {
     model: String,
     mesh_ids: Vec<M>,
-    instances: Vec<S>,
+    instances: Vec<Option<S>>,
     remap: Option<Arc<PaletteRemap>>,
 }
 
@@ -1497,10 +1497,6 @@ impl SceneRenderer {
         let mut active_environments = HashSet::new();
         self.accept_images(renderer, project, log)?;
         let finished = loader.finished();
-        if !finished.is_empty() {
-            // Экземпляры ссылаются на меши, которые сейчас могут быть заменены: освобождаем их заранее.
-            self.release_skins(renderer)?;
-        }
         for (path, loaded) in finished {
             // Успех и ошибка меняют состояние модели: мост аниматоров, который её использует,
             // должен это увидеть (загрузка или предупреждение). Остальные мосты не затрагиваются.
@@ -1542,10 +1538,25 @@ impl SceneRenderer {
                     self.model_dependencies
                         .insert(path.clone(), loaded.dependencies);
                     self.failed_reloads.remove(&path);
-                    cpu_models.insert(path, model);
                     if let Some(old) = old {
+                        // Новая модель префаба не сбрасывает историю скиннинга других объектов.
+                        let replaced: Vec<_> = self
+                            .skins
+                            .iter()
+                            .filter_map(|(&object, skin)| {
+                                (skin.model == path
+                                    || skin.lods.iter().flatten().any(|lod| lod.model == path))
+                                .then_some(object)
+                            })
+                            .collect();
+                        for object in replaced {
+                            if let Some(skin) = self.skins.remove(&object) {
+                                release_skin(renderer, skin)?;
+                            }
+                        }
                         destroy_model(renderer, old)?;
                     }
+                    cpu_models.insert(path, model);
                 }
                 Err(error) => {
                     let (current, _, error) = cache_update(previous, Err(error));
@@ -3029,6 +3040,7 @@ impl SceneRenderer {
                 bridge,
                 lod_palettes: &mut self.lod_palettes,
                 lod_palette_index: HashMap::new(),
+                first_person_head: None,
             };
             append_world_draws(
                 renderer,
@@ -3042,6 +3054,13 @@ impl SceneRenderer {
                 Some(&mut self.scene_masks),
                 scene_material_drag,
             )?;
+            if play_bridge.is_some()
+                && self.motion_history.game_camera == Some(world.active_camera())
+            {
+                resources.first_person_head =
+                    engine_scene_render::character::first_person_head(world)
+                        .map(|(model, head)| (self.game_viewport, model, head));
+            }
             append_world_draws(
                 renderer,
                 world,
@@ -3054,6 +3073,7 @@ impl SceneRenderer {
                 None,
                 None,
             )?;
+            resources.first_person_head = None;
             if let Some(camera) = capture_camera {
                 append_world_draws(
                     renderer,
@@ -3143,6 +3163,7 @@ impl SceneRenderer {
                 bridge: None,
                 lod_palettes: &mut Vec::new(),
                 lod_palette_index: HashMap::new(),
+                first_person_head: None,
             };
             let start = self.scene_draws.len();
             let offset = Vec3::from_array(preview.position);
@@ -3327,7 +3348,7 @@ impl SceneRenderer {
         let mut wanted: HashMap<ObjectHandle, WantedSkin<MeshId>> = HashMap::new();
         let skinned_meshes = |path: &str| -> Option<(String, Vec<MeshId>)> {
             let model = self.models.get(path)?.as_ref()?;
-            model.skinned.then(|| {
+            model.skeleton.is_some().then(|| {
                 let mesh_ids = model.meshes.iter().map(|(id, _, _)| *id).collect();
                 (path.to_owned(), mesh_ids)
             })
@@ -3380,7 +3401,7 @@ impl SceneRenderer {
                     })
                 })
                 .collect();
-            let skin = create_skin(renderer, model, joint_count, mesh_ids, lods)?;
+            let skin = create_skin(renderer, model, joint_count, mesh_ids, lods, &self.models)?;
             self.skins.insert(object, skin);
         }
         Ok(())
@@ -4029,6 +4050,7 @@ fn lod_texture_path<'a>(
 }
 
 struct DrawResources<'a> {
+    first_person_head: Option<(ViewportId, ObjectHandle, &'a str)>,
     models: &'a HashMap<String, Option<GpuModel>>,
     textures: &'a HashMap<EditorTextureKey, Option<TextureId>>,
     asset_materials: &'a HashMap<String, (Material, MaterialId)>,
@@ -4058,12 +4080,12 @@ impl DrawResources<'_> {
         let base_index = *self.palette_index.get(&object)?;
         if level == 0 {
             return Some(SkinBinding {
-                instance: *skin.instances.get(mesh_index)?,
+                instance: skin.instances.get(mesh_index).copied().flatten()?,
                 palette: base_index,
             });
         }
         let lod = skin.lods.get(level - 1)?.as_ref()?;
-        let instance = *lod.instances.get(mesh_index)?;
+        let instance = lod.instances.get(mesh_index).copied().flatten()?;
         let palette = match self.lod_palette_index.get(&(object, level)) {
             Some(index) => *index,
             None => {
@@ -4188,6 +4210,13 @@ fn append_object_draws(
             .copied()
             .flatten()
     });
+    if let Some((viewport, body, head)) = resources.first_person_head
+        && let Some(parts) = model
+            .skinned_parts
+            .shadow_only(instance.object, Some((body, head)))
+    {
+        renderer.set_shadow_only_draws(Some(viewport), draws.len(), parts);
+    }
     for (mesh_index, (mesh_id, base_material, base_material_id)) in model.meshes.iter().enumerate()
     {
         // Путь из set_material заменяет слоты всех частей, как в runtime.
@@ -4488,7 +4517,17 @@ fn create_skin(
     joint_count: u32,
     mesh_ids: Vec<MeshId>,
     lods: Vec<Option<NewLodSkin>>,
+    models: &HashMap<String, Option<GpuModel>>,
 ) -> Result<SkinnedObject, RenderError> {
+    let mut create = |path: &str, index: usize, id| {
+        let skinned = models
+            .get(path)
+            .and_then(Option::as_ref)
+            .is_some_and(|m| m.skinned_parts.skinned.get(index) == Some(&true));
+        skinned
+            .then(|| renderer.create_skin_instance(id))
+            .transpose()
+    };
     let mut skin = SkinnedObject {
         model,
         joint_count,
@@ -4498,7 +4537,7 @@ fn create_skin(
     };
     let created = (|| {
         for index in 0..skin.mesh_ids.len() {
-            let instance = renderer.create_skin_instance(skin.mesh_ids[index])?;
+            let instance = create(&skin.model, index, skin.mesh_ids[index])?;
             skin.instances.push(instance);
         }
         for lod in lods {
@@ -4514,7 +4553,7 @@ fn create_skin(
             };
             if level.remap.is_some() {
                 for index in 0..level.mesh_ids.len() {
-                    match renderer.create_skin_instance(level.mesh_ids[index]) {
+                    match create(&level.model, index, level.mesh_ids[index]) {
                         Ok(instance) => level.instances.push(instance),
                         Err(error) => {
                             skin.lods.push(Some(level));
@@ -4542,7 +4581,7 @@ fn release_skin(renderer: &mut Renderer, skin: SkinnedObject) -> Result<(), Rend
         .into_iter()
         .flatten()
         .flat_map(|level| level.instances);
-    for instance in skin.instances.into_iter().chain(lod_instances) {
+    for instance in skin.instances.into_iter().chain(lod_instances).flatten() {
         renderer.destroy_skin_instance(instance)?;
     }
     Ok(())
@@ -4937,7 +4976,7 @@ pub(super) fn upload_model(
         bounds: model.bounds(),
         meshes,
         textures,
-        skinned: model.skeleton.is_some(),
+        skinned_parts: engine_scene_render::character::ModelParts::new(model),
         joint_count: model
             .skeleton
             .as_ref()
@@ -6884,7 +6923,7 @@ range = 10
             // Одна кость, как у модели `walk_model` в тестах моста.
             joint_count: 1,
             mesh_ids: meshes.to_vec(),
-            instances: meshes.iter().map(|mesh| mesh + 100).collect(),
+            instances: meshes.iter().map(|mesh| Some(mesh + 100)).collect(),
             lods: Vec::new(),
         }
     }
@@ -6944,7 +6983,7 @@ range = 10
             Some(LodSkin {
                 model: "models/hero_lod.fbx".to_owned(),
                 mesh_ids: vec![5],
-                instances: vec![105],
+                instances: vec![Some(105)],
                 remap: None,
             }),
             None,

@@ -534,6 +534,249 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
             .collect()
     }
 
+    const HERO: &str = r#"
+[[assets]]
+path = "/skin.fbx"
+auto_character = true
+[[assets]]
+path = "/bend.fbx"
+auto_character = true
+[[assets]]
+path = "/removed.fbx"
+auto_character = true
+[[objects]]
+id = "actor"
+[objects.mesh_renderer]
+model = "/skin.fbx"
+[objects.animator]
+clips = ["/bend.fbx"]
+"#;
+
+    fn character_project() -> TempDir {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-actor").unwrap();
+        fs::write(
+            root.path().join("project.rveproject"),
+            "id = 'game'\nname = 'Game'\nversion = '1'\n[[scenes]]\npath = '/main.rvescene'\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("bootstrap.rves"), "").unwrap();
+        let assets = root.path().join("Assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(
+            assets.join("skin.fbx"),
+            include_bytes!("../../../engine/engine-assets/tests/fixtures/skin_chain.fbx"),
+        )
+        .unwrap();
+        fs::write(
+            assets.join("bend.fbx"),
+            include_bytes!("../../../engine/engine-assets/tests/fixtures/bend_clip.fbx"),
+        )
+        .unwrap();
+        root
+    }
+
+    const CAMERA: &str = "[[objects]]\nid = 'camera'\n[objects.camera]\n";
+
+    #[test]
+    fn auto_character_assets_follow_replacements_and_removal_without_changing_manual_assets() {
+        use crate::project::{prepare_project_for_server_build, prepare_project_traced};
+
+        let root = character_project();
+        let assets = root.path().join("Assets");
+        let scene = assets.join("main.rvescene");
+        let path = |name: &str| VirtualPath::parse(name).unwrap();
+        fs::copy(assets.join("skin.fbx"), assets.join("other.fbx")).unwrap();
+        let replacement = HERO.replace("model = \"/skin.fbx\"", "model = '/other.fbx'");
+        let manual = "[[assets]]\npath = '/other.fbx'\n";
+        fs::write(&scene, format!("{manual}{CAMERA}{replacement}")).unwrap();
+        let (project, trace) = prepare_project_traced(root.path()).unwrap();
+        assert!(!project.assignments.contains_key(&path("skin.fbx")));
+        assert!(!trace.reasons.contains_key(&path("skin.fbx")));
+        assert_eq!(project.assignments[&path("bend.fbx")], "scene-main");
+        let without_clip = HERO.replace("clips = [\"/bend.fbx\"]", "clips = []");
+        fs::write(&scene, format!("{CAMERA}{without_clip}")).unwrap();
+        let server = prepare_project_for_server_build(root.path()).unwrap();
+        assert!(server.files.contains_key(&path("skin.fbx")));
+        assert!(!server.files.contains_key(&path("bend.fbx")));
+        let registrations = HERO.split_once("[[objects]]").unwrap().0;
+        fs::write(&scene, format!("{manual}{registrations}{CAMERA}")).unwrap();
+        let empty = prepare_project(root.path()).unwrap();
+        assert_eq!(empty.files.len(), 2);
+        assert!(empty.files.contains_key(&path("other.fbx")));
+        fs::write(&scene, format!("{registrations}[[assets]]\npath = '/other.fbx'\nauto_character = true\narchive = 'manual'\n{CAMERA}")).unwrap();
+        assert_eq!(
+            prepare_project(root.path()).unwrap().assignments[&path("other.fbx")],
+            "manual"
+        );
+    }
+
+    #[test]
+    fn auto_character_lua_defaults_and_asset_arrays_are_owner_specific() {
+        use crate::project::{Owner, prepare_project_traced};
+        let root = character_project();
+        let assets = root.path().join("Assets");
+        fs::write(root.path().join("project.rveproject"),
+            "id = 'game'\nname = 'Game'\nversion = '1'\n[[scenes]]\npath = '/main.rvescene'\n[[scenes]]\npath = '/other.rvescene'\n").unwrap();
+        let registrations = HERO.split_once("[[objects]]").unwrap().0;
+        fs::write(
+            assets.join("other.rvescene"),
+            format!(
+                "{CAMERA}{}",
+                registrations.replacen("auto_character = true", "", 1)
+            ),
+        )
+        .unwrap();
+        fs::write(assets.join("main.rvescene"), format!(
+            "{registrations}[[assets]]\npath = '/ref.lua'\n{CAMERA}[[objects.lite_scripts]]\npath = '/ref.lua'\nparams = {{ clips = [{{ asset = '/bend.fbx' }}] }}\n"
+        )).unwrap();
+        fs::write(
+            assets.join("ref.lua"),
+            r#"return { properties = {
+            model = { type = "asset", asset = "model", default = "/skin.fbx" },
+            clips = { type = "array", of = { type = "asset", asset = "model" } },
+        } }"#,
+        )
+        .unwrap();
+        let (project, trace) = prepare_project_traced(root.path()).unwrap();
+        let path = |name: &str| VirtualPath::parse(name).unwrap();
+        assert_eq!(project.assignments[&path("skin.fbx")], "shared");
+        assert_eq!(project.assignments[&path("bend.fbx")], "scene-main");
+        let edges = trace.edges_from(&Owner::Scene(1), &path("other.rvescene"));
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].to, path("skin.fbx"));
+    }
+
+    #[test]
+    fn auto_character_instanced_prefab_can_also_spawn_without_overrides() {
+        let root = character_project();
+        let assets = root.path().join("Assets");
+        write_fixture_fbx(&assets.join("other.fbx"), None);
+        fs::write(assets.join("actor.rveprefab"), HERO).unwrap();
+        fs::write(
+            assets.join("main.rvescene"),
+            r#"
+[[assets]]
+path = '/actor.rveprefab'
+[[assets]]
+path = '/other.fbx'
+auto_character = true
+[[instances]]
+id = 'npc'
+prefab = '/actor.rveprefab'
+[[instances.overrides]]
+target = 'actor'
+mesh_renderer = { model = '/other.fbx' }
+animator = { clips = [] }
+[[objects]]
+id = 'camera'
+[objects.camera]
+"#,
+        )
+        .unwrap();
+        for build in [
+            crate::project::prepare_project(root.path()).unwrap(),
+            prepare_project(root.path()).unwrap(),
+        ] {
+            for name in ["other.fbx", "skin.fbx", "bend.fbx"] {
+                assert_eq!(
+                    build.assignments[&VirtualPath::parse(name).unwrap()],
+                    "scene-main"
+                );
+            }
+        }
+        // A prefab with a camera can only appear with the instance's overrides.
+        let main = assets.join("main.rvescene");
+        let text = fs::read_to_string(&main).unwrap();
+        fs::write(&main, text.split_once("[[objects]]").unwrap().0).unwrap();
+        fs::write(
+            assets.join("actor.rveprefab"),
+            format!("{HERO}[[objects]]\nid = 'eyes'\nparent = 'actor'\n[objects.camera]\n"),
+        )
+        .unwrap();
+        let build = prepare_project(root.path()).unwrap();
+        for name in ["skin.fbx", "bend.fbx"] {
+            assert!(!build.files.contains_key(&VirtualPath::parse(name).unwrap()));
+        }
+    }
+
+    #[test]
+    fn auto_character_assets_follow_nested_spawn_templates_in_the_actual_archives() {
+        use engine_scene::{PrefabTemplate, SceneDocument, World, expand};
+        for heavy in [false, true] {
+            let root = character_project();
+            let assets = root.path().join("Assets");
+            let actor = "path = '/spawn.rveprefab'\n";
+            let main = if heavy {
+                fs::write(
+                    root.path().join("prefabs.rveprefabs"),
+                    format!("[[prefabs]]\n{actor}archive = 'actors'\nmax_instances = 3\n"),
+                )
+                .unwrap();
+                String::new()
+            } else {
+                format!("[[assets]]\n{actor}")
+            } + CAMERA;
+            fs::write(assets.join("main.rvescene"), &main).unwrap();
+            fs::write(assets.join("spawn.rveprefab"),
+                "[[assets]]\npath = '/actor.rveprefab'\n[[instances]]\nid = 'unit'\nprefab = '/actor.rveprefab'\n").unwrap();
+            fs::write(assets.join("actor.rveprefab"), HERO).unwrap();
+            let project = prepare_project(root.path()).unwrap();
+            let out = root.path().join("out-assets");
+            let registry =
+                build_project_archives(&project, &out, BuildCompression::default(), None).unwrap();
+            validate_staged_archives(&out).unwrap();
+            let catalog = ArchiveCatalog::open_directory(
+                &out,
+                ArchiveLimits::default(),
+                CatalogLimits::default(),
+            )
+            .unwrap();
+            catalog.verify().unwrap();
+            let path = |name: &str| VirtualPath::parse(name).unwrap();
+            let removed = path("removed.fbx");
+            assert!(!registry.assets().contains_key(&removed));
+            assert!(catalog.read_all(&removed).is_err());
+            for name in ["skin.fbx", "bend.fbx", "spawn.rveprefab", "actor.rveprefab"] {
+                assert_eq!(
+                    registry.assets()[&path(name)],
+                    if heavy { "actors" } else { "scene-main" }
+                );
+            }
+            let read = |p: &VirtualPath| String::from_utf8(catalog.read_all(p).unwrap()).unwrap();
+            let scene = read(&path("main.rvescene"));
+            assert_eq!(scene, main);
+            assert_eq!(read(&path("actor.rveprefab")), HERO);
+            let scene = SceneDocument::parse("main", &scene).unwrap();
+            let expanded = expand(&scene, &mut |p| {
+                SceneDocument::parse_prefab(p.as_str(), &read(p))
+            })
+            .unwrap();
+            let mut world = World::from_document(&expanded.document).unwrap();
+            let template =
+                PrefabTemplate::load(&path("spawn.rveprefab"), &mut |p| Ok(read(p))).unwrap();
+            template.check_spawnable().unwrap();
+            let reserved = vec![world.reserve_object()];
+            world
+                .spawn(reserved, &template, Default::default())
+                .unwrap();
+            let mut resources = ResourceSystem::start(ResourceConfig {
+                root: out,
+                source_mode: SourceMode::Registry,
+                ..ResourceConfig::default()
+            })
+            .unwrap();
+            let runtime = Assets::with_resources(resources.handle());
+            let actor = &template.objects()[0];
+            runtime
+                .load_model(actor.mesh_renderer.as_ref().unwrap().model.as_str())
+                .unwrap();
+            runtime
+                .load_animations(actor.animator.as_ref().unwrap().clips[0].as_str())
+                .unwrap();
+            resources.shutdown().unwrap();
+        }
+    }
+
     #[test]
     fn mesh_particle_models_of_a_scene_and_a_prefab_are_packed() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-mesh-particles").unwrap();

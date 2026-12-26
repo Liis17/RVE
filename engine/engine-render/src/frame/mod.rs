@@ -5,7 +5,42 @@ use crate::*;
 mod viewports;
 mod window;
 
+/// Маска одного вида на один вызов. В ShadowPass всегда остаётся полный список.
+pub(crate) struct ShadowOnlyDraws {
+    viewport: Option<ViewportId>,
+    first: usize,
+    parts: std::sync::Arc<[usize]>,
+}
+
+impl ShadowOnlyDraws {
+    fn for_view(&self, viewport: Option<ViewportId>) -> Option<&Self> {
+        (self.viewport == viewport).then_some(self)
+    }
+
+    pub(crate) fn contains(&self, index: usize) -> bool {
+        index
+            .checked_sub(self.first)
+            .is_some_and(|part| self.parts.contains(&part))
+    }
+}
+
 impl Renderer {
+    /// Для следующего вызова render_frame* оставляет части одной модели только в тенях.
+    /// Индексы частей отсчитываются от first в Frame::draws. None выбирает окно,
+    /// Some — конкретный viewport. Повторный вызов до кадра заменяет предыдущую маску.
+    pub fn set_shadow_only_draws(
+        &mut self,
+        viewport: Option<ViewportId>,
+        first: usize,
+        parts: std::sync::Arc<[usize]>,
+    ) {
+        self.shadow_only = Some(ShadowOnlyDraws {
+            viewport,
+            first,
+            parts,
+        });
+    }
+
     /// Очищает offscreen-таргет, рисует меши и масштабирует результат в swapchain.
     pub fn render_frame(&mut self, frame: &Frame<'_>) -> Result<FrameStatus, RenderError> {
         self.render_frame_with_outcome(frame)
@@ -763,4 +798,50 @@ pub(crate) fn frame_uniform_bytes_with_count(
         &previous_wind.map_or(wind, |(wind, time)| tree::wind_uniform(wind, time)),
     );
     Ok(float_bytes(&values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_person_mask_is_local_to_one_view_and_preserves_shadow_casters() {
+        let game = Some(ViewportId(1));
+        let mut pending = Some(ShadowOnlyDraws {
+            viewport: game,
+            first: 1,
+            parts: [0, 2].into(),
+        });
+        let mask = pending.take().unwrap();
+        assert!(mask.for_view(None).is_none());
+        assert!(mask.for_view(Some(ViewportId(0))).is_none());
+        let draws = [0, 1, 2, 3, 4].map(|index| DrawCommand {
+            layer: 0,
+            is_static: false,
+            wetness: None,
+            ripple_strength: None,
+            mesh: MeshId(index),
+            material: None,
+            model: IDENTITY_MATRIX,
+            previous_model: None,
+            mesh_lod: 0,
+            lod_level: 0,
+            casts_shadow: true,
+            skin: None,
+        });
+        for view in [mask.for_view(game), pending.take().as_ref()] {
+            let main: Vec<_> = (0..draws.len())
+                .filter(|&i| !view.is_some_and(|mask| mask.contains(i)))
+                .collect();
+            if view.is_some() {
+                assert_eq!(main, [0, 2, 4]);
+            } else {
+                assert_eq!(main, [0, 1, 2, 3, 4]);
+            }
+            let casters: Vec<_> = shadow_casters(&draws, |_| AlphaMode::Opaque)
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(casters, [0, 1, 2, 3, 4]);
+        }
+    }
 }

@@ -1,10 +1,11 @@
-//! Коррекции в координатах модели после смешивания клипов.
+//! Коррекции в координатах модели или родителя после смешивания клипов.
 use crate::{Pose, Skeleton};
 use glam::{Quat, Vec3};
 
 pub(crate) enum Correction {
     Foot { target: Vec3, yaw: f32, weight: f32 },
     Offset(Vec3),
+    LocalOffset(Vec3),
 }
 
 fn orientation(sk: &Skeleton, pose: Option<&Pose>, mut index: Option<usize>) -> Quat {
@@ -21,6 +22,10 @@ impl Correction {
     pub fn apply(&self, sk: &Skeleton, pose: &mut Pose, end: usize) {
         let nodes = sk.nodes();
         match *self {
+            Self::LocalOffset(v) => {
+                let rotation = &mut pose.transforms[end].rotation;
+                *rotation = (Quat::from_scaled_axis(v) * *rotation).normalize();
+            }
             Self::Offset(v) => {
                 let parent = orientation(sk, Some(pose), nodes[end].parent);
                 let delta = Quat::from_scaled_axis(v);

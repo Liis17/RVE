@@ -17,6 +17,8 @@ use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
+mod characters;
+pub use characters::CharacterRole;
 mod prefabs;
 
 pub use prefabs::OverrideField;
@@ -91,6 +93,7 @@ pub enum NewObject {
     Environment,
     VolumetricFog,
     Terrain,
+    Character(CharacterRole),
     Primitive(crate::primitive_assets::Primitive),
     /// Модель и локальная позиция нового объекта.
     Mesh(VirtualPath, [f32; 3]),
@@ -115,6 +118,10 @@ pub enum ComponentKind {
     Collider,
     RigidBody,
     CharacterController,
+    PlayerController,
+    NpcController,
+    Vision,
+    Hearing,
     Joint,
     AudioSource,
     AudioZone,
@@ -148,6 +155,10 @@ pub enum Component {
     Collider(ColliderComponent),
     RigidBody(RigidBodyComponent),
     CharacterController(CharacterControllerComponent),
+    PlayerController(Box<engine_scene::PlayerControllerComponent>),
+    NpcController(Box<engine_scene::NpcControllerComponent>),
+    Vision(engine_scene::VisionComponent),
+    Hearing(engine_scene::HearingComponent),
     Joint(JointComponent),
     AudioSource(AudioSourceComponent),
     AudioZone(AudioZoneComponent),
@@ -181,6 +192,10 @@ impl Component {
             Self::Collider(_) => ComponentKind::Collider,
             Self::RigidBody(_) => ComponentKind::RigidBody,
             Self::CharacterController(_) => ComponentKind::CharacterController,
+            Self::PlayerController(_) => ComponentKind::PlayerController,
+            Self::NpcController(_) => ComponentKind::NpcController,
+            Self::Vision(_) => ComponentKind::Vision,
+            Self::Hearing(_) => ComponentKind::Hearing,
             Self::Joint(_) => ComponentKind::Joint,
             Self::AudioSource(_) => ComponentKind::AudioSource,
             Self::AudioZone(_) => ComponentKind::AudioZone,
@@ -217,6 +232,12 @@ impl Component {
             ComponentKind::CharacterController => {
                 Self::CharacterController(object.character_controller?)
             }
+            ComponentKind::PlayerController => {
+                Self::PlayerController(object.player_controller.clone()?)
+            }
+            ComponentKind::NpcController => Self::NpcController(object.npc_controller.clone()?),
+            ComponentKind::Vision => Self::Vision(object.vision?),
+            ComponentKind::Hearing => Self::Hearing(object.hearing?),
             ComponentKind::Joint => Self::Joint(object.joint.clone()?),
             ComponentKind::AudioSource => Self::AudioSource(object.audio_source.clone()?),
             ComponentKind::AudioZone => Self::AudioZone(object.audio_zone.clone()?),
@@ -263,6 +284,22 @@ impl Component {
             ComponentKind::CharacterController => {
                 Self::CharacterController(CharacterControllerComponent::default())
             }
+            ComponentKind::PlayerController => {
+                let player = object.player_controller.as_ref()?;
+                Self::PlayerController(Box::new(engine_scene::PlayerControllerComponent {
+                    camera: player.camera.clone(),
+                    profile: player.profile.clone(),
+                    ..Default::default()
+                }))
+            }
+            ComponentKind::NpcController => {
+                Self::NpcController(Box::new(engine_scene::NpcControllerComponent {
+                    profile: object.npc_controller.as_ref()?.profile.clone(),
+                    ..Default::default()
+                }))
+            }
+            ComponentKind::Vision => Self::Vision(Default::default()),
+            ComponentKind::Hearing => Self::Hearing(Default::default()),
             // Второй объект сохраняется: соединение с миром может оказаться недопустимым.
             ComponentKind::Joint => Self::Joint(JointComponent {
                 connected: object.joint.as_ref()?.connected.clone(),
@@ -313,7 +350,7 @@ impl Component {
         })
     }
 
-    fn apply(self, object: &mut SceneObject) {
+    pub(crate) fn apply(self, object: &mut SceneObject) {
         match self {
             Self::Transform(value) => object.transform = value,
             Self::Terrain(value) => object.terrain = Some(value),
@@ -333,6 +370,10 @@ impl Component {
             Self::Collider(value) => object.collider = Some(value),
             Self::RigidBody(value) => object.rigid_body = Some(value),
             Self::CharacterController(value) => object.character_controller = Some(value),
+            Self::PlayerController(value) => object.player_controller = Some(value),
+            Self::NpcController(value) => object.npc_controller = Some(value),
+            Self::Vision(value) => object.vision = Some(value),
+            Self::Hearing(value) => object.hearing = Some(value),
             Self::Joint(value) => object.joint = Some(value),
             Self::AudioSource(value) => object.audio_source = Some(value),
             Self::AudioZone(value) => object.audio_zone = Some(value),
@@ -1257,6 +1298,11 @@ impl EditorScene {
         change(&mut next)?;
         next.validate().map_err(|error| error.to_string())?;
         let expansion = expand_document(&next, self.path.as_ref(), &self.loader)?;
+        self.accept_edit(next, expansion, coalesce);
+        Ok(())
+    }
+
+    fn accept_edit(&mut self, next: SceneDocument, expansion: Expansion, coalesce: Option<&str>) {
         self.expansion = expansion;
         let continues = coalesce.is_some() && coalesce == self.coalesce.as_deref();
         if !continues {
@@ -1274,7 +1320,6 @@ impl EditorScene {
         self.coalesce = coalesce.map(str::to_owned);
         self.dirty = true;
         self.revision += 1;
-        Ok(())
     }
 
     /// Changes scene wind through the same validated history as object edits.
@@ -1399,8 +1444,11 @@ impl EditorScene {
         if let NewObject::Prefab(path, position) = kind {
             return self.instantiate(path, parent, *position);
         }
-        if matches!(kind, NewObject::Terrain | NewObject::Primitive(_)) {
-            return Err("terrain or primitive creation requires a project asset path".to_owned());
+        if matches!(
+            kind,
+            NewObject::Terrain | NewObject::Character(_) | NewObject::Primitive(_)
+        ) {
+            return Err("creation requires project assets".to_owned());
         }
         let (base, name) = match kind {
             NewObject::Empty => ("object".to_owned(), "Empty".to_owned()),
@@ -1414,7 +1462,9 @@ impl EditorScene {
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
             NewObject::VolumetricFog => ("fog".to_owned(), "Volumetric Fog".to_owned()),
-            NewObject::Terrain | NewObject::Primitive(_) => unreachable!("project asset required"),
+            NewObject::Terrain | NewObject::Character(_) | NewObject::Primitive(_) => {
+                unreachable!("project asset required")
+            }
             NewObject::Mesh(path, _) | NewObject::Prefab(path, _) => {
                 let stem = file_stem(path);
                 (stem.to_owned(), stem.to_owned())
@@ -1427,23 +1477,18 @@ impl EditorScene {
             parent: parent.map(str::to_owned),
             ..SceneObject::default()
         };
+        let previous = matches!(kind, NewObject::Camera)
+            .then(|| self.camera_before_addition(false))
+            .flatten();
         self.edit(None, |document| {
             match kind {
                 NewObject::Empty | NewObject::Prefab(..) => {}
-                NewObject::Terrain | NewObject::Primitive(_) => {
+                NewObject::Terrain | NewObject::Character(_) | NewObject::Primitive(_) => {
                     unreachable!("project asset required")
                 }
                 NewObject::Camera => {
-                    if !document
-                        .objects
-                        .iter()
-                        .any(|object| object.camera.as_ref().is_some_and(|camera| camera.active))
-                        && let Some(existing_camera) = document
-                            .objects
-                            .iter_mut()
-                            .find(|object| object.camera.is_some())
-                    {
-                        existing_camera.camera.as_mut().unwrap().active = true;
+                    if let Some((id, origin, camera)) = previous {
+                        write_camera(document, id, origin, camera)?;
                     }
                     object.camera = Some(CameraComponent::default());
                 }
@@ -1587,6 +1632,7 @@ impl EditorScene {
         if removed.is_empty() {
             return Ok(());
         }
+        let replacement = self.camera_after_removal(|id| removed.contains(id));
         self.edit(None, |document| {
             document
                 .objects
@@ -1595,20 +1641,8 @@ impl EditorScene {
                 .instances
                 .retain(|instance| !removed.contains(&instance.id));
             detach_joints(document, |id| removed.contains(id));
-            if document
-                .objects
-                .iter()
-                .any(|object| object.camera.is_some())
-                && !document
-                    .objects
-                    .iter()
-                    .any(|object| object.camera.as_ref().is_some_and(|camera| camera.active))
-                && let Some(object) = document
-                    .objects
-                    .iter_mut()
-                    .find(|object| object.camera.is_some())
-            {
-                object.camera.as_mut().unwrap().active = true;
+            if let Some((id, origin, camera)) = replacement {
+                write_camera(document, id, origin, camera)?;
             }
             Ok(())
         })?;
@@ -1668,6 +1702,9 @@ impl EditorScene {
             .iter()
             .filter_map(|root| renamed.get(root).cloned())
             .collect::<Vec<_>>();
+        let previous = self
+            .camera_before_addition(false)
+            .filter(|(id, _, _)| subtree.contains(id));
         let prefab_cameras = self
             .view()
             .objects
@@ -1745,22 +1782,8 @@ impl EditorScene {
                     });
                 }
             }
-            if document
-                .objects
-                .iter()
-                .filter(|object| object.camera.is_some())
-                .count()
-                > 1
-                && !document
-                    .objects
-                    .iter()
-                    .any(|object| object.camera.as_ref().is_some_and(|camera| camera.active))
-                && let Some(object) = document
-                    .objects
-                    .iter_mut()
-                    .find(|object| object.camera.is_some())
-            {
-                object.camera.as_mut().unwrap().active = true;
+            if let Some((id, origin, camera)) = previous {
+                write_camera(document, id, origin, camera)?;
             }
             Ok(())
         })?;
@@ -1809,21 +1832,12 @@ impl EditorScene {
             .iter()
             .map(|object| object.id.clone())
             .collect::<HashSet<_>>();
+        let previous = self
+            .camera_before_addition(false)
+            .filter(|_| objects.iter().any(|object| object.camera.is_some()));
         self.edit(None, |document| {
-            if document
-                .objects
-                .iter()
-                .any(|object| object.camera.is_some())
-                && !document
-                    .objects
-                    .iter()
-                    .any(|object| object.camera.as_ref().is_some_and(|camera| camera.active))
-                && let Some(object) = document
-                    .objects
-                    .iter_mut()
-                    .find(|object| object.camera.is_some())
-            {
-                object.camera.as_mut().unwrap().active = true;
+            if let Some((id, origin, camera)) = previous {
+                write_camera(document, id, origin, camera)?;
             }
             for mut object in objects {
                 object.parent = match object.parent {
@@ -1872,20 +1886,13 @@ impl EditorScene {
 
     /// Добавляет камеру, сохраняя единственную активную камеру документа.
     pub fn add_camera(&mut self, id: &str) -> Result<(), String> {
+        let previous = self.camera_before_addition(false);
         self.edit(None, |document| {
             if find_object(document, id)?.camera.is_some() {
                 return Err(format!("объект {id:?} уже имеет камеру"));
             }
-            if !document
-                .objects
-                .iter()
-                .any(|object| object.camera.as_ref().is_some_and(|camera| camera.active))
-                && let Some(existing) = document
-                    .objects
-                    .iter_mut()
-                    .find(|object| object.camera.is_some())
-            {
-                existing.camera.as_mut().unwrap().active = true;
+            if let Some((id, origin, camera)) = previous {
+                write_camera(document, id, origin, camera)?;
             }
             find_object_mut(document, id)?.camera = Some(CameraComponent::default());
             Ok(())
@@ -1894,23 +1901,80 @@ impl EditorScene {
 
     /// Удаляет камеру, назначая замену, если была удалена активная камера.
     pub fn remove_camera(&mut self, id: &str) -> Result<(), String> {
+        let replacement = self.camera_after_removal(|candidate| candidate == id);
         self.edit(None, |document| {
-            let active = find_object(document, id)?
+            find_object_mut(document, id)?
                 .camera
-                .as_ref()
-                .ok_or_else(|| format!("объект {id:?} не имеет камеры"))?
-                .active;
-            find_object_mut(document, id)?.camera = None;
-            if active
-                && let Some(replacement) = document
-                    .objects
-                    .iter_mut()
-                    .find(|object| object.camera.is_some())
-            {
-                replacement.camera.as_mut().unwrap().active = true;
+                .take()
+                .ok_or_else(|| format!("объект {id:?} не имеет камеры"))?;
+            if let Some((id, origin, camera)) = replacement {
+                write_camera(document, id, origin, camera)?;
             }
             Ok(())
         })
+    }
+
+    // При добавлении второй камеры явный выбор обязателен. Учитываем и префабы,
+    // включая временно выключенные объекты — их видимость не меняет camera.active.
+    fn camera_before_addition(
+        &self,
+        activate_new: bool,
+    ) -> Option<(String, Option<ObjectOrigin>, CameraComponent)> {
+        let mut cameras = self
+            .view()
+            .objects
+            .iter()
+            .filter_map(|object| Some((&object.id, object.camera.as_ref()?)));
+        let (id, camera) = cameras
+            .clone()
+            .find(|(_, camera)| camera.active)
+            .or_else(|| cameras.next())?;
+        (camera.active == activate_new).then(|| {
+            (
+                id.clone(),
+                self.origin(id).cloned(),
+                CameraComponent {
+                    active: !activate_new,
+                    ..camera.clone()
+                },
+            )
+        })
+    }
+
+    // Учитываем камеры в экземплярах префабов и отдаём приоритет другому игроку.
+    fn camera_after_removal(
+        &self,
+        removed: impl Fn(&str) -> bool,
+    ) -> Option<(String, Option<ObjectOrigin>, CameraComponent)> {
+        let cameras = self
+            .view()
+            .objects
+            .iter()
+            .filter_map(|object| Some((&object.id, object.camera.as_ref()?)));
+        if !cameras
+            .clone()
+            .any(|(id, camera)| camera.active && removed(id))
+        {
+            return None;
+        }
+        let inactive = self.inactive_in_hierarchy();
+        let players = self
+            .view()
+            .objects
+            .iter()
+            .filter_map(|object| object.player_controller.as_ref().map(|p| &p.camera))
+            .collect::<HashSet<_>>();
+        let (id, camera) = cameras
+            .filter(|(id, _)| !removed(id))
+            .min_by_key(|(id, _)| (inactive.contains(*id), !players.contains(*id)))?;
+        Some((
+            id.clone(),
+            self.origin(id).cloned(),
+            CameraComponent {
+                active: true,
+                ..camera.clone()
+            },
+        ))
     }
 
     /// Назначает активную камеру; снятие единственного active оставляет одну камеру implicit.
@@ -1954,31 +2018,7 @@ impl EditorScene {
             .collect::<Vec<_>>();
         self.edit(None, |document| {
             for (camera_id, origin, camera) in updates {
-                if let Some(origin) = origin {
-                    if let Some(settings) = &camera.settings {
-                        ensure_asset(document, settings);
-                    }
-                    let instance = document
-                        .instances
-                        .iter_mut()
-                        .find(|instance| instance.id == origin.instance)
-                        .ok_or_else(|| format!("экземпляр {:?} не найден", origin.instance))?;
-                    if let Some(change) = instance
-                        .overrides
-                        .iter_mut()
-                        .find(|change| change.target == origin.target)
-                    {
-                        change.camera = Some(camera);
-                    } else {
-                        instance.overrides.push(PrefabOverride {
-                            target: origin.target,
-                            camera: Some(camera),
-                            ..PrefabOverride::default()
-                        });
-                    }
-                } else {
-                    find_object_mut(document, &camera_id)?.camera = Some(camera);
-                }
+                write_camera(document, camera_id, origin, camera)?;
             }
             Ok(())
         })
@@ -2407,6 +2447,7 @@ impl EditorScene {
             }
             document.assets.push(SceneAsset {
                 path,
+                auto_character: false,
                 archive: None,
                 max_instances: None,
             });
@@ -3074,6 +3115,11 @@ pub(super) fn remap_object_refs(object: &mut SceneObject, mut remap: impl FnMut(
             visit(value, remap);
         }
     }
+    remap_character_refs(
+        object.player_controller.as_deref_mut(),
+        object.npc_controller.as_deref_mut(),
+        &mut remap,
+    );
     remap_joint(&mut object.joint, &mut remap);
     for script in &mut object.lite_scripts {
         remap_params(&mut script.params, &mut remap);
@@ -3097,6 +3143,11 @@ pub(super) fn remap_document_refs(
 
 fn remap_instance_refs(instance: &mut PrefabInstance, mut remap: impl FnMut(&str) -> String) {
     for change in &mut instance.overrides {
+        remap_character_refs(
+            change.player_controller.as_deref_mut(),
+            change.npc_controller.as_deref_mut(),
+            &mut remap,
+        );
         remap_joint(&mut change.joint, &mut remap);
         for params in &mut change.lite_params {
             for value in params.params.values_mut() {
@@ -3108,6 +3159,22 @@ fn remap_instance_refs(instance: &mut PrefabInstance, mut remap: impl FnMut(&str
                 remap_param_value(value, &mut remap);
             }
         }
+    }
+}
+
+fn remap_character_refs(
+    player: Option<&mut engine_scene::PlayerControllerComponent>,
+    npc: Option<&mut engine_scene::NpcControllerComponent>,
+    mut remap: impl FnMut(&str) -> String,
+) {
+    if let Some(player) = player {
+        player.camera = remap(&player.camera);
+        if let Some(id) = &mut player.profile.model {
+            *id = remap(id);
+        }
+    }
+    if let Some(id) = npc.and_then(|npc| npc.profile.model.as_mut()) {
+        *id = remap(id);
     }
 }
 
@@ -3197,6 +3264,40 @@ pub fn default_probe() -> engine_scene::ReflectionProbeComponent {
         size: [4.; 3],
         blend_distance: 0.,
     }
+}
+
+fn write_camera(
+    document: &mut SceneDocument,
+    camera_id: String,
+    origin: Option<ObjectOrigin>,
+    camera: CameraComponent,
+) -> Result<(), String> {
+    if let Some(origin) = origin {
+        if let Some(settings) = &camera.settings {
+            ensure_asset(document, settings);
+        }
+        let instance = document
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == origin.instance)
+            .ok_or_else(|| format!("экземпляр {:?} не найден", origin.instance))?;
+        if let Some(change) = instance
+            .overrides
+            .iter_mut()
+            .find(|change| change.target == origin.target)
+        {
+            change.camera = Some(camera);
+        } else {
+            instance.overrides.push(PrefabOverride {
+                target: origin.target,
+                camera: Some(camera),
+                ..PrefabOverride::default()
+            });
+        }
+    } else {
+        find_object_mut(document, &camera_id)?.camera = Some(camera);
+    }
+    Ok(())
 }
 
 /// Камера нового объекта или компонента.
@@ -3407,6 +3508,7 @@ fn ensure_asset(document: &mut SceneDocument, path: &VirtualPath) {
     if !document.assets.iter().any(|asset| &asset.path == path) {
         document.assets.push(SceneAsset {
             path: path.clone(),
+            auto_character: false,
             archive: None,
             max_instances: None,
         });

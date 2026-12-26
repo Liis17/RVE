@@ -8,6 +8,7 @@ pub mod audio;
 pub mod audio_zone;
 pub mod camera;
 pub mod camera_settings;
+pub mod character;
 pub mod color_lut;
 pub mod decal;
 pub mod document;
@@ -69,6 +70,10 @@ pub use audio_zone::{
     AudioZoneComponent, AudioZoneRule, AudioZoneShape, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT,
     MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
     MAX_AUDIO_ZONE_RULES, audio_zone_problem,
+};
+pub use character::{
+    CharacterProfile, HearingComponent, LocomotionSettings, NpcControllerComponent,
+    PlayerCameraMode, PlayerControllerComponent, VisionComponent,
 };
 pub use decal::{DecalComponent, DecalInstance};
 pub use fog::{

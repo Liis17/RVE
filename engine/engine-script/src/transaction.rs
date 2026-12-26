@@ -55,6 +55,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+pub(crate) mod characters;
+
 pub(crate) const MAX_MESSAGES_PER_FRAME: usize = 4096;
 /// Звуковых запросов за кадр, включая уже зафиксированные скриптами; сверх лимита скрипт получает ошибку.
 pub(crate) const MAX_AUDIO_REQUESTS_PER_FRAME: usize = 256;
@@ -412,6 +414,8 @@ pub(crate) struct ScriptTransaction {
     pending_acoustic_warned: Vec<(Option<ObjectHandle>, String)>,
     pending_rumble: Vec<GamepadRequest>,
     pending_animation: Vec<AnimationRequest>,
+    pub(crate) characters: characters::CharacterData,
+    pending_characters: Vec<characters::Request>,
     /// Кадры motion matching после последнего продвижения моста; `begin` их не сбрасывает.
     animation_matches: HashMap<ObjectHandle, AnimationMatch>,
     net: Rc<RefCell<NetScriptState>>,
@@ -888,6 +892,8 @@ impl Default for ScriptTransaction {
             pending_acoustic_warned: Vec::new(),
             pending_rumble: Vec::new(),
             pending_animation: Vec::new(),
+            characters: characters::CharacterData::default(),
+            pending_characters: Vec::new(),
             animation_matches: HashMap::new(),
             net: Rc::new(RefCell::new(NetScriptState::default())),
             queued_net: 0,
@@ -1193,6 +1199,7 @@ impl ScriptTransaction {
         self.pending_platform.clear();
         self.pending_dialog_reads.clear();
         self.pending_animation.clear();
+        self.pending_characters.clear();
         self.net = init.net;
         self.queued_net = init.queued_net;
         self.pending_net.clear();
@@ -1785,6 +1792,7 @@ impl ScriptTransaction {
         object: ObjectHandle,
         displacement: Vec3,
     ) -> Result<CharacterMoveResult, String> {
+        self.require_script_motor(object)?;
         if !self.writable {
             return Err(
                 "character movement is only available during writable script callbacks".to_owned(),
@@ -1800,6 +1808,16 @@ impl ScriptTransaction {
             .and_then(|update| update.controller)
             .or(binding.character_controller)
             .ok_or_else(|| "object does not have a character controller".to_owned())?;
+        self.sweep_character(object, binding.body, controller, displacement)
+    }
+
+    fn sweep_character(
+        &mut self,
+        object: ObjectHandle,
+        body: BodyHandle,
+        controller: engine_physics::CharacterController,
+        displacement: Vec3,
+    ) -> Result<CharacterMoveResult, String> {
         let mut transform = self
             .local_transform(object)
             .ok_or_else(|| "character object no longer exists".to_owned())?;
@@ -1822,7 +1840,7 @@ impl ScriptTransaction {
         let result = controller
             .move_capsule_with_enabled_overrides(
                 &snapshot,
-                binding.body,
+                body,
                 pose,
                 displacement,
                 &[],
@@ -2263,6 +2281,15 @@ impl ScriptTransaction {
         object: ObjectHandle,
         component: CharacterControllerComponent,
     ) -> Result<(), String> {
+        self.require_script_motor(object)?;
+        self.stage_controller(object, component)
+    }
+
+    fn stage_controller(
+        &mut self,
+        object: ObjectHandle,
+        component: CharacterControllerComponent,
+    ) -> Result<(), String> {
         self.require_writable("character controller changes")?;
         // Тот же компонент не перестраивает капсулу: синхронизация пересчитывает её только при смене компонента,
         // поэтому повторная запись с новым масштабом иначе разошлась бы с привязкой.
@@ -2348,6 +2375,7 @@ impl ScriptTransaction {
 
     /// Прыжок с земли: `v = sqrt(2·g·h)`. Возвращает `false`, если контроллер не на земле.
     pub(crate) fn jump(&mut self, object: ObjectHandle) -> Result<bool, String> {
+        self.require_script_motor(object)?;
         self.require_writable("jump")?;
         let settings = self.controller_component(object)?;
         if !settings.use_gravity {
@@ -4111,6 +4139,7 @@ impl ScriptTransaction {
         }
         audio.append(&mut self.pending_audio);
         animation.append(&mut self.pending_animation);
+        self.characters.queue.append(&mut self.pending_characters);
         net.append(&mut self.pending_net);
         rumble.append(&mut self.pending_rumble);
         self.world = std::ptr::null();
@@ -4258,6 +4287,7 @@ impl ScriptTransaction {
         self.pending_platform.clear();
         self.pending_dialog_reads.clear();
         self.pending_animation.clear();
+        self.pending_characters.clear();
         self.pending_net.clear();
         self.world = std::ptr::null();
         self.action_frame = None;

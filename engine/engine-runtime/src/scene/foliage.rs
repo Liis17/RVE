@@ -188,6 +188,7 @@ pub(super) fn upload(
                         .map(|path| Some(VirtualPath::parse(path).unwrap().as_str().to_owned()))
                         .collect(),
                     animated: false,
+                    skin: None,
                 };
                 let uploaded = upload_object_levels(
                     renderer,

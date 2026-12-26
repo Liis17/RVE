@@ -205,6 +205,12 @@ pub enum AnimationRequest {
         name: String,
         offset: [f32; 3],
     },
+    /// Вектор поворота в радианах в осях родителя, до локального вращения кости.
+    LocalBoneOffset {
+        object: ObjectHandle,
+        name: String,
+        offset: [f32; 3],
+    },
     /// `obj:set_animation_goal(velocity, tag)`: цель motion matching в координатах модели.
     MatchGoal {
         object: ObjectHandle,

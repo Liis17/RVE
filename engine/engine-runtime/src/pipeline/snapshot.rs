@@ -137,6 +137,9 @@ pub(crate) fn make_snapshot(
         .any(|frame| gpu_scene.leaf_collision_terrains.contains(&frame.id));
     let mut draws = Vec::new();
     let mut joint_palettes = Vec::new();
+    let mut spawned_skins = Vec::new();
+    let mut shadow_only = None;
+    let first_person_head = engine_scene_render::character::first_person_head(world);
     let camera_position = scene.camera.position;
     let fov_narrow = scene.camera.fov_narrow;
     let mut object_motion = HashMap::new();
@@ -193,10 +196,39 @@ pub(crate) fn make_snapshot(
                 joint_palettes.push(palette);
                 Some((&skin.instances, (joint_palettes.len() - 1) as u32))
             });
+        // Для префаба SkinId существует только на render thread. Снимок несёт индекс
+        // draw и уже переведённую палитру конкретного экземпляра.
+        let plan = source.and_then(|model| model.skin.as_ref());
+        let level = plan.and_then(|plan| plan.levels.get(usize::from(lod_level)));
+        if let Some(parts) =
+            level.and_then(|level| level.parts.shadow_only(instance.object, first_person_head))
+        {
+            shadow_only = Some((draw_start, parts));
+        }
+        if !gpu_scene.skin_instances.contains_key(&instance.object)
+            && let (Some(plan), Some(level)) = (plan, level)
+            && !level.parts.skinned.is_empty()
+            && let Some(base) = animation.palette(instance.object)
+            && base.len() == plan.joints
+            && let Some(palette) = level_palette(level.remap.as_deref(), base)
+        {
+            let palette_index = joint_palettes.len() as u32;
+            joint_palettes.push(palette);
+            for (index, (&skinned, _)) in level.parts.skinned.iter().zip(meshes).enumerate() {
+                if skinned {
+                    spawned_skins.push(SpawnSkin {
+                        object: instance.object,
+                        draw: draw_start + index,
+                        palette: palette_index,
+                    });
+                }
+            }
+        }
         for (index, (mesh, material)) in meshes.iter().enumerate() {
             let skin = palette.and_then(|(instances, palette)| {
                 instances
                     .get(index)
+                    .and_then(Option::as_ref)
                     .map(|&instance| SkinBinding { instance, palette })
             });
             draws.push(DrawCommand {
@@ -284,6 +316,8 @@ pub(crate) fn make_snapshot(
         sim_time: 0.0,
         wind: engine_scene_render::scene_wind(world.wind()),
         joint_palettes,
+        spawned_skins,
+        shadow_only,
         ui: empty_paint(),
         ribbons: Arc::default(),
         object_motion,
@@ -310,12 +344,29 @@ pub(crate) fn palette_refs(snapshot: &FrameSnapshot) -> Vec<&[[[f32; 4]; 4]]> {
 
 /// Мост анимации для потока скриптов: модели и клипы берутся из GPU-таблицы.
 pub(crate) fn build_animation(world: &World, gpu_scene: &GpuSceneTable) -> AnimationBridge {
-    let mut animation = AnimationBridge::build(
+    let mut animation = AnimationBridge::default();
+    sync_animation(world, gpu_scene, &mut animation);
+    log_animation_warnings(&mut animation);
+    animation
+}
+
+pub(crate) fn sync_animation(
+    world: &World,
+    gpu_scene: &GpuSceneTable,
+    animation: &mut AnimationBridge,
+) {
+    animation.sync_spawned(
         world,
         |path| {
             gpu_scene
                 .animation_models
                 .get(path.as_str())
+                .or_else(|| {
+                    gpu_scene
+                        .heavy_animations
+                        .values()
+                        .find_map(|a| a.models.get(path.as_str()))
+                })
                 .cloned()
                 .ok_or_else(|| format!("модель {} не подготовлена для анимации", path.as_str()))
         },
@@ -323,12 +374,16 @@ pub(crate) fn build_animation(world: &World, gpu_scene: &GpuSceneTable) -> Anima
             gpu_scene
                 .animation_clips
                 .get(path.as_str())
+                .or_else(|| {
+                    gpu_scene
+                        .heavy_animations
+                        .values()
+                        .find_map(|a| a.clips.get(path.as_str()))
+                })
                 .cloned()
                 .ok_or_else(|| format!("клип {} не загружен", path.as_str()))
         },
     );
-    log_animation_warnings(&mut animation);
-    animation
 }
 
 /// Убирает skinning у объектов, чья палитра моста не совпала с числом костей меша: такой объект

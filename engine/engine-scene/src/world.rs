@@ -6,6 +6,9 @@ use crate::animation::AnimatorComponent;
 use crate::audio::AudioSourceComponent;
 use crate::audio_zone::AudioZoneComponent;
 use crate::camera::Camera;
+use crate::character::{
+    HearingComponent, NpcControllerComponent, PlayerControllerComponent, VisionComponent,
+};
 use crate::document::ColliderShape;
 use crate::document::{
     CameraComponent, CameraCursor, CharacterControllerComponent, ColliderComponent,
@@ -282,6 +285,10 @@ pub struct WorldObject {
     pub rigid_body: Option<RigidBodyComponent>,
     pub joint: Option<JointComponent>,
     pub character_controller: Option<CharacterControllerComponent>,
+    pub player_controller: Option<Box<PlayerControllerComponent>>,
+    pub npc_controller: Option<Box<NpcControllerComponent>>,
+    pub vision: Option<VisionComponent>,
+    pub hearing: Option<HearingComponent>,
     pub audio_source: Option<AudioSourceComponent>,
     pub audio_zone: Option<AudioZoneComponent>,
     pub acoustic_shape: Option<AcousticShapeComponent>,
@@ -1613,6 +1620,20 @@ impl World {
         }
     }
 
+    /// Переключает вид камеры только в текущем мире.
+    pub fn set_player_camera_mode(
+        &mut self,
+        handle: ObjectHandle,
+        mode: crate::PlayerCameraMode,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        let Some(player) = &mut self.objects[index].player_controller else {
+            return Err(self.component_error(index, "у объекта нет player_controller"));
+        };
+        player.mode = mode;
+        Ok(())
+    }
+
     /// Проверяет character controller существующего объекта без записи.
     pub fn check_character_controller(
         &self,
@@ -2633,6 +2654,10 @@ fn world_object(
         rigid_body: object.rigid_body,
         joint: object.joint.clone(),
         character_controller: object.character_controller,
+        player_controller: object.player_controller.clone(),
+        npc_controller: object.npc_controller.clone(),
+        vision: object.vision,
+        hearing: object.hearing,
         audio_source: object.audio_source.clone(),
         audio_zone: object.audio_zone.clone(),
         acoustic_shape: object.acoustic_shape.clone(),

@@ -351,16 +351,20 @@ pub fn collide(
         _ => {
             let a = WorldShape::new(shape_a, pose_a)?;
             let b = WorldShape::new(shape_b, pose_b)?;
-            generic_contact(&a, &b, 0).map(|contact| {
-                contact.map(|(normal, point)| {
-                    convex_pair_manifold(shape_a, pose_a, shape_b, pose_b, normal, point)
-                })
-            })
+            let contact = if let Some((normal, point_a, point_b, gap)) = capsule_box_face(&a, &b) {
+                let epsilon = linear_epsilon(a.scale().min(b.scale()), point_a, point_b);
+                (gap <= epsilon).then(|| (normal, contact_point(point_a, point_b, -gap, 0)))
+            } else {
+                generic_contact(&a, &b, 0)?
+            };
+            Ok(contact.map(|(normal, point)| {
+                convex_pair_manifold(shape_a, pose_a, shape_b, pose_b, normal, point)
+            }))
         }
     }
 }
 
-/// Returns closest witnesses for two convex shapes using bounded GJK.
+/// Returns closest witnesses for two convex shapes.
 pub fn distance(
     shape_a: &Shape,
     pose_a: Pose,
@@ -374,6 +378,22 @@ pub fn distance(
     }
     let a = WorldShape::new(shape_a, Pose::new(pose_a.position, pose_a.rotation)?)?;
     let b = WorldShape::new(shape_b, Pose::new(pose_b.position, pose_b.rotation)?)?;
+    if let Some((normal, mut point_a, mut point_b, gap)) = capsule_box_face(&a, &b) {
+        // При перекрытии проекция на грань лежит внутри обеих форм.
+        if gap < 0.0 {
+            if matches!(shape_a, Shape::Box { .. }) {
+                point_b = point_a;
+            } else {
+                point_a = point_b;
+            }
+        }
+        return Ok(DistanceResult {
+            distance: gap.max(0.0),
+            normal,
+            point_a,
+            point_b,
+        });
+    }
     let result = gjk(&a, &b)?;
     Ok(result.distance)
 }
@@ -479,6 +499,48 @@ fn sphere_box(
         (radius - distance).max(0.0),
         0,
     ))
+}
+
+/// Нормаль A → B, точки поверхностей и знаковый зазор. При точном касании
+/// GJK теряет разделяющее направление, а вектор между центрами не перпендикулярен грани.
+fn capsule_box_face(a: &WorldShape<'_>, b: &WorldShape<'_>) -> Option<(Vec3, Vec3, Vec3, f32)> {
+    let (capsule, cuboid, radius, height, half, reversed) = match (a.shape, b.shape) {
+        (Shape::Capsule { radius, height }, Shape::Box { half_extents }) => {
+            (a.pose, b.pose, *radius, *height, *half_extents, false)
+        }
+        (Shape::Box { half_extents }, Shape::Capsule { radius, height }) => {
+            (b.pose, a.pose, *radius, *height, *half_extents, true)
+        }
+        _ => return None,
+    };
+    let center = inverse_transform_point(cuboid, capsule.position);
+    let axis = cuboid.rotation.inverse() * (capsule.rotation * Vec3::Y) * (height * 0.5);
+    // Направление максимального зазора между осью капсулы и плоскостями бокса.
+    let extent = half + axis.abs();
+    let (i, sign, _) = nearest_box_face(center, extent);
+    let separation = center[i].abs() - extent[i];
+    if separation < 0.0 {
+        return None;
+    }
+    let mut projected = if axis[i] == 0.0 {
+        center
+    } else {
+        center - axis * (axis[i].signum() * sign)
+    };
+    projected[i] = sign * half[i];
+    if projected.abs().cmpgt(half).any() {
+        // Проекция вне грани: для рёбер и углов оставляем общий расчёт.
+        return None;
+    }
+    let normal = -sign * box_axes(cuboid)[i];
+    let gap = separation - radius;
+    let on_box = transform_point(cuboid, projected);
+    let on_capsule = on_box - normal * gap;
+    Some(if reversed {
+        (-normal, on_box, on_capsule, gap)
+    } else {
+        (normal, on_capsule, on_box, gap)
+    })
 }
 
 fn sphere_capsule(
@@ -2145,6 +2207,48 @@ mod tests {
         .unwrap();
         assert!(rotated.normal.dot(Vec3::X) > 0.8);
         assert!(rotated.contacts.len() <= 4);
+    }
+
+    #[test]
+    fn capsule_and_rotated_box_agree_on_face_normal_and_signed_gap_in_both_orders() {
+        let capsule = Shape::capsule(0.25, 0.7).unwrap();
+        let ramp = Shape::cuboid(Vec3::new(16.0, 0.5, 8.0)).unwrap();
+        let pose = Pose::new(Vec3::new(3.0, -1.0, 2.0), Quat::from_rotation_z(0.35)).unwrap();
+        let up = pose.rotation * Vec3::Y;
+        let point = pose.position + pose.rotation * Vec3::new(-2.4, 0.5, 1.0);
+        for gap in [-0.02_f32, 0.0, 0.01] {
+            let center = point + up * (0.25 + gap) + Vec3::Y * 0.35;
+            let actor = Pose::new(center, Quat::IDENTITY).unwrap();
+            let d = distance(&capsule, actor, &ramp, pose).unwrap();
+            let reverse = distance(&ramp, pose, &capsule, actor).unwrap();
+            assert!((d.distance - gap.max(0.0)).abs() < 1e-5);
+            assert!(d.normal.distance(-up) < 1e-5);
+            assert!(d.point_b.distance(point) < 1e-5);
+            assert!(d.point_a.distance(point + up * gap.max(0.0)) < 1e-5);
+            assert_eq!(reverse.normal, -d.normal);
+            assert_eq!((reverse.point_a, reverse.point_b), (d.point_b, d.point_a));
+            let contacts = collide(&ramp, pose, &capsule, actor).unwrap();
+            if gap > 0.0 {
+                assert!(contacts.is_none());
+            } else {
+                let contacts = contacts.unwrap();
+                assert!(contacts.normal.distance(up) < 1e-5);
+                assert!((contacts.contacts[0].penetration + gap).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn capsule_beyond_box_face_uses_the_closest_edge() {
+        let capsule = Shape::capsule(0.25, 0.7).unwrap();
+        let block = Shape::cuboid(Vec3::new(2.0, 0.5, 3.0)).unwrap();
+        let actor = Pose::new(Vec3::new(2.3, 1.25, 0.0), Quat::IDENTITY).unwrap();
+        let d = distance(&capsule, actor, &block, Pose::IDENTITY).unwrap();
+        assert!((d.distance - 0.25).abs() < 1e-4, "{d:?}");
+        assert!(
+            d.normal.distance(Vec3::new(-0.6, -0.8, 0.0)) < 0.005,
+            "{d:?}"
+        );
     }
 
     #[test]

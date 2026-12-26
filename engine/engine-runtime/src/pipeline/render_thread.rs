@@ -123,6 +123,7 @@ pub(crate) enum ReleaseTarget {
     /// GPU-ресурсы сцены, которые больше не используются снимками.
     Scene(Box<SceneGpuIds>),
     Prefab(PrefabToken),
+    Skins(Vec<ObjectHandle>),
     Materials(Vec<MaterialId>),
 }
 
@@ -373,6 +374,12 @@ pub(crate) fn handle_resource_request(
             }
         }
         RenderResourceRequest::Particle(request) => backend.apply_particle_request(request),
+        RenderResourceRequest::ReleaseSkins { objects, last_seq } => {
+            releases.push(PendingRelease {
+                target: ReleaseTarget::Skins(objects),
+                last_seq,
+            });
+        }
         RenderResourceRequest::Release { token, last_seq } => {
             releases.push(PendingRelease {
                 target: ReleaseTarget::Prefab(token),
@@ -425,6 +432,7 @@ pub(crate) fn finish_releases(
             *latest = None;
         }
         match &release.target {
+            ReleaseTarget::Skins(objects) => backend.release_spawn_skins(objects),
             ReleaseTarget::Prefab(token) => backend.release_prefab(token),
             ReleaseTarget::Materials(materials) => backend.release_materials(materials),
             ReleaseTarget::Scene(ids) => backend.release_scene_resources(ids),
@@ -456,6 +464,7 @@ pub(crate) fn render_snapshot(
         let commands = std::mem::take(particle_queue);
         backend.apply_particle_commands(&commands);
     }
+    backend.bind_spawn_skins(snapshot)?;
     motion_history.prepare(snapshot);
     let started = Instant::now();
     #[cfg(feature = "dev-console")]

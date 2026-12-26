@@ -34,6 +34,7 @@ impl PlacementGeometry {
                 .map_err(|error| error.to_string())?;
         document.assets.push(SceneAsset {
             path: path.clone(),
+            auto_character: false,
             archive: None,
             max_instances: None,
         });

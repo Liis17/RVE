@@ -14,6 +14,8 @@ mod lite;
 mod math_lua;
 mod navigation;
 mod net;
+mod npc;
+mod perception;
 mod physics;
 mod platform;
 mod platform_lua;
@@ -32,6 +34,7 @@ mod ui_lua;
 mod ui_assets;
 mod ui_input;
 
+pub use actions::PlayerInput;
 pub use engine_gui::{document::UiDocument, events::UiEvent, paint::UiImageData, system::UiSystem};
 pub use engine_scene::{ParamKind, ParamSchema, ParamSpec, ParamValue};
 pub use host::{

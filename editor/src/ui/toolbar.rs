@@ -362,6 +362,11 @@ fn show_menus(
                     state.create_object(&kind, None);
                 }
             }
+            for role in crate::scene_edit::CharacterRole::ALL {
+                if ui.button(role.name()).clicked() {
+                    state.create_object(&NewObject::Character(role), None);
+                }
+            }
             let material = state.materials.decal_paths().into_iter().next();
             if ui
                 .add_enabled(material.is_some(), egui::Button::new("Decal"))

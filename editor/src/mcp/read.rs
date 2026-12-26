@@ -370,6 +370,10 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
                 object.character_controller.is_some(),
                 "character_controller",
             ),
+            (object.player_controller.is_some(), "player_controller"),
+            (object.npc_controller.is_some(), "npc_controller"),
+            (object.vision.is_some(), "vision"),
+            (object.hearing.is_some(), "hearing"),
             (object.joint.is_some(), "joint"),
             (object.audio_source.is_some(), "audio_source"),
             (object.audio_zone.is_some(), "audio_zone"),
@@ -416,6 +420,10 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "collider": object.collider,
         "rigid_body": object.rigid_body,
         "character_controller": object.character_controller,
+        "player_controller": object.player_controller,
+        "npc_controller": object.npc_controller,
+        "vision": object.vision,
+        "hearing": object.hearing,
         "joint": object.joint,
         "audio_source": object.audio_source,
         "audio_zone": object.audio_zone,
@@ -490,6 +498,10 @@ fn component_sample() -> SceneObject {
         environment: Some(default_environment()),
         collider: Some(ColliderComponent::default()),
         rigid_body: Some(RigidBodyComponent::default()),
+        player_controller: Some(Default::default()),
+        npc_controller: Some(Default::default()),
+        vision: Some(Default::default()),
+        hearing: Some(Default::default()),
         character_controller: Some(CharacterControllerComponent::default()),
         joint: Some(engine_scene::JointComponent::default()),
         audio_source: Some(AudioSourceComponent::with_clip(virtual_path(
@@ -524,7 +536,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 28] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 32] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -540,6 +552,10 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 28] {
         (ComponentKind::Collider, "collider"),
         (ComponentKind::RigidBody, "rigid_body"),
         (ComponentKind::CharacterController, "character_controller"),
+        (ComponentKind::PlayerController, "player_controller"),
+        (ComponentKind::NpcController, "npc_controller"),
+        (ComponentKind::Vision, "vision"),
+        (ComponentKind::Hearing, "hearing"),
         (ComponentKind::Joint, "joint"),
         (ComponentKind::AudioSource, "audio_source"),
         (ComponentKind::AudioZone, "audio_zone"),
@@ -573,6 +589,10 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::Collider(value) => serde_json::to_value(value),
         Component::RigidBody(value) => serde_json::to_value(value),
         Component::CharacterController(value) => serde_json::to_value(value),
+        Component::PlayerController(value) => serde_json::to_value(value),
+        Component::NpcController(value) => serde_json::to_value(value),
+        Component::Vision(value) => serde_json::to_value(value),
+        Component::Hearing(value) => serde_json::to_value(value),
         Component::Joint(value) => serde_json::to_value(value),
         Component::AudioSource(value) => serde_json::to_value(value),
         Component::AudioZone(value) => serde_json::to_value(value),

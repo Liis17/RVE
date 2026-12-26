@@ -437,7 +437,7 @@ impl SceneGpuIds {
             ids.skins.extend(
                 levels
                     .iter()
-                    .flat_map(|level| level.instances.iter().copied()),
+                    .flat_map(|level| level.instances.iter().flatten().copied()),
             );
         }
         ids.screen_shaders
@@ -778,7 +778,8 @@ impl SceneSwitch {
         let gpu = &mut *ctx.gpu_scene;
         // Удалённые объекты: их отображение, материалы и скиннинг уходят из таблицы до расчёта живых
         // ресурсов ниже, иначе они остались бы живыми до следующей замены.
-        detach_object_render_data(gpu, &replacement.removed);
+        ctx.prefabs
+            .release_skins(detach_object_render_data(gpu, &replacement.removed));
         for object in &replacement.removed {
             gpu.skin_instances.remove(object);
             gpu.joint_counts.remove(object);

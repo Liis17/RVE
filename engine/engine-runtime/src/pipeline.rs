@@ -132,6 +132,8 @@ pub(crate) struct FrameSnapshot {
     pub draws: Vec<DrawCommand>,
     /// Палитры skinning кадра; draw ссылается на них по индексу в `SkinBinding::palette`.
     pub joint_palettes: Vec<Vec<[[f32; 4]; 4]>>,
+    spawned_skins: Vec<SpawnSkin>,
+    shadow_only: Option<(usize, Arc<[usize]>)>,
     pub particles: Vec<ParticleSnapshot>,
     /// Объёмы тумана кадра с уже выбранным качеством; пусто, если туман выключен.
     pub fog_volumes: Vec<engine_render::FogVolume>,
@@ -153,6 +155,13 @@ pub(crate) struct FrameSnapshot {
     /// Экранные шейдеры вида: включённые проходы камеры и время сцены.
     pub screen_shaders: engine_render::ScreenShaders,
     object_motion: HashMap<ObjectHandle, ObjectMotion>,
+}
+
+#[derive(Clone, Debug)]
+struct SpawnSkin {
+    object: ObjectHandle,
+    draw: usize,
+    palette: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -210,7 +219,7 @@ pub(crate) struct TerrainResourceKey {
 /// скелет уровня. Пустой список — уровень рисуется без скиннинга.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SkinLevel {
-    pub instances: Vec<SkinId>,
+    pub instances: Vec<Option<SkinId>>,
     /// `None` у уровня 0: его палитра — палитра моста.
     pub remap: Option<Arc<PaletteRemap>>,
 }
@@ -245,6 +254,8 @@ pub(crate) struct GpuSceneTable {
     /// по заявке `ParticleRequest::Create` с финальным хендлом объекта.
     pub particle_descs: HashMap<ObjectHandle, ParticleEmitterDesc>,
     pub environments: HashMap<String, Arc<EnvironmentSource>>,
+    /// Данные тяжёлых префабов живут до выгрузки соответствующего шаблона.
+    pub heavy_animations: BTreeMap<String, crate::scene::AnimationAssets>,
     /// Скелеты и анимации моделей для моста анимации; вершины сюда не входят.
     pub animation_models: HashMap<String, Arc<Model>>,
     /// Клипы `animator.clips` по виртуальному пути файла.
@@ -293,7 +304,7 @@ impl GpuSceneTable {
         self.skin_instances
             .values()
             .flatten()
-            .flat_map(|level| level.instances.iter().copied())
+            .flat_map(|level| level.instances.iter().flatten().copied())
             .collect()
     }
 
@@ -515,6 +526,10 @@ pub(crate) trait RenderBackend: Send {
     fn has_pending_prefab_uploads(&self) -> bool;
     /// Немедленно уничтожает GPU-ресурсы токена; вызывается, когда снимки ими не пользуются.
     fn release_prefab(&mut self, token: &PrefabToken);
+    fn bind_spawn_skins(&mut self, _snapshot: &mut FrameSnapshot) -> Result<(), String> {
+        Ok(())
+    }
+    fn release_spawn_skins(&mut self, _objects: &[ObjectHandle]) {}
     /// Применяет заявку эмиттера частиц; у тестовых backend эмиттеров нет.
     fn apply_particle_request(&mut self, _request: ParticleRequest) {}
     /// Применяет команды частиц перед отрисовкой кадра. Вызывается render thread ровно один раз

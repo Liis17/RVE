@@ -1296,6 +1296,24 @@ impl EditorState {
     }
 
     pub fn create_object(&mut self, kind: &NewObject, parent: Option<&str>) {
+        if let NewObject::Character(role) = kind {
+            if self.is_playing() || self.editor_modal_open() || self.asset_preview() {
+                return;
+            }
+            let (Some(project), Some(scene)) = (&mut self.project, &mut self.scene) else {
+                self.log
+                    .error("Откройте проект и сцену для добавления персонажа");
+                return;
+            };
+            match scene.create_character(project, *role) {
+                Ok(id) => {
+                    self.name_new_object(id);
+                    self.action(Action::RefreshTree);
+                }
+                Err(error) => self.log.error(error),
+            }
+            return;
+        }
         if let NewObject::Primitive(primitive) = kind {
             if self.is_playing() || self.scene.is_none() {
                 return;

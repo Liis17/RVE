@@ -10,6 +10,7 @@ impl Renderer {
     ) -> Result<FrameOutcome, RenderError> {
         let prepare_started = Instant::now();
         self.begin_particle_frame();
+        let shadow_only = self.shadow_only.take();
         self.frame_serial = self.frame_serial.wrapping_add(1);
         let frame_serial = self.frame_serial;
         if self.frame_slots_lost {
@@ -723,6 +724,7 @@ impl Renderer {
                 stats: &draw_stats,
             };
             let scene = ScenePass {
+                shadow_only: shadow_only.as_ref().and_then(|mask| mask.for_view(None)),
                 pipeline: scene_pipeline,
                 mask_pipeline,
                 blend_pipeline,

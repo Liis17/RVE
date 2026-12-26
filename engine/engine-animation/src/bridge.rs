@@ -126,6 +126,37 @@ impl AnimationBridge {
         self.warnings.extend(fresh.warnings);
     }
 
+    /// Подхватывает spawn до обработки команд того же тика, включая команды из on_start.
+    /// Удалённые объекты больше не выдают события. Время, позы и цели живых сохраняются.
+    pub fn sync_spawned(
+        &mut self,
+        world: &World,
+        load_model: impl FnMut(&VirtualPath) -> Result<Arc<Model>, String>,
+        load_clips: impl FnMut(&VirtualPath) -> Result<Arc<Vec<ModelAnimation>>, String>,
+    ) {
+        let removed: Vec<_> = self
+            .order
+            .iter()
+            .chain(self.unbuilt.keys())
+            .copied()
+            .filter(|&object| !world.is_alive(object))
+            .collect();
+        let added: Vec<_> = world
+            .objects()
+            .iter()
+            .filter(|object| {
+                object.animator.is_some()
+                    && object.mesh_renderer.is_some()
+                    && !self.objects.contains_key(&object.handle)
+                    && !self.unbuilt.contains_key(&object.handle)
+            })
+            .map(|object| object.handle)
+            .collect();
+        if !removed.is_empty() || !added.is_empty() {
+            self.replace_objects(world, &removed, &added, load_model, load_clips);
+        }
+    }
+
     /// Собирает аниматоры объектов мира, для которых `include` вернул true.
     fn build_filtered(
         world: &World,
@@ -193,6 +224,7 @@ impl AnimationBridge {
                 | AnimationRequest::SetParameter { object, .. }
                 | AnimationRequest::FootIk { object, .. }
                 | AnimationRequest::BoneOffset { object, .. }
+                | AnimationRequest::LocalBoneOffset { object, .. }
                 | AnimationRequest::MatchGoal { object, .. }
                 | AnimationRequest::SetSpeed { object, .. }
                 | AnimationRequest::Stop { object } => *object,
@@ -203,6 +235,7 @@ impl AnimationBridge {
                 }
                 continue;
             };
+            let local = matches!(request, AnimationRequest::LocalBoneOffset { .. });
             let result = match request {
                 AnimationRequest::Play {
                     motion,
@@ -254,11 +287,19 @@ impl AnimationBridge {
                     }
                     Ok(())
                 }
-                AnimationRequest::BoneOffset { name, offset, .. } => {
+                AnimationRequest::BoneOffset { name, offset, .. }
+                | AnimationRequest::LocalBoneOffset { name, offset, .. } => {
                     if let Some(i) = state.skeleton.node_index(&name) {
                         let v = glam::Vec3::from(offset);
                         if v.length_squared().is_finite() && v != glam::Vec3::ZERO {
-                            state.corrections.insert(i, Correction::Offset(v));
+                            state.corrections.insert(
+                                i,
+                                if local {
+                                    Correction::LocalOffset(v)
+                                } else {
+                                    Correction::Offset(v)
+                                },
+                            );
                         } else {
                             state.corrections.remove(&i);
                         }
@@ -767,6 +808,77 @@ model = \"/models/hero.fbx\"
         assert!((palette_x(&bridge, hero) - 1.0).abs() < 1e-4);
     }
 
+    #[test]
+    fn local_offset_precedes_the_bone_rotation_in_parent_space() {
+        use glam::{Mat4, Quat};
+        let world = world("");
+        let object = world.handle("hero").unwrap();
+        let mut model = walk_model();
+        let skeleton = model.skeleton.as_mut().unwrap();
+        let mut lid = skeleton.nodes[0].clone();
+        lid.parent = Some(0);
+        lid.name = "lid".into();
+        let head = Quat::from_rotation_y(1.2);
+        let rest = Quat::from_rotation_z(0.7);
+        skeleton.nodes[0].rest.rotation = head.to_array();
+        lid.rest.rotation = rest.to_array();
+        skeleton.nodes.push(lid);
+        skeleton.joints[0].node = 1;
+        let mut bridge =
+            AnimationBridge::build(&world, |_| Ok(Arc::new(model.clone())), |_| unreachable!());
+        let offset = [0.4, 0., 0.];
+        let delta = Quat::from_rotation_x(offset[0]);
+        for (request, expected) in [
+            (
+                AnimationRequest::LocalBoneOffset {
+                    object,
+                    name: "lid".into(),
+                    offset,
+                },
+                head * delta * rest,
+            ),
+            (
+                AnimationRequest::BoneOffset {
+                    object,
+                    name: "lid".into(),
+                    offset,
+                },
+                delta * head * rest,
+            ),
+            (
+                AnimationRequest::LocalBoneOffset {
+                    object,
+                    name: "lid".into(),
+                    offset: [0.; 3],
+                },
+                head * rest,
+            ),
+        ] {
+            bridge.apply([request]);
+            bridge.advance(0.);
+            let actual = Mat4::from_cols_array_2d(&bridge.palette(object).unwrap()[0]);
+            assert!(actual.abs_diff_eq(Mat4::from_quat(expected), 1e-5));
+        }
+    }
+
+    #[test]
+    fn spawn_sync_preserves_playback_and_removes_only_the_dead_instance() {
+        let before = scene_with_npc(false);
+        let after = scene_with_npc(true);
+        let hero = before.handle("hero").unwrap();
+        let npc = after.handle("npc").unwrap();
+        let mut bridge = build(&before);
+        bridge.advance(0.5);
+        bridge.sync_spawned(&after, |_| Ok(Arc::new(walk_model())), |_| unreachable!());
+        bridge.sync_spawned(&after, |_| unreachable!(), |_| unreachable!());
+        bridge.advance(0.25);
+        assert!((palette_x(&bridge, hero) - 1.5).abs() < 1e-4);
+        assert!((palette_x(&bridge, npc) - 0.5).abs() < 1e-4);
+        bridge.sync_spawned(&before, |_| unreachable!(), |_| unreachable!());
+        assert!(bridge.palette(npc).is_none());
+        assert!((palette_x(&bridge, hero) - 1.5).abs() < 1e-4);
+    }
+
     /// X-компонента переноса единственной палитры.
     fn palette_x(bridge: &AnimationBridge, object: engine_scene::ObjectHandle) -> f32 {
         bridge.palette(object).expect("палитра")[0][3][0]
@@ -1119,6 +1231,58 @@ model = \"/models/hero.fbx\"
     }
 
     const MATCHING: &str = "default_motion = \"loco\"\n\n[[objects.animator.matching]]\nname = \"loco\"\nbones = [\"bone\"]\nblend_time = 0.0\n\n[[objects.animator.matching.clips]]\nclip = \"Walk\"\nvelocity = [2.0, 0.0, 0.0]\ntag = \"move\"\n\n[[objects.animator.matching.clips]]\nclip = \"Idle\"\ntag = \"rest\"\n";
+
+    #[test]
+    fn spawned_instances_match_distinct_goals_using_external_clips() {
+        let mut world = World::from_document(
+            &SceneDocument::parse(
+                "scene.rvescene",
+                "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let path = engine_files::VirtualPath::parse("actor.rveprefab").unwrap();
+        let text = format!(
+            "[[assets]]\npath = \"/actor.fbx\"\n[[assets]]\npath = \"/clips.fbx\"\n[[objects]]\nid = \"actor\"\n[objects.mesh_renderer]\nmodel = \"/actor.fbx\"\n[objects.animator]\nclips = [\"/clips.fbx\"]\n{MATCHING}"
+        );
+        let template =
+            engine_scene::PrefabTemplate::load(&path, &mut |_| Ok(text.clone())).unwrap();
+        let mut spawn = || {
+            world
+                .spawn(vec![world.reserve_object()], &template, Default::default())
+                .unwrap()[0]
+        };
+        let a = spawn();
+        let b = spawn();
+        let mut model = matching_model();
+        let clips = Arc::new(std::mem::take(&mut model.animations));
+        let mut bridge = AnimationBridge::default();
+        bridge.sync_spawned(
+            &world,
+            |_| Ok(Arc::new(model.clone())),
+            |_| Ok(clips.clone()),
+        );
+        bridge.apply(
+            [(a, "rest"), (b, "move")].map(|(object, tag)| AnimationRequest::MatchGoal {
+                object,
+                velocity: [0.; 3],
+                tag: tag.into(),
+            }),
+        );
+        bridge.advance(0.1);
+        assert!(bridge.take_warnings().is_empty());
+        let frames = bridge.matches();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|(h, frame)| (*h, frame.clip.as_str()))
+                .collect::<Vec<_>>(),
+            [(a, "Idle"), (b, "Walk")]
+        );
+        assert!((palette_x(&bridge, a) - 5.0).abs() < 1e-5);
+        assert!(palette_x(&bridge, b) <= 2.0);
+    }
 
     #[test]
     fn match_goal_requests_drive_motion_matching_and_matches_report_the_frame() {
