@@ -1,0 +1,3 @@
+[properties]
+roughness = 0.95
+base_color_texture = "/textures/crack.png"

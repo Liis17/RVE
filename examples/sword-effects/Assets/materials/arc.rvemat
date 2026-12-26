@@ -1,0 +1,6 @@
+alpha_mode = "blend"
+[properties]
+base_color = [0.6, 0.9, 1.0]
+emissive = [0.35, 1.5, 1.7]
+roughness = 1.0
+base_color_texture = "/textures/arc.png"

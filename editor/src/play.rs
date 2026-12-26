@@ -2111,6 +2111,7 @@ mod tests {
     use super::*;
     use engine_project::{InputAction, PhysicsSettings, PrefabCatalogEntry, PrefabCatalogFile};
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
+    use engine_scene::world::ParticleCommand;
     use engine_script::PrefabStatus;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
@@ -3274,6 +3275,204 @@ return Hero
             "{messages:?}"
         );
         assert!(session.drain_animation_warnings().is_empty());
+    }
+
+    /// Play настоящих файлов `examples/sword-effects`: тесты следят за шкалой и повтором примера.
+    struct SwordEffects {
+        session: PlaySession,
+        dt: f32,
+        objects: usize,
+        restarts: usize,
+        bursts: Vec<(String, u32)>,
+    }
+
+    impl SwordEffects {
+        fn start(steps_per_second: u16) -> Self {
+            let root = std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/sword-effects"
+            ));
+            let project = crate::project::OpenProject::open(root).unwrap();
+            let source = project.read_text("/scenes/main.rvescene").unwrap();
+            let document = SceneDocument::parse("main.rvescene", &source).unwrap();
+            let world = World::from_document(&document).unwrap();
+            let (prefabs, warnings) = PlayPrefabs::load(
+                &document,
+                &mut |path| project.read_text(path),
+                &[],
+                &PrefabCatalogFile::default(),
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let animation = crate::viewport::animation::project_bridge(&world, &project.assets);
+            let objects = world.objects().len();
+            let session = PlaySession::start_with_world_and_physics(
+                &document,
+                world,
+                None,
+                &project.settings.input,
+                |path| project.read_text(path),
+                prefabs,
+                Vec::new(),
+                &project.settings.physics,
+                AudioConfig::default(),
+                animation,
+            )
+            .unwrap();
+            Self {
+                session,
+                dt: 1.0 / f32::from(steps_per_second),
+                objects,
+                restarts: 0,
+                bursts: Vec::new(),
+            }
+        }
+
+        fn step(&mut self) {
+            self.session.step(self.dt).unwrap();
+            for placed in self.session.take_particle_commands().iter() {
+                match placed.command {
+                    ParticleCommand::Burst { object, count } => {
+                        let id = self.session.world.object(object).unwrap().id.to_string();
+                        self.bursts.push((id, count));
+                    }
+                    ParticleCommand::Restart { .. } => self.restarts += 1,
+                }
+            }
+            let errors: Vec<_> = self.session.drain_events();
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        fn run(&mut self, seconds: f32) {
+            for _ in 0..(seconds / self.dt).round() as usize {
+                self.step();
+            }
+        }
+
+        fn press_replay(&mut self) {
+            self.session
+                .input_mut()
+                .set_key(engine_script::Key::R, true);
+            self.step();
+            self.session
+                .input_mut()
+                .set_key(engine_script::Key::R, false);
+        }
+
+        fn cracks(&self) -> Vec<ObjectHandle> {
+            let objects = self.session.world.objects().iter();
+            objects
+                .filter(|object| object.decal.is_some())
+                .map(|object| object.handle)
+                .collect()
+        }
+
+        fn trail(&self, id: &str) -> Vec<engine_scene::TrailPoint> {
+            let handle = self.session.world.handle(id).unwrap();
+            let trail = &self.session.world.object(handle).unwrap().trail;
+            trail.points().iter().copied().collect()
+        }
+
+        fn grinding(&self) -> bool {
+            let crumbs = self.session.world.handle("crumbs").unwrap();
+            let object = self.session.world.object(crumbs).unwrap();
+            object.particles_playing
+        }
+
+        fn tip(&self) -> glam::Vec3 {
+            let tip = self.session.world.handle("sword_tip").unwrap();
+            let matrix = self.session.world.world_matrix(tip).unwrap();
+            matrix.w_axis.truncate()
+        }
+
+        fn assert_clean(&self) {
+            assert!(self.cracks().is_empty());
+            assert!(self.trail("groove").is_empty());
+            assert!(self.trail("arc").is_empty());
+            assert_eq!(self.session.world.objects().len(), self.objects);
+        }
+
+        /// Полный цикл от начала шкалы до 11.5 с. Возвращает место удара.
+        fn run_cycle(&mut self) -> glam::Vec3 {
+            self.bursts.clear();
+            self.run(0.4);
+            assert!(!self.grinding(), "стойка не крошит пол");
+            self.run(1.6);
+            assert!(self.grinding());
+            self.run(0.7);
+            assert!(!self.grinding(), "поднятое остриё не крошит пол");
+            self.run(2.2);
+            let sections: std::collections::BTreeSet<u32> = self
+                .trail("groove")
+                .iter()
+                .map(|point| point.section)
+                .collect();
+            assert_eq!(sections.len(), 2);
+            assert!(self.trail("arc").is_empty());
+            assert!(self.bursts.is_empty());
+            assert!(self.cracks().is_empty());
+
+            let mut waited = 0;
+            while self.cracks().is_empty() {
+                self.step();
+                waited += 1;
+                assert!(waited as f32 * self.dt < 1.3, "удара нет");
+            }
+            let hit = self.tip();
+            assert_eq!(self.cracks().len(), 1);
+            let arc_end = self.trail("arc").last().unwrap().edges[1];
+            assert!(arc_end.distance(hit) < 0.001, "{arc_end} {hit}");
+            self.run(3.0);
+            assert_eq!(self.cracks().len(), 1);
+            assert_eq!(
+                self.bursts,
+                [
+                    ("debris_line".to_owned(), 110),
+                    ("debris_front".to_owned(), 70)
+                ]
+            );
+            self.run(2.4);
+            self.assert_clean();
+            hit
+        }
+    }
+
+    #[test]
+    fn sword_effects_demo_repeats_without_leftovers_at_any_step() {
+        let mut hits = Vec::new();
+        for steps_per_second in [30, 60, 144] {
+            let mut demo = SwordEffects::start(steps_per_second);
+            for _ in 0..3 {
+                hits.push(demo.run_cycle());
+                // Остаток цикла; шаги кругового ожидания не дают уйти от начала шкалы.
+                demo.press_replay();
+            }
+        }
+        for hit in &hits {
+            assert!(hit.distance(hits[0]) < 0.01, "{hits:?}");
+        }
+    }
+
+    #[test]
+    fn sword_effects_demo_loops_by_itself() {
+        let mut demo = SwordEffects::start(60);
+        demo.run(36.0 + 5.0);
+        assert_eq!(demo.bursts.len(), 6);
+        assert_eq!(demo.restarts, 4 * 3);
+        assert!(demo.cracks().is_empty());
+        assert!(!demo.trail("groove").is_empty());
+    }
+
+    #[test]
+    fn sword_effects_demo_replays_from_any_moment() {
+        // Волочение, середина взмаха, сразу после удара, исчезновение трещины.
+        for moment in [2.0, 5.95, 6.05, 10.2] {
+            let mut demo = SwordEffects::start(60);
+            demo.run(moment);
+            assert!(!demo.trail("groove").is_empty() || !demo.cracks().is_empty());
+            demo.press_replay();
+            demo.assert_clean();
+            demo.run_cycle();
+        }
     }
 
     #[test]

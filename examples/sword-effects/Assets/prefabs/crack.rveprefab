@@ -1,0 +1,11 @@
+[[assets]]
+path = "/materials/crack.rvemat"
+
+# The top of the image (+Y) follows the blade. Bit 2 of the mask is the Floor layer.
+[[objects]]
+id = "crack"
+name = "Impact Crack"
+[objects.decal]
+size = [1.7, 3.6, 0.2]
+material = "/materials/crack.rvemat"
+layer_mask = 4
