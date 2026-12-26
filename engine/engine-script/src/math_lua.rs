@@ -236,7 +236,7 @@ impl UserData for QuatUserData {
 #[cfg(test)]
 mod tests {
     use super::install;
-    use mlua::{Lua, Table};
+    use mlua::{Function, Lua, Table};
     use rve_sdk::{Quat as SdkQuat, Vec3 as SdkVec3};
 
     #[test]
@@ -324,6 +324,32 @@ mod tests {
             .enumerate()
         {
             assert!((half.get::<f32>(index + 1).unwrap() - expected).abs() < 1.0e-4);
+        }
+
+        // Yaw and roll are ambiguous at the pole, so rotations on the floor and ceiling are compared.
+        let floor: Function = lua
+            .load(
+                "local pole,x,z=...; local q=rve.look_rotation(rve.vec3(0,pole,0),rve.vec3(x,0,z)); \
+                 local r=rve.quat(rve.quat_to_euler(q)); return r.x,r.y,r.z,r.w",
+            )
+            .into_function()
+            .unwrap();
+        for pole in [1.0, -1.0] {
+            for degrees in 0..360 {
+                let (x, z) = (degrees as f32).to_radians().sin_cos();
+                let (qx, qy, qz, qw) = floor.call((pole, x, z)).unwrap();
+                let lua_q = SdkQuat::new(qx, qy, qz, qw);
+                let look =
+                    SdkQuat::look_rotation(SdkVec3::new(0.0, pole, 0.0), SdkVec3::new(x, 0.0, z));
+                let sdk_q = SdkQuat::from_euler(look.to_euler());
+                for axis in [SdkVec3::Y, SdkVec3::Z] {
+                    let expected = look.rotate_vec3(axis);
+                    for q in [lua_q, sdk_q] {
+                        let error = (q.rotate_vec3(axis) - expected).length();
+                        assert!(error < 1.0e-4, "pole {pole}, direction {degrees}: {error}");
+                    }
+                }
+            }
         }
     }
 }
