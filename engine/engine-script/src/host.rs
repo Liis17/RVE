@@ -4836,6 +4836,8 @@ fn has_component(object: &engine_scene::WorldObject, component: &ComponentKind) 
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
         ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ComponentKind::Spline => object.spline.is_some(),
+        ComponentKind::SplineMesh => object.spline_mesh.is_some(),
+        ComponentKind::TrailRenderer => object.trail_renderer.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::VolumetricFog => object.volumetric_fog.is_some(),
@@ -4939,6 +4941,9 @@ mod net_tests;
 #[cfg(test)]
 #[path = "host/platform_tests.rs"]
 mod platform_tests;
+#[cfg(test)]
+#[path = "host/ribbon_tests.rs"]
+mod ribbon_tests;
 #[cfg(test)]
 #[path = "host/save_tests.rs"]
 mod save_tests;

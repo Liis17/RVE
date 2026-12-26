@@ -1,6 +1,7 @@
 mod components;
 mod joints;
 mod platform;
+mod ribbons;
 mod scenes;
 mod script_refs;
 mod splines;
@@ -495,6 +496,12 @@ impl<'a> AbiCallContext<'a> {
             spline_edit_point: Some(splines::host_spline_edit_point),
             spline_length: Some(splines::host_spline_length),
             spline_sample: Some(splines::host_spline_sample),
+            spline_mesh_get: Some(ribbons::host_spline_mesh_get),
+            spline_mesh_set: Some(ribbons::host_spline_mesh_set),
+            trail_get: Some(ribbons::host_trail_get),
+            trail_set: Some(ribbons::host_trail_set),
+            trail_add_point: Some(ribbons::host_trail_add_point),
+            trail_command: Some(ribbons::host_trail_command),
         }
     }
 

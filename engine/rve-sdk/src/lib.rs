@@ -10,6 +10,7 @@ mod math;
 /// Call-scoped path queries over the scene navigation mesh (ABI 36).
 pub mod navigation;
 mod platform;
+mod ribbon;
 /// Call-scoped runtime scene API (ABI 35).
 pub mod scene;
 mod spline;
@@ -48,6 +49,7 @@ pub use components::{ComponentError, FogQuality, LightKind, MAX_LOD_READ};
 pub use joint::{HingeMotor, Joint, JointBreak, JointKind};
 pub use math::{Quat, Vec3};
 pub use platform::{FileDialog, FileDialogFilter, FileDialogId, FileDialogKind, FileDialogPoll};
+pub use ribbon::{RibbonError, SplineMesh, Trail};
 pub use spline::{Spline, SplineError, SplineKind, SplinePoint, SplineSample};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;

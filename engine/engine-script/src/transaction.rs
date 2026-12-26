@@ -1,5 +1,7 @@
 use crate::actions::{ActionFrame, ActionMutation, ActionValue};
-use crate::component_writes::{ComponentWrites, MAX_PARTICLE_COMMANDS_PER_CALL};
+use crate::component_writes::{
+    ComponentWrites, MAX_PARTICLE_COMMANDS_PER_CALL, MAX_TRAIL_COMMANDS_PER_CALL,
+};
 use crate::lifecycle::{
     DestroyRequest, JointRequest, Lifecycle, ObjectState, PrefabKind, PrefabRequest, PrefabStatus,
     SpawnArgs, SpawnRequest, check_spawn_request, joint_state, prefab_display, prefab_key,
@@ -32,7 +34,8 @@ use engine_scene::{
     MAX_SPLINE_POINTS, NetMode, NetRequest, NetTarget, ObjectEdit, ObjectHandle, ParamValue,
     PeerId, PointLightComponent, PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent,
     RigidBodyKind, SERVER_PEER_ID, SplineComponent, SplineError, SplinePoint, SplineSample,
-    SpotLightComponent, World, joint_problem, spline_problem,
+    SpotLightComponent, TrailCommand, TrailSource, World, joint_problem, spline_mesh_problem,
+    spline_problem, trail_problem,
 };
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use mlua::{Function, Thread};
@@ -319,6 +322,24 @@ pub(crate) enum SplinePointEdit {
     Insert(usize, SplinePoint),
     Set(usize, SplinePoint),
     Remove(usize),
+}
+
+/// Поля `spline_mesh`, которые меняет скрипт.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SplineMeshValues {
+    pub(crate) visible: bool,
+    pub(crate) width: f32,
+    pub(crate) color: [f32; 4],
+}
+
+/// Поля `trail_renderer`, которые меняет скрипт.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrailValues {
+    pub(crate) emitting: bool,
+    pub(crate) width: f32,
+    pub(crate) lifetime: f32,
+    pub(crate) fade_time: f32,
+    pub(crate) color: [f32; 4],
 }
 
 /// Место на кривой: доля `0..1` или метры от начала.
@@ -2912,6 +2933,21 @@ impl ScriptTransaction {
                 .set_spline(*handle, spline.clone())
                 .map_err(|error| error.to_string())?;
         }
+        for (handle, mesh) in &writes.spline_meshes {
+            world
+                .set_spline_mesh(*handle, mesh.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        for (handle, trail) in &writes.trails {
+            world
+                .set_trail_renderer(*handle, trail.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        for (handle, command) in &writes.trail_commands {
+            world
+                .apply_trail_command(*handle, *command)
+                .map_err(|error| error.to_string())?;
+        }
         for (handle, playing) in &writes.particles_playing {
             world
                 .set_particles_playing(*handle, *playing)
@@ -3008,6 +3044,15 @@ impl ScriptTransaction {
                 .audio_sources
                 .keys()
                 .all(|handle| has(handle, |object| object.audio_source.is_some()))
+            && writes
+                .spline_meshes
+                .keys()
+                .all(|handle| has(handle, |object| object.spline_mesh.is_some()))
+            && writes
+                .trails
+                .keys()
+                .chain(writes.trail_commands.iter().map(|(handle, _)| handle))
+                .all(|handle| has(handle, |object| object.trail_renderer.is_some()))
             // Сплайн можно создать, поэтому нужен только живой объект.
             && writes.splines.keys().all(|handle| has(handle, |_| true));
         if fits {
@@ -4682,6 +4727,125 @@ impl ScriptTransaction {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Лента сплайна с учётом заявок этого вызова; `None` без компонента.
+    pub(crate) fn spline_mesh(&self, handle: ObjectHandle) -> Option<SplineMeshValues> {
+        let mesh = match self.component_writes.spline_meshes.get(&handle) {
+            Some(pending) => pending,
+            None => self.stored_object(handle)?.spline_mesh.as_ref()?,
+        };
+        Some(SplineMeshValues {
+            visible: mesh.visible,
+            width: mesh.width,
+            color: mesh.color,
+        })
+    }
+
+    pub(crate) fn stage_spline_mesh(
+        &mut self,
+        handle: ObjectHandle,
+        values: SplineMeshValues,
+    ) -> Result<(), String> {
+        self.require_writable("spline mesh changes")?;
+        let mut mesh = self
+            .stored_object(handle)
+            .and_then(|object| object.spline_mesh.clone())
+            .ok_or("object has no spline_mesh")?;
+        mesh.visible = values.visible;
+        mesh.width = values.width;
+        mesh.color = values.color;
+        if let Some(problem) = spline_mesh_problem(&mesh) {
+            return Err(problem);
+        }
+        self.component_writes.spline_meshes.insert(handle, mesh);
+        Ok(())
+    }
+
+    /// Настройки следа с учётом заявок этого вызова; `None` без компонента.
+    pub(crate) fn trail(&self, handle: ObjectHandle) -> Option<TrailValues> {
+        let trail = match self.component_writes.trails.get(&handle) {
+            Some(pending) => pending,
+            None => self.stored_object(handle)?.trail_renderer.as_ref()?,
+        };
+        Some(TrailValues {
+            emitting: trail.emitting,
+            width: trail.width,
+            lifetime: trail.lifetime,
+            fade_time: trail.fade_time,
+            color: trail.color,
+        })
+    }
+
+    /// Выключение `emitting` ставит разрыв в очередь команд: повторное включение в том же вызове
+    /// не должно соединить участки.
+    pub(crate) fn stage_trail(
+        &mut self,
+        handle: ObjectHandle,
+        values: TrailValues,
+    ) -> Result<(), String> {
+        self.require_writable("trail changes")?;
+        let mut trail = self
+            .stored_object(handle)
+            .and_then(|object| object.trail_renderer.clone())
+            .ok_or("object has no trail_renderer")?;
+        trail.emitting = values.emitting;
+        trail.width = values.width;
+        trail.lifetime = values.lifetime;
+        trail.fade_time = values.fade_time;
+        trail.color = values.color;
+        if let Some(problem) = trail_problem(&trail) {
+            return Err(problem);
+        }
+        if !values.emitting && self.trail(handle).is_some_and(|current| current.emitting) {
+            self.push_trail_command(handle, TrailCommand::Break)?;
+        }
+        self.component_writes.trails.insert(handle, trail);
+        Ok(())
+    }
+
+    /// Ставит команду следу в очередь этого вызова. Выключенный след точку молча пропускает.
+    pub(crate) fn stage_trail_command(
+        &mut self,
+        handle: ObjectHandle,
+        command: TrailCommand,
+    ) -> Result<(), String> {
+        self.require_writable("trail changes")?;
+        let emitting = self
+            .trail(handle)
+            .ok_or("object has no trail_renderer")?
+            .emitting;
+        if matches!(command, TrailCommand::AddPoint { .. }) {
+            let source = self
+                .stored_object(handle)
+                .and_then(|object| object.trail_renderer.as_ref())
+                .map(|trail| trail.source);
+            if source != Some(TrailSource::Points) {
+                return Err("trail points need trail_renderer.source = \"points\"".to_owned());
+            }
+            if self.active_in_hierarchy(handle) != Some(true) {
+                return Err("trail points need an active object".to_owned());
+            }
+            if !emitting {
+                return Ok(());
+            }
+        }
+        self.push_trail_command(handle, command)
+    }
+
+    fn push_trail_command(
+        &mut self,
+        handle: ObjectHandle,
+        command: TrailCommand,
+    ) -> Result<(), String> {
+        let commands = &mut self.component_writes.trail_commands;
+        if commands.len() >= MAX_TRAIL_COMMANDS_PER_CALL {
+            return Err(format!(
+                "too many trail commands in one call (limit {MAX_TRAIL_COMMANDS_PER_CALL})"
+            ));
+        }
+        commands.push((handle, command));
         Ok(())
     }
 
