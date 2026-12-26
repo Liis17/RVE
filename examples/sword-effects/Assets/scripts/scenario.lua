@@ -59,6 +59,7 @@ local HAND = {
   { SWING, vec(-0.12, 1.96, -0.1) }, { HIT, vec(-0.04, 0.72, 0.85), "start" },
   { 10.2, vec(-0.04, 0.72, 0.85) }, { 11.2, vec(-0.25, 0.95, 0.55) },
 }
+local STEP_UP = { { 0, 0 }, { 10.3, 0 }, { 11.0, 1 } } -- the rear foot returns under the body
 local LEFT_GRIP = { { 0, 0 }, { 4.7, 0 }, { 5.2, 1 } }
 -- Pitch, yaw and roll of the body; the crouch lowers the hips.
 local BODY = {
@@ -75,9 +76,11 @@ local CROUCH = {
 -- debris collides only with the floor that this camera sees.
 local FOLLOW = { { 0, 1 }, { 3.4, 1 }, { 5.4, 0 } }
 local CAMERA = {
-  { 0, vec(2.4, 1.8, 4.6) }, { 2.4, vec(-0.4, 2.9, 5.2) }, { 4.2, vec(0.2, 3.1, 5.6) },
-  { 5.4, vec(-0.5, 3.1, 6.3) },
+  { 0, vec(2.4, 1.8, 4.6) }, { 2.4, vec(-0.2, 3.5, 6.2) }, { 4.2, vec(0.2, 3.9, 7.0) },
+  { 5.4, vec(-0.5, 3.4, 6.9) },
 }
+-- Offset of the look point from the sentinel: it moves back to keep the groove in the frame.
+local LOOK = { { 0, vec(-0.6, 0.8, 0) }, { 2.4, vec(-1.5, 0.4, 0.3) } }
 local STRIKE_VIEW = vec(4.3, 1.05, 0)
 
 local function set_pose(id, position, rotation, length)
@@ -203,7 +206,9 @@ function Scenario:pose_hero(t)
       z, lift = STRIDE * 0.3 * (2 * EASE.smooth(k) - 1), 0.17 * math.sin(math.pi * k)
     end
     if side < 0 then
-      z = z - 0.4 * lunge              -- the rear foot is dragged after the body
+      local up = sample(STEP_UP, t)
+      z = z - 0.4 * lunge + 0.42 * up  -- the rear foot is dragged after the body
+      lift = lift + 0.1 * math.sin(math.pi * up)
     elseif lunge > 0 then
       z = z + 0.22 * lunge / 0.6       -- the front foot stamps ahead
       lift = 0.2 * math.sin(math.pi * lunge / 0.6)
@@ -239,7 +244,7 @@ end
 
 function Scenario:pose_camera(t)
   local hero = rve.find("path"):spline_sample_distance(sample(DISTANCE, t)).position
-  local target = STRIKE_VIEW:lerp(wrap(hero) + vec(-0.7, 0.8, 0), sample(FOLLOW, t))
+  local target = STRIKE_VIEW:lerp(wrap(hero) + sample(LOOK, t), sample(FOLLOW, t))
   local offset = sample(CAMERA, t)
   -- A camera looks along its local -Z.
   set_pose("camera", target + offset, rve.quat_to_euler(rve.look_rotation(offset, UP)))
