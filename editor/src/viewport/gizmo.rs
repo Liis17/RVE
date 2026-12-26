@@ -1,7 +1,7 @@
 //! Математика гизмо Move/Rotate/Scale: от положения курсора к локальной трансформации.
 
 use super::camera::Ray;
-use engine_scene::SceneTransform;
+use engine_scene::{ScenePosition, SceneTransform};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
 const MIN_SCALE: f32 = 0.001;
@@ -401,13 +401,19 @@ fn scale_snapped(
     result
 }
 
-/// Переносит объект на смещение, заданное в мировом пространстве.
+/// Переносит объект на смещение, заданное в мировом пространстве. Обычная позиция складывается
+/// в `f32`, точная сохраняет части и сдвигается на то же приблизительное смещение гизмо.
 pub fn translate(start: SceneTransform, parent_world: Mat4, world_delta: Vec3) -> SceneTransform {
     let local_delta = parent_world.inverse().transform_vector3(world_delta);
-    SceneTransform {
-        position: (Vec3::from_array(start.position) + local_delta).to_array(),
-        ..start
-    }
+    let single = Vec3::from_array(start.position.to_array()) + local_delta;
+    let precise = start
+        .position
+        .exact()
+        .filter(|_| start.position.needs_parts());
+    let position = precise
+        .and_then(|position| position.translated(local_delta.to_array().map(f64::from)))
+        .map_or_else(|| single.into(), ScenePosition::from);
+    SceneTransform { position, ..start }
 }
 
 /// Поворачивает объект на мировое вращение, сохраняя его локальные положение и масштаб.
@@ -550,7 +556,7 @@ mod tests {
             Vec3::new(5.0, 0.0, 0.0),
         );
         let start = SceneTransform {
-            position: [1.0, 0.0, 0.0],
+            position: [1.0, 0.0, 0.0].into(),
             ..SceneTransform::default()
         };
         let before = world_matrix(start, parent).w_axis.truncate();
@@ -581,7 +587,7 @@ mod tests {
     #[test]
     fn rotation_preserves_position_and_scale() {
         let start = SceneTransform {
-            position: [1.0, 2.0, 3.0],
+            position: [1.0, 2.0, 3.0].into(),
             rotation: [0.0; 3],
             scale: [2.0, 3.0, 4.0],
         };
@@ -607,7 +613,7 @@ mod tests {
             start,
             parent_world: Mat4::IDENTITY,
             parent_rotation: Quat::IDENTITY,
-            world_position: Vec3::from_array(start.position),
+            world_position: Vec3::from_array(start.position.to_array()),
         }
     }
 
@@ -656,7 +662,7 @@ mod tests {
     fn move_drag_follows_the_cursor_relative_to_the_grab_point() {
         let drag = drag(GizmoTool::Move, Vec3::X, ray_at(1.0));
         let moved = drag.update(ray_at(4.0), None).single();
-        assert!((moved.position[0] - 3.0).abs() < 1e-4);
+        assert!((moved.position.to_array()[0] - 3.0).abs() < 1e-4);
         assert_eq!(
             drag.update(ray_at(1.0), None).single().position,
             [0.0, 0.0, 0.0]
@@ -686,18 +692,44 @@ mod tests {
     }
 
     #[test]
+    fn precise_positions_move_by_the_gizmo_delta_and_survive_rotation_and_scale() {
+        let exact = |x: f64| -> ScenePosition {
+            engine_scene::WorldPosition::from_meters([x, 600.1, 0.0])
+                .unwrap()
+                .into()
+        };
+        let start = SceneTransform {
+            position: exact(10_000_000.01),
+            ..SceneTransform::default()
+        };
+        let moved = translate(start, Mat4::IDENTITY, Vec3::X * 0.25);
+        assert_eq!(moved.position, exact(10_000_000.26));
+        assert_eq!(translate(start, Mat4::IDENTITY, Vec3::ZERO), start);
+        let rotated = rotate(start, Mat4::IDENTITY, Quat::from_rotation_y(1.0));
+        assert_eq!(rotated.position, start.position);
+        assert_eq!(scale(start, 0, 2.0).position, start.position);
+        // Обычный объект остаётся в f32: перетаскивание не создаёт position_parts.
+        let plain = SceneTransform {
+            position: [600.1, 0.0, 0.0].into(),
+            ..SceneTransform::default()
+        };
+        let moved = translate(plain, Mat4::IDENTITY, Vec3::X * 0.1);
+        assert_eq!(moved.position, [600.1_f32 + 0.1, 0.0, 0.0]);
+    }
+
+    #[test]
     fn snapped_move_advances_in_whole_steps_from_the_grab_point() {
         let snap = SnapSettings::default();
         let drag = drag(GizmoTool::Move, Vec3::X, ray_at(1.1));
         let step = Some(snap.step(GizmoTool::Move));
         let moved = drag.update(ray_at(1.1 + 1.3), step).single();
         assert!(
-            (moved.position[0] - 1.5).abs() < 1e-4,
+            (moved.position.to_array()[0] - 1.5).abs() < 1e-4,
             "{:?}",
             moved.position
         );
         let back = drag.update(ray_at(1.1 - 0.2), step).single();
-        assert_eq!(back.position[0], 0.0);
+        assert_eq!(back.position.to_array()[0], 0.0);
     }
 
     #[test]
@@ -770,7 +802,7 @@ mod tests {
 
     fn at(x: f32, y: f32) -> SceneTransform {
         SceneTransform {
-            position: [x, y, 0.0],
+            position: [x, y, 0.0].into(),
             ..SceneTransform::default()
         }
     }
@@ -803,11 +835,11 @@ mod tests {
             .unwrap();
         assert_eq!(moved[0].0, "left");
         assert_near(
-            Vec3::from_array(moved[0].1.position),
+            Vec3::from_array(moved[0].1.position.to_array()),
             Vec3::new(-2.0, 3.0, 0.0),
         );
         assert_near(
-            Vec3::from_array(moved[1].1.position),
+            Vec3::from_array(moved[1].1.position.to_array()),
             Vec3::new(2.0, 3.0, 0.0),
         );
     }
@@ -827,11 +859,11 @@ mod tests {
             .unwrap();
         // Поворот на 90° вокруг Z переводит (-2, 0) в (0, -2), а (2, 0) — в (0, 2).
         assert_near(
-            Vec3::from_array(rotated[0].1.position),
+            Vec3::from_array(rotated[0].1.position.to_array()),
             Vec3::new(0.0, -2.0, 0.0),
         );
         assert_near(
-            Vec3::from_array(rotated[1].1.position),
+            Vec3::from_array(rotated[1].1.position.to_array()),
             Vec3::new(0.0, 2.0, 0.0),
         );
         for (_, transform) in &rotated {

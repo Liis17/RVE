@@ -22,6 +22,7 @@ use crate::light::ShadowSettings;
 use crate::network::{NetworkIdentityComponent, NetworkTransformComponent};
 use crate::particles::{ParticleEmitterComponent, ParticleRenderMode};
 use crate::physics_material::{resolve_collider_material, resolve_material};
+use crate::position::{ExactCache, ScenePosition};
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
 use crate::ribbon::{
@@ -242,10 +243,45 @@ impl LocalTransform {
 impl From<crate::document::SceneTransform> for LocalTransform {
     fn from(transform: crate::document::SceneTransform) -> Self {
         Self {
-            position: Vec3::from_array(transform.position),
+            position: Vec3::from_array(transform.position.to_array()),
             rotation_deg: Vec3::from_array(transform.rotation),
             scale: Vec3::from_array(transform.scale),
         }
+    }
+}
+
+/// Снимок локальной позы: трансформация `f32` и точная позиция, проекцией которой служит
+/// `transform().position`. [`World::set_local_pose`] возвращает снимок без потерь.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalPose {
+    transform: LocalTransform,
+    position: ScenePosition,
+}
+
+impl LocalPose {
+    pub fn transform(&self) -> LocalTransform {
+        self.transform
+    }
+
+    pub fn position(&self) -> ScenePosition {
+        self.position
+    }
+
+    /// Полная запись прежнего API: оси позиции, побитово равные прежним `f32`, сохраняют точное
+    /// значение; см. [`ScenePosition::merged`].
+    #[must_use]
+    pub fn with_transform(self, transform: LocalTransform) -> Self {
+        Self {
+            transform,
+            position: self.position.merged(transform.position.to_array()),
+        }
+    }
+
+    /// Явно заменяет позицию вместе с её проекцией `f32`.
+    fn with_position(mut self, position: ScenePosition) -> Self {
+        self.transform.position = Vec3::from_array(position.to_array());
+        self.position = position;
+        self
     }
 }
 
@@ -267,6 +303,8 @@ pub struct WorldObject {
     /// Трансформация и родитель неизменны; см. [`crate::document::SceneObject::is_static`].
     pub is_static: bool,
     pub transform: LocalTransform,
+    /// Точная локальная позиция; `transform.position` — её представление `f32`.
+    pub exact_position: ScenePosition,
     pub mesh_renderer: Option<crate::document::MeshRenderer>,
     pub terrain: Option<TerrainComponent>,
     pub lod_group: Option<LodGroup>,
@@ -461,6 +499,17 @@ pub struct SceneWarning {
     pub message: String,
 }
 
+impl std::fmt::Display for SceneWarning {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: ", self.source)?;
+        // У корня префаба пустой id.
+        if !self.object_id.is_empty() {
+            write!(formatter, "объект {}: ", self.object_id)?;
+        }
+        formatter.write_str(&self.message)
+    }
+}
+
 /// Параметры spawn: переопределяют transform и имя корня, задают родителя и id.
 /// Неуказанные поля берутся из префаба.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -500,6 +549,9 @@ pub struct World {
     topological_order: Vec<usize>,
     world_matrices: Vec<Mat4>,
     world_rotations: Vec<Quat>,
+    /// Точные положения и базисы `f64` по плотным индексам; обновляются вместе с
+    /// `world_matrices`, но от матриц `f32` не зависят.
+    exact_caches: Vec<ExactCache>,
     /// Метка «локальная трансформация или родитель изменились, кеш не пересчитан» по плотным
     /// индексам, параллельно `world_matrices`. Объект пересчитывается, если он помечен или его
     /// родитель пересчитан в этом проходе.
@@ -591,6 +643,13 @@ impl World {
             calculate_world_matrices(&transforms, &parents, &object_ids, document.source_label())?;
         let world_rotations = calculate_world_rotations(&transforms, &parents, &order);
         let object_count = objects.len();
+        let exact_caches = calculate_exact_caches(
+            objects
+                .iter()
+                .map(|object| (object.transform, object.exact_position)),
+            &parents,
+            &order,
+        );
         // Предпочитаем камеру, помеченную активной и действующую в иерархии: объект и все его
         // предки активны.
         let hierarchy_active = |index: usize| {
@@ -644,6 +703,7 @@ impl World {
                 .collect(),
             world_matrices,
             world_rotations,
+            exact_caches,
             dirty: vec![false; object_count],
             any_dirty: false,
             active_camera: objects[active_index].handle,
@@ -861,6 +921,7 @@ impl World {
                 .push(previous.last_valid_local_lights[source_index]);
             self.world_matrices.push(Mat4::IDENTITY);
             self.world_rotations.push(Quat::IDENTITY);
+            self.exact_caches.push(ExactCache::UNKNOWN);
             self.dirty.push(true);
             self.any_dirty = true;
             if let Some(paths) = previous.spawned_material_paths.get(&object.handle) {
@@ -1042,6 +1103,7 @@ impl World {
             self.objects.push(adopted);
             self.world_matrices.push(scene.world_matrices[index]);
             self.world_rotations.push(scene.world_rotations[index]);
+            self.exact_caches.push(scene.exact_caches[index]);
             // Кеш сцены мог содержать отложенные правки, поэтому вставленные объекты помечаются.
             self.dirty.push(true);
             self.any_dirty = true;
@@ -1067,7 +1129,8 @@ impl World {
         self.world_rotations.get(self.dense(handle)?).copied()
     }
 
-    /// Заменяет локальную трансформацию объекта, сохраняя углы Эйлера в градусах.
+    /// Заменяет локальную трансформацию объекта, сохраняя углы Эйлера в градусах. Ось позиции,
+    /// которая не отличается от [`World::local_transform`], сохраняет точное значение.
     pub fn set_local_transform(
         &mut self,
         handle: ObjectHandle,
@@ -1075,9 +1138,42 @@ impl World {
     ) -> Result<(), SceneError> {
         let index = self.live_index_or_error(handle)?;
         self.reject_static(index)?;
-        self.objects[index].transform = transform;
-        self.mark_dirty(index);
+        let pose = self.pose_at(index).with_transform(transform);
+        self.write_pose(index, pose);
         Ok(())
+    }
+
+    /// Точная локальная поза для последующего возврата через [`World::set_local_pose`].
+    pub fn local_pose(&self, handle: ObjectHandle) -> Option<LocalPose> {
+        self.dense(handle).map(|index| self.pose_at(index))
+    }
+
+    /// Записывает позу целиком, включая точную позицию, без сравнения с текущей.
+    pub fn set_local_pose(
+        &mut self,
+        handle: ObjectHandle,
+        pose: LocalPose,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        self.reject_static(index)?;
+        self.write_pose(index, pose);
+        Ok(())
+    }
+
+    fn pose_at(&self, index: usize) -> LocalPose {
+        let object = &self.objects[index];
+        LocalPose {
+            transform: object.transform,
+            position: object.exact_position,
+        }
+    }
+
+    /// Единственная запись локальной позы: проекция `f32` и точная позиция меняются вместе.
+    fn write_pose(&mut self, index: usize, pose: LocalPose) {
+        let object = &mut self.objects[index];
+        object.transform = pose.transform;
+        object.exact_position = pose.position;
+        self.mark_dirty(index);
     }
 
     /// Статический ли объект; `None` для неизвестного handle.
@@ -1108,7 +1204,8 @@ impl World {
         })
     }
 
-    /// Sets world pose on a root object while preserving its local scale.
+    /// Sets world pose on a root object while preserving its local scale. A position axis equal
+    /// to the current `f32` value keeps its precise coordinate.
     pub fn set_root_pose(
         &mut self,
         handle: ObjectHandle,
@@ -1163,7 +1260,7 @@ impl World {
 
         let index = self.live_index_or_error(handle)?;
         self.reject_static(index)?;
-        let object = &mut self.objects[index];
+        let object = &self.objects[index];
         if object.parent.is_some() {
             return Err(SceneError::new(
                 &self.source_label,
@@ -1173,10 +1270,13 @@ impl World {
         }
 
         let (yaw, pitch, roll) = rotation.normalize().to_euler(EulerRot::YXZ);
-        object.transform.position = position;
-        object.transform.rotation_deg =
-            Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI);
-        self.mark_dirty(index);
+        let transform = LocalTransform {
+            position,
+            rotation_deg: Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI),
+            scale: object.transform.scale,
+        };
+        let pose = self.pose_at(index).with_transform(transform);
+        self.write_pose(index, pose);
         Ok(())
     }
 
@@ -1849,6 +1949,7 @@ impl World {
     /// Полный безусловный пересчёт: эталон для проверки инкрементального пересчёта.
     #[cfg(test)]
     fn recalculate_all_for_test(&mut self) {
+        self.exact_caches.fill(ExactCache::UNKNOWN);
         for position in 0..self.topological_order.len() {
             let index = self.topological_order[position];
             let parent = self.parent_index(index);
@@ -1874,6 +1975,15 @@ impl World {
             Some(parent) => (self.world_rotations[parent] * local_rotation).normalize(),
             None => local_rotation,
         };
+        let position = self.objects[index].exact_position;
+        ExactCache::update(
+            &mut self.exact_caches,
+            index,
+            parent,
+            position,
+            transform.rotation_deg,
+            transform.scale,
+        );
     }
 
     /// Строит кадр и возвращает первые предупреждения о невалидных базисах.
@@ -2369,14 +2479,18 @@ impl World {
             }
             let mut spawned = world_object(handle, &scene_object, parent);
             if is_root {
+                if let Some(position) = options.position {
+                    spawned.transform.position = position;
+                    spawned.exact_position = position.into();
+                }
                 let transform = &mut spawned.transform;
-                transform.position = options.position.unwrap_or(transform.position);
                 transform.rotation_deg = options.rotation_deg.unwrap_or(transform.rotation_deg);
                 transform.scale = options.scale.unwrap_or(transform.scale);
             }
             self.objects.push(spawned);
             self.world_matrices.push(Mat4::IDENTITY);
             self.world_rotations.push(Quat::IDENTITY);
+            self.exact_caches.push(ExactCache::UNKNOWN);
             self.dirty.push(false);
             self.last_valid_local_lights
                 .push(LastValidLocalLights::default());
@@ -2509,6 +2623,7 @@ impl World {
         }
         retain_unmarked(&mut self.world_matrices, &removed);
         retain_unmarked(&mut self.world_rotations, &removed);
+        retain_unmarked(&mut self.exact_caches, &removed);
         retain_unmarked(&mut self.dirty, &removed);
         self.any_dirty = self.dirty.contains(&true);
         retain_unmarked(&mut self.last_valid_local_lights, &removed);
@@ -2610,6 +2725,7 @@ fn world_object(
         layer: object.layer,
         is_static: object.is_static,
         transform: object.transform.into(),
+        exact_position: object.transform.position,
         mesh_renderer: object.mesh_renderer.clone(),
         terrain: object.terrain.clone(),
         lod_group: object.lod_group.clone(),
@@ -2690,6 +2806,28 @@ fn calculate_world_rotations(
     world_rotations
 }
 
+/// Точные положения объектов в том же порядке, что и [`calculate_world_matrices`].
+pub(crate) fn calculate_exact_caches(
+    poses: impl IntoIterator<Item = (LocalTransform, ScenePosition)>,
+    parents: &[Option<usize>],
+    order: &[usize],
+) -> Vec<ExactCache> {
+    let poses = poses.into_iter().collect::<Vec<_>>();
+    let mut caches = vec![ExactCache::UNKNOWN; poses.len()];
+    for &index in order {
+        let (transform, position) = poses[index];
+        ExactCache::update(
+            &mut caches,
+            index,
+            parents[index],
+            position,
+            transform.rotation_deg,
+            transform.scale,
+        );
+    }
+    caches
+}
+
 fn rotation_quat(transform: LocalTransform) -> Quat {
     let rotation = transform.rotation_deg * (std::f32::consts::PI / 180.0);
     Quat::from_euler(EulerRot::YXZ, rotation.y, rotation.x, rotation.z).normalize()
@@ -2764,6 +2902,8 @@ mod spawn_tests;
 mod component_tests;
 #[cfg(test)]
 mod dirty_tests;
+#[cfg(test)]
+mod exact_tests;
 #[cfg(test)]
 mod hierarchy_tests;
 #[cfg(test)]

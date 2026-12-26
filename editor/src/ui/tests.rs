@@ -8,6 +8,7 @@ mod appearance_tests;
 mod backdrop_tests;
 mod dock_pins;
 mod material_form;
+mod precise_position;
 mod spline_tools;
 mod workflow_panels;
 mod workspace_panels;
@@ -194,7 +195,7 @@ fn harness_with_cube() -> (Harness, String) {
         .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
         .unwrap();
     let mut transform = scene.object(&id).unwrap().transform;
-    transform.position = CUBE_POSITION.to_array();
+    transform.position = CUBE_POSITION.into();
     scene
         .set_transforms(&[(id.clone(), transform)], None)
         .unwrap();
@@ -324,7 +325,13 @@ fn dragging_the_move_handle_moves_along_the_axis_as_one_undo_step() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let position = harness.scene().object(&id).unwrap().transform.position;
+    let position = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array();
     assert!(position[1] > 0.1, "{position:?}");
     assert_eq!(position[0], CUBE_POSITION.x);
     assert_eq!(position[2], CUBE_POSITION.z);
@@ -392,7 +399,15 @@ fn ctrl_click_builds_a_group_that_the_move_handle_drags_as_one_undo_step() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let y = |harness: &Harness, id: &str| harness.scene().object(id).unwrap().transform.position;
+    let y = |harness: &Harness, id: &str| {
+        harness
+            .scene()
+            .object(id)
+            .unwrap()
+            .transform
+            .position
+            .to_array()
+    };
     let (a, b) = (y(&harness, &first), y(&harness, &second));
     assert!(a[1] > 0.1, "{a:?}");
     assert!((a[1] - b[1]).abs() < 1e-5, "{a:?} {b:?}");
@@ -416,7 +431,13 @@ fn enabled_snapping_moves_the_object_in_whole_steps() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let y = harness.scene().object(&id).unwrap().transform.position[1];
+    let y = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array()[1];
     assert!(y >= 0.5, "{y}");
     assert!((y / 0.5 - (y / 0.5).round()).abs() < 1e-4, "{y}");
 }
@@ -1669,7 +1690,7 @@ fn losing_the_selection_mid_drag_starts_a_new_history_entry() {
 
     let key = format!("{id}/gizmo");
     let moved = engine_scene::SceneTransform {
-        position: [9.0, 9.0, 9.0],
+        position: [9.0, 9.0, 9.0].into(),
         ..dragged
     };
     harness
@@ -1746,7 +1767,13 @@ fn dropping_a_model_on_the_scene_places_it_on_the_floor_under_the_cursor() {
     );
 
     let id = harness.state.pending_frame.clone().unwrap();
-    let position = harness.scene().object(&id).unwrap().transform.position;
+    let position = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array();
     assert_eq!(position[1], 0.0);
     let [width, height] = harness.state.scene_view.size;
     let view_projection = harness.state.camera.camera().view_projection(width, height);

@@ -27,7 +27,7 @@ use engine_scene::{
     MIX_SNAPSHOT_EXTENSION, MaterialAlphaMode, MaterialAsset, MaterialOverride, MeshRenderer,
     ObjectHandle, ParticleEmitterComponent, PrefabTemplate, SceneDocument, SceneError, ShaderAsset,
     ShaderColorSpace, ShaderLighting, ShaderPropertyKind, SoundEventCatalog, TextureFallback,
-    World, expand,
+    World, expand, precision_warnings,
 };
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
 use engine_scene_render::billboard::Billboard;
@@ -461,6 +461,13 @@ pub(crate) fn load_scene_interruptible(
         load_fast_prefabs(resources, &mut expanded, &instanced),
         interrupted,
     )?;
+    let templates = prefabs
+        .templates
+        .iter()
+        .map(|(path, template)| (path.as_str(), template.as_ref()));
+    for warning in precision_warnings(&expanded, templates, &instanced) {
+        log::warn!("[scene] {warning}");
+    }
     check_scene_interrupted(interrupted)?;
     let ui = classify_scene_load(
         load_ui(

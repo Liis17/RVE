@@ -1295,6 +1295,17 @@ impl EditorState {
         }
     }
 
+    /// Выводит предупреждение о точности позиций открытой сцены, не больше одного раза.
+    pub fn warn_scene_precision(&mut self) {
+        if let Some(warning) = self
+            .scene
+            .as_mut()
+            .and_then(EditorScene::take_precision_warning)
+        {
+            self.log.warn(warning.to_string());
+        }
+    }
+
     pub fn create_object(&mut self, kind: &NewObject, parent: Option<&str>) {
         if let NewObject::Primitive(primitive) = kind {
             if self.is_playing() || self.scene.is_none() {

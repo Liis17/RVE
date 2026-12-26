@@ -4491,6 +4491,7 @@ impl WindowHandler for EditorApp {
             return false;
         }
         self.autosave_tick();
+        self.state.warn_scene_precision();
         let previews_pending = self.state.previews.has_pending();
         let build_output = self.poll_build();
         let scripts_output = self.poll_scripts_build();
@@ -5415,7 +5416,10 @@ mod tests {
                 crate::terrain_edit::grey_albedo_png()?,
                 [0.0; 3],
             )?;
-            Ok(())
+            let id = scene.create_object(&crate::scene_edit::NewObject::Empty, None)?;
+            let mut transform = scene.object(&id).unwrap().transform;
+            transform.position = transform.position.with_axis_meters(0, 600.1).unwrap();
+            scene.set_transform(&id, transform, None)
         });
 
         app.start_play_now();
@@ -5431,6 +5435,7 @@ mod tests {
             .next()
             .expect("scene autosave written before process launch");
         assert!(autosave.contents.contains("PlayTest.rveterrain"));
+        assert!(autosave.contents.contains("position_parts"));
         assert!(root.join("Assets/Terrains/PlayTest.rveterrain").is_file());
         assert!(root.join("Assets/Terrains/PlayTest.png").is_file());
         let chunk_path = engine_terrain::TerrainDesc::chunk_path(

@@ -26,6 +26,7 @@ pub mod network;
 pub mod params;
 pub mod particles;
 pub mod physics_material;
+pub mod position;
 pub mod post_process;
 pub mod prefab;
 pub mod ribbon;
@@ -120,6 +121,8 @@ pub use terrain::{TerrainComponent, TerrainInstance};
 pub use trail::{TrailCommand, TrailPoint, TrailState, trail_alpha};
 pub use ui_canvas::UiCanvasComponent;
 
+pub use engine_core::position::WorldPosition;
+
 pub use camera_settings::{
     AntiAliasing, CameraColorSettings, CameraRenderSettings, CameraSettings, CameraSettingsError,
     ProjectionSettings, Tonemapper,
@@ -135,6 +138,7 @@ pub use document::{
     ScreenShaderRef, ScreenShaderStage, SpotLightComponent,
 };
 pub use params::{ComponentKind, ParamKind, ParamSchema, ParamSpec};
+pub use position::{PRECISION_TOLERANCE_M, ScenePosition};
 pub use post_process::{
     AmbientOcclusionQuality, AmbientOcclusionSettings, BloomSettings, ChromaticAberrationSettings,
     ColorGradingSettings, DepthOfFieldSettings, ExposureMode, ExposureSettings, FilmGrainSettings,
@@ -144,10 +148,10 @@ pub use post_process::{
 pub use prefab::{
     Expansion, HeavyParamsOverride, LiteParamsOverride, MeshRendererOverride, ObjectOrigin,
     PrefabInstance, PrefabOverride, PrefabTemplate, TransformOverride, apply_override, expand,
-    expand_without_overrides,
+    expand_without_overrides, precision_warnings,
 };
 pub use world::{
-    EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState,
+    EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState, LocalPose,
     LocalTransform, LodSelector, LodSphere, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance,
     ObjectEdit, ObjectHandle, ParticleEmitterInstance, ParticleMeshInstance, SceneFrame,
     SceneReplacement, SceneWarning, SpawnOptions, World, WorldObject, quat_from_yxz_degrees,

@@ -358,7 +358,7 @@ pub(super) fn show(
             && let Some(ray) = pointer.and_then(|pointer| view.ray(pointer))
             && let Some(poses) = drag.update(ray, step)
         {
-            let position = Vec3::from_array(poses[0].1.position);
+            let position = Vec3::from_array(poses[0].1.position.to_array());
             // У объекта с нулевым масштабом мировое смещение не переводится в локальное.
             if position.is_finite() {
                 let point = move_part(start, part, position, !modifiers.shift);
@@ -443,7 +443,7 @@ pub(super) fn show(
         let target = DragTarget {
             id,
             start: engine_scene::SceneTransform {
-                position: local.to_array(),
+                position: local.into(),
                 ..Default::default()
             },
             parent_world: matrix,

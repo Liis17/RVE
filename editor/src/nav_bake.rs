@@ -286,7 +286,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .edit_object("floor", None, |object| {
-                object.transform.position[0] = 1.0;
+                object.transform.position = [1.0, 0.0, 0.0].into();
                 Ok(())
             })
             .unwrap();

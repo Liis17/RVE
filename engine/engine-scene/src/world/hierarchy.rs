@@ -4,10 +4,12 @@
 //! на момент вызова, а не кэш последнего кадра. Изменения активности поддерева копятся в
 //! очереди [`World::take_activity_changes`]: по ней физика и звук переключают тела и источники.
 
-use super::{LocalTransform, ObjectHandle, World, WorldObject, topological_order};
+use super::{LocalPose, LocalTransform, ObjectHandle, World, WorldObject, topological_order};
 use crate::document::{LAYER_COUNT, RigidBodyKind, SceneError, valid_ascii_name};
 use crate::params::ComponentKind;
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use crate::position::{ExactFrame, ScenePosition, local_basis, merge_axes};
+use engine_core::position::WorldPosition;
+use glam::{DMat3, DVec3, EulerRot, Mat4, Quat, Vec3};
 use std::collections::HashSet;
 
 /// Изменение мира, которое скрипт ставит в очередь транзакции. Применяется через
@@ -118,8 +120,11 @@ impl World {
         Ok(())
     }
 
-    /// Меняет родителя. `keep_world` сохраняет мировую позу, пересчитывая локальную трансформацию;
-    /// при этом сдвиг, вызванный неравномерным масштабом родителя, не восстанавливается точно.
+    /// Меняет родителя. `keep_world` сохраняет точную мировую позицию объекта и локальные позиции
+    /// всех потомков. Если базисы поворота и масштаба прежнего и нового родителя равны, локальные
+    /// поворот и масштаб не меняются ни в одном бите. Иначе они пересчитываются из матрицы `f32`:
+    /// округление и сдвиг, вызванный неравномерным масштабом родителя, могут сместить дальних
+    /// потомков в мире.
     ///
     /// Отказывает для циклов, родителя-самого объекта, dynamic rigid body и character controller
     /// (они остаются корнями), сохраняемого объекта (`keep_on_load` только у корней) и для переноса
@@ -168,20 +173,8 @@ impl World {
             return Err(self.object_error(index, "нельзя скрыть объект с активной камерой"));
         }
 
-        let transform = if keep_world {
-            let parent_matrix =
-                parent_index.map_or(Mat4::IDENTITY, |parent| self.fresh_world_matrix(parent));
-            let inverse = parent_matrix.inverse();
-            if !inverse.is_finite() {
-                return Err(self.object_error(index, "мировая матрица родителя вырождена"));
-            }
-            let local = local_from_matrix(inverse * self.fresh_world_matrix(index));
-            if !transform_is_finite(local) {
-                return Err(
-                    self.object_error(index, "мировая поза объекта не переносится в локальную")
-                );
-            }
-            Some(local)
+        let pose = if keep_world {
+            Some(self.pose_under_parent(index, parent_index)?)
         } else {
             None
         };
@@ -201,25 +194,146 @@ impl World {
 
         let before = self.subtree_activity(handle);
         self.objects[index].parent = parent;
-        if let Some(transform) = transform {
-            self.objects[index].transform = transform;
+        if let Some(pose) = pose {
+            self.write_pose(index, pose);
         }
         self.topological_order = order;
+        self.exact_caches[index].forget_basis();
         self.mark_dirty(index);
         self.recalculate_world_matrices();
         self.record_activity(&before);
         Ok(())
     }
 
-    /// Ставит мировую позицию, пересчитывая локальную относительно родителя.
+    /// Локальная поза, сохраняющая мировую позу объекта под родителем `parent`.
+    fn pose_under_parent(
+        &self,
+        index: usize,
+        parent: Option<usize>,
+    ) -> Result<LocalPose, SceneError> {
+        let parent_matrix = parent.map_or(Mat4::IDENTITY, |parent| self.fresh_world_matrix(parent));
+        let inverse = parent_matrix.inverse();
+        if !inverse.is_finite() {
+            return Err(self.object_error(index, "мировая матрица родителя вырождена"));
+        }
+        let old_parent = self
+            .parent_index(index)
+            .map(|old| self.fresh_exact_frame(old));
+        let new_parent = parent.map(|new| self.fresh_exact_frame(new));
+        let basis = |frame: &Option<ExactFrame>| frame.map_or(DMat3::IDENTITY, |f| f.basis);
+        let same_basis = basis(&old_parent) == basis(&new_parent);
+        let current = self.pose_at(index);
+        if same_basis {
+            let origin = ExactFrame::origin();
+            let shift = new_parent
+                .unwrap_or(origin)
+                .relative_to(&old_parent.unwrap_or(origin));
+            if shift == Some(DVec3::ZERO) {
+                return Ok(current);
+            }
+        }
+
+        let mut local = local_from_matrix(inverse * self.fresh_world_matrix(index));
+        if same_basis {
+            local.rotation_deg = current.transform.rotation_deg;
+            local.scale = current.transform.scale;
+        }
+        if !transform_is_finite(local) {
+            return Err(self.object_error(index, "мировая поза объекта не переносится в локальную"));
+        }
+        let object = self.fresh_exact_frame(index);
+        let known = object.position().is_some()
+            && new_parent.is_none_or(|parent| parent.position().is_some());
+        let position = match object.local_position(new_parent.as_ref()) {
+            Some(position) => position.into(),
+            None if known => {
+                return Err(self.object_error(
+                    index,
+                    "локальная позиция объекта вне диапазона точных координат",
+                ));
+            }
+            // Позиция f32 вне диапазона точных координат переносится прежним расчётом.
+            None => local.position.into(),
+        };
+        Ok(current.with_transform(local).with_position(position))
+    }
+
+    /// Точная локальная позиция; `None`, если хендл не жив или `f32` вне диапазона точных
+    /// координат.
+    pub fn exact_local_position(&self, handle: ObjectHandle) -> Option<WorldPosition> {
+        self.object(handle)?.exact_position.exact()
+    }
+
+    /// Точная мировая позиция из кеша, как [`World::world_matrix`]. От переноса матрицы `f32`
+    /// она может отличаться. `None`, если хендл не жив или позиция не вычислима.
+    pub fn exact_world_position(&self, handle: ObjectHandle) -> Option<WorldPosition> {
+        self.exact_caches[self.dense(handle)?].position()
+    }
+
+    /// Точная мировая позиция по текущим локальным трансформациям, без ожидания пересчёта кеша.
+    pub fn current_exact_world_position(&self, handle: ObjectHandle) -> Option<WorldPosition> {
+        self.fresh_exact_frame(self.dense(handle)?).position()
+    }
+
+    /// Явно задаёт точную локальную позицию, даже если её `f32` совпадает с текущим. Отказывает,
+    /// если мировая позиция объекта после этого не вычислима; мир при отказе не меняется.
+    pub fn set_exact_local_position(
+        &mut self,
+        handle: ObjectHandle,
+        position: WorldPosition,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        self.reject_static(index)?;
+        self.write_exact_position(index, position)
+    }
+
+    /// Явно задаёт точную мировую позицию, пересчитывая локальную через точный базис родителя.
+    /// Мир при отказе не меняется.
+    pub fn set_exact_world_position(
+        &mut self,
+        handle: ObjectHandle,
+        position: WorldPosition,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        self.reject_static(index)?;
+        let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
+        let local = ExactFrame::at(position)
+            .local_position(parent.as_ref())
+            .ok_or_else(|| {
+                self.object_error(index, "мировая позиция не переносится в систему родителя")
+            })?;
+        self.write_exact_position(index, local)
+    }
+
+    fn write_exact_position(
+        &mut self,
+        index: usize,
+        position: WorldPosition,
+    ) -> Result<(), SceneError> {
+        let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
+        let position = ScenePosition::from(position);
+        if ExactFrame::new(parent.as_ref(), position, DMat3::IDENTITY)
+            .position()
+            .is_none()
+        {
+            return Err(self.object_error(index, "точная мировая позиция объекта не вычислима"));
+        }
+        let pose = self.pose_at(index).with_position(position);
+        self.write_pose(index, pose);
+        Ok(())
+    }
+
+    /// Ставит мировую позицию, пересчитывая локальную относительно родителя. Ось, которая не
+    /// отличается от [`World::world_position`], сохраняет точное мировое значение.
     pub fn set_world_position(
         &mut self,
         handle: ObjectHandle,
         position: Vec3,
     ) -> Result<(), SceneError> {
         let index = self.live_index_or_error(handle)?;
-        self.objects[index].transform.position = self.local_position_for_world(index, position)?;
-        self.mark_dirty(index);
+        let position = self.local_position_for_world(index, position)?;
+        let pose = self.pose_at(index).with_position(position);
+        self.write_pose(index, pose);
         Ok(())
     }
 
@@ -233,7 +347,11 @@ impl World {
         self.local_position_for_world(index, position).map(|_| ())
     }
 
-    fn local_position_for_world(&self, index: usize, position: Vec3) -> Result<Vec3, SceneError> {
+    fn local_position_for_world(
+        &self,
+        index: usize,
+        position: Vec3,
+    ) -> Result<ScenePosition, SceneError> {
         self.reject_static(index)?;
         if !position.is_finite() {
             return Err(self.object_error(index, "мировая позиция должна быть конечной"));
@@ -249,7 +367,19 @@ impl World {
         if !local.is_finite() {
             return Err(self.object_error(index, "локальная позиция объекта не конечна"));
         }
-        Ok(local)
+        let shown = self.fresh_world_matrix(index).w_axis.truncate().to_array();
+        let next = position.to_array();
+        if shown.map(f32::to_bits) == next.map(f32::to_bits) {
+            return Ok(self.objects[index].exact_position);
+        }
+        let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
+        let exact = self
+            .fresh_exact_frame(index)
+            .position()
+            .and_then(|current| merge_axes(current, shown, next))
+            .and_then(|target| ExactFrame::at(target).local_position(parent.as_ref()));
+        // Вне диапазона точных координат остаётся прежний расчёт f32.
+        Ok(exact.map_or_else(|| local.into(), ScenePosition::from))
     }
 
     /// Мировая матрица по текущим локальным трансформациям. В отличие от [`World::world_matrix`] не
@@ -452,6 +582,17 @@ impl World {
             Some(parent) => self.fresh_world_matrix(parent) * local,
             None => local,
         }
+    }
+
+    /// Точное положение по текущим локальным трансформациям, без кэша.
+    fn fresh_exact_frame(&self, index: usize) -> ExactFrame {
+        let object = &self.objects[index];
+        let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
+        ExactFrame::new(
+            parent.as_ref(),
+            object.exact_position,
+            local_basis(object.transform.rotation_deg, object.transform.scale),
+        )
     }
 
     fn fresh_world_rotation(&self, index: usize) -> Quat {
