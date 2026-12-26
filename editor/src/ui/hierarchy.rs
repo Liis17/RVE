@@ -151,7 +151,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     }
     ui.add_space(3.0);
     chrome::search(ui, &mut state.hierarchy_filter, ui.available_width());
-    chrome::section(ui, "Scene objects");
+    chrome::section(
+        ui,
+        if state.viewer.is_some() {
+            "Prefab"
+        } else {
+            "Scene objects"
+        },
+    );
     let Some(scene) = state.scene.as_ref() else {
         return;
     };
@@ -573,7 +580,7 @@ fn apply(state: &mut EditorState, command: Command, rows: &Rows) {
         Command::Unpack(id) => {
             state.edit_scene(|scene| scene.unpack(&id));
         }
-        Command::OpenPrefab(path) => state.action(Action::OpenScene(Some(path))),
+        Command::OpenPrefab(path) => state.action(Action::OpenAsset(path)),
     }
 }
 

@@ -281,8 +281,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         spline_tools::hide(state);
         return;
     };
-    let brush_taken = terrain_tools::show(ui, state, &response, &markers, view_projection, rect);
-    let asset_owns_pointer = scene_asset_drag(ui, state, &response, &markers, view_projection);
+    let preview = state.asset_preview();
+    let brush_taken =
+        !preview && terrain_tools::show(ui, state, &response, &markers, view_projection, rect);
+    let asset_owns_pointer =
+        !preview && scene_asset_drag(ui, state, &response, &markers, view_projection);
     draw_markers(ui, &markers, view_projection, rect);
     let chunk_markers = collect_chunk_markers(state, &markers, view_projection, rect);
     draw_chunk_markers(ui, rect, &chunk_markers);
@@ -300,7 +303,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         || asset_owns_pointer
         || chunk_marker_taken
         || spline_tools::show(ui, state, &response, view_projection, rect)
-        || handle_gizmo(ui, state, &response, view_projection, rect);
+        || (!preview && handle_gizmo(ui, state, &response, view_projection, rect));
     if !gizmo_taken
         && response.clicked()
         && let Some(pointer) = response.interact_pointer_pos()
@@ -639,12 +642,14 @@ struct Marker {
 fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
     let camera = state.camera.camera();
     let drawn_lod = std::mem::take(&mut state.scene_pick_lod);
+    let viewing = state.viewer.is_some();
     let world = state.world_mut();
     let markers = world.map(|world| {
         world.recalculate_world_matrices();
         world
             .objects()
             .iter()
+            .filter(|object| !viewing || object.id != crate::state::EDITOR_CAMERA_ID)
             .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
             .filter_map(|object| {
                 let matrix = world.world_matrix(object.handle)?;
@@ -926,7 +931,7 @@ const BOX_EDGES: [(usize, usize); 12] = [
 ];
 
 /// Мировые вершины границ модели; бит 0 индекса выбирает X, бит 1 — Y, бит 2 — Z.
-fn box_corners(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> [Vec3; 8] {
+pub(super) fn box_corners(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> [Vec3; 8] {
     std::array::from_fn(|index| {
         let pick = |axis: usize| {
             if index & (1 << axis) == 0 {
@@ -1059,6 +1064,7 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
     } else {
         rect.width() / rect.height().max(1.0)
     };
+    let viewing = state.viewer.is_some();
     let Some(world) = state.world_mut() else {
         return;
     };
@@ -1073,6 +1079,9 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             || object.particle_emitter.is_some()
             || object.trail_renderer.is_some()
     }) {
+        if viewing && object.id == crate::state::EDITOR_CAMERA_ID {
+            continue;
+        }
         if world.active_in_hierarchy(object.handle) != Some(true) {
             continue;
         }
@@ -1259,6 +1268,7 @@ impl ScenePick {
         let marker_selected = nearest_hit(marker);
         let ray = pointer_ray(view_projection, rect, pointer);
         let mut chunk_hit = None;
+        let mut mesh_hit = None;
         let selected = marker_selected.or_else(|| {
             let ray = ray?;
             let local = (pointer - rect.min) / rect.size();
@@ -1288,9 +1298,20 @@ impl ScenePick {
                 state.log.error(message);
             }
             let hit = hit?;
+            mesh_hit = hit.part;
             chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
             Some(hit.marker.id.clone())
         });
+        if state.asset_preview()
+            && let Some(viewer) = &mut state.viewer
+        {
+            use crate::asset_viewer::Selection;
+            viewer.selection = chunk_hit
+                .map(|(_, coord)| Selection::Chunk(coord))
+                .or_else(|| mesh_hit.map(Selection::Mesh))
+                .unwrap_or(Selection::Root);
+            return;
+        }
         if let Some(scene) = &mut state.scene {
             state.inspected_asset = None;
             apply_click_selection(scene, selected.as_deref(), modifiers);

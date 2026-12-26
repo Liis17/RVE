@@ -948,19 +948,19 @@ fn tile(
             crate::ui_editor::open(state, &entry.path);
         } else if !entry.is_dir && is_pad_preset(&entry.path) {
             state.open_pad_preset(&entry.path);
-        } else if !entry.is_dir && crate::assets_fs::is_tree(&entry.path) {
-            crate::tree_edit::open(state, &entry.path);
         } else if entry.is_dir {
             navigate(state, &entry.path);
-        } else if matches!(
-            AssetKind::of(&entry.path),
-            AssetKind::Scene | AssetKind::Prefab
-        ) {
+        } else if AssetKind::of(&entry.path) == AssetKind::Scene {
             state.action(Action::OpenScene(Some(entry.path.clone())));
         } else if matches!(
             AssetKind::of(&entry.path),
-            AssetKind::Material | AssetKind::Shader
-        ) && let Some(project) = state.project.as_ref()
+            AssetKind::Prefab | AssetKind::Material | AssetKind::Terrain
+        ) || crate::assets_fs::is_tree(&entry.path)
+            || entry.path.to_ascii_lowercase().ends_with(".fbx")
+        {
+            state.action(Action::OpenAsset(entry.path.clone()));
+        } else if AssetKind::of(&entry.path) == AssetKind::Shader
+            && let Some(project) = state.project.as_ref()
             && let Err(error) = state.external_editor.open(project, &entry.path)
         {
             state.log.error(error);
@@ -1613,8 +1613,11 @@ pub fn find_references(state: &mut EditorState, path: &str) -> AssetReferences {
     }
     let on_disk = |source: &ReferenceSource| scan.references.iter().any(|r| &r.source == source);
     let mut unsaved = Vec::new();
-    if let Some(scene) = state.scene.as_ref().filter(|scene| scene.is_dirty())
-        && scene.count_asset_references(&remap) > 0
+    for scene in state
+        .scene
+        .iter()
+        .chain(state.viewer.iter().filter_map(|v| v.scene.as_ref()))
+        .filter(|s| s.is_dirty() && s.count_asset_references(&remap) > 0)
     {
         let source = scene
             .path()
@@ -1716,30 +1719,41 @@ fn follow_rename(
             .join(", ");
         state.log.info(format!("Обновлены ссылки: {list}"));
     }
-    if let Some(scene) = state.scene.as_mut() {
+    if let Some(viewer) = &mut state.viewer
+        && let Some(mapped) = remap.map_asset_path(&viewer.path)
+    {
+        viewer.path = mapped;
+    }
+    let preview = state.asset_preview();
+    for (scene, synthetic) in state.scene.iter_mut().map(|scene| (scene, preview)).chain(
+        state
+            .viewer
+            .iter_mut()
+            .filter_map(|v| v.scene.as_mut())
+            .map(|scene| (scene, false)),
+    ) {
+        let update_references = update_references || synthetic;
         if let Err(error) = scene.follow_rename(remap, update_references) {
             state
                 .log
                 .error(format!("Загруженные тирейны не обновлены: {error}"));
         }
         if update_references {
-            let on_disk = scene.path().is_some_and(|path| {
-                written.contains(&ReferenceSource::Asset(path.as_str().to_owned()))
-            });
+            let on_disk = synthetic
+                || scene.path().is_some_and(|path| {
+                    written.contains(&ReferenceSource::Asset(path.as_str().to_owned()))
+                });
             if let Err(error) = scene.remap_asset_paths(remap, on_disk) {
                 state
                     .log
                     .error(format!("Ссылки открытой сцены не обновлены: {error}"));
             }
         }
-    }
-    if update_references
-        && let Some(scene) = state.scene.as_mut()
-        && let Some(project) = &state.project
-    {
-        scene
-            .terrains_mut()
-            .remap_saved_generators(remap, written, project.assets_dir.root());
+        if update_references && let Some(project) = &state.project {
+            scene
+                .terrains_mut()
+                .remap_saved_generators(remap, written, project.assets_dir.root());
+        }
     }
     if update_references && let Some(prefabs) = state.project_prefabs.as_mut() {
         prefabs.remap_paths(remap, written.contains(&ReferenceSource::ProjectPrefabs));
@@ -1747,18 +1761,21 @@ fn follow_rename(
 }
 
 fn ensure_terrain_assets_clean(state: &EditorState, paths: &[&str]) -> Result<(), String> {
-    let Some(scene) = &state.scene else {
-        return Ok(());
-    };
-    for path in paths {
-        for slot in scene.terrains().touched_by(path) {
-            if let Some(terrain) = scene.terrains().by_slot(slot)
-                && terrain.is_dirty()
-            {
-                return Err(format!(
-                    "Нельзя переместить или удалить {path}: тирейн {} содержит несохранённые изменения",
-                    terrain.path()
-                ));
+    for scene in state
+        .scene
+        .iter()
+        .chain(state.viewer.iter().filter_map(|v| v.scene.as_ref()))
+    {
+        for path in paths {
+            for slot in scene.terrains().touched_by(path) {
+                if let Some(terrain) = scene.terrains().by_slot(slot)
+                    && terrain.is_dirty()
+                {
+                    return Err(format!(
+                        "Нельзя переместить или удалить {path}: тирейн {} содержит несохранённые изменения",
+                        terrain.path()
+                    ));
+                }
             }
         }
     }
@@ -1768,6 +1785,39 @@ fn ensure_terrain_assets_clean(state: &EditorState, paths: &[&str]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_viewer_follows_fbx_rename_without_external_references() {
+        let mut state = EditorState::new(None);
+        state.park_scene("box.fbx".into());
+        state.scene = Some(
+            crate::scene_edit::EditorScene::asset_preview(
+                engine_files::VirtualPath::parse("box.fbx").unwrap(),
+                std::path::Path::new("."),
+            )
+            .unwrap(),
+        );
+        follow_rename(
+            &mut state,
+            &PathRemap::new("box.fbx", "cube.fbx"),
+            &[],
+            false,
+        );
+        let scene = state.scene.as_ref().unwrap();
+        assert_eq!(state.viewer.as_ref().unwrap().path, "cube.fbx");
+        assert_eq!(
+            scene
+                .object("asset")
+                .unwrap()
+                .mesh_renderer
+                .as_ref()
+                .unwrap()
+                .model
+                .as_str(),
+            "cube.fbx"
+        );
+        assert!(!scene.is_dirty());
+    }
 
     #[test]
     fn dirty_terrain_blocks_moving_or_deleting_its_manifest_chunks_and_textures() {

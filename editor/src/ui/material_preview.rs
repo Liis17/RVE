@@ -15,9 +15,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ui.separator();
         ui.label(
             state
-                .material_preview_asset
-                .as_deref()
-                .or(state.inspected_material())
+                .inspected_material()
+                .or(state.material_preview_asset.as_deref())
                 .unwrap_or("Select a material or shader"),
         );
     });

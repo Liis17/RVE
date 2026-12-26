@@ -385,6 +385,51 @@ impl EditorScene {
         Self::from_document(document, None, no_prefabs())
     }
 
+    /// Служебный документ для существующего рендера. Камера нужна World, но не входит
+    /// в иерархию ресурса. У документа нет пути, истории создания или файла сцены.
+    pub fn asset_preview(path: VirtualPath, assets: &Path) -> Result<Self, String> {
+        let mut document = SceneDocument::parse(
+            "preview",
+            "[[objects]]\nid='__editor_camera'\n[objects.camera]",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut object = SceneObject {
+            id: "asset".into(),
+            ..Default::default()
+        };
+        let mut terrains = EditorTerrains::default();
+        match engine_scene::AssetKind::of(path.as_str()) {
+            engine_scene::AssetKind::Terrain => {
+                terrains.load_path(assets, path.as_str())?;
+                ensure_asset(&mut document, &path);
+                object.is_static = true;
+                object.terrain = Some(TerrainComponent {
+                    terrain: path,
+                    casts_shadow: true,
+                    collides: true,
+                    physics_material: None,
+                    stream_distance: None,
+                    resolved_material: None,
+                });
+            }
+            engine_scene::AssetKind::Model if !crate::assets_fs::is_tree(path.as_str()) => {
+                ensure_asset(&mut document, &path);
+                object.mesh_renderer = Some(MeshRenderer {
+                    model: path,
+                    texture: None,
+                    material: None,
+                    materials: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+        document.objects.push(object);
+        let mut scene = Self::from_document(document, None, no_prefabs())?;
+        scene.terrains = terrains;
+        scene.select(Some("asset"));
+        Ok(scene)
+    }
+
     /// Разбирает сцену или, для пути `.rveprefab`, префаб.
     pub fn parse(path: VirtualPath, contents: &str, loader: PrefabLoader) -> Result<Self, String> {
         let document = parse_document(&path, contents).map_err(|error| error.to_string())?;

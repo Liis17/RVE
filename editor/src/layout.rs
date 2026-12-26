@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 )]
 pub enum Tab {
     Scene,
+    /// Временная вкладка, открываемая только из ресурса.
+    AssetViewer,
     Game,
     Hierarchy,
     Inspector,
@@ -52,6 +54,7 @@ impl Tab {
     pub fn title(self) -> &'static str {
         match self {
             Self::Scene => "Scene",
+            Self::AssetViewer => "Asset Viewer",
             Self::Game => "Game",
             Self::Hierarchy => "Hierarchy",
             Self::Inspector => "Inspector",
@@ -100,6 +103,28 @@ pub fn open_tree_editor(dock: &mut DockState<Tab>, screen: egui::Rect) {
     if let Some(path) = dock.find_tab(&Tab::TreeEditor) {
         dock.set_focused_node_and_surface(path.node_path());
         let _ = dock.set_active_tab(path);
+    }
+}
+
+pub fn focus_asset(dock: &mut DockState<Tab>) {
+    if !is_open(dock, Tab::AssetViewer) {
+        if let Some(path) = dock
+            .find_tab(&Tab::Scene)
+            .or_else(|| dock.find_tab(&Tab::Game))
+        {
+            dock.set_focused_node_and_surface(path.node_path());
+        }
+        dock.push_to_focused_leaf(Tab::AssetViewer);
+    }
+    if let Some(path) = dock.find_tab(&Tab::AssetViewer) {
+        let _ = dock.set_active_tab(path);
+        dock.set_focused_node_and_surface(path.node_path());
+    }
+}
+
+pub fn remove_asset(dock: &mut DockState<Tab>) {
+    if let Some(path) = dock.find_tab(&Tab::AssetViewer) {
+        dock.remove_tab(path);
     }
 }
 
@@ -178,6 +203,9 @@ pub fn show_dock(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockStat
             None => {}
         }
     }
+    if state.viewer.is_some() && !is_open(dock, Tab::AssetViewer) {
+        state.action(crate::state::Action::CloseAsset);
+    }
     if locked_drag {
         ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
     }
@@ -193,6 +221,13 @@ impl TabViewer for EditorTabs<'_> {
     type Tab = Tab;
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        if *tab == Tab::AssetViewer
+            && let Some(viewer) = &self.state.viewer
+        {
+            let name = viewer.path.rsplit('/').next().unwrap_or(&viewer.path);
+            let dirty = if self.state.viewer_dirty() { " *" } else { "" };
+            return format!("{name}{dirty}").into();
+        }
         let title = if *tab == Tab::PadPresets
             && self
                 .state
@@ -204,8 +239,7 @@ impl TabViewer for EditorTabs<'_> {
         } else if *tab == Tab::Scene
             && self
                 .state
-                .scene
-                .as_ref()
+                .main_scene()
                 .is_some_and(|scene| scene.is_dirty())
         {
             "Scene*"
@@ -237,6 +271,9 @@ impl TabViewer for EditorTabs<'_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if *tab == Tab::Scene && response.clicked() && self.state.viewer.is_some() {
+            self.state.action(crate::state::Action::CloseAsset);
+        }
         if response.secondary_clicked() || egui::Popup::context_menu(response).is_open() {
             self.state.dock_pins.menu = Some((*tab, response.clone()));
         }
@@ -261,7 +298,34 @@ impl TabViewer for EditorTabs<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         match tab {
+            Tab::AssetViewer => ui::asset_viewer::show(ui, self.state),
+            Tab::Scene | Tab::Game if self.state.viewer.is_some() => {
+                if ui.button("← Back to Scene").clicked() {
+                    self.state.action(crate::state::Action::CloseAsset);
+                }
+            }
             Tab::Scene => ui::scene_view::show(ui, self.state),
+            Tab::Hierarchy if self.state.viewer.is_some() && !self.state.ui_authoring => {
+                ui::asset_viewer::hierarchy(ui, self.state)
+            }
+            Tab::Inspector if self.state.viewer.is_some() && !self.state.ui_authoring => {
+                ui::asset_viewer::inspector(ui, self.state)
+            }
+            Tab::MaterialPreview
+                if self
+                    .state
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|v| v.kind == engine_scene::AssetKind::Material) =>
+            {
+                ui.weak("Material open in Asset Viewer");
+            }
+            Tab::TreeEditor if self.state.viewing_tree() => {
+                ui.weak("Tree open in Asset Viewer");
+            }
+            Tab::SceneAssets if self.state.asset_preview() => {
+                ui.weak("Back to Scene to edit scene assets");
+            }
             Tab::Game => ui::game_view::show(ui, self.state),
             Tab::Hierarchy if self.state.ui_authoring => {
                 crate::ui_editor::show_hierarchy(ui, self.state)

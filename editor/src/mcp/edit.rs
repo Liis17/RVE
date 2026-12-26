@@ -120,6 +120,9 @@ pub(super) fn call(
     state: &mut EditorState,
 ) -> Result<Value, String> {
     require_project(state)?;
+    if state.asset_preview() {
+        return Err("scene edits are unavailable in asset previews".to_owned());
+    }
     if state.is_playing() {
         return Err("scene edits are unavailable during Play".to_owned());
     }
