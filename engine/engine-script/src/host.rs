@@ -4956,6 +4956,8 @@ mod scene_replace_tests;
 #[path = "host/script_ref_tests.rs"]
 mod script_ref_tests;
 #[cfg(test)]
+mod terrain_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod ui_tests;

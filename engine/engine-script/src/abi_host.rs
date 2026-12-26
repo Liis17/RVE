@@ -474,6 +474,8 @@ impl<'a> AbiCallContext<'a> {
             scene_wind: Some(host_scene_wind),
             scene_set_wind: Some(host_scene_set_wind),
             nav_find_path: Some(host_nav_find_path),
+            terrain_sample: Some(host_terrain_sample),
+            terrain_is_loaded: Some(host_terrain_is_loaded),
             physics_get_joint: self
                 .transaction
                 .physics_attached()
@@ -5385,6 +5387,81 @@ unsafe extern "C" fn host_scene_set_wind(
         }
     })
 }
+fn terrain_query(
+    context: &mut AbiCallContext<'_>,
+    object: u64,
+    x: f64,
+    z: f64,
+) -> Result<crate::terrain::TerrainQuery, u32> {
+    use rve_sdk::abi::{RVE_TERRAIN_INVALID_OBJECT, RVE_TERRAIN_INVALID_POINT};
+    let handle = engine_scene::ObjectHandle::from_abi(object).ok_or(RVE_TERRAIN_INVALID_OBJECT)?;
+    context
+        .transaction
+        .terrain_query(handle, x, z)
+        .map_err(|error| match error {
+            rve_sdk::terrain::TerrainError::InvalidPoint => RVE_TERRAIN_INVALID_POINT,
+            _ => RVE_TERRAIN_INVALID_OBJECT,
+        })
+}
+
+unsafe extern "C" fn host_terrain_sample(
+    ctx: *mut c_void,
+    object: u64,
+    x: f64,
+    z: f64,
+    flags: u32,
+    out: *mut rve_sdk::abi::RveTerrainSample,
+) -> u32 {
+    use rve_sdk::abi::*;
+    guarded(ctx, RVE_TERRAIN_UNAVAILABLE, |context| {
+        if out.is_null() || flags & !RVE_TERRAIN_ALLOW_APPROXIMATE != 0 {
+            return RVE_TERRAIN_INVALID_ARGUMENT;
+        }
+        let query = match terrain_query(context, object, x, z) {
+            Ok(q) => q,
+            Err(code) => return code,
+        };
+        let surface = match query.sample(flags & RVE_TERRAIN_ALLOW_APPROXIMATE != 0) {
+            Ok(s) => s,
+            Err(crate::TerrainMiss::Outside) => return RVE_TERRAIN_OUTSIDE,
+            Err(crate::TerrainMiss::NotLoaded) => return RVE_TERRAIN_NOT_LOADED,
+        };
+        let mut sample = RveTerrainSample {
+            height: surface.height,
+            normal: surface.normal.to_array(),
+            flags: if surface.approximate {
+                RVE_TERRAIN_APPROXIMATE
+            } else {
+                0
+            },
+            layer_count: surface.layers.len() as u32,
+            ..Default::default()
+        };
+        for (dest, (id, weight)) in sample.layers.iter_mut().zip(surface.layers) {
+            *dest = RveTerrainLayer {
+                id: id.into(),
+                weight,
+            };
+        }
+        // SAFETY: the guest supplies one writable sample for this synchronous call.
+        unsafe { out.write(sample) };
+        RVE_TERRAIN_OK
+    })
+}
+
+unsafe extern "C" fn host_terrain_is_loaded(ctx: *mut c_void, object: u64, x: f64, z: f64) -> u32 {
+    use rve_sdk::abi::*;
+    guarded(
+        ctx,
+        RVE_TERRAIN_UNAVAILABLE,
+        |context| match terrain_query(context, object, x, z) {
+            Ok(query) if query.is_loaded() => RVE_TERRAIN_OK,
+            Ok(_) => RVE_TERRAIN_NOT_LOADED,
+            Err(code) => code,
+        },
+    )
+}
+
 unsafe extern "C" fn host_nav_find_path(
     ctx: *mut c_void,
     from: *const [f32; 3],
@@ -5425,6 +5502,32 @@ mod tests {
     use crate::types::{ScriptCursor, ScriptEventLevel, ScriptInput};
     use engine_scene::{SceneDocument, World};
     use rve_sdk::abi::RveCameraSettings;
+
+    #[test]
+    fn terrain_abi_rejects_unknown_flags_and_null_output_without_writing() {
+        use rve_sdk::abi::{RVE_TERRAIN_INVALID_ARGUMENT, RveTerrainSample};
+        let events = EventQueue::default();
+        let mut transaction = ScriptTransaction::default();
+        let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene");
+        let host = context.host(ScriptTime::default());
+        let sample = host.terrain_sample.unwrap();
+        let mut out = RveTerrainSample {
+            height: 42.,
+            ..Default::default()
+        };
+        // SAFETY: live context and either one writable sample or a null pointer checked by the host.
+        unsafe {
+            assert_eq!(
+                sample(host.ctx, 0, 0., 0., 2, &mut out),
+                RVE_TERRAIN_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                sample(host.ctx, 0, 0., 0., 0, std::ptr::null_mut()),
+                RVE_TERRAIN_INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(out.height, 42.);
+    }
 
     #[test]
     fn empty_wind_mask_is_a_noop_during_read_only_creation() {

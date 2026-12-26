@@ -76,3 +76,25 @@ impl TerrainSnapshot {
         Err(TerrainMiss::NotLoaded)
     }
 }
+
+pub(crate) struct TerrainQuery {
+    pub snapshot: Option<TerrainSnapshot>,
+    pub origin: [f32; 3],
+    pub x: f64,
+    pub z: f64,
+}
+
+impl TerrainQuery {
+    pub fn is_loaded(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.is_loaded(self.origin, self.x, self.z))
+    }
+
+    pub fn sample(&self, allow: bool) -> Result<TerrainSurface, TerrainMiss> {
+        self.snapshot
+            .as_ref()
+            .ok_or(TerrainMiss::NotLoaded)?
+            .sample(self.origin, self.x, self.z, allow)
+    }
+}
