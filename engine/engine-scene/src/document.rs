@@ -16,7 +16,9 @@ use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_object,
     validate_scene_net_ids,
 };
-use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
+use crate::particles::{
+    ParticleEmitterComponent, validate_particle_emitter, validate_particle_mesh,
+};
 use crate::physics_material::PhysicsMaterialSettings;
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
 use crate::spline::{SplineComponent, spline_problem};
@@ -503,6 +505,7 @@ impl SceneDocument {
             }
             if let Some(emitter) = &object.particle_emitter {
                 validate_particle_emitter(source, &object.id, &asset_paths, emitter)?;
+                validate_particle_mesh(source, object)?;
             }
             if let Some(problem) = object.spline.as_ref().and_then(spline_problem) {
                 return Err(SceneError::new(source, Some(&object.id), problem));

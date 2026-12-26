@@ -190,6 +190,35 @@ pub fn show_with_mcp(
         ctx.input_mut(|input| input.events = events);
         player_build::show(&ctx, state);
         terrain_generator::modal(&ctx, state);
+        if state.preview_modal_open() {
+            let previews = &mut state.project_previews;
+            egui::Modal::new(egui::Id::new("project_previews")).show(&ctx, |ui| {
+                ui.set_width(360.0_f32.min((ctx.content_rect().width() - 48.0).max(120.0)));
+                ui.heading("Project previews");
+                let progress = &previews.progress;
+                let stage = if progress.rendering {
+                    "Rendering"
+                } else {
+                    "Checking assets"
+                };
+                ui.label(format!(
+                    "{stage}  ·  {} / {}",
+                    progress.done, progress.total
+                ));
+                ui.add(egui::ProgressBar::new(
+                    progress.done as f32 / progress.total.max(1) as f32,
+                ));
+                ui.add(egui::Label::new(&progress.file).truncate())
+                    .on_hover_text(&progress.file);
+                ui.add_space(6.0);
+                if ui
+                    .add(workspace_chrome::action("Continue in background"))
+                    .clicked()
+                {
+                    previews.background();
+                }
+            });
+        }
     } else {
         show_workspace(ui, state, dock, preferences, mcp_settings, mcp_status);
     }
@@ -307,6 +336,7 @@ fn show_workspace(
         cache_locked: state.is_playing() || state.scripts_job.is_some() || state.build.is_some(),
     };
     preferences::show(ui.ctx(), preferences, mcp_status, &context);
+    preferences.start_cache_clear(&mut state.project_previews);
     if state.project.is_some()
         && let Some((rect, _)) = dock.find_active_focused()
         && rect.is_positive()

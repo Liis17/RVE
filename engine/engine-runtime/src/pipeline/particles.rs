@@ -1,6 +1,7 @@
 //! Эмиттеры частиц префабов и шаг частиц между кадрами.
 
 use super::*;
+use engine_scene::world::ParticleCommand;
 
 /// Создаёт текстуры эмиттеров тяжёлого префаба и их описания. Объекты с одним путём текстуры
 /// делят её. При ошибке созданные текстуры уничтожаются.
@@ -112,18 +113,50 @@ pub(crate) fn spawn_particle_requests(
         .collect()
 }
 
-/// Переводит команды скриптов в действия над эмиттерами: `None` — перезапуск, `Some(n)` — выброс.
+/// Части модели объекта для частиц-мешей. Пока ресурсов объекта нет, частей нет: симуляция идёт,
+/// но частицы не рисуются.
+pub(crate) fn particle_mesh_frame(
+    gpu_scene: &GpuSceneTable,
+    object: ObjectHandle,
+    mesh: &engine_scene::ParticleMeshInstance,
+) -> ParticleMeshFrame {
+    // `lod_group` рядом с таким эмиттером запрещён, поэтому уровень всегда нулевой.
+    let parts = gpu_scene
+        .by_object
+        .get(&object)
+        .and_then(|levels| levels.first());
+    ParticleMeshFrame {
+        parts: parts
+            .into_iter()
+            .flatten()
+            .map(|&(mesh, material)| ParticleMeshPart {
+                mesh,
+                material: Some(material),
+            })
+            .collect(),
+        visible: mesh.visible,
+        wetness: mesh.wetness,
+        ripple_strength: mesh.ripple_strength,
+    }
+}
+
+/// Действие над эмиттером: `None` — перезапуск, `Some` — выброс числа частиц по матрице.
+pub(crate) type ParticleAction = Option<(u32, [[f32; 4]; 4])>;
+
+/// Переводит команды скриптов в действия над эмиттерами.
 /// Команда объекта без эмиттера пропускается, как и заявки, пришедшие после уничтожения объекта.
 pub(crate) fn resolve_particle_commands<E: Copy>(
     emitters: &HashMap<ObjectHandle, E>,
-    commands: &[ParticleCommand],
-) -> Vec<(E, Option<u32>)> {
+    commands: &ParticleCommandQueue,
+) -> Vec<(E, ParticleAction)> {
     commands
         .iter()
-        .filter_map(|command| {
-            let (object, burst) = match *command {
+        .filter_map(|placed| {
+            let (object, burst) = match placed.command {
                 ParticleCommand::Restart { object } => (object, None),
-                ParticleCommand::Burst { object, count } => (object, Some(count)),
+                ParticleCommand::Burst { object, count } => {
+                    (object, Some((count, placed.transform)))
+                }
             };
             Some((*emitters.get(&object)?, burst))
         })

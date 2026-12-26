@@ -1,6 +1,6 @@
 //! Кеши проекта в `<проект>/.rve` для вкладки Cache в Preferences: размер и очистка.
 //!
-//! Все кеши пересоздаются при следующей сборке, поэтому их можно удалять. Обход и удаление
+//! Превью и артефакты сборки можно пересоздать. Обход и удаление
 //! больших каталогов (`target` бывает в гигабайтах) идут в фоновом потоке.
 
 use std::path::{Path, PathBuf};
@@ -13,7 +13,11 @@ pub struct ProjectCache {
     pub label: &'static str,
 }
 
-pub const PROJECT_CACHES: [ProjectCache; 5] = [
+pub const PREVIEW_DIR: &str = "preview-cache";
+/// Serializes publication with Preferences deletion, only ever locked on worker threads.
+pub static PREVIEW_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub const PROJECT_CACHES: [ProjectCache; 6] = [
     ProjectCache {
         dir: "target",
         label: "Rust scripts build (cargo target)",
@@ -34,6 +38,10 @@ pub const PROJECT_CACHES: [ProjectCache; 5] = [
         dir: "audio-cache",
         label: "Prepared audio of game builds",
     },
+    ProjectCache {
+        dir: PREVIEW_DIR,
+        label: "Project model and material previews",
+    },
 ];
 
 /// Каталог кеша `cache` проекта `root`.
@@ -42,7 +50,7 @@ pub fn cache_path(root: &Path, cache: &ProjectCache) -> PathBuf {
 }
 
 /// Logical sizes; skip links, including Windows junctions and mount points.
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -217,6 +225,7 @@ pub struct CacheReport {
 
 /// Фоновый подсчёт размеров, при необходимости после очистки одного или всех кешей.
 pub struct CacheJob {
+    clearing_previews: Option<std::thread::JoinHandle<()>>,
     receiver: Receiver<CacheReport>,
     pub root: PathBuf,
 }
@@ -226,11 +235,18 @@ impl CacheJob {
     pub fn start(root: PathBuf, clear: Vec<usize>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let job_root = root.clone();
-        std::thread::spawn(move || {
+        let includes_previews = clear.iter().any(|&i| {
+            PROJECT_CACHES
+                .get(i)
+                .is_some_and(|cache| cache.dir == PREVIEW_DIR)
+        });
+        let worker = std::thread::spawn(move || {
             let errors = clear
                 .into_iter()
                 .filter_map(|index| PROJECT_CACHES.get(index))
                 .filter_map(|cache| {
+                    let _guard = (cache.dir == PREVIEW_DIR)
+                        .then(|| PREVIEW_IO.lock().unwrap_or_else(|e| e.into_inner()));
                     let path = cache_path(&root, cache);
                     let linked = [root.join(".rve"), path.clone()].iter().any(|path| {
                         std::fs::symlink_metadata(path).is_ok_and(|meta| is_link(&meta))
@@ -249,9 +265,18 @@ impl CacheJob {
             });
         });
         Self {
+            clearing_previews: includes_previews.then_some(worker),
             receiver,
             root: job_root,
         }
+    }
+
+    pub fn clearing_previews(&self, root: &Path) -> bool {
+        self.root == root
+            && self
+                .clearing_previews
+                .as_ref()
+                .is_some_and(|job| !job.is_finished())
     }
 
     /// Готовый отчёт; `None`, пока поток работает.
@@ -309,22 +334,27 @@ mod tests {
         std::fs::create_dir_all(root.join(".rve/editor")).unwrap();
         std::fs::write(root.join(".rve/editor/autosave"), "keep").unwrap();
 
+        std::fs::create_dir_all(root.join(".rve/preview-cache")).unwrap();
+        std::fs::write(root.join(".rve/preview-cache/index.json"), "{}").unwrap();
         let report = CacheJob::start(root.clone(), Vec::new()).wait();
-        assert_eq!(report.sizes, [1024, 0, 7, 0, 5]);
+        assert_eq!(report.sizes, [1024, 0, 7, 0, 5, 2]);
         if let Some(volume) = report.volume {
             assert_eq!(volume.project_without_cache, 4);
-            assert_eq!(volume.cache_on_volume, 1036);
+            assert_eq!(volume.cache_on_volume, 1038);
             assert_eq!(volume.segments().iter().sum::<u64>(), volume.total);
         }
         assert_eq!(report.error, None);
 
         let report = CacheJob::start(root.clone(), vec![0]).wait();
-        assert_eq!(report.sizes, [0, 0, 7, 0, 5]);
+        assert_eq!(report.sizes, [0, 0, 7, 0, 5, 2]);
         assert!(!root.join(".rve/target").exists());
         assert!(root.join(".rve/editor/autosave").is_file());
         let report = CacheJob::start(root.clone(), vec![4]).wait();
-        assert_eq!(report.sizes, [0, 0, 7, 0, 0]);
+        assert_eq!(report.sizes, [0, 0, 7, 0, 0, 2]);
         assert!(!root.join(".rve/audio-cache").exists());
+        let report = CacheJob::start(root.clone(), vec![5]).wait();
+        assert_eq!(report.sizes, [0, 0, 7, 0, 0, 0]);
+        assert!(!root.join(".rve/preview-cache").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

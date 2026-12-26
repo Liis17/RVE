@@ -505,6 +505,7 @@ pub(crate) fn record_scene(
             GpuPass::FoliageDraw
         },
     );
+    record_mesh_particles(device, command_buffer, target, render_extent, scene);
     if scene.skybox && scene.debug_view != DebugView::Overdraw {
         pipeline_barrier(
             device,

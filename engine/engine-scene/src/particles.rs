@@ -2,7 +2,7 @@
 //! отрисовка выполняются в `engine-render`, перевод в его описание — в `engine-scene-render`.
 
 use crate::document::{
-    SceneError, option_virtual_path_serde, require_asset_path, require_extension,
+    SceneError, SceneObject, option_virtual_path_serde, require_asset_path, require_extension,
 };
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ use std::collections::HashSet;
 pub const MAX_ADDITIVE_PARTICLE_CAPACITY: u32 = 262_144;
 /// Наибольшая ёмкость эмиттера с альфа-смешиванием (ограничение bitonic-сортировки).
 pub const MAX_ALPHA_PARTICLE_CAPACITY: u32 = 65_536;
+/// Наибольшая ёмкость эмиттера, который рисует меши.
+pub const MAX_MESH_PARTICLE_CAPACITY: u32 = 4096;
 /// Максимум ключей кривых цвета и размера.
 pub const MAX_PARTICLE_CURVE_KEYS: usize = 4;
 /// Максимум строк и столбцов flipbook.
@@ -27,6 +29,23 @@ pub enum ParticleBlendMode {
     Additive,
     /// Альфа-смешивание с сортировкой: дым, пыль.
     Alpha,
+}
+
+/// Чем рисуется частица.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleRenderMode {
+    /// Квад, повёрнутый к камере.
+    #[default]
+    Billboard,
+    /// Модель из `mesh_renderer` того же объекта; сама модель на месте объекта не рисуется.
+    Mesh,
+}
+
+impl ParticleRenderMode {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Область рождения частиц; конус и бокс вытянуты вдоль локальной оси +Y.
@@ -44,6 +63,12 @@ pub enum ParticleShapeComponent {
     },
     Box {
         half_extents: [f32; 3],
+    },
+    /// Отрезок длины `length` вдоль локальной оси X с центром в объекте; `angle` — полууглол
+    /// конуса разлёта вокруг +Y в радианах.
+    Segment {
+        length: f32,
+        angle: f32,
     },
 }
 
@@ -121,6 +146,11 @@ impl Default for ParticleCollisionComponent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParticleEmitterComponent {
+    #[serde(skip_serializing_if = "ParticleRenderMode::is_default")]
+    pub render_mode: ParticleRenderMode,
+    /// Отбрасывают ли тень частицы-меши; billboard-частицы теней не дают.
+    #[serde(skip_serializing_if = "is_true")]
+    pub casts_shadow: bool,
     pub capacity: u32,
     pub blend: ParticleBlendMode,
     pub shape: ParticleShapeComponent,
@@ -135,7 +165,7 @@ pub struct ParticleEmitterComponent {
     pub lifetime: [f32; 2],
     /// Начальная скорость, м/с: `[min, max]`.
     pub speed: [f32; 2],
-    /// Ширина квада в мировых единицах: `[min, max]`.
+    /// Ширина квада в мировых единицах или множитель размера модели: `[min, max]`.
     pub size: [f32; 2],
     /// Начальный поворот квада, радианы: `[min, max]`.
     pub rotation: [f32; 2],
@@ -169,6 +199,8 @@ pub struct ParticleEmitterComponent {
 impl Default for ParticleEmitterComponent {
     fn default() -> Self {
         Self {
+            render_mode: ParticleRenderMode::Billboard,
+            casts_shadow: true,
             capacity: 256,
             blend: ParticleBlendMode::Additive,
             shape: ParticleShapeComponent::Point {},
@@ -195,8 +227,27 @@ impl Default for ParticleEmitterComponent {
     }
 }
 
+impl ParticleEmitterComponent {
+    /// Наибольшая ёмкость для выбранных `render_mode` и `blend`.
+    pub fn capacity_limit(&self) -> u32 {
+        match (self.render_mode, self.blend) {
+            (ParticleRenderMode::Mesh, _) => MAX_MESH_PARTICLE_CAPACITY,
+            (ParticleRenderMode::Billboard, ParticleBlendMode::Additive) => {
+                MAX_ADDITIVE_PARTICLE_CAPACITY
+            }
+            (ParticleRenderMode::Billboard, ParticleBlendMode::Alpha) => {
+                MAX_ALPHA_PARTICLE_CAPACITY
+            }
+        }
+    }
+}
+
 fn is_zero(value: &f32) -> bool {
     *value == 0.0
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn finite_pair(range: [f32; 2]) -> bool {
@@ -234,12 +285,10 @@ pub(crate) fn validate_particle_emitter(
         require_asset_path(source, object_id, assets, texture, "текстура частиц")?;
         require_extension(source, object_id, texture, "png", "текстура частиц")?;
     }
-    let capacity_limit = match emitter.blend {
-        ParticleBlendMode::Additive => MAX_ADDITIVE_PARTICLE_CAPACITY,
-        ParticleBlendMode::Alpha => MAX_ALPHA_PARTICLE_CAPACITY,
-    };
-    if emitter.capacity == 0 || emitter.capacity > capacity_limit {
-        return fail("particle_emitter.capacity вне допустимого диапазона для выбранного blend");
+    if emitter.capacity == 0 || emitter.capacity > emitter.capacity_limit() {
+        return fail(
+            "particle_emitter.capacity вне допустимого диапазона для выбранных render_mode и blend",
+        );
     }
     let shape_ok = match emitter.shape {
         ParticleShapeComponent::Point {} => true,
@@ -253,6 +302,11 @@ pub(crate) fn validate_particle_emitter(
         ParticleShapeComponent::Box { half_extents } => half_extents
             .iter()
             .all(|value| value.is_finite() && *value >= 0.0),
+        ParticleShapeComponent::Segment { length, angle } => {
+            length.is_finite()
+                && length >= 0.0
+                && (0.0..=std::f32::consts::FRAC_PI_2).contains(&angle)
+        }
     };
     if !shape_ok {
         return fail("particle_emitter.shape содержит некорректные размеры");
@@ -346,6 +400,28 @@ pub(crate) fn validate_particle_emitter(
         return fail("particle_emitter.collision: restitution и friction в [0, 1], thickness >= 0");
     }
     Ok(())
+}
+
+/// Проверяет связь эмиттера с другими компонентами объекта: меш-частицы берут модель из
+/// `mesh_renderer` и рисуют её одним уровнем детализации без анимации.
+pub(crate) fn validate_particle_mesh(source: &str, object: &SceneObject) -> Result<(), SceneError> {
+    if !object
+        .particle_emitter
+        .as_ref()
+        .is_some_and(|emitter| emitter.render_mode == ParticleRenderMode::Mesh)
+    {
+        return Ok(());
+    }
+    let problem = if object.mesh_renderer.is_none() {
+        "particle_emitter.render_mode = \"mesh\" требует mesh_renderer"
+    } else if object.animator.is_some() {
+        "particle_emitter.render_mode = \"mesh\" несовместим с animator"
+    } else if object.lod_group.is_some() {
+        "particle_emitter.render_mode = \"mesh\" несовместим с lod_group"
+    } else {
+        return Ok(());
+    };
+    Err(SceneError::new(source, Some(&object.id), problem))
 }
 
 #[cfg(test)]
@@ -482,6 +558,69 @@ mod tests {
         assert!(check(&emitter).is_ok());
         emitter.capacity = 0;
         assert!(check(&emitter).is_err());
+    }
+
+    #[test]
+    fn mesh_mode_and_segment_parse_and_defaults_stay_implicit() {
+        let emitter = parse(
+            "render_mode = \"mesh\"\ncasts_shadow = false\nshape = { kind = \"segment\", length = 4.0, angle = 0.5 }",
+        )
+        .expect("valid component");
+        assert_eq!(emitter.render_mode, ParticleRenderMode::Mesh);
+        assert!(!emitter.casts_shadow);
+        assert_eq!(
+            emitter.shape,
+            ParticleShapeComponent::Segment {
+                length: 4.0,
+                angle: 0.5
+            }
+        );
+        assert!(check(&emitter).is_ok());
+        assert_eq!(parse(&toml::to_string(&emitter).unwrap()).unwrap(), emitter);
+
+        let text = toml::to_string(&ParticleEmitterComponent::default()).unwrap();
+        assert!(!text.contains("render_mode") && !text.contains("casts_shadow"));
+    }
+
+    #[test]
+    fn mesh_capacity_and_segment_sizes_are_limited() {
+        let mut emitter = ParticleEmitterComponent {
+            render_mode: ParticleRenderMode::Mesh,
+            capacity: MAX_MESH_PARTICLE_CAPACITY,
+            ..ParticleEmitterComponent::default()
+        };
+        assert!(check(&emitter).is_ok());
+        emitter.capacity += 1;
+        assert!(check(&emitter).is_err());
+        emitter.capacity = 1;
+        for (length, angle) in [(-1.0, 0.0), (f32::NAN, 0.0), (1.0, -0.1), (1.0, 1.6)] {
+            emitter.shape = ParticleShapeComponent::Segment { length, angle };
+            assert!(check(&emitter).is_err(), "{length} {angle}");
+        }
+    }
+
+    #[test]
+    fn mesh_mode_checks_neighbour_components() {
+        let scene = |components: &str| {
+            crate::SceneDocument::parse(
+                "s",
+                &format!(
+                    "[[assets]]\npath='m.fbx'\n[[assets]]\npath='a.fbx'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='fx'\n[objects.particle_emitter]\nrender_mode='mesh'\n{components}"
+                ),
+            )
+        };
+        let mesh = "[objects.mesh_renderer]\nmodel='m.fbx'\n";
+        scene(mesh).expect("mesh renderer is enough");
+        assert!(
+            scene("")
+                .unwrap_err()
+                .message
+                .contains("требует mesh_renderer")
+        );
+        let lod = format!("{mesh}[[objects.lod_group.levels]]\nmodel='m.fbx'\ndistance=5.0\n");
+        assert!(scene(&lod).unwrap_err().message.contains("lod_group"));
+        let animator = format!("{mesh}[objects.animator]\n");
+        assert!(scene(&animator).unwrap_err().message.contains("animator"));
     }
 
     #[test]

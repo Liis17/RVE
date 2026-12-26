@@ -42,9 +42,9 @@ use engine_render::{
     EnvironmentSource, Exposure, Frame, FrameCamera, FrameEnvironment, FrameOutcome, FrameProfile,
     FrameStatus, LatencyHandle, LatencyMarker, LocalLight, LocalLightShadow,
     LocalLightShadowMatrices, MaterialId, MeshId, ParticleEmitterDesc, ParticleEmitterFrame,
-    ParticleEmitterId, PostProcess, ProceduralSky, RenderError, Renderer, SHADOW_MAP_RESOLUTION,
-    TerrainFrame, TerrainId, TextureColorSpace, TextureId, Tonemapper as RenderTonemapper,
-    ViewSettings,
+    ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess, ProceduralSky,
+    RenderError, Renderer, SHADOW_MAP_RESOLUTION, TerrainFrame, TerrainId, TextureColorSpace,
+    TextureId, Tonemapper as RenderTonemapper, ViewSettings,
 };
 use engine_render::{ColorLutId, SkinBinding, SkinId};
 #[cfg(feature = "dev-console")]
@@ -54,13 +54,12 @@ use engine_scene::camera::Camera;
 use engine_scene::light::{
     cascade_view_projections, point_shadow_view_projections, spot_shadow_view_projection,
 };
-use engine_scene::world::ParticleCommand;
 use engine_scene::{
     AntiAliasing, AudioRequest, CameraSettings, EnvironmentState, LightState, LocalLightState,
     LodSelector, LodSphere, NetMode, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper,
     VoiceId, World, activity_audio_requests,
 };
-use engine_scene_render::{fog_volume, particle_emitter_desc};
+use engine_scene_render::{ParticleCommandQueue, fog_volume, particle_emitter_desc};
 #[cfg(feature = "dev-console")]
 use engine_script::CommandError;
 use engine_script::{
@@ -139,8 +138,8 @@ pub(crate) struct FrameSnapshot {
     pub terrain_output: Option<Arc<crate::terrain_stream::Output>>,
     pub terrains: Vec<TerrainFrame>,
     pub leaf_obstacles: Vec<engine_scene_render::leaves::Obstacle>,
-    /// Команды эмиттеров, поставленные скриптами за кадр: перезапуск и выброс.
-    pub particle_commands: Vec<engine_scene::world::ParticleCommand>,
+    /// Команды эмиттеров, поставленные скриптами с прошлого кадра: перезапуск и выброс.
+    pub particle_commands: ParticleCommandQueue,
     /// Игровое время скриптового потока на момент снимка; основа шага симуляции частиц.
     pub sim_time: f64,
     pub wind: engine_render::terrain_foliage::Wind,
@@ -182,12 +181,14 @@ pub(crate) enum EnvironmentCacheKey {
 }
 
 /// Эмиттер частиц в снимке: render thread берёт id по хендлу объекта, поэтому хендл, а не id.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ParticleSnapshot {
     pub object: ObjectHandle,
     pub transform: [[f32; 4]; 4],
     /// Рождаются ли частицы в этом кадре (`particles:play`/`stop` из скриптов).
     pub emitting: bool,
+    /// Модель частиц-мешей: части объекта из `GpuSceneTable::by_object`; `None` у billboard.
+    pub mesh: Option<ParticleMeshFrame>,
 }
 
 /// Уровни LOD объекта: каждый уровень — список пар «меш и материал».
@@ -498,7 +499,7 @@ pub(crate) trait RenderBackend: Send {
     fn apply_particle_request(&mut self, _request: ParticleRequest) {}
     /// Применяет команды частиц перед отрисовкой кадра. Вызывается render thread ровно один раз
     /// для каждой команды, даже если тот же снимок перерисовывается.
-    fn apply_particle_commands(&mut self, _commands: &[engine_scene::world::ParticleCommand]) {}
+    fn apply_particle_commands(&mut self, _commands: &ParticleCommandQueue) {}
     /// Создаёт GPU-материалы объекта по заявке скрипта. Без GPU-ресурсов сцены отвечает ошибкой.
     fn submit_material(&mut self, request: MaterialRequest) -> MaterialReply {
         MaterialReply {

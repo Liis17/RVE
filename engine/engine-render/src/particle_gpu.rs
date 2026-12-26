@@ -4,18 +4,19 @@
 //! обновляется планом только после успешной отправки кадра (см. `commit_particle_frame`).
 
 use crate::culling::Frustum;
+use crate::particle_mesh_gpu::MeshParticlePipelines;
 use crate::particles::{
-    EmitterParamsGpu, MAX_PARTICLE_STEP, ParticleBlend, ParticleEmitterDesc, ParticleEmitterState,
-    ParticleSimOwners, ParticleStepPlan, SimPushGpu, SortPushGpu, SpawnBatch, SpawnPushGpu,
-    StepInput, VertexPushGpu, emitter_params, motion_margin, shape_bounds, sort_count, sort_passes,
-    validate_desc,
+    EmitterParamsGpu, MAX_PARTICLE_STEP, MeshExtents, ParticleAabb, ParticleBlend,
+    ParticleEmitterDesc, ParticleEmitterState, ParticleRenderMode, ParticleSimOwners,
+    ParticleStepPlan, SimPushGpu, SortPushGpu, SpawnBatch, SpawnPlace, SpawnPushGpu, StepInput,
+    VertexPushGpu, emitter_params, sleep_speed, sort_count, sort_passes, validate_desc,
 };
 use crate::{
-    DEPTH_FORMAT, DebugView, DeviceBuffer, GpuPass, HostBuffer, OFFSCREEN_FORMAT, OffscreenTarget,
-    OwnedDescriptorPool, ParticleEmitterFrame, ParticleEmitterId, RenderError, Renderer,
-    RetiredResource, ShaderModule, Texture, TextureColorSpace, WHITE_SRGB_TEXTURE,
-    color_subresource_range, create_compute_pipeline, depth_subresource_range,
-    image_layout_barrier, mark_pass, pipeline_barrier, scene_viewport,
+    DEPTH_FORMAT, DebugView, DeviceBuffer, GpuPass, HostBuffer, MeshBuffers, OFFSCREEN_FORMAT,
+    OffscreenTarget, OwnedDescriptorPool, ParticleEmitterFrame, ParticleEmitterId,
+    ParticleMeshFrame, RenderError, Renderer, RetiredResource, ShaderModule, Texture,
+    TextureColorSpace, WHITE_SRGB_TEXTURE, color_subresource_range, create_compute_pipeline,
+    depth_subresource_range, image_layout_barrier, mark_pass, pipeline_barrier, scene_viewport,
 };
 use ash::vk;
 use std::collections::HashMap;
@@ -80,6 +81,8 @@ pub(crate) struct ParticleSystem {
     additive_pipeline: Option<vk::Pipeline>,
     alpha_pipeline: Option<vk::Pipeline>,
     sort_pipeline: Option<vk::Pipeline>,
+    /// Создаются с первым эмиттером, который рисует меши.
+    pub(crate) mesh_pipelines: Option<MeshParticlePipelines>,
     frame: ParticleFrame,
 }
 
@@ -87,35 +90,58 @@ pub(crate) struct ParticleSystem {
 #[derive(Default)]
 struct ParticleFrame {
     owners: ParticleSimOwners<usize>,
-    /// Состояние после шага владельца; виды, записанные позже, рисуют именно его.
-    working: HashMap<usize, ParticleEmitterState>,
+    /// Состояние после шага владельца и сам шаг; виды, записанные позже, рисуют именно его.
+    working: HashMap<usize, (ParticleEmitterState, f32)>,
     /// Состояния, которые станут текущими, только если кадр отправлен.
     commits: Vec<(usize, ParticleEmitterState)>,
 }
 
 /// Работа одного эмиттера в одном виде. Копирует всё нужное записи, без ссылок на `Renderer`.
 pub(crate) struct ParticleWork {
-    set: vk::DescriptorSet,
+    pub(crate) set: vk::DescriptorSet,
     buffer: vk::Buffer,
     /// Этот вид — владелец симуляции (spawn и sim записываются здесь).
     owner: bool,
     clear: bool,
     seed: u32,
-    capacity: u32,
-    transform: [[f32; 4]; 4],
+    pub(crate) capacity: u32,
     spawns: Vec<SpawnBatch>,
     sim_step: f32,
     sim_first: u32,
     sim_count: u32,
     /// Рисовать (после отсечения по frustum и при Lit-режиме).
-    visible: bool,
-    draw_first: u32,
-    draw_count: u32,
+    pub(crate) visible: bool,
+    pub(crate) draw_first: u32,
+    pub(crate) draw_count: u32,
     blend: ParticleBlend,
     /// Степень двойки для сортировки (alpha) и число ключей.
     sort_count: u32,
     /// Квадрат расстояния до центра bounds: alpha рисуется назад-вперёд между эмиттерами.
     distance_sq: f32,
+    /// Данные частиц-мешей; `None` у billboard.
+    pub(crate) mesh: Option<MeshWork>,
+}
+
+/// Часть [`ParticleWork`], которая есть только у частиц-мешей.
+pub(crate) struct MeshWork {
+    pub(crate) frame: ParticleMeshFrame,
+    pub(crate) extents: MeshExtents,
+    /// Порог скорости, при котором частица замирает, для шага этого кадра.
+    sleep_speed: f32,
+    /// Шаг, который эмиттер сделал в этом кадре в любом виде: нужен velocity buffer.
+    pub(crate) motion_step: f32,
+    /// Bounds теней: проход теней идёт до симуляции вида.
+    pub(crate) bounds: Option<ParticleAabb>,
+    /// Живые слоты до шага этого вида; 0, если тени выключены или буфер ещё не очищен.
+    pub(crate) shadow_first: u32,
+    pub(crate) shadow_count: u32,
+}
+
+/// Работы вида: частицы-меши записываются сразу после непрозрачной геометрии, billboards — в конце.
+#[derive(Default)]
+pub(crate) struct ParticleViewWorks {
+    pub(crate) billboards: Vec<ParticleWork>,
+    pub(crate) meshes: Vec<ParticleWork>,
 }
 
 /// Хэндлы частиц, нужные записи вида.
@@ -128,9 +154,11 @@ pub(crate) struct ParticlePipelines {
     sort: vk::Pipeline,
     compute_layout: vk::PipelineLayout,
     graphics_layout: vk::PipelineLayout,
+    pub(crate) mesh: Option<MeshParticlePipelines>,
 }
 
 /// Проход частиц в одном виде: работа по эмиттерам и пайплайны.
+#[derive(Clone, Copy)]
 pub(crate) struct ParticlePass<'a> {
     pub(crate) wind: crate::terrain_foliage::Wind,
     pub(crate) scene_time: f64,
@@ -150,6 +178,9 @@ impl ParticleSystem {
     /// Освобождает эмиттеры и пайплайны. Вызывается до уничтожения устройства.
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
         self.emitters.clear();
+        if let Some(pipelines) = self.mesh_pipelines.take() {
+            pipelines.destroy(device);
+        }
         for pipeline in [
             self.alpha_pipeline.take(),
             self.sort_pipeline.take(),
@@ -189,7 +220,8 @@ impl ParticleSystem {
         view_projection: [[f32; 4]; 4],
         debug_view: DebugView,
         camera_position: [f32; 3],
-    ) -> Result<Vec<ParticleWork>, RenderError> {
+        meshes: &[Option<MeshBuffers>],
+    ) -> Result<ParticleViewWorks, RenderError> {
         if !particle_step.is_finite() || particle_step < 0.0 {
             return Err(RenderError::InvalidConfig(
                 "шаг симуляции частиц должен быть конечным и неотрицательным",
@@ -197,21 +229,20 @@ impl ParticleSystem {
         }
         let particle_step = particle_step.min(MAX_PARTICLE_STEP);
         let frustum = Frustum::from_view_projection(view_projection);
-        let mut works = Vec::with_capacity(emitters.len());
+        let mut works = ParticleViewWorks::default();
         for frame_emitter in emitters {
             let index = frame_emitter.emitter.0;
             let emitter = self.emitters.get(index).and_then(Option::as_ref).ok_or(
                 RenderError::InvalidState("ParticleEmitterId не принадлежит renderer"),
             )?;
             let owner = self.frame.owners.claim(index, particle_step);
-            let base = self
-                .frame
-                .working
-                .get(&index)
-                .cloned()
-                .unwrap_or_else(|| emitter.state.clone());
+            let working = self.frame.working.get(&index);
+            let earlier_step = working.map_or(0.0, |(_, step)| *step);
+            // До первого шага буфер не очищен: в нём нечего рисовать даже после `queue_burst`.
+            let readable = working.is_some() || !emitter.needs_clear;
+            let base = working.map_or_else(|| emitter.state.clone(), |(state, _)| state.clone());
             let desc = &emitter.desc;
-            let origin = shape_bounds(desc.shape).transformed(frame_emitter.transform);
+            let place = SpawnPlace::new(desc, frame_emitter.transform);
             let input = StepInput {
                 capacity: desc.capacity,
                 emitting: frame_emitter.emitting,
@@ -220,37 +251,85 @@ impl ParticleSystem {
                 duration: desc.duration,
                 looping: desc.looping,
                 lifetime_max: desc.lifetime[1],
-                origin,
-                motion_margin: motion_margin(desc, frame_emitter.transform),
+                place,
                 step: if owner { particle_step } else { 0.0 },
             };
             let plan: ParticleStepPlan = base.plan_step(&input);
+            let is_mesh = desc.render_mode == ParticleRenderMode::Mesh;
+            let extents = frame_emitter
+                .mesh
+                .as_ref()
+                .filter(|_| is_mesh)
+                .map(|mesh| {
+                    MeshExtents::from_bounds(
+                        mesh.parts
+                            .iter()
+                            .filter_map(|part| meshes.get(part.mesh.0)?.as_ref()?.bounds),
+                    )
+                })
+                .unwrap_or_default();
+            let bounds = plan.bounds.map(|bounds| {
+                if is_mesh {
+                    bounds.expanded(extents.margin(desc))
+                } else {
+                    bounds
+                }
+            });
             let needs_clear = emitter.needs_clear;
             let buffer = emitter.particles.buffer;
             let seed = desc.seed;
             let blend = desc.blend;
-            let visible = debug_view == DebugView::Lit
+            // Меши рисует тот же шейдер, что и сцену, поэтому они есть и в отладочных видах.
+            let shown = if is_mesh {
+                debug_view != DebugView::Overdraw
+            } else {
+                debug_view == DebugView::Lit
+            };
+            let visible = shown
                 && plan.draw_count > 0
-                && plan.bounds.is_none_or(|bounds| {
+                && bounds.is_none_or(|bounds| {
                     let (center, radius) = bounds.bounding_sphere();
                     frustum.intersects_sphere(center, radius)
                 });
-            let center = plan.bounds.unwrap_or(origin).bounding_sphere().0;
+            let center = bounds.unwrap_or(place.origin).bounding_sphere().0;
             let distance_sq = (0..3)
                 .map(|axis| (center[axis] - camera_position[axis]).powi(2))
                 .sum::<f32>();
             if owner {
-                self.frame.working.insert(index, plan.next.clone());
+                self.frame
+                    .working
+                    .insert(index, (plan.next.clone(), plan.sim_step));
                 self.frame.commits.push((index, plan.next.clone()));
             }
-            works.push(ParticleWork {
+            let mesh = frame_emitter
+                .mesh
+                .as_ref()
+                .filter(|_| is_mesh)
+                .map(|mesh| MeshWork {
+                    frame: mesh.clone(),
+                    extents,
+                    sleep_speed: sleep_speed(desc, plan.sim_step),
+                    motion_step: if owner { plan.sim_step } else { earlier_step },
+                    bounds,
+                    shadow_first: (base.oldest_serial() % u64::from(desc.capacity)) as u32,
+                    shadow_count: if desc.casts_shadow && mesh.visible && readable {
+                        base.occupied()
+                    } else {
+                        0
+                    },
+                });
+            let list = if is_mesh {
+                &mut works.meshes
+            } else {
+                &mut works.billboards
+            };
+            list.push(ParticleWork {
                 set: emitter.set,
                 buffer,
                 owner,
                 clear: owner && needs_clear,
                 seed,
                 capacity: desc.capacity,
-                transform: frame_emitter.transform,
                 spawns: if owner {
                     plan.spawns.clone()
                 } else {
@@ -259,7 +338,7 @@ impl ParticleSystem {
                 sim_step: plan.sim_step,
                 sim_first: plan.draw_first,
                 sim_count: plan.draw_count,
-                visible,
+                visible: visible && mesh.as_ref().is_none_or(|mesh| mesh.frame.visible),
                 draw_first: plan.draw_first,
                 draw_count: plan.draw_count,
                 blend,
@@ -269,6 +348,7 @@ impl ParticleSystem {
                     0
                 },
                 distance_sq,
+                mesh,
             });
         }
         Ok(works)
@@ -281,9 +361,15 @@ impl Renderer {
     /// Текстура `desc.texture` должна быть sRGB. Без текстуры используется процедурный мягкий диск.
     pub fn create_particle_emitter(
         &mut self,
-        desc: ParticleEmitterDesc,
+        mut desc: ParticleEmitterDesc,
     ) -> Result<ParticleEmitterId, RenderError> {
         validate_desc(&desc)?;
+        if desc.render_mode == ParticleRenderMode::Mesh {
+            // У мешей нет ни сортировки, ни текстуры частицы.
+            desc.blend = ParticleBlend::Additive;
+            desc.texture = None;
+            self.ensure_particle_mesh_pipelines()?;
+        }
         let texture = match desc.texture {
             Some(id) => {
                 let texture = self
@@ -353,10 +439,14 @@ impl Renderer {
 
     /// Ставит одноразовый выброс `count` частиц: он рождается на следующем шаге симуляции, даже если
     /// эмиссия выключена. Выброс сверх свободного места капасити отбрасывается.
+    ///
+    /// `transform` — мировая матрица эмиттера в момент выброса: частицы родятся по ней, даже если
+    /// к шагу симуляции эмиттер сдвинулся.
     pub fn emit_particle_burst(
         &mut self,
         emitter: ParticleEmitterId,
         count: u32,
+        transform: [[f32; 4]; 4],
     ) -> Result<(), RenderError> {
         let entry = self
             .particles
@@ -366,7 +456,9 @@ impl Renderer {
             .ok_or(RenderError::InvalidState(
                 "ParticleEmitterId не принадлежит renderer",
             ))?;
-        entry.state.queue_burst(count);
+        entry
+            .state
+            .queue_burst(count, SpawnPlace::new(&entry.desc, transform));
         Ok(())
     }
 
@@ -607,7 +699,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn particle_set_layout(&self) -> Result<vk::DescriptorSetLayout, RenderError> {
+    pub(crate) fn particle_set_layout(&self) -> Result<vk::DescriptorSetLayout, RenderError> {
         self.particles.set_layout.ok_or(RenderError::InvalidState(
             "layout набора частиц отсутствует",
         ))
@@ -642,6 +734,7 @@ impl Renderer {
             sort: self.particles.sort_pipeline?,
             compute_layout: self.particles.compute_layout?,
             graphics_layout: self.particles.graphics_layout?,
+            mesh: self.particles.mesh_pipelines,
         })
     }
 }
@@ -799,10 +892,44 @@ pub(crate) fn record_particles(
             &mut target.depth_layout,
         );
     }
-    let needs_compute = pass.works.iter().any(|work| {
-        work.owner || (work.visible && work.draw_count > 0 && work.blend == ParticleBlend::Alpha)
-    });
     let stages = particle_stages(pass.works);
+    record_simulation(
+        device,
+        command_buffer,
+        target.depth_set,
+        render_extent,
+        pass,
+        timestamps,
+        GpuPass::ParticleSimulation,
+    );
+    // Ключи alpha сортируются в каждом виде, где эмиттер рисуется: после симуляции.
+    compute_barrier(device, command_buffer);
+    for work in pass.works.iter().filter(|work| sorts(work)) {
+        record_sort(device, command_buffer, pass, work, target.depth_set);
+    }
+    if stages.sort {
+        mark_pass(device, command_buffer, timestamps, GpuPass::ParticleSort);
+    }
+    publish_particles(device, command_buffer);
+
+    record_draws(device, command_buffer, target, render_extent, pass);
+    if stages.draw {
+        mark_pass(device, command_buffer, timestamps, GpuPass::ParticleDraw);
+    }
+}
+
+/// Записывает clear, spawn и шаг симуляции владельца. Depth вида уже переведён в read-only.
+/// Метка `mark` ставится, если записана хотя бы одна команда.
+pub(crate) fn record_simulation(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    depth_set: vk::DescriptorSet,
+    render_extent: vk::Extent2D,
+    pass: &ParticlePass<'_>,
+    timestamps: Option<crate::GpuMarks>,
+    mark: GpuPass,
+) {
+    let needs_compute = pass.works.iter().any(|work| work.owner || sorts(work));
     if needs_compute {
         // Предыдущие кадры и виды могли читать или писать общие буферы: барьер на всё.
         let barrier = vk::MemoryBarrier2::default()
@@ -841,7 +968,7 @@ pub(crate) fn record_particles(
     for work in pass.works.iter().filter(|work| work.owner) {
         for spawn in work.spawns.iter().filter(|spawn| spawn.count > 0) {
             let push = SpawnPushGpu {
-                transform: work.transform,
+                transform: spawn.transform,
                 first_slot: spawn.first_slot,
                 count: spawn.count,
                 serial_low: spawn.first_serial as u32,
@@ -863,7 +990,7 @@ pub(crate) fn record_particles(
                 device,
                 command_buffer,
                 pass,
-                [work.set, target.depth_set],
+                [work.set, depth_set],
                 pod_bytes(&push),
                 spawn.count.div_ceil(crate::PARTICLE_COMPUTE_LOCAL_SIZE),
                 pass.pipelines.spawn,
@@ -888,36 +1015,26 @@ pub(crate) fn record_particles(
             capacity: work.capacity,
             render_width: render_extent.width as f32,
             render_height: render_extent.height as f32,
-            padding: [0; 2],
+            contact_extent: work.mesh.as_ref().map_or(0.0, |mesh| mesh.extents.contact),
+            sleep_speed: work.mesh.as_ref().map_or(0.0, |mesh| mesh.sleep_speed),
         };
         record_compute(
             device,
             command_buffer,
             pass,
-            [work.set, target.depth_set],
+            [work.set, depth_set],
             pod_bytes(&push),
             work.sim_count.div_ceil(crate::PARTICLE_COMPUTE_LOCAL_SIZE),
             pass.pipelines.sim,
         );
     }
-    if stages.simulation {
-        mark_pass(
-            device,
-            command_buffer,
-            timestamps,
-            GpuPass::ParticleSimulation,
-        );
+    if particle_stages(pass.works).simulation {
+        mark_pass(device, command_buffer, timestamps, mark);
     }
-    // Ключи alpha сортируются в каждом виде, где эмиттер рисуется: после симуляции.
-    compute_barrier(device, command_buffer);
-    for work in pass.works.iter().filter(|work| sorts(work)) {
-        record_sort(device, command_buffer, pass, work, target.depth_set);
-    }
-    if stages.sort {
-        mark_pass(device, command_buffer, timestamps, GpuPass::ParticleSort);
-    }
+}
 
-    // Публикуем результаты симуляции и сортировки для вершинного и фрагментного чтения.
+/// Публикует результаты симуляции и сортировки для вершинного и фрагментного чтения.
+pub(crate) fn publish_particles(device: &ash::Device, command_buffer: vk::CommandBuffer) {
     let barrier = vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -929,11 +1046,6 @@ pub(crate) fn record_particles(
     let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
     // SAFETY: the barrier publishes particle storage to vertex and fragment shaders.
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
-
-    record_draws(device, command_buffer, target, render_extent, pass);
-    if stages.draw {
-        mark_pass(device, command_buffer, timestamps, GpuPass::ParticleDraw);
-    }
 }
 
 /// Стадии частиц вида, которые запишет [`record_particles`]: общие для записи предикаты.
@@ -979,7 +1091,7 @@ fn sorts(work: &ParticleWork) -> bool {
 }
 
 /// Видимый эмиттер рисуется в этом виде.
-fn draws(work: &ParticleWork) -> bool {
+pub(crate) fn draws(work: &ParticleWork) -> bool {
     work.visible && work.draw_count > 0
 }
 
@@ -1178,7 +1290,7 @@ fn record_compute(
 }
 
 /// Байты POD-значения без padding: все типы `particles.rs` — `repr(C)` из `f32`/`u32`.
-fn pod_bytes<T: Copy>(value: &T) -> &[u8] {
+pub(crate) fn pod_bytes<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: T is a `repr(C)` value of plain 4-byte scalars without padding; the slice covers exactly it.
     unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
 }
@@ -1276,7 +1388,6 @@ mod tests {
             clear: false,
             seed: 0,
             capacity: 64,
-            transform: [[0.0; 4]; 4],
             spawns: Vec::new(),
             sim_step: 0.0,
             sim_first: 0,
@@ -1287,6 +1398,7 @@ mod tests {
             blend,
             sort_count: 0,
             distance_sq: 0.0,
+            mesh: None,
         }
     }
 
@@ -1296,10 +1408,7 @@ mod tests {
             first_slot: 0,
             count,
             pre_age: crate::particles::PreAge::Random,
-            origin: crate::particles::ParticleAabb {
-                min: [0.0; 3],
-                max: [0.0; 3],
-            },
+            transform: [[0.0; 4]; 4],
         }
     }
 

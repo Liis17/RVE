@@ -26,6 +26,7 @@ use engine_scene::{
     AudioRequest, MIX_SNAPSHOT_EXTENSION, NetMode, ObjectHandle, PrefabTemplate, SceneDocument,
     SoundEventCatalog, VoiceId, World, activity_audio_requests,
 };
+use engine_scene_render::ParticleCommandQueue;
 use engine_script::{
     CommandError, GamepadRequest, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSpec, PreparedUi,
     ScriptCursor, ScriptEvent, ScriptFrameTime, ScriptHost, ScriptInput, ScriptInterruptHandle,
@@ -716,7 +717,7 @@ pub struct PlaySession {
     /// Pad presets the scripts of this session started, by path.
     pad_presets: PresetCache,
     /// Команды эмиттеров частиц, поставленные скриптами с прошлого забора; забирает viewport.
-    particle_commands: Vec<engine_scene::world::ParticleCommand>,
+    particle_commands: ParticleCommandQueue,
     particle_dt: f32,
     heavy: HeavyLoads,
     last_step: PlayStep,
@@ -1082,7 +1083,7 @@ impl PlaySession {
             pad_gate: PadGate::default(),
             gamepad_requests: Vec::new(),
             pad_presets: PresetCache::default(),
-            particle_commands: Vec::new(),
+            particle_commands: ParticleCommandQueue::default(),
             particle_dt: 0.0,
             heavy: HeavyLoads::new(resources),
         })
@@ -1375,8 +1376,10 @@ impl PlaySession {
             world_changes,
             prefab_replies,
         };
+        // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
+        self.world.recalculate_world_matrices();
         self.particle_commands
-            .extend(self.host.drain_particle_commands());
+            .push_tick(&self.world, self.host.drain_particle_commands());
         let particle_dt = self.particle_dt + frame_time.dt;
         self.particle_dt = if particle_dt.is_finite() {
             particle_dt
@@ -1387,8 +1390,6 @@ impl PlaySession {
             audio
                 .bridge
                 .apply(self.host.drain_audio_requests(), &self.world);
-            // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
-            self.world.recalculate_world_matrices();
             audio
                 .bridge
                 .sync_positions_at(&self.world, Duration::from_secs_f64(self.elapsed.max(0.0)));
@@ -1836,17 +1837,14 @@ impl PlaySession {
     }
 
     /// Забирает команды эмиттеров частиц, накопленные со времени прошлого забора.
-    pub fn take_particle_commands(&mut self) -> Vec<engine_scene::world::ParticleCommand> {
+    pub fn take_particle_commands(&mut self) -> ParticleCommandQueue {
         std::mem::take(&mut self.particle_commands)
     }
 
     /// Возвращает забранные, но не применённые кадром команды: они идут перед накопленными.
-    pub fn restore_particle_commands(
-        &mut self,
-        commands: Vec<engine_scene::world::ParticleCommand>,
-    ) {
+    pub fn restore_particle_commands(&mut self, commands: ParticleCommandQueue) {
         let newer = std::mem::replace(&mut self.particle_commands, commands);
-        self.particle_commands.extend(newer);
+        self.particle_commands.append(&newer);
     }
 
     /// Забирает scaled time, накопленное для одного GPU шага частиц.
@@ -3126,6 +3124,77 @@ return Hero
             assert_eq!(messages, expected, "frame {frame}");
         }
         assert!(session.drain_animation_warnings().is_empty());
+    }
+
+    #[test]
+    fn marker_burst_keeps_its_tick_and_removed_emitters_leave_no_commands() {
+        let document = document(&format!(
+            "{ANIMATED_SCENE}\n[[objects]]\nid = \"dust\"\n[objects.particle_emitter]\n[[objects]]\nid = \"gone\"\n[objects.particle_emitter]\n"
+        ));
+        let world = World::from_document(&document).unwrap();
+        let mut model = crate::viewport::animation::test_support::walk_model();
+        model.animations[0]
+            .markers
+            .push(engine_assets::ModelMarker {
+                name: "step".to_owned(),
+                time: 1.0,
+            });
+        let animation = AnimationBridge::build(
+            &world,
+            |_| Ok(std::sync::Arc::new(model.clone())),
+            |_| Ok(std::sync::Arc::new(Vec::new())),
+        );
+        let source = r#"
+local Hero = {}
+function Hero:on_start() self.object:play_animation("Walk", {loop=false}) end
+function Hero:on_update()
+  if self.stepped then rve.find("dust"):set_world_position({x=50, y=0, z=0}) end
+end
+function Hero:on_animation_marker()
+  self.stepped = true
+  local dust = rve.find("dust")
+  dust:set_world_position({x=7, y=0, z=0})
+  dust:particles_emit(5)
+  rve.find("gone"):particles_emit(2)
+  rve.destroy("gone")
+end
+return Hero
+"#;
+        let mut session = PlaySession::start_with_world_limit(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(source.to_owned()),
+            PlayPrefabs::default(),
+            Vec::new(),
+            &PhysicsSettings::default(),
+            SCRIPT_TIME_LIMIT,
+            AudioConfig::default(),
+            animation,
+        )
+        .unwrap();
+        for _ in 0..8 {
+            session.step(0.25).unwrap();
+        }
+
+        let dust = session.world.handle("dust").unwrap();
+        assert!(session.world.handle("gone").is_none());
+        assert_eq!(
+            session.world.world_matrix(dust).unwrap().w_axis.x,
+            50.0,
+            "после выброса объект ушёл дальше"
+        );
+        let commands: Vec<_> = session
+            .take_particle_commands()
+            .iter()
+            .map(|placed| (placed.command, placed.transform[3][0]))
+            .collect();
+        let burst = engine_scene::world::ParticleCommand::Burst {
+            object: dust,
+            count: 5,
+        };
+        assert_eq!(commands, [(burst, 7.0)]);
     }
 
     #[test]

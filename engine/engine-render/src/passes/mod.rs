@@ -281,6 +281,7 @@ pub(crate) struct ScenePass<'a> {
     /// (proj[0][0], proj[1][1]) камеры для восстановления позиции по глубине в AO.
     pub(crate) projection_scale: [f32; 2],
     pub(crate) particles: Option<ParticlePass<'a>>,
+    pub(crate) mesh_particles: Option<ParticlePass<'a>>,
     pub(crate) terrain: &'a TerrainViewDraws,
     /// Счётчики draw'ов кадра, общие для всех видов и проходов.
     pub(crate) stats: &'a Cell<DrawStats>,
@@ -310,6 +311,7 @@ pub(crate) struct ShadowPass<'a> {
     pub(crate) instances: InstanceRange,
     pub(crate) shadow_cascades: &'a [[[f32; 4]; 4]],
     pub(crate) local_shadow_matrices: &'a [[[f32; 4]; 4]],
+    pub(crate) mesh_particles: Option<ParticlePass<'a>>,
     pub(crate) stats: &'a Cell<DrawStats>,
 }
 

@@ -197,7 +197,59 @@ Lua returns true on success, false for a stale object and can raise on invalid i
 
 Lua returns true on success, false for a stale object and can raise on invalid input or missing components. Rust returns `Result<(), ComponentError>` with `Unavailable` or `Rejected` on failure.
 
+The burst starts from the object's place at the end of the current tick, even if the object moves again before the next rendered frame. All bursts of one emitter in one tick share that place: use one line per emitter per tick, or several emitters. Up to 64 different places wait for the next simulation step; further ones are dropped. Particles above the free capacity are dropped too.
+
 ## Examples
+
+### A burst between two points
+
+Use the `debris` object from [Debris along a line](../scenes/components.md#debris-along-a-line), without a parent. The segment is one metre long, so `scale.x` is the distance between the points.
+
+```lua
+local Script = {}
+local function emit_line(object, a, b, count)
+    local x, y, z = b.x - a.x, b.y - a.y, b.z - a.z
+    local length = math.sqrt(x * x + y * y + z * z)
+    if length < 0.001 then return end
+    local t = object:get_transform()
+    if not t then return end
+    t.position = {x = (a.x + b.x) / 2, y = (a.y + b.y) / 2, z = (a.z + b.z) / 2}
+    t.rotation = {x = 0, y = math.deg(math.atan(-z, x)), z = math.deg(math.asin(y / length))}
+    t.scale = {x = length, y = 1, z = 1}
+    object:set_transform(t)
+    object:particles_emit(count)
+end
+function Script:on_start()
+    emit_line(self.object, {x = -2, y = 0.1, z = -5}, {x = 2, y = 0.1, z = -7}, 60)
+end
+return Script
+```
+
+```rust
+fn emit_line(
+    ctx: &mut rve_sdk::Context<'_>,
+    object: rve_sdk::Object,
+    a: [f32; 3],
+    b: [f32; 3],
+    count: u32,
+) {
+    let [x, y, z] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let length = (x * x + y * y + z * z).sqrt();
+    if length < 0.001 {
+        return;
+    }
+    let transform = rve_sdk::Transform {
+        position: [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0],
+        rotation_deg: [0.0, (-z).atan2(x).to_degrees(), (y / length).asin().to_degrees()],
+        scale: [length, 1.0, 1.0],
+    };
+    if object.set_transform(ctx, transform) {
+        let _ = object.emit_particles(ctx, count);
+    }
+}
+```
+
+### Lights, weather and effects
 
 Use the [outdoor rig](lighting-and-environment.md). Save the following as `Assets/scripts/night.lua`, declare `/scripts/night.lua` in scene assets and add `[[objects.lite_scripts]]` with `path = "/scripts/night.lua"` to the lamp object.
 

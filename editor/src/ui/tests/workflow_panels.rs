@@ -162,3 +162,41 @@ fn build_progress_keeps_native_modal_and_ignores_escape_and_outside_clicks() {
     assert!(h.state.player_build_modal_open());
     assert!(h.state.actions.is_empty());
 }
+
+#[test]
+fn preview_modal_defers_to_recovery_and_background_button_preserves_work() {
+    let mut h = Harness::new();
+    h.state.scene = None;
+    h.state.project_previews.open(
+        Path::new("sample"),
+        &[crate::assets_fs::AssetEntry {
+            name: "paint.rvemat".into(),
+            path: "paint.rvemat".into(),
+            is_dir: false,
+            children: Vec::new(),
+        }],
+    );
+    h.state.recovery_prompt = Some(crate::state::RecoveryPrompt {
+        scene: None,
+        copies: Vec::new(),
+        errors: Vec::new(),
+    });
+    assert!(!h.state.preview_modal_open());
+    h.state.recovery_prompt = None;
+    assert!(h.state.editor_modal_open());
+    let mut dock = DockState::new(vec![Tab::Project]);
+    let mut draw = |h: &mut Harness, events| {
+        frame(h, [540.0, 330.0], events, |ui, state| {
+            super::show(ui, state, &mut dock)
+        })
+    };
+    for _ in 0..3 {
+        draw(&mut h, vec![]);
+    }
+    let at = visible(&draw(&mut h, vec![]), "Continue in background");
+    draw(&mut h, vec![Event::PointerMoved(at)]);
+    draw(&mut h, vec![button(at, PointerButton::Primary, true)]);
+    draw(&mut h, vec![button(at, PointerButton::Primary, false)]);
+    assert!(!h.state.editor_modal_open());
+    assert!(h.state.project_previews.pending());
+}
