@@ -630,7 +630,7 @@ impl EditorApp {
         UserSettings::remember_project(&mut self.state.recent_projects, project.root.clone());
         self.state.advance_mcp_generation();
         self.state.save_scene_preferences();
-        self.state.project_previews = Default::default();
+        self.state.project_previews.reset();
         self.state.asset_tree.clear();
         self.state.project = Some(project);
         self.state.project_replaced();
@@ -2041,7 +2041,7 @@ impl EditorApp {
                 Ok(tree) => ui::project_panel::replace_tree(&mut self.state, tree),
                 Err(error) => {
                     // Only a successful listing can authorize pruning missing files.
-                    self.state.project_previews = Default::default();
+                    self.state.project_previews.reset();
                     self.state.log.error(error.to_string());
                 }
             }

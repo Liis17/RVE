@@ -327,7 +327,7 @@ fn large_visible_grid_shrinks_back_to_bounded_lru() {
             path.clone(),
             Entry::new(String::new(), Default::default(), None),
         );
-        previews.insert(&ctx, path, &bytes);
+        previews.insert(&ctx, path, &bytes, MAX_PREVIEWS + 1);
     }
     for i in 0..=MAX_PREVIEWS {
         assert!(previews.get(&format!("{i}.rvemat")).is_some());
@@ -448,4 +448,149 @@ fn evicted_memory_only_card_recovers_without_interrupting_current_pass() {
     assert_eq!(drain(&mut previews).0, ["000.rvemat"]);
     assert!(previews.get("000.rvemat").is_some());
     assert_eq!(previews.textures.len(), MAX_PREVIEWS);
+}
+
+#[test]
+fn cancelling_unread_render_releases_worker_and_allows_next_pass() {
+    let project = Project::new();
+    project.write("a.rvemat", "");
+    let mut previews = project.open();
+    previews.start(&mut ConsoleLog::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let events = &previews.run.as_ref().unwrap().events;
+    assert!(matches!(
+        events.recv_deadline(deadline),
+        Ok(Event::Checking(..))
+    ));
+    while events.is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    previews.saved("a.rvemat");
+    while !previews.worker.as_ref().unwrap().is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "cancelled worker is waiting on its own queued Render"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(drain(&mut previews).0, ["a.rvemat"]);
+}
+
+#[test]
+fn interrupted_before_checkpoint_rechecks_completed_fbx_after_rescan_or_png_change() {
+    for change in ["rescan", "unrelated", "preferred", "clear", "switch"] {
+        let project = Project::new();
+        project.write("models/a.fbx", FBX);
+        project.write("models/props.png", PNG);
+        project.write("z.rvemat", "");
+        let mut previews = project.open();
+        request(&mut previews).reply.send(Ok(capture())).unwrap();
+        let pending = request(&mut previews);
+        assert_eq!(previews.progress.file, "z.rvemat");
+        assert!(!project.0.join(".rve/preview-cache/index.json").exists());
+        let other = Project::new();
+        match change {
+            "rescan" => previews.changed(&AssetChanges {
+                rescan: true,
+                ..Default::default()
+            }),
+            "clear" => {
+                previews.clear();
+                previews.saved("z.rvemat");
+            }
+            "switch" => {
+                other.write("models/a.fbx", FBX);
+                other.write("models/props.png", PNG);
+                other.write("z.rvemat", "");
+                previews.open(
+                    &other.0,
+                    &AssetsDir::new(other.0.join("Assets")).list().unwrap(),
+                );
+            }
+            _ => {
+                project.write(
+                    if change == "preferred" {
+                        "textures/props.png"
+                    } else {
+                        "unrelated.png"
+                    },
+                    OTHER,
+                );
+                previews.tree_changed(
+                    &project.0,
+                    &AssetsDir::new(project.0.join("Assets")).list().unwrap(),
+                );
+            }
+        }
+        assert!(!previews.ready.contains_key("models/a.fbx"));
+        drop(pending);
+        let (renders, _) = drain(&mut previews);
+        if matches!(change, "rescan" | "unrelated") {
+            assert_eq!(renders, ["z.rvemat"], "{change}");
+        } else {
+            assert_eq!(renders, ["models/a.fbx", "z.rvemat"], "{change}");
+        }
+        let current = if change == "switch" { &other } else { &project };
+        assert_eq!(current.index().len(), 2);
+        assert!(drain(&mut current.open()).0.is_empty());
+    }
+}
+
+#[test]
+fn scrolling_and_invalidation_reuse_preview_ids_with_positioned_updates() {
+    let project = Project::new();
+    let mut previews = project.open();
+    let ctx = egui::Context::default();
+    let mut ids = HashSet::new();
+    let mut creates = 0;
+    let mut updates = 0;
+    ctx.tex_manager().write().take_delta().clear();
+    for page in 0..5 {
+        let (tx, events) = flume::bounded(MAX_PREVIEWS);
+        previews.run = Some(Run {
+            cancel: Default::default(),
+            events,
+        });
+        previews.restart = false;
+        let paths = (0..MAX_PREVIEWS)
+            .map(|i| format!("{}-{i}.rvemat", page.min(2)))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            previews.inventory.paths.insert(path.clone());
+            let entry = Entry::new(String::new(), Default::default(), None);
+            tx.send(Event::Ready(path.clone(), entry, Some(capture())))
+                .unwrap();
+        }
+        previews.poll(&ctx, &mut ConsoleLog::default());
+        let mut frame = HashSet::new();
+        for path in &paths {
+            let id = previews.get(path).unwrap();
+            assert!(
+                frame.insert(id),
+                "two cards in the same frame share a texture"
+            );
+            ids.insert(id);
+            if page == 2 {
+                previews.saved(path);
+                assert!(!previews.textures.contains_key(path));
+            }
+        }
+        if page == 3 {
+            previews.clear();
+        }
+        let mut delta = ctx.tex_manager().write().take_delta();
+        for change in delta.set.values().flatten() {
+            assert_eq!(change.image.size(), [128, 128]);
+            match change.pos {
+                None => creates += 1,
+                Some([0, 0]) => updates += 1,
+                _ => panic!("unexpected preview region"),
+            }
+        }
+        delta.clear();
+    }
+    assert_eq!(ids.len(), MAX_PREVIEWS);
+    assert_eq!(creates, MAX_PREVIEWS);
+    assert_eq!(updates, MAX_PREVIEWS * 4);
 }

@@ -1139,14 +1139,15 @@ impl EditorState {
     pub fn preview_modal_open(&self) -> bool {
         self.project_previews.modal_open()
             && self.recovery_prompt.is_none()
-            && !self.player_build_modal_open()
-            && !self.terrain_generate.modal_open()
+            && !self.build_or_terrain_modal_open()
+    }
+
+    pub fn build_or_terrain_modal_open(&self) -> bool {
+        self.player_build_modal_open() || self.terrain_generate.modal_open()
     }
 
     pub fn editor_modal_open(&self) -> bool {
-        self.player_build_modal_open()
-            || self.terrain_generate.modal_open()
-            || self.preview_modal_open()
+        self.build_or_terrain_modal_open() || self.preview_modal_open()
     }
 
     /// Есть ли несохранённые правки сцены, UI-документа, дерева или списка тяжёлых префабов.

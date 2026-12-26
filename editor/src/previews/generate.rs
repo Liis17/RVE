@@ -19,6 +19,8 @@ use std::sync::{
 pub(super) struct Pass {
     pub root: PathBuf,
     pub retained: Index,
+    // Written images not yet committed to index.json. Only workers lock this map.
+    pub unpublished: Arc<Mutex<Index>>,
     pub pending: BTreeSet<String>,
     pub pngs: Vec<String>,
     pub visible: Arc<Mutex<Vec<String>>>,
@@ -229,25 +231,39 @@ impl Pass {
         })) {
             return Err("cancelled".into());
         }
-        rx.recv()
-            .map_err(|_| "preview capture cancelled".to_owned())?
+        // An unread Render holds its own reply sender in our event queue. Dropping
+        // the UI receiver alone cannot wake us. The interval only polls cancellation.
+        while !self.cancel.load(Ordering::Acquire) {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => return result,
+                Err(flume::RecvTimeoutError::Timeout) => continue,
+                Err(flume::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Err("preview capture cancelled".into())
     }
 
-    fn process(&self, inputs: &mut Inputs, path: &str, index: &mut Index) -> Result<bool, String> {
-        let old = index.remove(path);
-        if let Some(mut old) = old
-            && inputs.matches(path, &old, false)
-            && cache::load(&self.root, path, &old).is_ok()
-        {
-            let changed = old
-                .png_set
-                .as_ref()
-                .is_some_and(|set| *set != inputs.png_set);
-            if changed {
-                old.png_set = Some(inputs.png_set.clone());
+    fn process(
+        &self,
+        inputs: &mut Inputs,
+        path: &str,
+        index: &mut Index,
+        unpublished: &mut Index,
+    ) -> Result<bool, String> {
+        let disk = index.remove(path);
+        // An interrupted pass may have a newer PNG, even if the UI never saw Ready.
+        // Revalidate both candidates before exposing either one to the grid.
+        for old in unpublished.get(path).into_iter().chain(disk.as_ref()) {
+            if !inputs.matches(path, old, false) || cache::load(&self.root, path, old).is_err() {
+                continue;
             }
-            self.send(Event::Ready(path.to_owned(), old.clone(), None));
-            index.insert(path.to_owned(), old);
+            let mut entry = old.clone();
+            if entry.png_set.is_some() {
+                entry.png_set = Some(inputs.png_set.clone());
+            }
+            let changed = disk.as_ref() != Some(&entry);
+            self.send(Event::Ready(path.to_owned(), entry.clone(), None));
+            index.insert(path.to_owned(), entry);
             return Ok(changed);
         }
         let (mut entry, item) = inputs.prepare(path, &self.cancel)?;
@@ -258,6 +274,7 @@ impl Pass {
         }
         let fallback = match cache::save_image(&self.root, &entry, &bytes, &self.cancel) {
             Ok(()) => {
+                unpublished.insert(path.to_owned(), entry.clone());
                 index.insert(path.to_owned(), entry.clone());
                 None
             }
@@ -295,6 +312,8 @@ impl Pass {
                 dirty = true;
             }
         }
+        let mut unpublished = self.unpublished.lock().unwrap_or_else(|e| e.into_inner());
+        unpublished.retain(|path, _| self.pending.contains(path) || index.contains_key(path));
         let mut inputs = Inputs {
             assets: Assets::new(self.root.join("Assets")),
             hashes: HashMap::new(),
@@ -311,7 +330,7 @@ impl Pass {
                 return;
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.process(&mut inputs, &path, &mut index)
+                self.process(&mut inputs, &path, &mut index, &mut unpublished)
             }))
             .unwrap_or_else(|_| Err("preview preparation failed".into()));
             if self.cancel.load(Ordering::Acquire) {
@@ -329,12 +348,16 @@ impl Pass {
                 }
             }
             if writes >= 32 && !self.pending.is_empty() {
-                let _ = cache::publish(&self.root, &index, &self.cancel, false);
+                if cache::publish(&self.root, &index, &self.cancel, false).is_ok() {
+                    unpublished.retain(|path, _| self.pending.contains(path));
+                }
                 writes = 0;
             }
         }
         if dirty && let Err(e) = cache::publish(&self.root, &index, &self.cancel, true) {
             self.send(Event::Error(format!("preview-cache: {e}")));
+        } else {
+            unpublished.clear();
         }
         self.send(Event::Done);
     }

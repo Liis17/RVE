@@ -123,7 +123,11 @@ pub struct ProjectPreviews {
     root: PathBuf,
     inventory: Inventory,
     ready: Index,
+    unpublished: Arc<Mutex<Index>>,
     textures: HashMap<String, (u64, egui::TextureHandle)>,
+    // Reuse the peak grid allocation. Dropping a handle frees its GPU image,
+    // but the renderer never recycles the corresponding UI table slot.
+    spare: Vec<egui::TextureHandle>,
     clock: u64,
     reader: Option<Reader>,
     reading: HashSet<String>,
@@ -137,11 +141,17 @@ pub struct ProjectPreviews {
 }
 
 impl ProjectPreviews {
-    pub fn open(&mut self, root: &Path, tree: &[AssetEntry]) {
+    pub fn reset(&mut self) {
+        self.clear();
         *self = Self {
-            root: root.to_owned(),
+            spare: std::mem::take(&mut self.spare),
             ..Default::default()
         };
+    }
+
+    pub fn open(&mut self, root: &Path, tree: &[AssetEntry]) {
+        self.reset();
+        self.root = root.to_owned();
         self.inventory.collect(tree);
         self.restart = true; // Also prune the last entry when Assets became empty while closed.
         self.modal = !self.inventory.paths.is_empty();
@@ -209,8 +219,11 @@ impl ProjectPreviews {
         }
         self.ready
             .retain(|path, e| self.inventory.paths.contains(path) && !affected(path, e));
-        self.textures
-            .retain(|path, _| self.ready.contains_key(path));
+        self.spare.extend(
+            self.textures
+                .extract_if(|path, _| !self.ready.contains_key(path))
+                .map(|(_, (_, handle))| handle),
+        );
         self.run = None;
         self.restart = true;
     }
@@ -227,7 +240,9 @@ impl ProjectPreviews {
         self.reader = None;
         self.reading.clear();
         self.ready.clear();
-        self.textures.clear();
+        self.unpublished = Default::default();
+        self.spare
+            .extend(self.textures.drain().map(|(_, (_, handle))| handle));
         self.restart = false;
         self.modal = false;
     }
@@ -274,23 +289,33 @@ impl ProjectPreviews {
         None
     }
 
-    fn insert(&mut self, ctx: &egui::Context, path: String, rgba: &[u8]) {
+    // Only called by poll, before the UI requests any texture IDs for this frame.
+    fn insert(&mut self, ctx: &egui::Context, path: String, rgba: &[u8], limit: usize) {
         self.clock += 1;
         let image = egui::ColorImage::from_rgba_unmultiplied([MAX_PREVIEW_SIDE as usize; 2], rgba);
-        let handle = ctx.load_texture(&path, image, egui::TextureOptions::LINEAR);
+        if let Some((_, old)) = self.textures.remove(&path) {
+            self.spare.push(old);
+        }
+        self.trim(limit - 1);
+        let handle = if let Some(mut handle) = self.spare.pop() {
+            handle.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
+            handle
+        } else {
+            ctx.load_texture("Project preview", image, egui::TextureOptions::LINEAR)
+        };
         self.textures.insert(path, (self.clock, handle));
     }
 
     // A grid wider than the normal LRU must not evict its own visible rows every frame.
-    fn trim(&mut self, visible: usize) {
-        while self.textures.len() > MAX_PREVIEWS.max(visible)
+    fn trim(&mut self, limit: usize) {
+        while self.textures.len() > limit
             && let Some(old) = self
                 .textures
                 .iter()
                 .min_by_key(|(_, v)| v.0)
                 .map(|(p, _)| p.clone())
         {
-            self.textures.remove(&old);
+            self.spare.push(self.textures.remove(&old).unwrap().1);
         }
     }
 
@@ -301,6 +326,7 @@ impl ProjectPreviews {
         let pass = Pass {
             root: self.root.clone(),
             retained: self.ready.clone(),
+            unpublished: self.unpublished.clone(),
             pending: self
                 .inventory
                 .paths
@@ -339,7 +365,8 @@ impl ProjectPreviews {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, log: &mut ConsoleLog) -> Option<RenderRequest> {
-        let visible_count = self.frame_visible.len();
+        let limit = MAX_PREVIEWS.max(self.frame_visible.len());
+        self.trim(limit);
         if let Ok(mut visible) = self.visible.try_lock() {
             std::mem::swap(&mut *visible, &mut self.frame_visible);
         }
@@ -352,14 +379,13 @@ impl ProjectPreviews {
                 continue;
             }
             match result {
-                Ok(image) => self.insert(ctx, path, &image.rgba),
+                Ok(image) => self.insert(ctx, path, &image.rgba, limit),
                 Err(error) => {
                     log.error(format!("{path}: {error}"));
                     self.saved(&path);
                 }
             }
         }
-        self.trim(visible_count);
         if self.restart && self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
             self.start(log);
         }
@@ -382,8 +408,7 @@ impl ProjectPreviews {
                     if let Some(image) = fallback {
                         // The image exists only in the LRU. Do not repeatedly read a failed disk.
                         entry.image.clear();
-                        self.insert(ctx, path.clone(), &image.rgba8);
-                        self.trim(visible_count);
+                        self.insert(ctx, path.clone(), &image.rgba8, limit);
                     }
                     self.ready.insert(path, entry);
                 }
