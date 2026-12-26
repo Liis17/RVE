@@ -6704,3 +6704,101 @@ fn terrain_generator_reports_missing_id_at_rule() {
     }
     assert!(found);
 }
+
+#[test]
+fn double_click_opens_assets_in_the_viewer_only_on_the_second_click() {
+    for name in [
+        "a.rveprefab",
+        "a.FBX",
+        "a.rvemat",
+        "a.rvetree",
+        "a.rveterrain",
+    ] {
+        let fixture = ProjectFixture::new("");
+        fixture.write_asset(name, "");
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let at = position_of(&project_panel_frame(&mut h, Vec::new()), name);
+        project_panel_frame(&mut h, vec![Event::PointerMoved(at)]);
+        for count in 0..2 {
+            for down in [true, false] {
+                project_panel_frame(&mut h, vec![button(at, PointerButton::Primary, down)]);
+            }
+            if count == 0 {
+                assert_eq!(h.state.inspected_asset.as_deref(), Some(name));
+                assert!(h.state.actions.is_empty());
+            }
+        }
+        assert_eq!(h.state.actions, [Action::OpenAsset(name.into())]);
+    }
+}
+
+#[test]
+fn asset_viewer_hierarchy_and_inspector_follow_child_selection() {
+    let mut h = Harness::new();
+    h.state.park_scene("robot.rveprefab".into());
+    h.state.scene = Some(
+        EditorScene::parse(
+            VirtualPath::parse("robot.rveprefab").unwrap(),
+            "[[objects]]\nid='robot'\n[[objects]]\nid='hand'\nname='Hand'\nparent='robot'\n",
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap(),
+    );
+    let labels = h.labels(vec![], asset_viewer::hierarchy);
+    assert!(!labels.iter().any(|(name, _)| name == "Camera"));
+    let at = labels
+        .iter()
+        .find(|(name, _)| name == "Hand")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, asset_viewer::hierarchy);
+    assert_eq!(h.scene().selection(), Some("hand"));
+    assert!(
+        h.labels(vec![], asset_viewer::inspector)
+            .iter()
+            .any(|(name, _)| name == "Hand")
+    );
+}
+
+#[test]
+fn asset_viewer_picks_mesh_parts_and_fits_all_children_of_an_empty_root() {
+    let mut h = Harness::new();
+    let fixture = ProjectFixture::new("");
+    open_asset_fixture(&mut h, &fixture);
+    h.state.park_scene("box.fbx".into());
+    h.state.scene = Some(
+        EditorScene::asset_preview(VirtualPath::parse("box.fbx").unwrap(), &fixture.0).unwrap(),
+    );
+    h.state.models.insert("box.fbx".into(), cube());
+    h.panel(vec![], asset_viewer::show);
+    asset_viewer::fit(&mut h.state);
+    let at = h.state.scene_view.rect.unwrap().center();
+    h.click(at, asset_viewer::show);
+    assert_eq!(
+        h.state.viewer.as_ref().unwrap().selection,
+        crate::asset_viewer::Selection::Mesh(0)
+    );
+    assert!(
+        h.labels(vec![], asset_viewer::inspector)
+            .iter()
+            .any(|(name, _)| name == "Triangles: 12")
+    );
+    let _ = h.state.restore_scene();
+    h.state.park_scene("tower.rveprefab".into());
+    h.state.scene = Some(
+        EditorScene::parse(
+            VirtualPath::parse("tower.rveprefab").unwrap(),
+            include_str!("../../../examples/demo-game/Assets/prefabs/tower.rveprefab"),
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap(),
+    );
+    h.state
+        .models
+        .insert("models/shared-cube.fbx".into(), cube());
+    h.panel(vec![], asset_viewer::show);
+    asset_viewer::fit(&mut h.state);
+    assert!((h.state.camera.target.y - 1.05).abs() < 0.001);
+}

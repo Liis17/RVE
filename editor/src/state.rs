@@ -46,6 +46,10 @@ pub enum Action {
     NewScene,
     /// `None` — выбрать файл в диалоге.
     OpenScene(Option<String>),
+    OpenAsset(String),
+    CloseAsset,
+    /// Сначала закрыть ресурс, затем отдельно проверить несохранённую сцену.
+    LeaveAsset(Box<Action>),
     OpenProject,
     /// Открыть проект из списка недавних.
     OpenProjectAt(PathBuf),
@@ -311,6 +315,7 @@ pub struct EditorState {
     /// Несохранённые сплешскрины проекта (вкладка Project Settings).
     pub project_splash: Option<crate::project_splash::ProjectSplashDraft>,
     pub scene: Option<EditorScene>,
+    pub viewer: Option<Box<crate::asset_viewer::Viewer>>,
     pub log: ConsoleLog,
     pub profile: EditorProfile,
     pub tool: GizmoTool,
@@ -527,6 +532,7 @@ impl EditorState {
             project_splash: None,
             tags_layers: None,
             scene: None,
+            viewer: None,
             log: ConsoleLog::default(),
             profile: EditorProfile::default(),
             tool: GizmoTool::Move,
@@ -1049,6 +1055,10 @@ impl EditorState {
         self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.game_camera = None;
+        self.pending_pick = None;
+        self.scene_pick_lod.clear();
+        crate::ui::scene_view::terrain_tools::hide(self);
+        self.selected_terrain_chunk = None;
         self.pending_frame = None;
         self.inspected_asset = None;
         self.external_scene_prompt = None;
@@ -1149,6 +1159,7 @@ impl EditorState {
     /// Список тяжёлых префабов относится к проекту, который открыт сейчас: при открытии другого
     /// проекта несохранённые правки прошлого списка не переносятся.
     pub fn project_replaced(&mut self) {
+        self.viewer = None;
         self.current_folder.clear();
         self.folder_history = Default::default();
         self.project_filter.clear();
@@ -1199,6 +1210,11 @@ impl EditorState {
                 .is_some_and(crate::tree_edit::TreeDocument::is_dirty)
             || self.scene.as_ref().is_some_and(EditorScene::is_dirty)
             || self
+                .viewer
+                .as_ref()
+                .and_then(|v| v.scene.as_ref())
+                .is_some_and(EditorScene::is_dirty)
+            || self
                 .project_prefabs
                 .as_ref()
                 .is_some_and(ProjectPrefabs::is_dirty)
@@ -1229,7 +1245,7 @@ impl EditorState {
         &mut self,
         change: impl FnOnce(&mut EditorScene) -> Result<T, String>,
     ) -> Option<T> {
-        if self.is_playing() || self.editor_modal_open() {
+        if self.is_playing() || self.editor_modal_open() || self.asset_preview() {
             return None;
         }
         let scene = self.scene.as_mut()?;
@@ -1273,7 +1289,10 @@ impl EditorState {
             }
             return;
         }
-        if let Some(id) = self.edit_scene(|scene| scene.create_object(kind, parent)) {
+        let root = self.viewer_root(parent);
+        if let Some(id) =
+            self.edit_scene(|scene| scene.create_object(kind, parent.or(root.as_deref())))
+        {
             self.name_new_object(id);
         }
     }
@@ -1330,7 +1349,9 @@ impl EditorState {
                 } else {
                     NewObject::Mesh(path, position)
                 };
-                self.pending_frame = self.edit_scene(|scene| scene.create_object(&kind, parent));
+                let root = self.viewer_root(parent);
+                self.pending_frame =
+                    self.edit_scene(|scene| scene.create_object(&kind, parent.or(root.as_deref())));
             }
             Err(_) => self.log.error(format!("{path}: некорректный путь ресурса")),
         }
@@ -1414,6 +1435,11 @@ impl EditorState {
 
     /// Материал или шейдер, открытый в Inspector; остальные ресурсы в Material Preview не идут.
     pub fn inspected_material(&self) -> Option<&str> {
+        if let Some(viewer) = &self.viewer
+            && viewer.kind == AssetKind::Material
+        {
+            return Some(&viewer.path);
+        }
         self.inspected_asset
             .as_deref()
             .filter(|path| matches!(AssetKind::of(path), AssetKind::Material | AssetKind::Shader))
@@ -1460,7 +1486,7 @@ fn world_for_view(view: &engine_scene::SceneDocument) -> Result<World, engine_sc
 }
 
 /// Id скрытой камеры префаба в мире вида; документ его не содержит.
-const EDITOR_CAMERA_ID: &str = "__editor_camera";
+pub(crate) const EDITOR_CAMERA_ID: &str = "__editor_camera";
 
 /// Читает схему в отдельном Lua; chunk дольше `timeout` прерывается.
 fn read_lite_schema(

@@ -19,29 +19,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ui.label("Double-click a .rvetree asset or create a Tree in Project.");
         return;
     };
-    let before = document.tree.clone();
+    let embedded = state.viewing_tree();
     let action = egui::Panel::bottom("tree_editor_status")
         .show(ui, |ui| status(ui, state, &document))
         .inner;
     conflict_bar(ui, &mut document);
-    egui::Panel::right("tree_editor_parameters")
-        .resizable(true)
-        .default_size(330.0)
-        .size_range(260.0..=520.0)
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    parameters(ui, state, &document.path, &mut document.tree);
-                });
-        });
+    if !embedded {
+        egui::Panel::right("tree_editor_parameters")
+            .resizable(true)
+            .default_size(330.0)
+            .size_range(260.0..=520.0)
+            .show(ui, |ui| edit_parameters(ui, state, &mut document));
+    }
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| preview(ui, &mut state.tree_preview));
-    // Удержание кнопки мыши и ввод числа — один жест: их правки отменяются вместе.
-    let editing =
-        ui.input(|input| input.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
-    document.track(before, editing);
     let path = document.path.clone();
     match action {
         Some(BarAction::Revert) => document.revert(),
@@ -62,6 +54,37 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         }
         _ => {}
     }
+}
+
+pub(super) fn inspector(ui: &mut egui::Ui, state: &mut EditorState) {
+    if let Some(mut document) = state.tree_document.take() {
+        edit_parameters(ui, state, &mut document);
+        state.tree_document = Some(document);
+    }
+}
+
+fn edit_parameters(ui: &mut egui::Ui, state: &mut EditorState, document: &mut TreeDocument) {
+    use crate::asset_viewer::Selection;
+    let before = document.tree.clone();
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let tree = &mut document.tree;
+            match state.viewer.as_ref().map(|v| v.selection) {
+                Some(Selection::Trunk) => trunk(ui, &mut tree.trunk),
+                Some(Selection::Branches) => {
+                    branches(ui, tree.trunk.height == 0.0, &mut tree.branches)
+                }
+                Some(Selection::Foliage) => foliage(ui, tree),
+                Some(Selection::Bark) => bark(ui, state, tree),
+                Some(Selection::Leaves) => leaves(ui, state, tree),
+                _ => parameters(ui, state, &document.path, tree),
+            }
+        });
+    // Удержание кнопки мыши и ввод числа — один жест: их правки отменяются вместе.
+    let editing =
+        ui.input(|input| input.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
+    document.track(before, editing);
 }
 
 #[derive(Clone, Copy)]
@@ -92,7 +115,8 @@ fn status(ui: &mut egui::Ui, state: &EditorState, document: &TreeDocument) -> Op
     ui.horizontal_wrapped(|ui| {
         let dirty = document.is_dirty();
         let can_save = dirty || document.missing;
-        let can_place = !can_save && !state.is_playing() && state.scene.is_some();
+        let can_place =
+            !state.viewing_tree() && !can_save && !state.is_playing() && state.scene.is_some();
         let mut button = |ui: &mut egui::Ui, enabled, label, tooltip, value| {
             if ui
                 .add_enabled(enabled, egui::Button::new(label))
@@ -857,7 +881,7 @@ pub fn pending_dialog(ctx: &egui::Context, state: &mut EditorState) {
     if open {
         state.tree_pending_path = None;
         state.tree_document = None;
-        tree_edit::open(state, &path);
+        state.action(crate::state::Action::OpenAsset(path));
     }
 }
 
