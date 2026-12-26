@@ -413,6 +413,8 @@ pub struct Frame<'a> {
     pub terrains: &'a [TerrainFrame],
     /// Объёмы тумана вида; рисуются только при `DebugView::Lit`, ближайшие `MAX_FOG_VOLUMES`.
     pub fog_volumes: &'a [FogVolume],
+    /// Ленты вида: полосы вдоль сплайнов и следы.
+    pub ribbons: RibbonFrame<'a>,
 }
 
 /// Настройки масштабирования и обработки цвета одного вида.

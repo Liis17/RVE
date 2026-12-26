@@ -86,6 +86,7 @@ impl Renderer {
             screen_shader_layout: None,
             overlay_pipeline_layout: None,
             overlay_pipeline: None,
+            ribbon_pipeline: None,
             ui_pipeline_layout: None,
             ui_pipeline: None,
             viewport_ui_pipeline: None,

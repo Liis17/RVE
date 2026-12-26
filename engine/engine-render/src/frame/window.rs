@@ -25,6 +25,7 @@ impl Renderer {
         validate_debug_view(frame.debug_view, self.capabilities.wireframe)?;
         validate_draws(frame.draws, &self.meshes, &self.materials)?;
         validate_particle_meshes(frame.particles, &self.meshes, &self.materials)?;
+        validate_ribbons(frame.ribbons, &self.materials)?;
         terrain::validate_terrain_frames(frame.terrains, |id| {
             self.terrains
                 .resources
@@ -153,6 +154,10 @@ impl Renderer {
             buffer: instance_buffer,
             first: 0,
         };
+        self.prepare_ribbons([frame.ribbons])?;
+        let ribbons = self.frames[frame_slot]
+            .write_ribbons(&instance, &device, self.physical_device, [frame.ribbons])?
+            .pass(0, frame.ribbons, self.ribbon_pipeline);
         if view.anti_aliasing.is_temporal() {
             ensure_temporal_history(
                 &instance,
@@ -758,6 +763,7 @@ impl Renderer {
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
                 particles: particle_pass,
                 mesh_particles,
+                ribbons,
                 terrain: terrain_draws,
                 stats: &draw_stats,
             };

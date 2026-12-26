@@ -299,6 +299,18 @@ const SHADERS: &[ShaderBuild] = &[
         "mesh.frag.blend.spv",
     ),
     (
+        "ribbon.vert",
+        naga::ShaderStage::Vertex,
+        &[],
+        "ribbon.vert.spv",
+    ),
+    (
+        "mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("RIBBON", "1"), ("ALPHA_BLEND", "1"), ("NO_SCREEN_AO", "1")],
+        "mesh.frag.ribbon.spv",
+    ),
+    (
         "mesh.frag",
         naga::ShaderStage::Fragment,
         &[("TREE", "1")],
@@ -522,7 +534,7 @@ fn has_bindless_variant(name: &str, defines: &[(&str, &str)]) -> bool {
     match name {
         "mesh.frag" => !defines.contains(&("TERRAIN", "1")),
         "mesh.vert" | "shadow.vert" | "shadow.frag" | "foliage_card.frag" | "foliage_mesh.frag"
-        | "particle_mesh.vert" => true,
+        | "particle_mesh.vert" | "ribbon.vert" => true,
         _ => false,
     }
 }

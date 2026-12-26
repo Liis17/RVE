@@ -28,6 +28,8 @@ pub(crate) struct FrameResources {
     pub(crate) skin_palettes: GrowingBuffer,
     /// Данные экземпляров mesh draw'ов слота ([`pack_instances`]).
     pub(crate) instances: GrowingBuffer,
+    pub(crate) ribbon_vertices: GrowingBuffer,
+    pub(crate) ribbon_indices: GrowingBuffer,
 }
 
 impl FrameResources {
@@ -54,6 +56,8 @@ impl FrameResources {
             completed_generation: 0,
             skin_palettes: GrowingBuffer::default(),
             instances: GrowingBuffer::default(),
+            ribbon_vertices: GrowingBuffer::default(),
+            ribbon_indices: GrowingBuffer::default(),
         };
         // SAFETY: creating an unsignaled binary semaphore uses a valid default create info.
         frame.image_available =

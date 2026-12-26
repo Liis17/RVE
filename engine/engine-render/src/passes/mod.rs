@@ -282,6 +282,7 @@ pub(crate) struct ScenePass<'a> {
     pub(crate) projection_scale: [f32; 2],
     pub(crate) particles: Option<ParticlePass<'a>>,
     pub(crate) mesh_particles: Option<ParticlePass<'a>>,
+    pub(crate) ribbons: Option<RibbonPass<'a>>,
     pub(crate) terrain: &'a TerrainViewDraws,
     /// Счётчики draw'ов кадра, общие для всех видов и проходов.
     pub(crate) stats: &'a Cell<DrawStats>,

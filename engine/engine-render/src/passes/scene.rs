@@ -582,6 +582,12 @@ pub(crate) fn record_scene(
         unsafe { device.cmd_end_rendering(command_buffer) };
         mark_pass(device, command_buffer, scene.timestamps, GpuPass::Skybox);
     }
+    // Цвет и velocity остаются в attachment layout между тремя проходами прозрачного блока.
+    let ribbons = |group| {
+        scene.debug_view != DebugView::Overdraw
+            && record_ribbons(device, command_buffer, target, render_extent, scene, group)
+    };
+    let mut transparent = ribbons(RibbonGroup::Surface);
     if scene.debug_view != DebugView::Overdraw && has_transparent_draws(scene) {
         let color_to_blend = vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
@@ -667,6 +673,10 @@ pub(crate) fn record_scene(
         );
         // SAFETY: this matches the preceding transparent cmd_begin_rendering call.
         unsafe { device.cmd_end_rendering(command_buffer) };
+        transparent = true;
+    }
+    transparent |= ribbons(RibbonGroup::Blade);
+    if transparent {
         mark_pass(
             device,
             command_buffer,
