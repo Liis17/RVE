@@ -500,6 +500,7 @@ mod tests {
             particle_step: 0.0,
             terrains: &[],
             fog_volumes: volumes,
+            reflection_probes: &[],
         }
     }
 

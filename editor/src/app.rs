@@ -3658,6 +3658,17 @@ fn render_scene_frame(
         (None, Some(project)) => project.fog_quality,
         (None, None) => engine_scene::FogQuality::default(),
     };
+    state.probes.sync_scene(
+        playing,
+        scene_frame.reflection_probes.first().map(|p| p.scene),
+    );
+    let dragging =
+        state.gizmo_drag.is_some() || placement_preview.is_some() || scene_material_drag.is_some();
+    let reflection_probes: Vec<_> = scene_frame
+        .reflection_probes
+        .iter()
+        .map(engine_scene_render::reflection_probe)
+        .collect();
     let fog_volumes = scene_frame
         .fog_volumes
         .iter()
@@ -3793,6 +3804,7 @@ fn render_scene_frame(
             scene_debug_view,
             &scene_terrain_frames,
             &fog_volumes,
+            &reflection_probes,
             scene_time,
             parts.world.wind(),
         )
@@ -3823,6 +3835,7 @@ fn render_scene_frame(
             game_debug_view,
             &terrain_frames,
             &fog_volumes,
+            &reflection_probes,
             scene_time,
             parts.world.wind(),
         )
@@ -3857,6 +3870,7 @@ fn render_scene_frame(
                 debug_view,
                 &terrain_frames,
                 &fog_volumes,
+                &reflection_probes,
                 scene_time,
                 parts.world.wind(),
             );
@@ -3894,9 +3908,42 @@ fn render_scene_frame(
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        reflection_probes: &[],
         particle_step: 0.0,
     });
     let tree_view = tree_preview.as_ref().map(|tree| tree.frame(preview_time));
+    let probe_views = [scene.viewport, scene.game_viewport];
+    if !reflection_probes.is_empty() {
+        let [models, textures] = scene.probe_asset_revisions();
+        let inputs = [
+            parts.scene.revision(),
+            parts.materials.next_revision,
+            models,
+            textures,
+        ];
+        let changed = parts
+            .probes
+            .inputs
+            .replace(inputs)
+            .is_some_and(|old| old != inputs);
+        let waiting = dragging || parts.loader.has_pending() || scene.images_pending();
+        for (i, frame) in [scene_view.as_mut(), game_view.as_mut()]
+            .into_iter()
+            .enumerate()
+        {
+            let view = Some(probe_views[i]);
+            if changed || waiting {
+                renderer.mark_probes_stale(view);
+            }
+            if let Some(frame) = frame {
+                if waiting && parts.probes.status[i].generation == 0 {
+                    frame.reflection_probes = &[];
+                } else if !waiting && std::mem::take(&mut parts.probes.requested[i]) {
+                    renderer.request_probe_bake(view);
+                }
+            }
+        }
+    }
     let mut scenes = Vec::with_capacity(5);
     if let Some(frame) = &scene_view {
         scenes.push((scene.viewport, frame));
@@ -3948,6 +3995,13 @@ fn render_scene_frame(
                         || frame.fog_volumes.iter().any(FogVolume::is_animated))
             });
     let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);
+    if !reflection_probes.is_empty() {
+        for (i, view) in probe_views.into_iter().enumerate() {
+            if drawn.contains(&view) || state.probes.status[i].generation > 0 {
+                state.probes.status[i] = renderer.probe_status(Some(view));
+            }
+        }
+    }
     state.scene_pick_lod = scene_pick_lod;
     if result.is_ok() {
         scene.commit_motion_history();

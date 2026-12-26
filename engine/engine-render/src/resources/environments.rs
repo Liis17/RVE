@@ -132,11 +132,45 @@ impl Renderer {
         irradiance_map: DeviceImage,
         prefiltered_map: DeviceImage,
     ) -> Result<GpuEnvironment, RenderError> {
+        // Binding zero is the sky cube for the skybox, a 2D face array for Lit.
+        // Both sets use the original sampled image budget.
+        let sky = self.environment_bindings(
+            &irradiance_map,
+            &prefiltered_map,
+            environment_map.view,
+            &[],
+        )?;
+        let bindings = self.environment_bindings(
+            &irradiance_map,
+            &prefiltered_map,
+            prefiltered_map.mip_array_views[0],
+            &[],
+        )?;
+        Ok(GpuEnvironment {
+            sky,
+            set: bindings.set,
+            _bindings: bindings,
+            _environment_map: environment_map,
+            _irradiance_map: irradiance_map,
+            _prefiltered_map: prefiltered_map,
+        })
+    }
+
+    pub(crate) fn environment_bindings(
+        &self,
+        irradiance_map: &DeviceImage,
+        prefiltered_map: &DeviceImage,
+        probe_view: vk::ImageView,
+        probes: &[ReflectionProbe],
+    ) -> Result<EnvironmentBindings, RenderError> {
         let device = self.device()?;
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(4),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(2),
@@ -161,7 +195,7 @@ impl Renderer {
             .ok_or(RenderError::InvalidState("BRDF LUT отсутствует"))?;
         let images = [
             vk::DescriptorImageInfo::default()
-                .image_view(environment_map.view)
+                .image_view(probe_view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             vk::DescriptorImageInfo::default()
                 .image_view(irradiance_map.view)
@@ -178,7 +212,22 @@ impl Renderer {
                 .ok_or(RenderError::InvalidState("environment sampler отсутствует"))?,
         )];
         let brdf_sampler = cube_sampler;
+        let table = HostBuffer::new(
+            self.instance()?,
+            device,
+            self.physical_device,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            &probe_table(probes),
+        )?;
+        let probe_info = [vk::DescriptorBufferInfo::default()
+            .buffer(table.buffer)
+            .range(vk::WHOLE_SIZE)];
         let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&probe_info),
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(0)
@@ -212,26 +261,16 @@ impl Renderer {
         ];
         // SAFETY: all views, samplers, descriptor pool and layout remain owned by this renderer.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
-        Ok(GpuEnvironment {
-            _descriptor_pool: descriptor_pool,
+        Ok(EnvironmentBindings {
             set,
-            _environment_map: environment_map,
-            _irradiance_map: irradiance_map,
-            _prefiltered_map: prefiltered_map,
+            _pool: descriptor_pool,
+            _table: table,
         })
     }
-
     pub(crate) fn create_gpu_environment(
         &self,
         source: &EnvironmentSource,
     ) -> Result<GpuEnvironment, RenderError> {
-        const ENVIRONMENT_SIZE: u32 = 512;
-        const ENVIRONMENT_MIPS: u32 = 10;
-        const IRRADIANCE_SIZE: u32 = 32;
-        const PREFILTER_SIZE: u32 = 128;
-        const PREFILTER_MIPS: u32 = 6;
-        const DISPATCH_COUNT: u32 = ENVIRONMENT_MIPS + 1 + PREFILTER_MIPS;
-
         let source_image = match source {
             EnvironmentSource::Equirect { width, height, rgb } => {
                 let mut rgba = Vec::with_capacity(rgb.len() / 3 * 8);
@@ -248,38 +287,6 @@ impl Renderer {
             EnvironmentSource::Procedural(_) => None,
         };
 
-        let cube_usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-        let environment_map = DeviceImage::new_cube(
-            self.instance()?,
-            self.device()?,
-            self.physical_device,
-            ENVIRONMENT_SIZE,
-            OFFSCREEN_FORMAT,
-            cube_usage,
-            ENVIRONMENT_MIPS,
-        )?;
-        let irradiance_map = DeviceImage::new_cube(
-            self.instance()?,
-            self.device()?,
-            self.physical_device,
-            IRRADIANCE_SIZE,
-            OFFSCREEN_FORMAT,
-            cube_usage,
-            1,
-        )?;
-        let prefiltered_map = DeviceImage::new_cube(
-            self.instance()?,
-            self.device()?,
-            self.physical_device,
-            PREFILTER_SIZE,
-            OFFSCREEN_FORMAT,
-            cube_usage,
-            PREFILTER_MIPS,
-        )?;
-
-        let environment_sampler = self
-            .environment_sampler
-            .ok_or(RenderError::InvalidState("environment sampler отсутствует"))?;
         let (environment_pipeline, environment_source_view, environment_source_sampler, sky_params) =
             match source {
                 EnvironmentSource::Equirect { .. } => (
@@ -319,49 +326,118 @@ impl Renderer {
                 }
             };
 
+        let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+        let environment_map = DeviceImage::new_cube(
+            self.instance()?,
+            self.device()?,
+            self.physical_device,
+            ENVIRONMENT_SIZE,
+            OFFSCREEN_FORMAT,
+            usage,
+            ENVIRONMENT_MIPS,
+        )?;
+        let irradiance_map = DeviceImage::new_cube(
+            self.instance()?,
+            self.device()?,
+            self.physical_device,
+            IRRADIANCE_SIZE,
+            OFFSCREEN_FORMAT,
+            usage,
+            1,
+        )?;
+        let prefiltered_map = self.filter_environment(
+            &environment_map,
+            Some(EnvironmentInput {
+                pipeline: environment_pipeline,
+                source_view: environment_source_view,
+                source_sampler: environment_source_sampler,
+                sky_params,
+                irradiance: &irradiance_map,
+            }),
+        )?;
+        self.make_gpu_environment(environment_map, irradiance_map, prefiltered_map)
+    }
+
+    /// None means the six faces are already in GENERAL, with mip zero available for sampling.
+    pub(crate) fn filter_environment(
+        &self,
+        environment_map: &DeviceImage,
+        source: Option<EnvironmentInput<'_>>,
+    ) -> Result<DeviceImage, RenderError> {
+        const DISPATCH_COUNT: u32 = ENVIRONMENT_MIPS + 1 + PREFILTER_MIPS;
+        let capture = source.is_none();
+        let irradiance_map = source.as_ref().map(|input| input.irradiance);
+        let environment_sampler = self
+            .environment_sampler
+            .ok_or(RenderError::InvalidState("environment sampler"))?;
+        let cube_usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+        let prefiltered_map = DeviceImage::new_cube(
+            self.instance()?,
+            self.device()?,
+            self.physical_device,
+            PREFILTER_SIZE,
+            OFFSCREEN_FORMAT,
+            cube_usage
+                | if capture {
+                    vk::ImageUsageFlags::TRANSFER_SRC
+                } else {
+                    vk::ImageUsageFlags::empty()
+                },
+            PREFILTER_MIPS,
+        )?;
+
         let mut dispatches = Vec::with_capacity(DISPATCH_COUNT as usize);
-        for mip_level in 0..ENVIRONMENT_MIPS {
-            let size = (ENVIRONMENT_SIZE >> mip_level).max(1);
-            let mut parameters = sky_params.unwrap_or([0.0; 20]);
-            parameters[0] = size as f32;
-            if mip_level > 0 {
-                parameters[1] = -1.0;
-                parameters[3] = (mip_level - 1) as f32;
-            }
+        if let Some(EnvironmentInput {
+            pipeline,
+            source_view,
+            source_sampler,
+            sky_params,
+            ..
+        }) = source
+        {
+            let mut parameters = sky_params.unwrap_or([0.; 20]);
+            parameters[0] = ENVIRONMENT_SIZE as f32;
             dispatches.push(EnvironmentDispatch {
-                pipeline: if mip_level == 0 {
-                    environment_pipeline
-                } else {
-                    self.prefilter_pipeline
-                        .ok_or(RenderError::InvalidState("prefilter pipeline отсутствует"))?
-                },
-                source_view: if mip_level == 0 {
-                    environment_source_view
-                } else {
-                    Some(environment_map.view)
-                },
-                source_sampler: if mip_level == 0 {
-                    environment_source_sampler
-                } else {
-                    Some(environment_sampler)
-                },
-                output_view: environment_map.mip_array_views[mip_level as usize],
+                pipeline,
+                source_view,
+                source_sampler,
+                output_view: environment_map.mip_array_views[0],
+                parameters,
+                size: ENVIRONMENT_SIZE,
+            });
+        }
+        for mip in 1..ENVIRONMENT_MIPS {
+            let size = ENVIRONMENT_SIZE >> mip;
+            let mut parameters = [0.; 20];
+            parameters[0] = size as f32;
+            parameters[1] = -1.;
+            parameters[3] = (mip - 1) as f32;
+            dispatches.push(EnvironmentDispatch {
+                pipeline: self
+                    .prefilter_pipeline
+                    .ok_or(RenderError::InvalidState("prefilter pipeline"))?,
+                source_view: Some(environment_map.view),
+                source_sampler: Some(environment_sampler),
+                output_view: environment_map.mip_array_views[mip as usize],
                 parameters,
                 size,
             });
         }
-        let mut irradiance_parameters = [0.0_f32; 20];
-        irradiance_parameters[0] = IRRADIANCE_SIZE as f32;
-        dispatches.push(EnvironmentDispatch {
-            pipeline: self
-                .irradiance_pipeline
-                .ok_or(RenderError::InvalidState("irradiance pipeline отсутствует"))?,
-            source_view: Some(environment_map.view),
-            source_sampler: Some(environment_sampler),
-            output_view: irradiance_map.mip_array_views[0],
-            parameters: irradiance_parameters,
-            size: IRRADIANCE_SIZE,
-        });
+        let mip_end = dispatches.len();
+        if let Some(irradiance_map) = irradiance_map {
+            let mut irradiance_parameters = [0.0_f32; 20];
+            irradiance_parameters[0] = IRRADIANCE_SIZE as f32;
+            dispatches.push(EnvironmentDispatch {
+                pipeline: self
+                    .irradiance_pipeline
+                    .ok_or(RenderError::InvalidState("irradiance pipeline отсутствует"))?,
+                source_view: Some(environment_map.view),
+                source_sampler: Some(environment_sampler),
+                output_view: irradiance_map.mip_array_views[0],
+                parameters: irradiance_parameters,
+                size: IRRADIANCE_SIZE,
+            });
+        }
         for mip_level in 0..PREFILTER_MIPS {
             let size = (PREFILTER_SIZE >> mip_level).max(1);
             let mut parameters = [0.0_f32; 20];
@@ -428,7 +504,7 @@ impl Renderer {
             let source_info = dispatch.source_view.map(|view| {
                 [vk::DescriptorImageInfo::default()
                     .image_view(view)
-                    .image_layout(if index > 0 && index < ENVIRONMENT_MIPS as usize {
+                    .image_layout(if (capture || index > 0) && index < mip_end {
                         vk::ImageLayout::GENERAL
                     } else {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -478,7 +554,14 @@ impl Renderer {
                     "compute pipeline layout отсутствует",
                 ))?;
         self.submit_once(|command_buffer| {
-            for image in [&environment_map, &irradiance_map, &prefiltered_map] {
+            for image in [
+                (!capture).then_some(environment_map),
+                irradiance_map,
+                Some(&prefiltered_map),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 pipeline_barrier(
                     device,
                     command_buffer,
@@ -518,14 +601,14 @@ impl Renderer {
                         6,
                     );
                 }
-                if index < ENVIRONMENT_MIPS as usize {
+                if index < mip_end {
                     pipeline_barrier(
                         device,
                         command_buffer,
                         image_layout_barrier(
                             environment_map.image,
                             vk::ImageLayout::GENERAL,
-                            if index + 1 == ENVIRONMENT_MIPS as usize {
+                            if index + 1 == mip_end {
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                             } else {
                                 vk::ImageLayout::GENERAL
@@ -540,7 +623,7 @@ impl Renderer {
                     );
                 }
             }
-            for image in [&irradiance_map, &prefiltered_map] {
+            for image in irradiance_map.into_iter().chain([&prefiltered_map]) {
                 pipeline_barrier(
                     device,
                     command_buffer,
@@ -560,12 +643,18 @@ impl Renderer {
         })?;
         drop(parameter_buffers);
         drop(compute_pool);
-        self.make_gpu_environment(environment_map, irradiance_map, prefiltered_map)
+        Ok(prefiltered_map)
     }
 }
 
+pub(crate) struct EnvironmentBindings {
+    pub(crate) set: vk::DescriptorSet,
+    _pool: OwnedDescriptorPool,
+    _table: HostBuffer,
+}
 pub(crate) struct GpuEnvironment {
-    pub(crate) _descriptor_pool: OwnedDescriptorPool,
+    pub(crate) sky: EnvironmentBindings,
+    _bindings: EnvironmentBindings,
     pub(crate) set: vk::DescriptorSet,
     pub(crate) _environment_map: DeviceImage,
     pub(crate) _irradiance_map: DeviceImage,
@@ -580,4 +669,17 @@ pub(crate) struct EnvironmentDispatch {
     pub(crate) output_view: vk::ImageView,
     pub(crate) parameters: [f32; 20],
     pub(crate) size: u32,
+}
+
+pub(crate) const ENVIRONMENT_SIZE: u32 = 512;
+pub(crate) const ENVIRONMENT_MIPS: u32 = 10;
+const IRRADIANCE_SIZE: u32 = 32;
+pub(crate) const PREFILTER_SIZE: u32 = 128;
+pub(crate) const PREFILTER_MIPS: u32 = 6;
+pub(crate) struct EnvironmentInput<'a> {
+    pipeline: vk::Pipeline,
+    source_view: Option<vk::ImageView>,
+    source_sampler: Option<vk::Sampler>,
+    sky_params: Option<[f32; 20]>,
+    irradiance: &'a DeviceImage,
 }

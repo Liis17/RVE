@@ -28,6 +28,7 @@ pub enum ComponentKind {
     Animator,
     ParticleEmitter,
     VolumetricFog,
+    ReflectionProbe,
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
@@ -60,6 +61,7 @@ impl ComponentKind {
             "animator" => Self::Animator,
             "particle_emitter" => Self::ParticleEmitter,
             "volumetric_fog" => Self::VolumetricFog,
+            "reflection_probe" => Self::ReflectionProbe,
             "network_identity" => Self::NetworkIdentity,
             "network_transform" => Self::NetworkTransform,
             "ui_canvas" => Self::UiCanvas,
@@ -89,6 +91,7 @@ impl ComponentKind {
             Self::Animator => "animator".to_owned(),
             Self::ParticleEmitter => "particle_emitter".to_owned(),
             Self::VolumetricFog => "volumetric_fog".to_owned(),
+            Self::ReflectionProbe => "reflection_probe".to_owned(),
             Self::NetworkIdentity => "network_identity".to_owned(),
             Self::NetworkTransform => "network_transform".to_owned(),
             Self::UiCanvas => "ui_canvas".to_owned(),
@@ -569,6 +572,7 @@ mod tests {
             ("acoustic_shape", ComponentKind::AcousticShape),
             ("acoustic_probes", ComponentKind::AcousticProbes),
             ("volumetric_fog", ComponentKind::VolumetricFog),
+            ("reflection_probe", ComponentKind::ReflectionProbe),
         ] {
             assert_eq!(ComponentKind::parse(name), Some(kind.clone()));
             assert_eq!(kind.name(), name);

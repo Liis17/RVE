@@ -263,7 +263,7 @@ struct OcclusionBuffers {
 pub(crate) struct OcclusionTarget {
     device: ash::Device,
     depth_extent: vk::Extent2D,
-    hiz: DeviceImage,
+    pub(crate) hiz: DeviceImage,
     hiz_layout: vk::ImageLayout,
     mip_extents: Vec<vk::Extent2D>,
     mip_views: Vec<vk::ImageView>,
@@ -546,6 +546,26 @@ pub(crate) fn record_cull(
     view_projection: [[f32; 4]; 4],
     instance_base: u32,
 ) {
+    record_hiz(device, command_buffer, pipelines, target, false);
+    dispatch_cull(
+        device,
+        command_buffer,
+        pipelines,
+        target,
+        view_projection,
+        MODE_CULL,
+        instance_base,
+    );
+    publish_indirect(device, command_buffer);
+}
+
+pub(crate) fn record_hiz(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    pipelines: OcclusionPipelines,
+    target: &mut OcclusionTarget,
+    nearest: bool,
+) {
     let (source_stage, source_access) = if target.hiz_layout == vk::ImageLayout::UNDEFINED {
         (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
     } else {
@@ -572,7 +592,11 @@ pub(crate) fn record_cull(
     let mut source = target.depth_extent;
     for (level, extent) in target.mip_extents.iter().enumerate() {
         let push = int_bytes([
-            source.width as i32,
+            if nearest {
+                -(source.width as i32)
+            } else {
+                source.width as i32
+            },
             source.height as i32,
             extent.width as i32,
             extent.height as i32,
@@ -617,16 +641,6 @@ pub(crate) fn record_cull(
         );
         source = *extent;
     }
-    dispatch_cull(
-        device,
-        command_buffer,
-        pipelines,
-        target,
-        view_projection,
-        MODE_CULL,
-        instance_base,
-    );
-    publish_indirect(device, command_buffer);
 }
 
 fn dispatch_cull(
@@ -871,6 +885,7 @@ mod tests {
 
     fn draw(model: [[f32; 4]; 4]) -> DrawCommand {
         DrawCommand {
+            is_static: false,
             wetness: None,
             ripple_strength: None,
             mesh: MeshId(0),

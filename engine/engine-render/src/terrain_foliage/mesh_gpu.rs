@@ -41,6 +41,7 @@ struct FoliageMeshShaders {
     sun: &'static [u8],
     local: &'static [u8],
     fragment: MaterialShader,
+    ssr: MaterialShader,
     prepass: MaterialShader,
     /// Fragment stage of both shadow passes.
     shadow: MaterialShader,
@@ -59,6 +60,7 @@ const STATIC_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
         "/foliage_mesh.shadow.local.vert.spv"
     )),
     fragment: material_shader!("foliage_mesh.frag"),
+    ssr: material_shader!("foliage_mesh.frag.ssr"),
     prepass: SHADOW_MASK_SHADER,
     shadow: SHADOW_MASK_SHADER,
     tree: false,
@@ -76,6 +78,7 @@ const TREE_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
         "/foliage_mesh.tree.shadow.local.vert.spv"
     )),
     fragment: material_shader!("foliage_mesh.tree.frag"),
+    ssr: material_shader!("foliage_mesh.tree.frag.ssr"),
     prepass: material_shader!("foliage_mesh.tree.depth.frag"),
     shadow: SHADOW_MASK_SHADER,
     tree: true,
@@ -90,6 +93,7 @@ const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
             "/foliage_mesh.transition.vert.spv"
         )),
         fragment: material_shader!("foliage_mesh.transition.frag"),
+        ssr: material_shader!("foliage_mesh.transition.frag.ssr"),
         prepass: material_shader!("foliage_mesh.transition.depth.frag"),
         shadow: TRANSITION_SHADOW_SHADER,
         dynamic_cull: true,
@@ -101,6 +105,7 @@ const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
             "/foliage_mesh.transition.tree.vert.spv"
         )),
         fragment: material_shader!("foliage_mesh.transition.tree.frag"),
+        ssr: material_shader!("foliage_mesh.transition.tree.frag.ssr"),
         prepass: material_shader!("foliage_mesh.transition.tree.depth.frag"),
         shadow: TRANSITION_SHADOW_SHADER,
         shadow_part: Some(include_bytes!(concat!(
@@ -195,7 +200,8 @@ impl Renderer {
             )
         }?;
         self.terrains.meshes.layout = Some(layout);
-        self.terrains.meshes.pipelines = self.build_foliage_mesh_pipelines(&STATIC_SHADERS)?;
+        self.terrains.meshes.pipelines =
+            self.build_foliage_mesh_pipelines(&STATIC_SHADERS, false)?;
         Ok(())
     }
 
@@ -203,7 +209,7 @@ impl Renderer {
     pub(crate) fn ensure_foliage_tree_pipelines(&mut self) -> Result<(), RenderError> {
         if self.terrains.meshes.tree_pipelines.is_empty() {
             self.terrains.meshes.tree_pipelines =
-                self.build_foliage_mesh_pipelines(&TREE_SHADERS)?;
+                self.build_foliage_mesh_pipelines(&TREE_SHADERS, false)?;
         }
         Ok(())
     }
@@ -213,16 +219,34 @@ impl Renderer {
         for (index, shaders) in TRANSITION_SHADERS.iter().enumerate() {
             if self.terrains.meshes.transition[index].is_empty() {
                 self.terrains.meshes.transition[index] =
-                    self.build_foliage_mesh_pipelines(shaders)?;
+                    self.build_foliage_mesh_pipelines(shaders, false)?;
             }
         }
         Ok(())
     }
 
+    pub(crate) fn ensure_ssr_foliage(&mut self) -> Result<(), RenderError> {
+        let meshes = &self.terrains.meshes;
+        for (original, shaders) in [
+            (&meshes.pipelines, &STATIC_SHADERS),
+            (&meshes.tree_pipelines, &TREE_SHADERS),
+            (&meshes.transition[0], &TRANSITION_SHADERS[0]),
+            (&meshes.transition[1], &TRANSITION_SHADERS[1]),
+        ] {
+            if !original.is_empty() && !self.ssr.variants.contains_key(&original[1]) {
+                let pipelines = self.build_foliage_mesh_pipelines(shaders, true)?;
+                self.ssr
+                    .variants
+                    .extend(original[1..3].iter().copied().zip(pipelines));
+            }
+        }
+        Ok(())
+    }
     /// One pipeline per `card_gpu::Variant`, in its order, then the one for `shadow_parts`.
     fn build_foliage_mesh_pipelines(
         &self,
         shaders: &FoliageMeshShaders,
+        mrt: bool,
     ) -> Result<Vec<vk::Pipeline>, RenderError> {
         let device = self.device()?;
         let layout = self
@@ -234,7 +258,10 @@ impl Renderer {
         let vertex = ShaderModule::new(device, shaders.vertex)?;
         let sun = ShaderModule::new(device, shaders.sun)?;
         let local = ShaderModule::new(device, shaders.local)?;
-        let fragment = ShaderModule::new(device, shaders.fragment.select(bindless))?;
+        let fragment = ShaderModule::new(
+            device,
+            if mrt { shaders.ssr } else { shaders.fragment }.select(bindless),
+        )?;
         let prepass = ShaderModule::new(device, shaders.prepass.select(bindless))?;
         let shadow_mask = ShaderModule::new(device, shaders.shadow.select(bindless))?;
         let shadow_part = shaders
@@ -276,6 +303,9 @@ impl Renderer {
             let (index, pass) = pass;
             let variant = select(pass, index == 2, false);
             let color = pass == Pass::Opaque;
+            if mrt && !color {
+                continue;
+            }
             let shadow = matches!(pass, Pass::Sun | Pass::Local);
             let part = shadow_part
                 .as_ref()
@@ -311,7 +341,11 @@ impl Renderer {
                 .depth_write_enable(true)
                 .depth_compare_op(depth_compare(variant));
             let formats = if color {
-                vec![OFFSCREEN_FORMAT, VELOCITY_FORMAT]
+                if mrt {
+                    ssr::FORMATS.to_vec()
+                } else {
+                    vec![OFFSCREEN_FORMAT, VELOCITY_FORMAT]
+                }
             } else {
                 vec![]
             };
@@ -319,7 +353,7 @@ impl Renderer {
                 .iter()
                 .enumerate()
                 .map(|(i, _)| {
-                    vk::PipelineColorBlendAttachmentState::default().color_write_mask(if i == 0 {
+                    vk::PipelineColorBlendAttachmentState::default().color_write_mask(if i != 1 {
                         vk::ColorComponentFlags::RGBA
                     } else {
                         vk::ColorComponentFlags::R | vk::ColorComponentFlags::G

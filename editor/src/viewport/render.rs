@@ -2356,6 +2356,10 @@ impl SceneRenderer {
         }
     }
 
+    pub fn probe_asset_revisions(&self) -> [u64; 2] {
+        [self.model_generation, self.next_texture_revision]
+    }
+
     /// Images and staged terrain publication need another frame, including GPU retirement waits.
     pub fn images_pending(&self) -> bool {
         self.images.has_pending()
@@ -3172,6 +3176,7 @@ impl SceneRenderer {
                 }
             };
             self.scene_draws.push(DrawCommand {
+                is_static: false,
                 wetness: None,
                 ripple_strength: None,
                 mesh: grid,
@@ -3382,6 +3387,7 @@ impl SceneRenderer {
         debug_view: DebugView,
         terrains: &'a [TerrainFrame],
         fog_volumes: &'a [FogVolume],
+        reflection_probes: &'a [engine_render::ReflectionProbe],
         scene_time: f64,
         wind: engine_scene::SceneWind,
     ) -> Frame<'a> {
@@ -3421,6 +3427,7 @@ impl SceneRenderer {
             particles: &self.particle_frames,
             terrains,
             fog_volumes,
+            reflection_probes,
             particle_step: if with_grid != self.playing {
                 self.particle_step
             } else {
@@ -3483,6 +3490,7 @@ impl SceneRenderer {
             material
         };
         let draw = DrawCommand {
+            is_static: false,
             wetness: None,
             ripple_strength: None,
             mesh,
@@ -4229,6 +4237,7 @@ fn append_object_draws(
         };
         let skin = resources.skin_binding(instance.object, level, mesh_index);
         draws.push(DrawCommand {
+            is_static: world.is_static(instance.object).unwrap_or(false),
             wetness: instance.wetness,
             ripple_strength: instance.ripple_strength,
             mesh: *mesh_id,
@@ -5380,6 +5389,7 @@ fn render_post_process(
             focal_length_mm: dof.focal_length_mm,
             max_blur_px: dof.max_blur_px,
         },
+        ssr: engine_scene_render::ssr(post.ssr),
         motion_blur: engine_render::MotionBlur {
             enabled: motion.enabled && !scene_view,
             shutter_angle_deg: motion.shutter_angle_deg,
@@ -5482,6 +5492,33 @@ fn take_wants_for_role(
 mod tests {
     use super::*;
     use engine_files::VirtualPath;
+
+    #[test]
+    fn ssr_maps_all_camera_parameters() {
+        let post = engine_scene::PostProcessSettings {
+            ssr: engine_scene::SsrSettings {
+                enabled: true,
+                max_distance: 17.,
+                thickness: 0.03,
+                max_steps: 31,
+                roughness_cutoff: 0.42,
+            },
+            ..Default::default()
+        };
+        for scene in [false, true] {
+            let mapped = render_post_process(&post, None, scene);
+            assert_eq!(
+                mapped.ssr,
+                engine_render::Ssr {
+                    enabled: true,
+                    max_distance: 17.,
+                    thickness: 0.03,
+                    max_steps: 31,
+                    roughness_cutoff: 0.42
+                }
+            );
+        }
+    }
 
     #[test]
     fn foliage_reload_only_invalidates_dependent_terrains() {

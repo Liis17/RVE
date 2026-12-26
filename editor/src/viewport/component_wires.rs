@@ -118,6 +118,45 @@ pub fn directional(world: Mat4, selected: bool) -> Vec<Segment> {
     out
 }
 
+pub fn probe(
+    world: Mat4,
+    probe: engine_scene::ReflectionProbeComponent,
+    inner: bool,
+) -> Vec<Segment> {
+    use engine_scene::ReflectionProbeComponent::{Box, Sphere};
+    let inset = |blend| if inner { blend } else { 0.0 };
+    match probe {
+        Box {
+            mut size,
+            blend_distance,
+        } => {
+            for (side, axis) in size
+                .iter_mut()
+                .zip([world.x_axis, world.y_axis, world.z_axis])
+            {
+                *side -= 2.0 * inset(blend_distance) / axis.truncate().length();
+                if !side.is_finite() || *side <= 0.0 {
+                    return Vec::new();
+                }
+            }
+            fog(world, size)
+        }
+        Sphere {
+            radius,
+            blend_distance,
+        } => {
+            let radius = radius * world.x_axis.truncate().length() - inset(blend_distance);
+            let mut out = Vec::new();
+            if radius.is_finite() && radius > 0.0 {
+                for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+                    loop_edges(&circle(world.w_axis.truncate(), a, b, radius), &mut out);
+                }
+            }
+            out
+        }
+    }
+}
+
 pub fn point(world: Mat4, range: f32, selected: bool) -> Vec<Segment> {
     let origin = world.w_axis.truncate();
     let mut out = Vec::new();
@@ -192,6 +231,34 @@ pub fn particle_segment(world: Mat4, length: f32) -> Vec<Segment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_blend_uses_world_units_for_both_shapes() {
+        use engine_scene::ReflectionProbeComponent::{Box, Sphere};
+        let world = Mat4::from_scale(Vec3::new(2., 1., 1.));
+        let bounds = Box {
+            size: [2., 4., 6.],
+            blend_distance: 0.5,
+        };
+        let inner = probe(world, bounds, true);
+        assert_eq!(inner.len(), 12);
+        assert_eq!(
+            inner.iter().flatten().copied().reduce(Vec3::max),
+            Some(Vec3::new(1.5, 1.5, 2.5))
+        );
+        let sphere = Sphere {
+            radius: 2.,
+            blend_distance: 0.5,
+        };
+        let rings = probe(Mat4::from_scale(Vec3::splat(2.)), sphere, true);
+        assert_eq!(rings.len(), 3 * STEPS);
+        assert!(
+            rings
+                .iter()
+                .flatten()
+                .all(|v| (v.length() - 3.5).abs() < 1e-5)
+        );
+    }
 
     #[test]
     fn particle_segment_follows_the_object_axes() {

@@ -25,6 +25,7 @@ pub(crate) fn select_temporal_backend(
 
 #[derive(Default)]
 pub(crate) struct TemporalView {
+    pub(crate) ssr: ssr::History,
     pub(crate) foliage: FoliageHistory,
     pub(crate) state: TemporalState,
     pub(crate) history: Option<TemporalHistory>,

@@ -105,6 +105,7 @@ impl Renderer {
                 }
             };
             temporal.state.submitted(submission.plan);
+            temporal.ssr.submitted();
             temporal.foliage.submitted(submission.foliage);
             temporal.last_submitted_at = Some(submission.submitted_at);
             temporal.exposure.submitted(submission.exposure);

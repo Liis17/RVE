@@ -303,6 +303,8 @@ impl GpuMaterial {
 }
 
 pub(crate) struct GpuSurfaceShader {
+    pub(crate) source: SurfaceShaderSource,
+    pub(crate) ssr: Option<SurfacePipelines>,
     pub(crate) device: ash::Device,
     pub(crate) pipelines: SurfacePipelines,
     pub(crate) properties: Vec<SurfaceProperty>,
@@ -319,6 +321,12 @@ pub(crate) struct SurfacePipelines {
 
 impl Drop for GpuSurfaceShader {
     fn drop(&mut self) {
+        if let Some(p) = self.ssr {
+            for pipeline in [p.opaque, p.opaque_equal, p.mask] {
+                // SAFETY: retired together with this material's standard pipelines.
+                unsafe { self.device.destroy_pipeline(pipeline, None) };
+            }
+        }
         for pipeline in [
             self.pipelines.opaque,
             self.pipelines.opaque_equal,

@@ -37,6 +37,30 @@ pub use terrain::{
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub fn reflection_probe(
+    probe: &engine_scene::ReflectionProbeInstance,
+) -> engine_render::ReflectionProbe {
+    engine_render::ReflectionProbe {
+        scene: probe.scene,
+        key: probe.object.to_abi().expect("live scene object"),
+        center: probe.center.to_array(),
+        axes: probe.axes.to_cols_array_2d(),
+        half_extents: probe.half_extents.to_array(),
+        sphere: probe.sphere,
+        blend_distance: probe.blend_distance,
+    }
+}
+
+pub fn ssr(settings: engine_scene::SsrSettings) -> engine_render::Ssr {
+    engine_render::Ssr {
+        enabled: settings.enabled,
+        max_distance: settings.max_distance,
+        thickness: settings.thickness,
+        max_steps: settings.max_steps,
+        roughness_cutoff: settings.roughness_cutoff,
+    }
+}
+
 /// Переводит объёмный туман сцены в объём renderer. `None` — туман выключен общей настройкой.
 ///
 /// Собственное качество объёма важнее общего уровня, но не включает туман при `FogQuality::Off`.
