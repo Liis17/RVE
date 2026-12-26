@@ -195,6 +195,10 @@ pub(super) fn show(
     {
         commit(state);
     }
+    // Два режима одновременно спорили бы за щелчки, Delete и Esc.
+    if state.terrain_tools.tool != 0 && previous != state.terrain_tools.tool {
+        spline_tools::hide(state);
+    }
     if state.terrain_generate.session_open() {
         hide(state);
         return true;
