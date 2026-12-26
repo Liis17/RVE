@@ -80,12 +80,15 @@ pub use fog::{FogQuality, FogVolume};
 use fog_gpu::{FogPipelines, FogTarget, prepare_fog, record_fog};
 use occlusion::{OcclusionPipelines, OcclusionTarget};
 use particle_gpu::{
-    ParticleEmitter, ParticlePass, ParticleSystem, particle_depth_source_masks, record_particles,
+    ParticleEmitter, ParticlePass, ParticleSystem, ParticleViewWorks, particle_depth_source_masks,
+    record_particles,
 };
+use particle_mesh_gpu::{record_mesh_particle_shadows, record_mesh_particles};
 pub use particles::{
-    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_PARTICLE_CURVE_KEYS,
-    MAX_PARTICLE_STEP, ParticleBlend, ParticleBurst, ParticleCollision, ParticleColorKey,
-    ParticleEmitterDesc, ParticleFlipbook, ParticleShape, ParticleSizeKey,
+    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_MESH_PARTICLE_CAPACITY,
+    MAX_PARTICLE_CURVE_KEYS, MAX_PARTICLE_STEP, ParticleBlend, ParticleBurst, ParticleCollision,
+    ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleRenderMode, ParticleShape,
+    ParticleSizeKey,
 };
 pub use post::{
     AmbientOcclusion, AmbientOcclusionQuality, Bloom, ChromaticAberration, ColorGrading,
@@ -662,6 +665,7 @@ mod fxaa_reference_tests;
 #[cfg(test)]
 mod transfer_tests;
 
+mod particle_mesh_gpu;
 /// Deterministic CPU foliage reference.
 pub mod terrain_foliage;
 pub use terrain_foliage::Wind;

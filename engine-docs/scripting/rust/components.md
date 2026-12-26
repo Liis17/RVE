@@ -521,7 +521,7 @@ pub fn restart_particles(&self, ctx: &mut Context<'_>) -> Result<(), ComponentEr
 
 ### Object::emit_particles
 
-Emits `count` particles at once (`1..=RVE_MAX_PARTICLE_BURST`).
+Emits `count` particles at once (`1..=RVE_MAX_PARTICLE_BURST`) from the object's place at the end of the current tick. See [a burst between two points](../../rendering/scene-controls.md#a-burst-between-two-points) for a line of debris.
 
 ```rust
 pub fn emit_particles(&self, ctx: &mut Context<'_>, count: u32) -> Result<(), ComponentError>;

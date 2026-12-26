@@ -5810,9 +5810,9 @@ local S = {}
 function S:on_update()
   self.ticks = (self.ticks or 0) + 1
   if self.ticks == 1 then
-    rve.find("fire"):particles_emit(4)
-  else
     rve.find("fire"):particles_restart()
+  else
+    rve.find("fire"):particles_emit(4)
   end
 end
 return S
@@ -5820,21 +5820,31 @@ return S
         let mut session = PlaySession::start(&document, None, |_| Ok(script.to_owned())).unwrap();
         session.tick().unwrap();
         let first = session.take_particle_commands();
+        let commands = |queue: &engine_scene_render::ParticleCommandQueue| {
+            queue
+                .iter()
+                .map(|placed| placed.command)
+                .collect::<Vec<_>>()
+        };
         assert!(
             matches!(
-                first.as_slice(),
-                [engine_scene::world::ParticleCommand::Burst { count: 4, .. }]
+                commands(&first).as_slice(),
+                [engine_scene::world::ParticleCommand::Restart { .. }]
             ),
             "{first:?}"
         );
         session.tick().unwrap();
         session.restore_particle_commands(first.clone());
-        let delivered = session.take_particle_commands();
+        let delivered = commands(&session.take_particle_commands());
         assert_eq!(delivered.len(), 2, "{delivered:?}");
-        assert_eq!(delivered[0], first[0], "возвращённая команда идёт первой");
+        assert_eq!(
+            delivered[0],
+            commands(&first)[0],
+            "возвращённая команда идёт первой"
+        );
         assert!(matches!(
             delivered[1],
-            engine_scene::world::ParticleCommand::Restart { .. }
+            engine_scene::world::ParticleCommand::Burst { count: 4, .. }
         ));
     }
 

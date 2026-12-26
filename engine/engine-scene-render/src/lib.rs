@@ -6,24 +6,26 @@
 
 use engine_render::{
     FogQuality as RenderFogQuality, FogVolume, ParticleBlend, ParticleBurst, ParticleCollision,
-    ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleShape, ParticleSizeKey,
-    TextureId,
+    ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook,
+    ParticleRenderMode as RenderParticleMode, ParticleShape, ParticleSizeKey, TextureId,
 };
 use engine_scene::{
     FogQuality, FogQualityMode, FogVolumeInstance, ParticleBlendMode, ParticleEmitterComponent,
-    ParticleShapeComponent,
+    ParticleRenderMode, ParticleShapeComponent,
 };
 
 pub mod billboard;
 pub mod foliage;
 pub mod leaves;
 mod model;
+mod particle_commands;
 mod terrain;
 
 pub use model::{
     create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
     model_tree_vertices, model_vertices,
 };
+pub use particle_commands::{ParticleCommandQueue, PlacedParticleCommand};
 pub use terrain::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMap, TerrainLayerMaps,
     terrain_chunk_data, terrain_chunk_data_from, terrain_far_chunk_data, terrain_layer_maps,
@@ -77,6 +79,11 @@ pub fn particle_emitter_desc(
     texture: Option<TextureId>,
 ) -> ParticleEmitterDesc {
     ParticleEmitterDesc {
+        render_mode: match component.render_mode {
+            ParticleRenderMode::Billboard => RenderParticleMode::Billboard,
+            ParticleRenderMode::Mesh => RenderParticleMode::Mesh,
+        },
+        casts_shadow: component.casts_shadow,
         capacity: component.capacity,
         blend: match component.blend {
             ParticleBlendMode::Additive => ParticleBlend::Additive,
@@ -87,6 +94,9 @@ pub fn particle_emitter_desc(
             ParticleShapeComponent::Sphere { radius } => ParticleShape::Sphere { radius },
             ParticleShapeComponent::Cone { angle, radius } => ParticleShape::Cone { angle, radius },
             ParticleShapeComponent::Box { half_extents } => ParticleShape::Box { half_extents },
+            ParticleShapeComponent::Segment { length, angle } => {
+                ParticleShape::Segment { length, angle }
+            }
         },
         rate: component.rate,
         bursts: component
@@ -154,26 +164,30 @@ mod tests {
     use super::{RenderFogQuality, fog_volume, particle_emitter_desc};
     use engine_render::{
         FogVolume, MAX_ADDITIVE_PARTICLE_CAPACITY as RENDER_ADDITIVE,
-        MAX_ALPHA_PARTICLE_CAPACITY as RENDER_ALPHA, ParticleBlend, ParticleBurst,
-        ParticleCollision, ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleShape,
-        ParticleSizeKey,
+        MAX_ALPHA_PARTICLE_CAPACITY as RENDER_ALPHA, MAX_MESH_PARTICLE_CAPACITY as RENDER_MESH,
+        ParticleBlend, ParticleBurst, ParticleCollision, ParticleColorKey, ParticleEmitterDesc,
+        ParticleFlipbook, ParticleRenderMode as RenderParticleMode, ParticleShape, ParticleSizeKey,
     };
     use engine_scene::{
         FogQuality, FogVolumeInstance, MAX_ADDITIVE_PARTICLE_CAPACITY as SCENE_ADDITIVE,
-        MAX_ALPHA_PARTICLE_CAPACITY as SCENE_ALPHA, ParticleBlendMode, ParticleBurstComponent,
-        ParticleCollisionComponent, ParticleColorKeyComponent, ParticleEmitterComponent,
-        ParticleFlipbookComponent, ParticleShapeComponent, ParticleSizeKeyComponent,
+        MAX_ALPHA_PARTICLE_CAPACITY as SCENE_ALPHA, MAX_MESH_PARTICLE_CAPACITY as SCENE_MESH,
+        ParticleBlendMode, ParticleBurstComponent, ParticleCollisionComponent,
+        ParticleColorKeyComponent, ParticleEmitterComponent, ParticleFlipbookComponent,
+        ParticleRenderMode, ParticleShapeComponent, ParticleSizeKeyComponent,
     };
 
     #[test]
     fn capacity_limits_match_between_scene_and_render() {
         assert_eq!(SCENE_ADDITIVE, RENDER_ADDITIVE);
         assert_eq!(SCENE_ALPHA, RENDER_ALPHA);
+        assert_eq!(SCENE_MESH, RENDER_MESH);
     }
 
     #[test]
     fn component_maps_every_field_into_render_description() {
         let component = ParticleEmitterComponent {
+            render_mode: ParticleRenderMode::Mesh,
+            casts_shadow: false,
             capacity: 1024,
             blend: ParticleBlendMode::Alpha,
             shape: ParticleShapeComponent::Cone {
@@ -230,6 +244,8 @@ mod tests {
             seed: 42,
         };
         let expected = ParticleEmitterDesc {
+            render_mode: RenderParticleMode::Mesh,
+            casts_shadow: false,
             capacity: 1024,
             blend: ParticleBlend::Alpha,
             shape: ParticleShape::Cone {
@@ -312,6 +328,16 @@ mod tests {
                 },
                 ParticleShape::Box {
                     half_extents: [1.0, 2.0, 3.0],
+                },
+            ),
+            (
+                ParticleShapeComponent::Segment {
+                    length: 4.0,
+                    angle: 0.2,
+                },
+                ParticleShape::Segment {
+                    length: 4.0,
+                    angle: 0.2,
                 },
             ),
         ];
