@@ -857,6 +857,30 @@ fn despawn_before_loading_cancels_the_pending_spawn() {
 }
 
 #[test]
+fn recovered_local_owner_starts_from_the_snapshot_and_keeps_the_server_pose() {
+    let mut s = Session::new();
+    s.connect();
+    s.step_n(2, STEP);
+    s.client_mut(1).sink.refuse = 1;
+    let root = s.spawn_on_server(OWNED);
+    let net = s.net_of(root);
+    s.own(root, 1);
+    s.place(root, 10.);
+    s.step_n(4, STEP);
+
+    let c = s.client(1);
+    let handle = mirror(c, net).unwrap();
+    assert_eq!(c.sink.nets[&handle].1, Some(1));
+    assert_eq!(
+        (
+            position_of(&c.world, handle).x,
+            position_of(&s.server.world, root).x
+        ),
+        (10., 10.)
+    );
+}
+
+#[test]
 fn refused_spawn_resyncs_once_and_disconnects_on_a_second_refusal() {
     let mut session = Session::new();
     session.connect();
@@ -2906,6 +2930,93 @@ fn deferred_spawn_refusal_retries_and_counts_a_second_real_failure() {
             mirror(s.client(1), s.net_of(child)).is_some(),
             failures == 1
         );
+    }
+}
+
+#[test]
+fn snapshot_refreshes_waiting_owners_before_the_object_chunk() {
+    use replication::{MASK_ROTATION, SnapItem};
+    let mut s = Session::new();
+    s.connect_with(&[HEAVY]);
+    s.step_n(2, STEP);
+    let text = CRATE_TEXT.replace(
+        "[objects.network_identity]",
+        "[objects.network_identity]\nauthority='owner'",
+    );
+    for node in [&mut s.server, &mut s.clients[0]] {
+        for path in [HEAVY, CRATE] {
+            node.sink
+                .templates
+                .insert(path.to_owned(), load_template(path, &text));
+        }
+    }
+    let parent = s.spawn_on_server(HEAVY);
+    let inner = nested(&mut s, parent, CRATE);
+    s.step(STEP);
+    let handles = [parent, lid(&s, parent), inner, lid(&s, inner)];
+    let nets = handles.map(|h| s.net_of(h));
+    for h in handles {
+        s.own(h, 1);
+        s.place(h, 10.);
+    }
+    s.inject(Side::Client(1), &Message::ResyncRequest, Channel::Reliable);
+    s.step(STEP);
+
+    // Доставляем два блока по отдельности. Между ними завершается загрузка.
+    let (spawns, objects) = std::mem::take(&mut s.hub.borrow_mut().outbox)
+        .into_iter()
+        .find_map(|row| match replication::decode(&row.3, codec()).unwrap() {
+            Message::Snapshot(2, 0, items) => Some(items),
+            _ => None,
+        })
+        .unwrap()
+        .into_iter()
+        .partition(|i| matches!(i, SnapItem::Spawn(_)));
+    let delta = Message::States {
+        tick: 1,
+        generation: 2,
+        items: nets
+            .map(|object| StateItem {
+                object,
+                epoch: 0,
+                mask: MASK_ROTATION,
+                pose: Pose {
+                    rotation: glam::Quat::from_rotation_y(0.5),
+                    ..Pose::default()
+                },
+            })
+            .to_vec(),
+    };
+    s.inject_from(Side::Server, NetTarget::Peer(1), &delta, Channel::State);
+    s.inject_from(
+        Side::Server,
+        NetTarget::Peer(1),
+        &Message::Snapshot(2, 0, spawns),
+        Channel::Reliable,
+    );
+    s.step(STEP);
+    let c = s.client_mut(1);
+    c.sink.finish_loading(&mut c.world);
+    s.step(STEP);
+    for net in nets {
+        let c = s.client(1);
+        let h = mirror(c, net).unwrap();
+        assert_eq!(c.sink.nets[&h].1, Some(1));
+        let local = c.world.local_transform(h).unwrap();
+        assert_eq!(local.position.x, 10.);
+        assert!((local.rotation_deg.y - 0.5f32.to_degrees()).abs() < 0.01);
+    }
+    // К приходу Object уже действующий владелец успел сдвинуть корень локально.
+    let c = s.client_mut(1);
+    let local_root = mirror(c, nets[0]).unwrap();
+    set_position(&mut c.world, local_root, Vec3::new(11., 0., 0.));
+    for msg in [Message::Snapshot(2, 1, objects), Message::SnapshotEnd(2, 2)] {
+        s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+    }
+    s.step(STEP);
+    assert_eq!(position_of(&s.client(1).world, local_root).x, 11.);
+    for h in handles {
+        assert_eq!(position_of(&s.server.world, h).x, 10.);
     }
 }
 

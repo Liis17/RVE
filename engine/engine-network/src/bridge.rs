@@ -201,6 +201,8 @@ impl Replica {
 struct PendingSpawn {
     handle: ObjectHandle,
     body: SpawnBody,
+    /// Снимок обновил позу после передачи SpawnOptions загрузчику.
+    refresh_pose: bool,
 }
 
 /// Последнее состояние объекта, которого ещё нет в мире. `seq` — порядок первой буферизации.
@@ -1036,8 +1038,14 @@ impl<L: NetLink> NetworkBridge<L> {
         if world.is_alive(handle) {
             self.register_spawn(handle, body, world, sink);
         } else {
-            self.pending
-                .insert(body.root, PendingSpawn { handle, body });
+            self.pending.insert(
+                body.root,
+                PendingSpawn {
+                    handle,
+                    body,
+                    refresh_pose: false,
+                },
+            );
         }
         Ok(())
     }
@@ -1224,6 +1232,14 @@ impl<L: NetLink> NetworkBridge<L> {
             let Some(pending) = self.pending.remove(&net) else {
                 continue;
             };
+            if pending.refresh_pose {
+                apply_pose(
+                    world,
+                    pending.handle,
+                    pending.body.pose,
+                    replication::MASK_ALL,
+                );
+            }
             self.register_spawn(pending.handle, pending.body, world, sink);
         }
         let cancelled: Vec<NetId> = self
@@ -1320,7 +1336,33 @@ impl<L: NetLink> NetworkBridge<L> {
                 if let Some(snapshot) = self.incoming.as_mut() {
                     snapshot.unseen.remove(&body.root);
                 }
-                self.on_spawn_message(body, world, sink);
+                // Spawn уже содержит позу снимка. До Object может пройти целый
+                // шаг, в котором новый владелец отправит её обратно серверу.
+                for net in std::iter::once(body.root).chain(body.children.iter().map(|c| c.object))
+                {
+                    if let Some(state) = self.buffered.get_mut(&net)
+                        && state.epoch == body.epoch
+                    {
+                        state.mask &= state.states.newer_fields(generation);
+                        if state.mask == 0 {
+                            self.buffered.remove(&net);
+                        }
+                    }
+                }
+                if let Some(pending) = self.pending.get_mut(&body.root)
+                    && pending.body.epoch == body.epoch
+                {
+                    pending.body = body;
+                    pending.refresh_pose = true;
+                } else if let Some(waiting) = self
+                    .deferred
+                    .iter_mut()
+                    .find(|b| b.root == body.root && b.epoch == body.epoch)
+                {
+                    *waiting = body;
+                } else {
+                    self.on_spawn_message(body, world, sink);
+                }
             }
             SnapItem::Object {
                 object,
