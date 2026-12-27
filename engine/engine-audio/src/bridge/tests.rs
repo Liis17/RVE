@@ -1879,3 +1879,40 @@ fn precise_clip_and_voice_reach_the_emitter_without_a_float_projection() {
     );
     assert_eq!(rig.handle.spatial().emitter_at(lane), Some(second));
 }
+
+#[test]
+fn legacy_far_clip_and_voice_still_clamp_at_the_world_edge() {
+    let mut rig = Rig::new();
+    let world = world(SCENE);
+    let id = VoiceId::allocate();
+    let point = [1e15_f32, -1e15, 0.25];
+    rig.bridge.apply(
+        [AudioRequest::PlayClip {
+            voice: id,
+            path: engine_files::VirtualPath::parse("audio/undeclared.wav").unwrap(),
+            params: ClipParams {
+                position: Some(point.into()),
+                ..Default::default()
+            },
+            event_params: Default::default(),
+        }],
+        &world,
+    );
+    let lane = rig.handle.lane_of(id).unwrap();
+    assert_eq!(
+        rig.handle.spatial().emitter_at(lane),
+        crate::mixer::position_from_meters(point)
+    );
+    let next = point.map(|v| -v);
+    rig.bridge.apply(
+        [AudioRequest::SetVoicePosition {
+            voice: id,
+            position: next.into(),
+        }],
+        &world,
+    );
+    assert_eq!(
+        rig.handle.spatial().emitter_at(lane),
+        crate::mixer::position_from_meters(next)
+    );
+}
