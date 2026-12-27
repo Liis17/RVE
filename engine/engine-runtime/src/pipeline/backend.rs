@@ -21,7 +21,12 @@ pub(crate) struct ProbeDecals {
 }
 
 impl ProbeDecals {
-    pub(crate) fn changed(&mut self, snapshot: &FrameSnapshot) -> bool {
+    /// `receivers` — статические приёмники и их слои до отсечения игровой камерой.
+    pub(crate) fn changed(
+        &mut self,
+        snapshot: &FrameSnapshot,
+        receivers: &[(ObjectHandle, u8)],
+    ) -> bool {
         // Перенос матрицы зависит от сектора камеры, место проектора задаёт точная позиция.
         let world = |mut decal: engine_render::Decal| {
             decal.model[3] = [0.0, 0.0, 0.0, 1.0];
@@ -43,22 +48,15 @@ impl ProbeDecals {
             self.terrains.clear();
             return changed;
         }
-        let receivers = snapshot
-            .object_motion
-            .iter()
-            .filter_map(|(&object, motion)| {
-                let draw = snapshot.draws.get(motion.draw_range.start)?;
-                (draw.is_static && draw.skin.is_none()).then_some((object, draw.layer))
-            });
-        let mut count = 0;
-        let mut dirty = changed || self.terrains != snapshot.terrains;
-        for (object, layer) in receivers.clone() {
-            count += 1;
-            dirty |= self.layers.get(&object) != Some(&layer);
-        }
-        if dirty || count != self.layers.len() {
+        let dirty = changed
+            || self.terrains != snapshot.terrains
+            || receivers.len() != self.layers.len()
+            || receivers
+                .iter()
+                .any(|(object, layer)| self.layers.get(object) != Some(layer));
+        if dirty {
             self.layers.clear();
-            self.layers.extend(receivers);
+            self.layers.extend(receivers.iter().copied());
             self.terrains.clone_from(&snapshot.terrains);
             return true;
         }
@@ -77,25 +75,39 @@ fn probe_frame<'a>(
     &'a [engine_render::ReflectionProbe],
     Option<&'a [ProbeDraw]>,
 ) {
+    let pending = renderer.probe_bake_pending(view, &snapshot.reflection_probes);
+    let (probes, draws, rebake) = plan_probe_frame(pending, revision, snapshot);
+    if rebake {
+        renderer.request_probe_bake(view);
+    }
+    (probes, draws)
+}
+
+/// Решение [`probe_frame`] без GPU: зонды кадра, меши для запекания и нужно ли печь заново.
+pub(crate) fn plan_probe_frame<'a>(
+    pending: bool,
+    revision: &mut u64,
+    snapshot: &'a FrameSnapshot,
+) -> (
+    &'a [engine_render::ReflectionProbe],
+    Option<&'a [ProbeDraw]>,
+    bool,
+) {
     let probes = snapshot.reflection_probes.as_slice();
     let stale = *revision != snapshot.probe_revision;
-    let pending = renderer.probe_bake_pending(view, probes);
     if probes.is_empty() || !(stale || pending) {
-        return (probes, None);
+        return (probes, None, false);
     }
     snapshot
         .probe_wanted
         .store(snapshot.probe_draws.is_none(), Ordering::Release);
     match &snapshot.probe_draws {
         Some(draws) => {
-            if stale {
-                renderer.request_probe_bake(view);
-                *revision = snapshot.probe_revision;
-            }
-            (probes, Some(draws))
+            *revision = snapshot.probe_revision;
+            (probes, Some(draws), stale)
         }
-        None if pending => (&[], None),
-        None => (probes, None),
+        None if pending => (&[], None, false),
+        None => (probes, None, false),
     }
 }
 

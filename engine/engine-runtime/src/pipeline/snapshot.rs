@@ -112,6 +112,9 @@ pub(crate) fn scene_color_lut(
 #[derive(Default)]
 pub(crate) struct ProbeInputs {
     decals: ProbeDecals,
+    /// Статические приёмники декалей кадра до отсечения игровой камерой; пусто без статических
+    /// декалей.
+    receivers: Vec<(ObjectHandle, u8)>,
     /// Номер набора статических входов и номер, уже отправленный вместе с мешами.
     revision: u64,
     published: u64,
@@ -126,6 +129,20 @@ impl ProbeInputs {
         world: &World,
         gpu_scene: &GpuSceneTable,
     ) -> Option<Vec<ProbeDraw>> {
+        self.receivers.clear();
+        if !scene.reflection_probes.is_empty() && scene.decals.iter().any(|decal| decal.is_static) {
+            self.receivers.extend(
+                scene
+                    .meshes
+                    .iter()
+                    .filter(|mesh| {
+                        world.is_static(mesh.object) == Some(true)
+                            && gpu_scene.by_object.contains_key(&mesh.object)
+                            && !gpu_scene.skin_instances.contains_key(&mesh.object)
+                    })
+                    .map(|mesh| (mesh.object, mesh.layer)),
+            );
+        }
         if scene.reflection_probes.is_empty()
             || !(self.wanted.load(Ordering::Acquire) || self.revision != self.published)
         {
@@ -137,7 +154,8 @@ impl ProbeInputs {
 
     /// Отмечает изменение статических входов: меши для него уйдут со следующим снимком.
     pub(crate) fn finish(&mut self, snapshot: &mut FrameSnapshot) {
-        if !snapshot.reflection_probes.is_empty() && self.decals.changed(snapshot) {
+        if !snapshot.reflection_probes.is_empty() && self.decals.changed(snapshot, &self.receivers)
+        {
             self.revision += 1;
         }
         snapshot.probe_revision = self.published;
