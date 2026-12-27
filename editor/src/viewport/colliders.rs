@@ -13,7 +13,7 @@ use engine_physics::{
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
     AudioZoneShape, CharacterControllerComponent, ColliderComponent, ColliderShape, JointType,
-    ObjectHandle, World,
+    ObjectHandle, ViewOrigin, World, WorldPoint,
 };
 use glam::{Mat4, Vec3};
 
@@ -138,21 +138,32 @@ pub fn acoustic_probes_wire(transform: Mat4, probes: AcousticProbesComponent) ->
     }
 }
 
+/// Поза объекта, как её строит физика, в координатах вида `origin`.
+pub fn view_transform(
+    world: &World,
+    object: ObjectHandle,
+    origin: ViewOrigin,
+) -> Option<ObjectWorldTransform> {
+    let mut transform = object_world_transform(world, object).ok()?;
+    transform.pose.position = world.view_matrix(object, origin)?.w_axis.truncate();
+    Some(transform)
+}
+
 /// Соединение объекта: метки обоих якорей, линии от центров тел через якоря и ось шарнира.
 /// Якоря вычисляются так же, как при создании соединения в физике.
-pub fn joint_wire(world: &World, object: ObjectHandle) -> Option<ColliderWire> {
+pub fn joint_wire(world: &World, object: ObjectHandle, origin: ViewOrigin) -> Option<ColliderWire> {
     const MARK: f32 = 0.08;
     const AXIS: f32 = 0.5;
     let joint = world.joint(object)?;
-    let owner = object_world_transform(world, object).ok()?;
+    let owner = view_transform(world, object, origin)?;
     let anchor = Placement::new(owner, Vec3::from_array(joint.anchor)).point(Vec3::ZERO);
     let connected = match joint.connected.as_deref() {
-        Some(id) => Some(object_world_transform(world, world.handle(id)?).ok()?),
+        Some(id) => Some(view_transform(world, world.handle(id)?, origin)?),
         None => None,
     };
     let connected_anchor = match (joint.connected_anchor, connected) {
         (None, _) => anchor,
-        (Some(point), None) => Vec3::from_array(point),
+        (Some(point), None) => Vec3::from_array(WorldPoint::from_meters(point).in_view(origin)?),
         (Some(point), Some(body)) => {
             Placement::new(body, Vec3::from_array(point)).point(Vec3::ZERO)
         }
@@ -946,7 +957,7 @@ connected_anchor = [-1.0, 0.0, 0.0]
 "#;
         let document = engine_scene::SceneDocument::parse("joint.rvescene", source).unwrap();
         let world = World::from_document(&document).unwrap();
-        let wire = joint_wire(&world, world.handle("door").unwrap()).unwrap();
+        let wire = joint_wire(&world, world.handle("door").unwrap(), ViewOrigin::Absolute).unwrap();
         assert_eq!(wire.style, WireStyle::Joint);
         // Якорь владельца масштабируется, как и смещение коллайдера.
         let anchor = Vec3::new(2.0, 0.0, 0.0);
@@ -957,7 +968,7 @@ connected_anchor = [-1.0, 0.0, 0.0]
             wire.segments.last(),
             Some(&[anchor - Vec3::Y * 0.5, anchor + Vec3::Y * 0.5])
         );
-        assert!(joint_wire(&world, world.handle("post").unwrap()).is_none());
+        assert!(joint_wire(&world, world.handle("post").unwrap(), ViewOrigin::Absolute).is_none());
     }
 
     #[test]

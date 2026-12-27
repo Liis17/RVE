@@ -6,10 +6,12 @@ use crate::*;
 const SWAY_PERIOD_SECONDS: f64 = 128.0;
 
 /// Поля `wind` и `wind_time` uniform кадра. Нечисловой ветер считается штилем.
-pub(crate) fn wind_uniform(wind: Wind, time: f64) -> [f32; 8] {
+///
+/// Прошлый кадр передаётся с точкой отсчёта текущего: его матрицы уже переведены в неё.
+pub(crate) fn wind_uniform(wind: Wind, time: f64, origin: ViewOrigin) -> [f32; 8] {
     let time = if time.is_finite() { time } else { 0.0 };
     let angle = wind.direction.to_radians();
-    let [phase_x, phase_z] = terrain_foliage::wind::phase(wind, time);
+    let [phase_x, phase_z] = terrain_foliage::wind::phase(wind, time, origin);
     let values = [
         angle.sin(),
         angle.cos(),
@@ -26,6 +28,12 @@ pub(crate) fn wind_uniform(wind: Wind, time: f64) -> [f32; 8] {
     } else {
         [0.0; 8]
     }
+}
+
+/// Фаза качания деревьев, которую даёт сама точка отсчёта вида; коэффициенты — `tree_wind.glsl`.
+pub(crate) fn origin_phase(origin: ViewOrigin) -> f32 {
+    let [x, _, z] = origin.to_meters();
+    (x * f64::from(0.37_f32) + z * f64::from(0.53_f32)).rem_euclid(std::f64::consts::TAU) as f32
 }
 
 /// AABB меша дерева, расширенная на наибольшее смещение каждой вершины ветром.
@@ -91,9 +99,9 @@ mod tests {
         position: [f32; 3],
         tree: TreeVertex,
     ) -> [f32; 3] {
-        let phase = wind_uniform(wind, time)[7];
+        let phase = wind_uniform(wind, time, ViewOrigin::Absolute)[7];
         let root = [model[3][0], model[3][1], model[3][2]];
-        let velocity = terrain_foliage::wind::velocity(wind, time, root);
+        let velocity = terrain_foliage::wind::velocity(wind, time, ViewOrigin::Absolute, root);
         let speed = length(velocity);
         if speed <= 0.0 {
             return [0.0; 3];
@@ -315,10 +323,10 @@ mod tests {
             strength: f32::NAN,
             ..BREEZE
         };
-        assert_eq!(wind_uniform(broken, 1.0), [0.0; 8]);
+        assert_eq!(wind_uniform(broken, 1.0, ViewOrigin::Absolute), [0.0; 8]);
         assert_eq!(
-            wind_uniform(BREEZE, f64::INFINITY),
-            wind_uniform(BREEZE, 0.0)
+            wind_uniform(BREEZE, f64::INFINITY, ViewOrigin::Absolute),
+            wind_uniform(BREEZE, 0.0, ViewOrigin::Absolute)
         );
     }
 
@@ -538,10 +546,7 @@ mod tests {
             let module = parse(source, naga::ShaderStage::Vertex, &[("TREE", "1")]);
             assert_eq!(uniform_offset(&module, "wind"), Some(184 * 4));
             assert_eq!(uniform_offset(&module, "previous_wind"), Some(192 * 4));
-            assert_eq!(
-                uniform_offset(&module, "previous_wind_time"),
-                Some(FRAME_UNIFORMS_SIZE as u32 - 16)
-            );
+            assert_eq!(uniform_offset(&module, "previous_wind_time"), Some(196 * 4));
             let plain = parse(source, naga::ShaderStage::Vertex, &[]);
             assert_eq!(uniform_offset(&plain, "wind"), None);
         }
@@ -601,7 +606,7 @@ mod tests {
                 ("wind", 184 * 4),
                 ("wind_time", 188 * 4),
                 ("previous_wind", 192 * 4),
-                ("previous_wind_time", FRAME_UNIFORMS_SIZE as u32 - 16),
+                ("previous_wind_time", 196 * 4),
             ] {
                 let field = tree.types.iter().find_map(|(_, ty)| match &ty.inner {
                     naga::TypeInner::Struct { members, .. }
@@ -675,6 +680,9 @@ mod tests {
         for (module, outputs) in [(&colour, true), (&depth, false)] {
             assert!(has(module, "tree_base_sample") && has(module, "foliage_coverage"));
             assert_eq!(uniform_offset(module, "tree_parameters"), Some(20 * 4));
+            // Точка отсчёта вида и фазы ряби: те же места, что в `frame_uniform_bytes`.
+            assert_eq!(uniform_offset(module, "view_origin"), Some(200 * 4));
+            assert_eq!(uniform_offset(module, "ripple_phases"), Some(204 * 4));
             assert_eq!(module.entry_points[0].function.result.is_some(), outputs);
         }
         // One dither decides between a mesh and its billboard in depth, colour and shadows.

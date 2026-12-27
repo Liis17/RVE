@@ -88,7 +88,7 @@ void main() {
     );
 #ifdef TREE
     vec4 world_position = model * vec4(in_position
-        + tree_wind(frame.wind, frame.wind_time, model, in_position, in_tree), 1.0);
+        + tree_wind(frame.wind, frame.wind_time, frame.water_time.y, model, in_position, in_tree), 1.0);
 #else
     vec4 world_position = model * vec4(in_position, 1.0);
 #endif
@@ -98,7 +98,7 @@ void main() {
     out_current_clip = current_clip;
 #ifdef TREE
     out_previous_clip = frame.previous_view_projection * previous_model * vec4(in_position
-        + tree_wind(frame.previous_wind, frame.previous_wind_time, previous_model,
+        + tree_wind(frame.previous_wind, frame.previous_wind_time, frame.water_time.y, previous_model,
             in_position, in_tree), 1.0);
 #else
     out_previous_clip = frame.previous_view_projection

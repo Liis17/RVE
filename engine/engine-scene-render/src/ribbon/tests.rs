@@ -13,7 +13,21 @@ fn world(components: &str) -> (World, ObjectHandle) {
 }
 
 fn build(world: &World) -> RibbonGeometry {
-    RibbonBuilder::default().build(world, |_| RibbonMaterials::default())
+    in_world(RibbonBuilder::default().build(world, |_| RibbonMaterials::default()))
+}
+
+/// Вершины в метрах мира: сама геометрия отсчитана от опор лент.
+fn in_world(mut geometry: RibbonGeometry) -> RibbonGeometry {
+    for draw in &geometry.draws {
+        let position = draw.position.to_meters();
+        let first = draw.first_vertex as usize;
+        for vertex in &mut geometry.vertices[first..first + draw.vertex_count as usize] {
+            for (value, meters) in vertex.position.iter_mut().zip(position) {
+                *value = (f64::from(*value) + meters) as f32;
+            }
+        }
+    }
+    geometry
 }
 
 fn contact(world: &mut World, object: ObjectHandle, position: Vec3, normal: Vec3) {
@@ -328,7 +342,7 @@ fn spline_ribbon_follows_the_object_and_is_cached() {
     };
     world.set_local_transform(a, lifted).unwrap();
     world.recalculate_world_matrices();
-    let moved = builder.build(&world, none);
+    let moved = in_world(builder.build(&world, none));
     assert!(
         moved
             .vertices
@@ -442,4 +456,28 @@ fn sixteen_full_trails_build_time() {
         std::hint::black_box(builder.build(&world, |_| RibbonMaterials::default()));
     }
     println!("16×256: {:?} на кадр", started.elapsed() / 1000);
+}
+
+/// Сдвиг на 1 см за 10 000 км пересобирает кэш по точной позиции, а сама геометрия остаётся у
+/// опоры и не теряет точности.
+#[test]
+fn distant_ribbons_keep_exact_anchors() {
+    let (mut world, a) = world(&format!(
+        "{ROAD}[objects.spline_mesh]\n[objects.trail_renderer]\nmin_distance = 0.005\n"
+    ));
+    let none = |_: ObjectHandle| RibbonMaterials::default();
+    let mut builder = RibbonBuilder::default();
+    let near = builder.build(&world, none).vertices;
+    let far = engine_scene::WorldPosition::from_meters([1e7, 0.0, -1e7]).unwrap();
+    for shift in [0.0, 0.01] {
+        let place = far.translated([shift, 0.0, 0.0]).unwrap();
+        world.set_exact_world_position(a, place).unwrap();
+        world.recalculate_world_matrices();
+        let geometry = builder.build(&world, none);
+        assert_eq!(geometry.vertices, near);
+        assert_eq!(geometry.draws[0].position, WorldPoint::Exact(place));
+        assert_eq!(builder.splines[&a].position, WorldPoint::Exact(place));
+    }
+    let step = WorldPoint::Exact(far.translated([0.01, 0.0, 0.0]).unwrap());
+    assert!((between(WorldPoint::Exact(far), step).x - 0.01).abs() < 1e-4);
 }

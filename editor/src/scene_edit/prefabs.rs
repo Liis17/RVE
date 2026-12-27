@@ -9,7 +9,7 @@ use engine_files::VirtualPath;
 use engine_scene::{
     HeavyParamsOverride, LiteParamsOverride, MaterialAlphaMode, MaterialOverride,
     MeshRendererOverride, PrefabInstance, PrefabOverride, SceneDocument, SceneObject,
-    SceneTransform, TransformOverride,
+    ScenePosition, SceneTransform, TransformOverride,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -19,7 +19,7 @@ impl EditorScene {
         &mut self,
         prefab: &VirtualPath,
         parent: Option<&str>,
-        position: [f32; 3],
+        position: ScenePosition,
     ) -> Result<String, String> {
         let id = unique_id(&self.document, file_stem(prefab), &HashSet::new());
         let instance = PrefabInstance {
@@ -28,7 +28,7 @@ impl EditorScene {
             parent: parent.map(str::to_owned),
             prefab: prefab.clone(),
             transform: Some(SceneTransform {
-                position: position.into(),
+                position,
                 ..SceneTransform::default()
             }),
             overrides: Vec::new(),
@@ -1369,7 +1369,7 @@ mod tests {
         let mut scene = scene_with(&files);
         let id = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [2.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [2.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -1426,7 +1426,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1480,13 +1480,13 @@ mod tests {
         scene.set_camera_active("camera", true).unwrap();
         let first = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
         let second = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [1.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -1630,7 +1630,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/hinged.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/hinged.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1711,7 +1711,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/sky.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/sky.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1763,7 +1763,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/speaker.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/speaker.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1812,7 +1812,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1865,7 +1865,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2135,7 +2135,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/hero.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/hero.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2180,7 +2180,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         let id = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/stamp.rveprefab"), [0.; 3]),
+                &NewObject::Prefab(path("/prefabs/stamp.rveprefab"), [0.; 3].into()),
                 None,
             )
             .unwrap();
@@ -2220,7 +2220,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/probe.rveprefab"), [0.; 3]),
+                &NewObject::Prefab(path("/prefabs/probe.rveprefab"), [0.; 3].into()),
                 None,
             )
             .unwrap();
@@ -2249,7 +2249,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/lamp.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/lamp.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2311,7 +2311,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2362,7 +2362,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2451,7 +2451,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2503,7 +2503,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/params.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/params.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2545,7 +2545,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/models.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/models.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2720,10 +2720,13 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         let model = path("/models/box.fbx");
         let root = scene
-            .create_object(&NewObject::Mesh(model.clone(), [3.0, 0.0, 1.0]), None)
+            .create_object(
+                &NewObject::Mesh(model.clone(), [3.0, 0.0, 1.0].into()),
+                None,
+            )
             .unwrap();
         let child = scene
-            .create_object(&NewObject::Mesh(model, [0.0, 2.0, 0.0]), Some(&root))
+            .create_object(&NewObject::Mesh(model, [0.0, 2.0, 0.0].into()), Some(&root))
             .unwrap();
         let leaf = scene
             .create_object(&NewObject::Empty, Some(&child))
@@ -2807,7 +2810,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [1.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -2971,7 +2974,10 @@ params = { model = { asset = "/models/base-b.fbx" } }
                 .all(|object| object.camera.is_none())
         );
         let error = prefab
-            .create_object(&NewObject::Prefab(label.clone(), [0.0; 3]), Some("frame"))
+            .create_object(
+                &NewObject::Prefab(label.clone(), [0.0; 3].into()),
+                Some("frame"),
+            )
             .unwrap_err();
         assert!(error.contains("цикл"), "{error}");
 
@@ -3004,7 +3010,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/fx.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/fx.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3053,7 +3059,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/mist.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/mist.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3090,7 +3096,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/path.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/path.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3122,7 +3128,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/road.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/road.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3184,7 +3190,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3245,7 +3251,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();

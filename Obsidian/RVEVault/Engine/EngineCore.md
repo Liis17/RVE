@@ -11,7 +11,7 @@ Parent: [[Index]]
 | Файл | Значимый символ | Роль |
 |---|---|---|
 | `engine/engine-core/src/lib.rs` | `Time` | Время с запуска, delta между тиками и номер тика |
-| `engine/engine-core/src/position.rs` | `WorldPosition` | Мировые координаты, перенос и разность точек в метрах |
+| `engine/engine-core/src/position.rs` | `WorldPosition`, `ViewOrigin`, `WorldPoint` | Мировые координаты, перенос и разность точек в метрах, точка отсчёта вида |
 | `engine/engine-core/Cargo.toml` | `engine-core` | Manifest библиотеки без зависимостей |
 
 ## Публичные контракты
@@ -36,11 +36,13 @@ Parent: [[Index]]
 
 Точную позицию восстанавливают через `parts` и `from_parts`. Неканонические части отклоняются. На дальнем краю мира абсолютные метры `f64` могут округлиться до исключённой верхней границы, и обратный ввод вернёт `None`.
 
-Тип использует [[Engine/EngineScene]] (раздел «Точные позиции»): `position_parts` в файлах сцен и префабов хранит `parts` без изменений.
+`ViewOrigin` — точка отсчёта вида: центр сектора глаза (`around`) или `Absolute`, прежние мировые метры `f32`. `WorldPoint` — точное место (`Exact`) либо метры `f32` (`Meters`), если позиция вне диапазона секторов. `in_view(origin)` даёт координаты `f32` около глаза и возвращает `None` для точки, которую вид не может представить; `from_view` переводит обратно, `translated` сдвигает в `f64`. В пределах сектора шаг `f32` не больше 0,03 мм.
+
+`position_parts` в файлах сцен и префабов хранит `parts` без изменений ([[Engine/EngineScene]], «Точные позиции»). `ViewOrigin` и `WorldPoint` проходят через кадр от [[Engine/EngineScene]] до [[Engine/EngineRender]].
 
 ## Зависимости и взаимодействия
 
-Используется в [[Engine/Sandbox]] для времени кадров и меняющегося clear color. Модуль `profile` используют [[Engine/EngineRuntime]] (отчёты потоков, старт и оверлей F3), [[Engine/RveEditor]] (вкладка Profiler) и `engine-ui` (таблица `profiler`). `engine-resources` зависит от `engine-core` ради `ResourceSampler`: группа `Resources` строится там же, где лежит `ResourceStats`, и её используют и runtime, и редактор. `engine-render` и `engine-script` пишут длительности через `std::time::Duration` и на `engine-core` не опираются.
+Используется в [[Engine/Sandbox]] для времени кадров и меняющегося clear color. Модуль `profile` используют [[Engine/EngineRuntime]] (отчёты потоков, старт и оверлей F3), [[Engine/RveEditor]] (вкладка Profiler) и `engine-ui` (таблица `profiler`). `engine-resources` зависит от `engine-core` ради `ResourceSampler`: группа `Resources` строится там же, где лежит `ResourceStats`, и её используют и runtime, и редактор. `engine-render` берёт отсюда `ViewOrigin` и `WorldPoint`, но длительности, как и `engine-script`, пишет через `std::time::Duration`.
 
 ## Ограничения и важные детали
 

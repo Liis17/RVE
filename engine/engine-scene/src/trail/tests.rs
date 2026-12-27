@@ -1,7 +1,7 @@
 use crate::ribbon::{SplineMeshComponent, TrailRendererComponent, TrailSource, trail_problem};
 use crate::{
     LocalTransform, ObjectHandle, PrefabTemplate, SceneDocument, TrailCommand, TrailPoint, World,
-    trail_alpha,
+    WorldPoint, trail_alpha,
 };
 use engine_files::VirtualPath;
 use glam::Vec3;
@@ -56,7 +56,12 @@ fn sections(world: &World, object: ObjectHandle) -> Vec<Vec<f32>> {
     let points = points(world, object);
     points
         .chunk_by(|a, b| a.section == b.section)
-        .map(|points| points.iter().map(|point| point.edges[0].x).collect())
+        .map(|points| {
+            points
+                .iter()
+                .map(|point| point.edges[0].to_meters()[0] as f32)
+                .collect()
+        })
         .collect()
 }
 
@@ -258,7 +263,7 @@ fn blade_follows_the_object_and_rests_without_growing() {
     assert_eq!(trail.len(), 4);
     assert_eq!(
         trail[3].edges,
-        [Vec3::new(3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 2.0)]
+        [[3.0, 0.0, 0.0], [3.0, 0.0, 2.0]].map(WorldPoint::from_meters)
     );
     // Точку клинка добавляет только положительный шаг.
     world.advance_trails(0.0);
@@ -284,7 +289,13 @@ fn a_swing_after_a_rest_starts_from_a_fresh_point() {
     let [.., rest, last] = trail.as_slice() else {
         panic!("{trail:?}");
     };
-    assert_eq!((rest.edges[0], last.edges[0]), (Vec3::ZERO, Vec3::X));
+    assert_eq!(
+        (rest.edges[0], last.edges[0]),
+        (
+            WorldPoint::default(),
+            WorldPoint::from_meters([1.0, 0.0, 0.0])
+        )
+    );
     assert!((last.born - rest.born - f64::from(step)).abs() < 1e-6);
 }
 
@@ -335,7 +346,7 @@ fn an_inactive_or_broken_blade_starts_a_new_section() {
     assert!(
         points(&world, sword)
             .iter()
-            .all(|point| point.edges.iter().all(|edge| edge.is_finite()))
+            .all(|point| point.edges.iter().all(|edge| edge.exact().is_some()))
     );
 }
 

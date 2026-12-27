@@ -37,6 +37,7 @@ pub mod terrain;
 pub mod trail;
 pub mod transform;
 pub mod ui_canvas;
+pub mod view;
 pub mod wind;
 pub mod world;
 pub use navigation::SceneNavigation;
@@ -120,8 +121,9 @@ pub use spline::{
 pub use terrain::{TerrainComponent, TerrainInstance};
 pub use trail::{TrailCommand, TrailPoint, TrailState, trail_alpha};
 pub use ui_canvas::UiCanvasComponent;
+pub use view::{ViewEye, WorldCamera, matrix_in_view};
 
-pub use engine_core::position::WorldPosition;
+pub use engine_core::position::{ViewOrigin, WorldPoint, WorldPosition};
 
 pub use camera_settings::{
     AntiAliasing, CameraColorSettings, CameraRenderSettings, CameraSettings, CameraSettingsError,

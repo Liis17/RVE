@@ -553,8 +553,8 @@ fn apply(state: &mut EditorState, command: Command, rows: &Rows) {
         Command::CreateFromAsset(path, parent) => {
             // Корневой объект появляется в центре вида, дочерний — в начале координат родителя.
             let position = match parent {
-                Some(_) => [0.0; 3],
-                None => state.camera.target.to_array(),
+                Some(_) => Default::default(),
+                None => crate::viewport::placement::scene_position(state.camera.target),
             };
             state.create_from_asset(&path, parent.as_deref(), position);
         }

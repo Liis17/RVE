@@ -66,7 +66,7 @@ void main() {
 #ifdef TREE
     mat4 model = mat4(in_model_0, in_model_1, in_model_2, in_model_3);
     vec4 world_position = model * vec4(in_position
-        + tree_wind(frame.wind, frame.wind_time, model, in_position, in_tree), 1.0);
+        + tree_wind(frame.wind, frame.wind_time, frame.water_time.y, model, in_position, in_tree), 1.0);
 #else
     vec4 world_position = mat4(in_model_0, in_model_1, in_model_2, in_model_3)
         * vec4(in_position, 1.0);

@@ -1,9 +1,10 @@
 //! Направленный солнечный свет и каскадные матрицы теней камеры.
 
 use crate::camera::Camera;
+use engine_core::position::ViewOrigin;
 use glam::camera::rh::proj::directx;
 use glam::camera::rh::view::{look_at_mat4, look_to_mat4};
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3};
 
 pub const MAX_SHADOW_CASCADES: u8 = 4;
 /// Below this scene-space range, local lights remain lit but do not receive
@@ -139,8 +140,12 @@ impl OrbitingSun {
 ///
 /// Возвращается пустой список для невалидной камеры, направления, aspect, разрешения или
 /// настроек, включая дистанцию, не доходящую до near plane камеры.
+///
+/// `origin` — точка отсчёта координат камеры: привязка к texel-ам неподвижна относительно мира
+/// и при смене точки отсчёта не меняется.
 pub fn cascade_view_projections(
     camera: Camera,
+    origin: ViewOrigin,
     aspect: f32,
     direction: Vec3,
     settings: ShadowSettings,
@@ -206,8 +211,14 @@ pub fn cascade_view_projections(
         }
         let radius = radius + radius.max(1.0) * 1e-5;
         let center = camera.position + forward * (near * 0.5 + far * 0.5);
-        let Some(matrix) = light_view_projection(center, radius, direction, shadow_far, resolution)
-        else {
+        let Some(matrix) = light_view_projection(
+            center,
+            DVec3::from_array(origin.to_meters()),
+            radius,
+            direction,
+            shadow_far,
+            resolution,
+        ) else {
             return Vec::new();
         };
         matrices.push(matrix);
@@ -253,6 +264,7 @@ fn practical_splits(near: f32, far: f32, cascades: u8) -> Vec<f32> {
 
 fn light_view_projection(
     center: Vec3,
+    origin: DVec3,
     radius: f32,
     direction: Vec3,
     caster_distance: f32,
@@ -283,12 +295,14 @@ fn light_view_projection(
         return None;
     }
 
-    let center_right = center.dot(light_right);
-    let center_up = center.dot(light_up);
+    // The texel grid is fixed in the world, so its phase does not depend on the view origin.
+    let snap = |axis: Vec3| {
+        let texel_size = f64::from(texel_size);
+        let along = (origin + center.as_dvec3()).dot(axis.as_dvec3());
+        axis * ((along / texel_size).round() * texel_size - along) as f32
+    };
     let snapped_center = if resolution > 1 {
-        center
-            + light_right * ((center_right / texel_size).round() * texel_size - center_right)
-            + light_up * ((center_up / texel_size).round() * texel_size - center_up)
+        center + snap(light_right) + snap(light_up)
     } else {
         center
     };
@@ -317,6 +331,7 @@ mod tests {
         OrbitingSun, ShadowSettings, cascade_view_projections, practical_splits, sun_direction,
     };
     use crate::camera::Camera;
+    use engine_core::position::ViewOrigin;
     use glam::{Mat4, Vec3};
 
     fn camera() -> Camera {
@@ -394,6 +409,7 @@ mod tests {
 
         let matrices = cascade_view_projections(
             camera,
+            ViewOrigin::Absolute,
             16.0 / 9.0,
             Vec3::new(1.0, -2.0, 3.0),
             settings(4, 72.0),
@@ -409,6 +425,7 @@ mod tests {
         let splits = practical_splits(camera.near, 80.0, 3);
         let matrices = cascade_view_projections(
             camera,
+            ViewOrigin::Absolute,
             aspect,
             Vec3::new(1.0, -2.0, 3.0),
             settings(3, 80.0),
@@ -435,6 +452,7 @@ mod tests {
         for (width, height) in [(1600, 900), (900, 1600)] {
             let matrices = cascade_view_projections(
                 camera,
+                ViewOrigin::Absolute,
                 width as f32 / height as f32,
                 Vec3::NEG_Z,
                 settings(1, 100.0),
@@ -459,8 +477,14 @@ mod tests {
         };
         let direction = Vec3::new(-0.5964703, 0.7452898, 0.2979369);
         for resolution in [2048, 16, 2, 1] {
-            let matrices =
-                cascade_view_projections(camera, 1.0, direction, settings(1, 100.0), resolution);
+            let matrices = cascade_view_projections(
+                camera,
+                ViewOrigin::Absolute,
+                1.0,
+                direction,
+                settings(1, 100.0),
+                resolution,
+            );
             for corner in slice_corners(camera, 1000, 1000, camera.near, camera.far) {
                 let projected = ndc(matrices[0], corner);
                 assert!(
@@ -481,7 +505,14 @@ mod tests {
         let settings = settings(4, 80.0);
         let direction = Vec3::new(1.0, -2.0, 3.0).normalize();
         let splits = practical_splits(camera.near, settings.distance, settings.cascades);
-        let matrices = cascade_view_projections(camera, 16.0 / 9.0, direction, settings, 2048);
+        let matrices = cascade_view_projections(
+            camera,
+            ViewOrigin::Absolute,
+            16.0 / 9.0,
+            direction,
+            settings,
+            2048,
+        );
         let forward = (camera.target - camera.position).normalize();
         let receiver = camera.position + forward * ((splits[0] + splits[1]) * 0.5);
         let caster = receiver - direction * (settings.distance * 0.9);
@@ -504,11 +535,25 @@ mod tests {
             far: 100.0,
         };
         let settings = settings(4, 80.0);
-        let base = cascade_view_projections(camera, 16.0 / 9.0, direction, settings, 2048);
+        let base = cascade_view_projections(
+            camera,
+            ViewOrigin::Absolute,
+            16.0 / 9.0,
+            direction,
+            settings,
+            2048,
+        );
         let texel_size = 2.0 / (base[0].x_axis.x.abs() * 2048.0);
         camera.position += Vec3::X * (0.2 * texel_size);
         camera.target += Vec3::X * (0.2 * texel_size);
-        let moved = cascade_view_projections(camera, 16.0 / 9.0, direction, settings, 2048);
+        let moved = cascade_view_projections(
+            camera,
+            ViewOrigin::Absolute,
+            16.0 / 9.0,
+            direction,
+            settings,
+            2048,
+        );
         assert_eq!(base.len(), 4);
         assert_eq!(moved.len(), 4);
         assert!(base.iter().zip(moved).all(|(a, b)| a.abs_diff_eq(b, 1e-6)));
@@ -523,22 +568,72 @@ mod tests {
             settings(1, 0.0),
             settings(1, f32::INFINITY),
         ] {
-            assert!(cascade_view_projections(camera, 1.0, Vec3::NEG_Y, settings, 2048).is_empty());
+            assert!(
+                cascade_view_projections(
+                    camera,
+                    ViewOrigin::Absolute,
+                    1.0,
+                    Vec3::NEG_Y,
+                    settings,
+                    2048
+                )
+                .is_empty()
+            );
         }
         assert!(
-            cascade_view_projections(camera, 0.0, Vec3::NEG_Y, settings(1, 20.0), 2048).is_empty()
+            cascade_view_projections(
+                camera,
+                ViewOrigin::Absolute,
+                0.0,
+                Vec3::NEG_Y,
+                settings(1, 20.0),
+                2048
+            )
+            .is_empty()
         );
         assert!(
-            cascade_view_projections(camera, 1.0, Vec3::ZERO, settings(1, 20.0), 2048).is_empty()
+            cascade_view_projections(
+                camera,
+                ViewOrigin::Absolute,
+                1.0,
+                Vec3::ZERO,
+                settings(1, 20.0),
+                2048
+            )
+            .is_empty()
         );
         assert!(
-            cascade_view_projections(camera, 1.0, Vec3::NEG_Y, settings(1, 20.0), 0).is_empty()
+            cascade_view_projections(
+                camera,
+                ViewOrigin::Absolute,
+                1.0,
+                Vec3::NEG_Y,
+                settings(1, 20.0),
+                0
+            )
+            .is_empty()
         );
         assert!(
-            cascade_view_projections(camera, 1.0, Vec3::NEG_Y, settings(1, 0.05), 2048).is_empty()
+            cascade_view_projections(
+                camera,
+                ViewOrigin::Absolute,
+                1.0,
+                Vec3::NEG_Y,
+                settings(1, 0.05),
+                2048
+            )
+            .is_empty()
         );
         assert_eq!(
-            cascade_view_projections(camera, 1.0, Vec3::NEG_Y, settings(1, f32::MAX), 2048).len(),
+            cascade_view_projections(
+                camera,
+                ViewOrigin::Absolute,
+                1.0,
+                Vec3::NEG_Y,
+                settings(1, f32::MAX),
+                2048
+            )
+            .len(),
             1
         );
     }

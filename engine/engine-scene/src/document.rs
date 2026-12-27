@@ -2605,6 +2605,16 @@ pub(crate) fn camera_from_matrix(
     matrix: glam::Mat4,
     settings: CameraSettings,
 ) -> Option<crate::camera::Camera> {
+    world_camera_from_matrix(matrix, crate::WorldPoint::default(), settings)
+        .map(|camera| camera.absolute)
+}
+
+/// Камера объекта с матрицей `matrix` и точной мировой позицией `exact`.
+pub(crate) fn world_camera_from_matrix(
+    matrix: glam::Mat4,
+    exact: crate::WorldPoint,
+    settings: CameraSettings,
+) -> Option<crate::WorldCamera> {
     use glam::Vec3;
 
     let position = matrix.transform_point3(Vec3::ZERO);
@@ -2632,13 +2642,17 @@ pub(crate) fn camera_from_matrix(
     if !target.is_finite() {
         return None;
     }
-    Some(crate::camera::Camera {
-        position,
-        target,
-        up,
-        fov_narrow: settings.projection.fov_deg.to_radians(),
-        near: settings.projection.near,
-        far: settings.projection.far,
+    Some(crate::WorldCamera {
+        position: exact,
+        forward,
+        absolute: crate::camera::Camera {
+            position,
+            target,
+            up,
+            fov_narrow: settings.projection.fov_deg.to_radians(),
+            near: settings.projection.near,
+            far: settings.projection.far,
+        },
     })
 }
 

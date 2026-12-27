@@ -168,7 +168,13 @@ fn shutdown_cancels_a_read_without_opening_the_gate() {
         path: "world.rveterrain".into(),
     };
     *shared.interest.lock().unwrap() = Some(Interest {
-        origins: HashMap::from([(key.path.clone(), vec![[0.0; 3]])]),
+        terrains: HashMap::from([(
+            key.path.clone(),
+            Instances {
+                origins: vec![[0.0; 3]],
+                cameras: vec![[0.0; 2]],
+            },
+        )]),
         ..Default::default()
     });
     let input = shared.clone();
@@ -202,11 +208,7 @@ impl ChunkReader for Reader {
 }
 
 fn move_to(state: &mut TerrainState, x: i32) {
-    state.update(
-        Vec3::new(x as f32 * 256.0 + 128.0, 0.0, 128.0),
-        &[[0.0; 3]],
-        Some(&[]),
-    );
+    state.update(&[[x as f32 * 256.0 + 128.0, 128.0]], &[[0.0; 3]], Some(&[]));
 }
 
 fn load(state: &mut TerrainState, reader: &Reader) {
@@ -256,7 +258,7 @@ fn teleport_discards_old_reads_and_a_long_route_keeps_one_neighbor_ring() {
     load(&mut state, &reader);
     for x in (0..32).rev() {
         move_to(&mut state, x);
-        let surplus = state.surplus_full(Vec3::ZERO, &[[0.0; 3]]);
+        let surplus = state.surplus_full(&[[0.0; 2]]);
         if x < 31 {
             assert_eq!(surplus, [at(x + 1)]);
         }
@@ -323,4 +325,16 @@ fn stale_scene_cannot_publish_and_a_busy_pool_retries_once_per_frame() {
     assert!(
         matches!(&*output.group.lock().unwrap(),Publication::Done(owner,coords,true) if *owner==key && coords==&[at(0)])
     );
+}
+
+#[test]
+fn camera_keeps_centimeters_in_terrain_space_far_from_zero() {
+    let point = |x: f64| {
+        let position = engine_core::position::WorldPosition::from_meters([x, 0.0, 0.0]);
+        engine_scene::WorldPoint::Exact(position.unwrap())
+    };
+    for base in [0.0, 10_000_000.0, -10_000_000.0] {
+        let [x, z] = super::super::camera_in_terrain(point(base + 40.01), point(base));
+        assert!((x - 40.01).abs() < 1e-4 && z == 0.0, "{base}: {x}");
+    }
 }

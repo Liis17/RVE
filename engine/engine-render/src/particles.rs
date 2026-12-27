@@ -6,6 +6,7 @@
 
 use crate::culling::LocalBounds;
 use crate::{RenderError, TextureId};
+use engine_core::position::{ViewOrigin, WorldPoint};
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 
@@ -364,6 +365,13 @@ impl ParticleAabb {
         }
     }
 
+    pub fn translated(self, offset: [f32; 3]) -> Self {
+        Self {
+            min: std::array::from_fn(|axis| self.min[axis] + offset[axis]),
+            max: std::array::from_fn(|axis| self.max[axis] + offset[axis]),
+        }
+    }
+
     pub fn expanded(self, margin: f32) -> Self {
         Self {
             min: self.min.map(|value| value - margin),
@@ -559,6 +567,7 @@ pub struct ParticleBatch {
     pub count: u32,
     /// Конец шага рождения + максимальное время жизни: к этому моменту все частицы мертвы.
     pub retire_time: f64,
+    /// AABB области рождения от базы эмиттера.
     pub origin: ParticleAabb,
     /// Запас движения, посчитанный при рождении: масштаб эмиттера мог измениться позже.
     pub margin: f32,
@@ -570,6 +579,9 @@ pub struct ParticleBatch {
 /// `[oldest, head)`, не длиннее `capacity`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParticleEmitterState {
+    /// Точка отсчёта частиц в буфере и `batches`. Не зависит от вида: её меняет только шаг
+    /// симуляции, см. [`particle_base`].
+    base: ViewOrigin,
     head: u64,
     batches: VecDeque<ParticleBatch>,
     time: f64,
@@ -578,24 +590,75 @@ pub struct ParticleEmitterState {
     queued_bursts: VecDeque<QueuedBurst>,
 }
 
+/// Источник дальше этого от базы по любой оси переносит базу в центр своего сектора.
+const PARTICLE_REBASE_DISTANCE: f64 = 1024.0;
+
+/// База эмиттера для шага с источником в `position`: прежняя, пока источник рядом с ней.
+pub fn particle_base(current: ViewOrigin, position: WorldPoint) -> ViewOrigin {
+    let Some(exact) = position.exact() else {
+        return ViewOrigin::Absolute;
+    };
+    match current {
+        ViewOrigin::Relative(base)
+            if exact
+                .relative_to(base)
+                .iter()
+                .all(|distance| distance.abs() <= PARTICLE_REBASE_DISTANCE) =>
+        {
+            current
+        }
+        _ => ViewOrigin::around(exact),
+    }
+}
+
+/// Сдвиг частиц базы `base` в координаты вида. `None`, если в точном виде база не представима.
+pub fn base_offset(base: ViewOrigin, view: ViewOrigin) -> Option<[f32; 3]> {
+    let base = match base {
+        ViewOrigin::Absolute => WorldPoint::Meters([0.0; 3]),
+        ViewOrigin::Relative(base) => WorldPoint::Exact(base),
+    };
+    base.in_view(view)
+}
+
 /// Место рождения частиц: матрица эмиттера и посчитанные по ней bounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpawnPlace {
-    /// Мировая матрица эмиттера, столбцы.
+    /// Точная позиция эмиттера.
+    pub position: WorldPoint,
+    /// Матрица эмиттера без переноса, столбцы.
     pub transform: [[f32; 4]; 4],
-    /// Мировой AABB области рождения.
+    /// AABB области рождения относительно `position`.
     pub origin: ParticleAabb,
     /// Запас bounds, см. [`motion_margin`].
     pub motion_margin: f32,
 }
 
 impl SpawnPlace {
-    pub fn new(desc: &ParticleEmitterDesc, transform: [[f32; 4]; 4]) -> Self {
+    /// Перенос `transform` не читается: его заменяет `position`.
+    pub fn new(
+        desc: &ParticleEmitterDesc,
+        mut transform: [[f32; 4]; 4],
+        position: WorldPoint,
+    ) -> Self {
+        transform[3] = [0.0, 0.0, 0.0, 1.0];
         Self {
+            position,
             transform,
             origin: shape_bounds(desc.shape).transformed(transform),
             motion_margin: motion_margin(desc, transform),
         }
+    }
+
+    /// Матрица рождения и AABB в координатах базы.
+    fn in_base(&self, base: ViewOrigin) -> ([[f32; 4]; 4], ParticleAabb) {
+        let offset = self.position.in_view(base).unwrap_or_else(|| {
+            // Выброс из непредставимого места при точной базе: остаются только метры.
+            let (from, to) = (base.to_meters(), self.position.to_meters());
+            std::array::from_fn(|axis| (to[axis] - from[axis]) as f32)
+        });
+        let mut transform = self.transform;
+        transform[3][..3].copy_from_slice(&offset);
+        (transform, self.origin.translated(offset))
     }
 }
 
@@ -617,7 +680,7 @@ pub fn particle_motion_step(
     step: f32,
 ) -> ([f32; 3], [f32; 3]) {
     let acceleration = if desc.wind_influence > 0.0 {
-        crate::terrain_foliage::wind::velocity(wind, time, position)
+        crate::terrain_foliage::wind::velocity(wind, time, ViewOrigin::Absolute, position)
             .map(|v| v * desc.wind_influence)
     } else {
         [0.; 3]
@@ -654,6 +717,10 @@ impl ParticleEmitterState {
 }
 
 impl ParticleEmitterState {
+    pub fn base(&self) -> ViewOrigin {
+        self.base
+    }
+
     #[cfg(test)]
     pub fn time(&self) -> f64 {
         self.time
@@ -697,11 +764,16 @@ impl ParticleEmitterState {
     pub fn plan_step(&self, input: &StepInput<'_>) -> ParticleStepPlan {
         let mut next = self.clone();
         let mut spawns = Vec::new();
+        let mut rebase = None;
         let step = input.step.clamp(0.0, MAX_PARTICLE_STEP);
         if step > 0.0 {
             let start = self.time;
             let end = start + f64::from(step);
             next.retire(start);
+            rebase = next.rebase(
+                input.capacity,
+                particle_base(self.base, input.place.position),
+            );
             let mut available = input.capacity.saturating_sub(next.occupied());
             let retire_time = end + f64::from(input.lifetime_max);
 
@@ -775,11 +847,33 @@ impl ParticleEmitterState {
         ParticleStepPlan {
             spawns,
             next,
+            rebase,
             sim_step: step,
             draw_first,
             draw_count,
             bounds,
         }
+    }
+
+    /// Переносит учёт на базу `base`. Возвращает сдвиг живых частиц буфера, если они есть.
+    fn rebase(&mut self, capacity: u32, base: ViewOrigin) -> Option<ParticleRebase> {
+        let previous = std::mem::replace(&mut self.base, base);
+        let count = self.occupied();
+        if previous == base || count == 0 {
+            return None;
+        }
+        let shift = base_offset(previous, base).unwrap_or_else(|| {
+            let (from, to) = (base.to_meters(), previous.to_meters());
+            std::array::from_fn(|axis| (to[axis] - from[axis]) as f32)
+        });
+        for batch in &mut self.batches {
+            batch.origin = batch.origin.translated(shift);
+        }
+        Some(ParticleRebase {
+            shift,
+            first: (self.oldest_serial() % u64::from(capacity)) as u32,
+            count,
+        })
     }
 
     fn push_batch(
@@ -791,11 +885,12 @@ impl ParticleEmitterState {
         retire_time: f64,
     ) -> SpawnBatch {
         let first_serial = self.head;
+        let (transform, origin) = place.in_base(self.base);
         self.batches.push_back(ParticleBatch {
             first_serial,
             count,
             retire_time,
-            origin: place.origin,
+            origin,
             margin: place.motion_margin,
         });
         self.head += u64::from(count);
@@ -804,7 +899,7 @@ impl ParticleEmitterState {
             first_slot: (first_serial % u64::from(capacity)) as u32,
             count,
             pre_age,
-            transform: place.transform,
+            transform,
         }
     }
 }
@@ -841,8 +936,17 @@ pub struct SpawnBatch {
     pub first_slot: u32,
     pub count: u32,
     pub pre_age: PreAge,
-    /// Мировая матрица эмиттера в момент рождения.
+    /// Матрица эмиттера от базы в момент рождения.
     pub transform: [[f32; 4]; 4],
+}
+
+/// Одноразовый сдвиг живых частиц при смене базы; записывается до рождений шага.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleRebase {
+    pub shift: [f32; 3],
+    /// Первый слот и число живых слотов до рождений.
+    pub first: u32,
+    pub count: u32,
 }
 
 /// Результат шага: что спавнить, состояние после шага (для коммита) и диапазон отрисовки.
@@ -850,13 +954,14 @@ pub struct SpawnBatch {
 pub struct ParticleStepPlan {
     pub spawns: Vec<SpawnBatch>,
     pub next: ParticleEmitterState,
+    pub rebase: Option<ParticleRebase>,
     /// Шаг симуляции в секундах, после обрезки; 0 — симуляции нет.
     pub sim_step: f32,
     /// Первый слот кольцевого отрезка живых частиц.
     pub draw_first: u32,
     /// Число живых+занятых слотов в отрезке (≤ capacity).
     pub draw_count: u32,
-    /// Консервативный мировой AABB для culling; `None`, если батчей нет.
+    /// Консервативный AABB от базы для culling; `None`, если батчей нет.
     pub bounds: Option<ParticleAabb>,
 }
 
@@ -1062,7 +1167,7 @@ pub struct ParticleGpu {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpawnPushGpu {
-    /// Мировая матрица эмиттера, столбцы.
+    /// Матрица эмиттера от базы, столбцы.
     pub transform: [[f32; 4]; 4],
     pub first_slot: u32,
     pub count: u32,
@@ -1083,9 +1188,9 @@ pub struct SpawnPushGpu {
 /// Размер блока, который сортирует `particle_sort.comp` в shared-памяти: два элемента на поток.
 pub const SORT_BLOCK_SIZE: u32 = 128;
 
-/// Push constants сортировки (`particle_sort.comp`), 32 байта.
+/// Push constants сортировки (`particle_sort.comp`), 48 байт.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SortPushGpu {
     /// 0 — ключи, 1 — локальная сортировка блока, 2 — локальное слияние стадии `k`, 3 — глобальный шаг `(k, j)`.
     pub mode: u32,
@@ -1097,6 +1202,8 @@ pub struct SortPushGpu {
     pub draw_count: u32,
     pub capacity: u32,
     pub padding: u32,
+    /// Сдвиг базы эмиттера в координаты вида, xyz.
+    pub view_offset: [f32; 4],
 }
 
 /// Проход сортировки: режим, параметры стадии и число workgroup.
@@ -1174,7 +1281,7 @@ pub fn sort_key(view_depth: f32, alive: bool) -> u32 {
 
 /// Push constants симуляции и отрисовки (диапазон слотов, dt и флаги).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SimPushGpu {
     pub wind: [f32; 4],
     pub wind_time: [f32; 4],
@@ -1189,9 +1296,12 @@ pub struct SimPushGpu {
     pub contact_extent: f32,
     /// [`sleep_speed`]; 0 — частицы не замирают.
     pub sleep_speed: f32,
+    /// xyz — сдвиг базы эмиттера в координаты вида; при w = 1 проход вместо шага прибавляет его к
+    /// позициям частиц ([`ParticleRebase`]).
+    pub view_offset: [f32; 4],
 }
 
-/// Push constants вершинного и фрагментного шейдеров (`particle.vert`/`particle.frag`), 32 байта.
+/// Push constants вершинного и фрагментного шейдеров (`particle.vert`/`particle.frag`), 48 байт.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VertexPushGpu {
@@ -1203,6 +1313,8 @@ pub struct VertexPushGpu {
     pub render_width: f32,
     pub render_height: f32,
     pub padding: [u32; 2],
+    /// Сдвиг базы эмиттера в координаты вида, xyz.
+    pub view_offset: [f32; 4],
 }
 
 #[cfg(test)]
@@ -1218,13 +1330,12 @@ mod tests {
 
     /// Место рождения в точке `(x, 0, 0)` без запаса движения.
     fn place_at(x: f32) -> SpawnPlace {
-        let mut transform = IDENTITY;
-        transform[3][0] = x;
         SpawnPlace {
-            transform,
+            position: WorldPoint::from_meters([x, 0.0, 0.0]),
+            transform: IDENTITY,
             origin: ParticleAabb {
-                min: [x, 0.0, 0.0],
-                max: [x, 0.0, 0.0],
+                min: [0.0; 3],
+                max: [0.0; 3],
             },
             motion_margin: 0.0,
         }
@@ -1409,9 +1520,11 @@ mod tests {
             [1.0, 0.0, 0.0, 0.0],
             [1.0, 2.0, 3.0, 1.0],
         ];
-        let place = SpawnPlace::new(&desc, transform);
-        assert_eq!(place.origin.min, [1.0, 2.0, -7.0]);
-        assert_eq!(place.origin.max, [1.0, 2.0, 13.0]);
+        let place = SpawnPlace::new(&desc, transform, WorldPoint::from_meters([1.0, 2.0, 3.0]));
+        let (matrix, bounds) = place.in_base(ViewOrigin::Absolute);
+        assert_eq!(matrix, transform);
+        assert_eq!(bounds.min, [1.0, 2.0, -7.0]);
+        assert_eq!(bounds.max, [1.0, 2.0, 13.0]);
         // Длина отрезка на скорость не влияет: 3 м/с · 2 · 1 с.
         assert!((place.motion_margin - 6.0).abs() < 1e-4);
         assert_eq!(emitter_params(&desc, false).shape, [4.0, 0.6, 4.0, 0.0]);
@@ -2210,8 +2323,9 @@ mod tests {
             size_of::<SpawnPushGpu>() <= 128,
             "guaranteed Vulkan push constant minimum"
         );
-        assert_eq!(size_of::<SimPushGpu>(), 64);
-        assert_eq!(size_of::<VertexPushGpu>(), 32);
+        assert_eq!(size_of::<SimPushGpu>(), 80);
+        assert_eq!(size_of::<SortPushGpu>(), 48);
+        assert_eq!(size_of::<VertexPushGpu>(), 48);
         assert_eq!(size_of::<EmitterParamsGpu>() % 16, 0);
         assert_eq!(size_of::<EmitterParamsGpu>(), 256);
         assert_eq!(offset_of!(EmitterParamsGpu, color_values), 16 * 7);

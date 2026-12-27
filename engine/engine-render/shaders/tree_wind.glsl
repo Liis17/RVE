@@ -24,8 +24,9 @@ vec3 tree_unit(vec3 value) {
 }
 
 // wind: direction x/z, strength, gust amplitude. wind_time: gust phase x/z, gust frequency,
-// periodic phase in radians. tree: bend, flutter (model metres), leaf phase 0..1.
-vec3 tree_wind(vec4 wind, vec4 wind_time, mat4 model, vec3 position, vec3 tree) {
+// periodic phase in radians. origin_phase: sway phase of the view origin, so the sway belongs
+// to the world position of the root. tree: bend, flutter (model metres), leaf phase 0..1.
+vec3 tree_wind(vec4 wind, vec4 wind_time, float origin_phase, mat4 model, vec3 position, vec3 tree) {
     // Gusts are sampled at the root: parts of one tree must agree where they touch.
     vec3 velocity = scene_wind(wind, wind_time.xyz, model[3].xyz);
     float speed = length(velocity);
@@ -43,7 +44,7 @@ vec3 tree_wind(vec4 wind, vec4 wind_time, mat4 model, vec3 position, vec3 tree) 
 
     // Sway depends on position and bend only, never on the vertex phase: a leaf and its branch
     // have different phases but the same bend, and must not come apart.
-    float tree_phase = dot(model[3].xz, vec2(0.37, 0.53));
+    float tree_phase = dot(model[3].xz, vec2(0.37, 0.53)) + origin_phase;
     float branch_phase = tree_phase + dot(position, vec3(0.7, 0.5, 0.6));
     vec3 sway = along * (TREE_LEAN
             + TREE_SWAY * sin(TREE_SWAY_CYCLES * time + tree_phase)

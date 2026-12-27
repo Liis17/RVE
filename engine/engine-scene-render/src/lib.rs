@@ -11,7 +11,7 @@ use engine_render::{
 };
 use engine_scene::{
     FogQuality, FogQualityMode, FogVolumeInstance, ParticleBlendMode, ParticleEmitterComponent,
-    ParticleRenderMode, ParticleShapeComponent,
+    ParticleRenderMode, ParticleShapeComponent, ViewOrigin, WorldPoint,
 };
 
 pub mod billboard;
@@ -38,6 +38,24 @@ pub use terrain::{
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Матрица объекта вместе с точной позицией: запись истории движения, которую можно прочитать в
+/// координатах любого следующего вида.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedModel {
+    pub position: WorldPoint,
+    pub model: [[f32; 4]; 4],
+}
+
+impl PlacedModel {
+    /// Матрица в координатах вида `origin`. Неподвижный объект получает ту же матрицу до бита,
+    /// даже если камера сменила сектор.
+    pub fn in_view(&self, origin: ViewOrigin) -> Option<[[f32; 4]; 4]> {
+        let mut model = self.model;
+        model[3][..3].copy_from_slice(&self.position.in_view(origin)?);
+        Some(model)
+    }
+}
+
 /// Lit albedo and the optional sRGB texture shared by all instances of a decal material.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecalMaterial {
@@ -53,6 +71,7 @@ pub fn decal(
 ) -> engine_render::Decal {
     engine_render::Decal {
         model: instance.model.to_cols_array_2d(),
+        position: instance.position,
         size: instance.decal.size,
         base_color: material.base_color,
         texture: material.texture,
@@ -68,7 +87,7 @@ pub fn reflection_probe(
     engine_render::ReflectionProbe {
         scene: probe.scene,
         key: probe.object.to_abi().expect("live scene object"),
-        center: probe.center.to_array(),
+        center: probe.position,
         axes: probe.axes.to_cols_array_2d(),
         half_extents: probe.half_extents.to_array(),
         sphere: probe.sphere,

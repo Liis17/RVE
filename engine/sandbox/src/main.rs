@@ -813,6 +813,7 @@ fn create_particle_emitters(
             .map_err(|error| format!("ошибка создания эмиттера частиц: {error}"))?;
         Ok(ParticleEmitterFrame {
             emitter,
+            position: engine_scene::WorldPoint::from_meters(position.to_array()),
             transform: Mat4::from_translation(position).to_cols_array_2d(),
             emitting: true,
             mesh: part.map(|part| ParticleMeshFrame {
@@ -1363,6 +1364,7 @@ impl WindowHandler for Sandbox {
                 transforms
                     .iter()
                     .map(move |&(model, previous_model)| DrawCommand {
+                        position: None,
                         layer: 0,
                         is_static: false,
                         wetness: None,
@@ -1431,6 +1433,7 @@ impl WindowHandler for Sandbox {
             .previous_elapsed
             .map_or(0.0, |previous| (elapsed - previous).max(0.0));
         let frame = Frame {
+            origin: engine_scene::ViewOrigin::Absolute,
             scene_time: self.time.elapsed().as_secs_f64(),
             wind: Default::default(),
             joint_palettes: &[],
@@ -1457,6 +1460,7 @@ impl WindowHandler for Sandbox {
             shadow_cascades: &shadow_cascades,
             light: self.content.light(scene_elapsed),
             lights: &local_lights,
+            light_positions: &[],
             local_light_shadows: &local_light_shadows,
             draws: &draws,
             overlay,
@@ -1480,6 +1484,7 @@ impl WindowHandler for Sandbox {
             fog_volumes: fog_volumes.as_slice(),
             decals: &[],
             reflection_probes: &[],
+            probe_draws: None,
             particle_step,
             ribbons: Default::default(),
         };

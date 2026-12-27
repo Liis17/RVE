@@ -134,17 +134,12 @@ impl Renderer {
     ) -> Result<GpuEnvironment, RenderError> {
         // Binding zero is the sky cube for the skybox, a 2D face array for Lit.
         // Both sets use the original sampled image budget.
-        let sky = self.environment_bindings(
-            &irradiance_map,
-            &prefiltered_map,
-            environment_map.view,
-            &[],
-        )?;
+        let sky =
+            self.environment_bindings(&irradiance_map, &prefiltered_map, environment_map.view)?;
         let bindings = self.environment_bindings(
             &irradiance_map,
             &prefiltered_map,
             prefiltered_map.mip_array_views[0],
-            &[],
         )?;
         Ok(GpuEnvironment {
             sky,
@@ -161,7 +156,6 @@ impl Renderer {
         irradiance_map: &DeviceImage,
         prefiltered_map: &DeviceImage,
         probe_view: vk::ImageView,
-        probes: &[ReflectionProbe],
     ) -> Result<EnvironmentBindings, RenderError> {
         let device = self.device()?;
         let pool_sizes = [
@@ -217,7 +211,7 @@ impl Renderer {
             device,
             self.physical_device,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
-            &probe_table(probes),
+            &probe_table(&[], ViewOrigin::Absolute),
         )?;
         let probe_info = [vk::DescriptorBufferInfo::default()
             .buffer(table.buffer)
@@ -264,7 +258,7 @@ impl Renderer {
         Ok(EnvironmentBindings {
             set,
             _pool: descriptor_pool,
-            _table: table,
+            table,
         })
     }
     pub(crate) fn create_gpu_environment(
@@ -650,7 +644,8 @@ impl Renderer {
 pub(crate) struct EnvironmentBindings {
     pub(crate) set: vk::DescriptorSet,
     _pool: OwnedDescriptorPool,
-    _table: HostBuffer,
+    /// Таблица зондов; её содержимое меняют только у набора, который GPU сейчас не читает.
+    pub(crate) table: HostBuffer,
 }
 pub(crate) struct GpuEnvironment {
     pub(crate) sky: EnvironmentBindings,

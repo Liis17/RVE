@@ -2,7 +2,7 @@
 
 use crate::terrain::{
     MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_FAR_VERTICES,
-    TERRAIN_PALETTE_SLOTS, validate_terrain_desc,
+    TERRAIN_PALETTE_SLOTS, TerrainOrigin, validate_terrain_desc,
 };
 use crate::*;
 use std::collections::BTreeMap;
@@ -30,11 +30,13 @@ pub(crate) struct TerrainPatchGpu {
 pub(crate) struct TerrainPushConstants {
     pub(crate) origin_cell_size: [f32; 4],
     pub(crate) height_lod_camera_shadow: [f32; 4],
+    /// Anchor of `terrain::TerrainOrigin`; `w` is padding.
+    pub(crate) anchor: [i32; 4],
 }
 
 impl TerrainPushConstants {
     pub(crate) fn bytes(&self) -> &[u8] {
-        debug_assert_eq!(size_of::<Self>(), 32);
+        debug_assert_eq!(size_of::<Self>(), 48);
         unsafe { std::slice::from_raw_parts((self as *const Self).cast(), size_of::<Self>()) }
     }
 }
@@ -234,7 +236,7 @@ impl TerrainChunkFormat {
     /// Takes the grid, layer tiling and foliage ids of `desc`.
     pub fn new(desc: &TerrainDesc<'_>) -> Self {
         Self {
-            cell_size: desc.cell_size,
+            cell_size: desc.cell_size as f32,
             height_step: desc.height_step as f32,
             layer_tiling: desc.layers.iter().map(|layer| layer.tiling).collect(),
             foliage_types: desc.foliage_types.clone(),
@@ -468,6 +470,8 @@ pub(crate) struct TerrainResource {
     chunk_table_bytes: Vec<u8>,
     pub(crate) cell_size: f32,
     pub(crate) height_step: f32,
+    /// `cell_size` and `height_step` of the manifest for the anchor of a distant view.
+    exact_steps: [f64; 2],
     pub(crate) lod_base_distance: f32,
     format: Arc<TerrainChunkFormat>,
     far: Option<TerrainFar>,
@@ -693,19 +697,25 @@ fn append_culled_terrain_batches(
 }
 
 fn terrain_push_constants(
-    origin: [f32; 3],
+    origin: terrain::TerrainOrigin,
     resource: &TerrainResource,
     height_above_terrain: f32,
     shadow_index: usize,
 ) -> TerrainPushConstants {
     TerrainPushConstants {
-        origin_cell_size: [origin[0], origin[1], origin[2], resource.cell_size],
+        origin_cell_size: [
+            origin.base[0],
+            origin.base[1],
+            origin.base[2],
+            resource.cell_size,
+        ],
         height_lod_camera_shadow: [
             resource.height_step,
             resource.lod_base_distance,
             height_above_terrain,
             shadow_index as f32,
         ],
+        anchor: [origin.anchor[0], origin.anchor[1], origin.anchor[2], 0],
     }
 }
 
@@ -878,6 +888,15 @@ impl Renderer {
                             "TerrainId does not belong to renderer".to_owned(),
                         )
                     })?;
+                let Some(terrain_origin) = terrain::TerrainOrigin::new(
+                    terrain_frame.origin,
+                    source.frame.origin,
+                    source.frame.camera.position,
+                    resource.exact_steps[0],
+                    resource.exact_steps[1],
+                ) else {
+                    continue;
+                };
                 let preview = resource
                     .preview
                     .as_ref()
@@ -890,6 +909,7 @@ impl Renderer {
                         source.frame.wind,
                         source.frame.scene_time,
                         source.previous_foliage,
+                        source.frame.origin,
                     )?;
                     let chunks: Vec<_> = resource
                         .chunks
@@ -905,7 +925,7 @@ impl Renderer {
                         &resource.foliage_types,
                         resource.cell_size,
                         resource.height_step,
-                        terrain_frame.origin,
+                        terrain_origin,
                         source.frame.camera.position,
                         source.frame.wind,
                     );
@@ -926,12 +946,17 @@ impl Renderer {
                                 bytes.extend_from_slice(&word.to_ne_bytes());
                             }
                         }
-                        let origin = terrain_frame.origin;
+                        let TerrainOrigin { base, anchor } = terrain_origin;
                         let eye = source.frame.camera.position;
                         let push = terrain_foliage::scatter::PushConstants {
-                            origin_cell: [origin[0], origin[1], origin[2], resource.cell_size],
+                            origin_cell: [base[0], base[1], base[2], resource.cell_size],
                             eye_step: [eye[0], eye[1], eye[2], resource.height_step],
-                            counts: [tiles.len() as u32, 0, 0, 0],
+                            counts: [
+                                tiles.len() as u32,
+                                anchor[0] as u32,
+                                anchor[1] as u32,
+                                anchor[2] as u32,
+                            ],
                         };
                         view_draws
                             .scatter
@@ -1084,7 +1109,7 @@ impl Renderer {
                         .drawn_coordinates()
                         .filter_map(|coord| Some((coord, resource.heights(coord)?))),
                     source.frame.camera.position,
-                    terrain_frame.origin,
+                    terrain_origin,
                     resource.cell_size,
                     resource.height_step,
                 )
@@ -1093,7 +1118,7 @@ impl Renderer {
                 });
                 let terrain_view = terrain::TerrainView {
                     camera: source.frame.camera.position,
-                    origin: terrain_frame.origin,
+                    origin: terrain_origin,
                     cell_size: resource.cell_size,
                     lod_base_distance: resource.lod_base_distance,
                     height_step: resource.height_step,
@@ -1133,12 +1158,7 @@ impl Renderer {
                             view_projection,
                             source.culling_padding,
                         ),
-                        terrain_push_constants(
-                            terrain_frame.origin,
-                            resource,
-                            height_above_terrain,
-                            0,
-                        ),
+                        terrain_push_constants(terrain_origin, resource, height_above_terrain, 0),
                     ),
                     &index_ranges,
                     resource,
@@ -1187,7 +1207,7 @@ impl Renderer {
                             pass(
                                 Frustum::from_view_projection(*matrix),
                                 terrain_push_constants(
-                                    terrain_frame.origin,
+                                    terrain_origin,
                                     resource,
                                     height_above_terrain,
                                     cascade,
@@ -1205,7 +1225,7 @@ impl Renderer {
                             pass(
                                 Frustum::from_view_projection(*matrix),
                                 terrain_push_constants(
-                                    terrain_frame.origin,
+                                    terrain_origin,
                                     resource,
                                     height_above_terrain,
                                     layer,
@@ -1596,8 +1616,9 @@ impl Renderer {
                 0;
                 desc.chunk_capacity as usize * TERRAIN_CHUNK_TABLE_ENTRY_SIZE
             ],
-            cell_size: desc.cell_size,
+            cell_size: desc.cell_size as f32,
             height_step: desc.height_step as f32,
+            exact_steps: [desc.cell_size, desc.height_step],
             lod_base_distance: desc.lod_base_distance,
             format,
             far,

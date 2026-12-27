@@ -1,7 +1,8 @@
 //! Камера редактора: она не входит в документ сцены и хранит отдельные параметры проекции и полёта.
 
 use engine_scene::camera::Camera;
-use glam::{Mat4, Vec3};
+use engine_scene::{ViewOrigin, WorldCamera, WorldPoint};
+use glam::{DVec3, Mat4, Vec3};
 use std::f32::consts::{FRAC_PI_2, PI};
 
 const MIN_DISTANCE: f32 = 0.05;
@@ -28,10 +29,11 @@ pub enum View {
     Bottom,
 }
 
-/// Камера, вращающаяся вокруг цели. Горизонт всегда остаётся горизонтальным.
+/// Камера, вращающаяся вокруг цели. Горизонт всегда остаётся горизонтальным. Цель и глаз хранятся
+/// точно, а матрицы и лучи считаются в координатах вида, см. [`EditorCamera::view`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorCamera {
-    pub target: Vec3,
+    pub target: WorldPoint,
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
@@ -42,7 +44,7 @@ pub struct EditorCamera {
 impl Default for EditorCamera {
     fn default() -> Self {
         Self {
-            target: Vec3::ZERO,
+            target: WorldPoint::default(),
             yaw: 0.6,
             pitch: 0.4,
             distance: 8.0,
@@ -62,8 +64,18 @@ impl EditorCamera {
         )
     }
 
+    /// Глаз в координатах собственного вида камеры.
     pub fn eye(self) -> Vec3 {
-        self.target + self.back() * self.distance
+        self.camera().position
+    }
+
+    /// Точная мировая позиция глаза.
+    pub fn eye_point(self) -> WorldPoint {
+        self.moved(self.back() * self.distance)
+    }
+
+    fn moved(self, delta: Vec3) -> WorldPoint {
+        self.target.translated(delta.as_dvec3().to_array())
     }
 
     pub fn right(self) -> Vec3 {
@@ -74,15 +86,30 @@ impl EditorCamera {
         self.right().cross(-self.back())
     }
 
-    pub fn camera(self) -> Camera {
-        Camera {
-            position: self.eye(),
-            target: self.target,
+    pub fn world_camera(self) -> WorldCamera {
+        let lens = Camera {
+            position: Vec3::ZERO,
+            target: Vec3::ZERO,
             up: Vec3::Y,
             fov_narrow: self.fov_degrees.to_radians(),
             near: (self.distance * 0.01).clamp(0.01, 1.0),
             far: (self.distance * 100.0).max(1000.0),
-        }
+        };
+        WorldCamera::new(self.eye_point(), -self.back(), lens)
+    }
+
+    /// Точка отсчёта вида около глаза и камера в его координатах.
+    pub fn view(self) -> (ViewOrigin, Camera) {
+        self.world_camera().view()
+    }
+
+    pub fn origin(self) -> ViewOrigin {
+        self.view().0
+    }
+
+    /// Камера в координатах вида [`EditorCamera::origin`].
+    pub fn camera(self) -> Camera {
+        self.view().1
     }
 
     /// Смещение курсора вправо поворачивает сцену вправо, вниз — поднимает камеру.
@@ -93,16 +120,16 @@ impl EditorCamera {
 
     /// Поворачивает взгляд на месте: глаз неподвижен, смещается цель.
     pub fn look(&mut self, dx: f32, dy: f32) {
-        let eye = self.eye();
+        let eye = self.eye_point();
         self.orbit(dx, dy);
-        self.target = eye - self.back() * self.distance;
+        self.look_from(eye);
     }
 
     /// Сцена следует за курсором: точка на глубине цели остаётся под ним.
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
         let world_per_point = 2.0 * self.distance * (self.fov_degrees.to_radians() * 0.5).tan()
             / viewport_height.max(1.0);
-        self.target += (self.up() * dy - self.right() * dx) * world_per_point;
+        self.target = self.moved((self.up() * dy - self.right() * dx) * world_per_point);
     }
 
     pub fn zoom_by(&mut self, factor: f32) {
@@ -122,17 +149,17 @@ impl EditorCamera {
 
     /// Перемещает камеру целиком в её осях: вперёд, вправо и вверх по миру.
     pub fn fly(&mut self, forward: f32, right: f32, up: f32) {
-        self.target += -self.back() * forward + self.right() * right + Vec3::Y * up;
+        self.target = self.moved(-self.back() * forward + self.right() * right + Vec3::Y * up);
     }
 
     /// Сфера почти не видна: камера внутри неё или сфера занимает лишь несколько пикселей.
-    pub fn needs_framing(self, center: Vec3, radius: f32) -> bool {
-        let distance = self.eye().distance(center);
+    pub fn needs_framing(self, center: WorldPoint, radius: f32) -> bool {
+        let distance = difference(self.eye_point(), center).length() as f32;
         distance <= radius || radius < distance * MIN_VISIBLE_RADIUS_PER_DISTANCE
     }
 
     /// Показывает сферу целиком, сохраняя направление взгляда.
-    pub fn focus(&mut self, center: Vec3, radius: f32) {
+    pub fn focus(&mut self, center: WorldPoint, radius: f32) {
         self.target = center;
         let half_fov = self.fov_degrees.to_radians() * 0.5;
         self.distance = (radius.max(0.05) / half_fov.sin() * 1.2).clamp(MIN_DISTANCE, MAX_DISTANCE);
@@ -165,22 +192,48 @@ impl EditorCamera {
 
     /// Ставит глаз в `position` и направляет взгляд по `forward`, расстояние сохраняется.
     /// Нулевой `forward` ничего не меняет.
-    pub fn align_to(&mut self, position: Vec3, forward: Vec3) {
+    pub fn align_to(&mut self, position: WorldPoint, forward: Vec3) {
         let Some(forward) = forward.try_normalize() else {
             return;
         };
         let back = -forward;
         self.pitch = back.y.clamp(-1.0, 1.0).asin().clamp(-MAX_PITCH, MAX_PITCH);
         self.yaw = back.x.atan2(back.z);
-        self.target = position - self.back() * self.distance;
+        self.look_from(position);
+    }
+
+    /// Ставит цель так, чтобы глаз оказался в `eye`.
+    fn look_from(&mut self, eye: WorldPoint) {
+        let offset = -self.back() * self.distance;
+        self.target = eye.translated(offset.as_dvec3().to_array());
     }
 }
 
-/// Луч в мировом пространстве; `direction` единичный.
+/// Вектор `to − from`: для двух точных точек без вычитания больших координат.
+fn difference(to: WorldPoint, from: WorldPoint) -> DVec3 {
+    from.exact()
+        .and_then(|from| to.relative_to(ViewOrigin::Relative(from)))
+        .map_or_else(
+            || DVec3::from_array(to.to_meters()) - DVec3::from_array(from.to_meters()),
+            DVec3::from_array,
+        )
+}
+
+/// Луч в координатах вида; `direction` единичный.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
     pub origin: Vec3,
     pub direction: Vec3,
+}
+
+/// Точка вида `from` в координатах вида `to`; `None`, если перенос не представим точно.
+pub fn rebase(point: Vec3, from: ViewOrigin, to: ViewOrigin) -> Option<Vec3> {
+    if from == to {
+        return Some(point);
+    }
+    WorldPoint::from_view(from, point.to_array())
+        .in_view(to)
+        .map(Vec3::from_array)
 }
 
 /// Луч через точку изображения с координатами `0..1` от левого верхнего угла.
@@ -208,13 +261,18 @@ pub fn project_point(view_projection: Mat4, point: Vec3) -> Option<[f32; 2]> {
     Some([(clip.x / clip.w + 1.0) * 0.5, (1.0 - clip.y / clip.w) * 0.5])
 }
 
-/// Точка луча на плоскости пола `y = 0`, если она впереди и не дальше `max_distance`.
-pub fn ground_point(ray: Ray, max_distance: f32) -> Option<Vec3> {
+/// Точка луча на плоскости пола — мировой высоте `y = 0`, если она впереди и не дальше
+/// `max_distance`. Луч задан в координатах вида `origin`.
+pub fn ground_point(ray: Ray, origin: ViewOrigin, max_distance: f32) -> Option<Vec3> {
     if ray.direction.y.abs() < 1e-5 {
         return None;
     }
-    let t = -ray.origin.y / ray.direction.y;
-    (t > 0.0 && t <= max_distance).then(|| ray.origin + ray.direction * t)
+    let floor = -origin.to_meters()[1] as f32;
+    let t = (floor - ray.origin.y) / ray.direction.y;
+    (t > 0.0 && t <= max_distance).then(|| {
+        let point = ray.origin + ray.direction * t;
+        Vec3 { y: floor, ..point }
+    })
 }
 
 #[cfg(test)]
@@ -243,6 +301,14 @@ mod tests {
         assert_eq!(camera.target, original.target);
     }
 
+    fn world(x: f32, y: f32, z: f32) -> WorldPoint {
+        WorldPoint::from_meters([x, y, z])
+    }
+
+    fn target(camera: EditorCamera) -> Vec3 {
+        Vec3::from_array(camera.target.in_view(camera.origin()).unwrap())
+    }
+
     fn assert_near(a: Vec3, b: Vec3) {
         assert!((a - b).length() < 1e-3, "{a} != {b}");
     }
@@ -262,19 +328,22 @@ mod tests {
             origin: Vec3::new(1.0, 2.0, 0.0),
             direction: Vec3::new(0.0, -1.0, 0.0),
         };
-        assert_near(ground_point(ray, 10.0).unwrap(), Vec3::new(1.0, 0.0, 0.0));
-        assert!(ground_point(ray, 1.0).is_none());
+        assert_near(
+            ground_point(ray, ViewOrigin::Absolute, 10.0).unwrap(),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        assert!(ground_point(ray, ViewOrigin::Absolute, 1.0).is_none());
         let upward = Ray {
             direction: Vec3::Y,
             ..ray
         };
-        assert!(ground_point(upward, 10.0).is_none());
+        assert!(ground_point(upward, ViewOrigin::Absolute, 10.0).is_none());
     }
 
     #[test]
     fn eye_lies_at_distance_from_target() {
         let camera = EditorCamera {
-            target: Vec3::new(1.0, 2.0, 3.0),
+            target: world(1.0, 2.0, 3.0),
             yaw: 0.0,
             pitch: 0.0,
             distance: 5.0,
@@ -312,9 +381,9 @@ mod tests {
             pitch: 0.0,
             ..EditorCamera::default()
         };
-        let before = camera.target;
+        let before = target(camera);
         camera.pan(10.0, 0.0, 600.0);
-        assert!(camera.target.x < before.x);
+        assert!(target(camera).x < before.x);
         let projected = |camera: EditorCamera| {
             project_point(camera.camera().view_projection(800, 600), Vec3::ZERO).unwrap()
         };
@@ -350,14 +419,14 @@ mod tests {
             ..EditorCamera::default()
         };
         camera.fly(2.0, 1.0, 3.0);
-        assert_near(camera.target, Vec3::new(1.0, 3.0, -2.0));
+        assert_near(target(camera), Vec3::new(1.0, 3.0, -2.0));
     }
 
     #[test]
     fn focus_centers_the_target_and_fits_the_radius() {
         let mut camera = EditorCamera::default();
-        camera.focus(Vec3::new(4.0, 0.0, 0.0), 2.0);
-        assert_eq!(camera.target, Vec3::new(4.0, 0.0, 0.0));
+        camera.focus(world(4.0, 0.0, 0.0), 2.0);
+        assert_eq!(camera.target, world(4.0, 0.0, 0.0));
         assert!(camera.distance * (camera.camera().fov_narrow * 0.5).sin() >= 2.0);
     }
 
@@ -367,7 +436,7 @@ mod tests {
         let radius = 3.0;
         for (width, height) in [(1280, 720), (720, 1280), (800, 800)] {
             let mut camera = EditorCamera::default();
-            camera.focus(center, radius);
+            camera.focus(WorldPoint::from_meters(center.to_array()), radius);
             let view_projection = camera.camera().view_projection(width, height);
             // Равномерно разложенные точки на поверхности сферы.
             for index in 0..256 {
@@ -389,7 +458,7 @@ mod tests {
         let camera = EditorCamera::default();
         let view_projection = camera.camera().view_projection(800, 600);
         let ray = screen_ray(view_projection, 0.5, 0.5).unwrap();
-        let to_target = (camera.target - camera.eye()).normalize();
+        let to_target = (target(camera) - camera.eye()).normalize();
         assert_near(ray.direction, to_target);
     }
 
@@ -412,14 +481,14 @@ mod tests {
     fn points_behind_the_camera_are_not_projected() {
         let camera = EditorCamera::default();
         let view_projection = camera.camera().view_projection(800, 600);
-        let behind = camera.eye() + (camera.eye() - camera.target);
+        let behind = camera.eye() + (camera.eye() - target(camera));
         assert_eq!(project_point(view_projection, behind), None);
     }
 
     #[test]
     fn standard_views_put_the_eye_on_the_named_side_and_keep_target_and_distance() {
         let original = EditorCamera {
-            target: Vec3::new(1.0, 2.0, 3.0),
+            target: world(1.0, 2.0, 3.0),
             distance: 4.0,
             ..EditorCamera::default()
         };
@@ -428,7 +497,7 @@ mod tests {
             camera.set_view(view);
             assert_eq!(camera.target, original.target);
             assert_eq!(camera.distance, original.distance);
-            (camera.eye() - camera.target) / camera.distance
+            (camera.eye() - target(camera)) / camera.distance
         };
         assert_near(side(View::Front), Vec3::Z);
         assert_near(side(View::Back), -Vec3::Z);
@@ -449,12 +518,12 @@ mod tests {
             pitch: 0.0,
             ..EditorCamera::default()
         };
-        let target = camera.target;
+        let before = target(camera);
         let distance = camera.distance;
         camera.rotate_by(-PI / 12.0, 0.0);
         assert!(camera.eye().x < -1.0);
-        assert_near(camera.target, target);
-        assert!((camera.eye().distance(target) - distance).abs() < 1e-3);
+        assert_near(target(camera), before);
+        assert!((camera.eye().distance(before) - distance).abs() < 1e-3);
         camera.rotate_by(0.0, 10.0);
         assert_eq!(camera.pitch, MAX_PITCH);
         camera.rotate_by(0.0, -20.0);
@@ -468,11 +537,11 @@ mod tests {
             pitch: 0.3,
             ..EditorCamera::default()
         };
-        let target = camera.target;
+        let before = target(camera);
         let eye = camera.eye();
         camera.opposite();
-        assert_eq!(camera.target, target);
-        assert_near(camera.eye(), target * 2.0 - eye);
+        assert_eq!(target(camera), before);
+        assert_near(camera.eye(), before * 2.0 - eye);
     }
 
     #[test]
@@ -480,15 +549,86 @@ mod tests {
         let mut camera = EditorCamera::default();
         let distance = camera.distance;
         let position = Vec3::new(2.0, 3.0, -4.0);
+        let point = WorldPoint::from_meters(position.to_array());
         let forward = Vec3::new(1.0, -2.0, 3.0).normalize();
-        camera.align_to(position, forward);
+        camera.align_to(point, forward);
         assert_near(camera.eye(), position);
-        assert_near((camera.target - camera.eye()).normalize(), forward);
-        assert_near(camera.target, position + forward * distance);
+        assert_near((target(camera) - camera.eye()).normalize(), forward);
+        assert_near(target(camera), position + forward * distance);
         assert_eq!(camera.distance, distance);
 
         let before = camera;
-        camera.align_to(position, Vec3::ZERO);
+        camera.align_to(point, Vec3::ZERO);
         assert_eq!(camera, before);
+    }
+
+    /// Камера у нуля и та же камера, перенесённая на целое число секторов.
+    fn far_pair(sectors: f64) -> [EditorCamera; 2] {
+        [0.0, sectors * 1024.0].map(|shift| EditorCamera {
+            target: WorldPoint::from_meters([0.0; 3]).translated([shift + 40.01, 1.5, -7.25]),
+            ..EditorCamera::default()
+        })
+    }
+
+    #[test]
+    fn navigation_keeps_the_same_view_ten_thousand_kilometers_away() {
+        type Step = fn(&mut EditorCamera);
+        let steps: [Step; 8] = [
+            |c| c.orbit(12.0, -7.0),
+            |c| c.look(40.0, -25.0),
+            |c| c.pan(3.0, 9.0, 600.0),
+            |c| c.zoom(120.0),
+            |c| c.fly(0.01, -0.01, 0.02),
+            |c| c.set_view(View::Right),
+            |c| c.rotate_by(0.3, 0.1),
+            |c| c.opposite(),
+        ];
+        for sectors in [9_765.0, -9_766.0] {
+            let [mut near, mut far] = far_pair(sectors);
+            for step in steps {
+                step(&mut near);
+                step(&mut far);
+                assert_eq!(near.camera(), far.camera());
+                assert_ne!(near.origin(), far.origin());
+            }
+        }
+    }
+
+    #[test]
+    fn far_flight_and_focus_move_by_centimeters() {
+        let [_, mut camera] = far_pair(9_765.0);
+        camera.set_view(View::Front);
+        let before = camera.eye_point();
+        camera.fly(0.0, 0.01, 0.0);
+        let moved = difference(camera.eye_point(), before);
+        assert!((moved.x - 0.01).abs() < 1e-4, "{moved}");
+        let center = camera.target.translated([0.01, 0.0, 0.0]);
+        let old = camera.target;
+        camera.focus(center, 1.0);
+        assert!((difference(camera.target, old).x - 0.01).abs() < 1e-4);
+        assert!(!camera.needs_framing(center, 1.0));
+    }
+
+    #[test]
+    fn ground_and_rebased_points_keep_their_world_place_across_a_sector_boundary() {
+        let point = |x: f64, y: f64| WorldPoint::default().translated([x, y, 0.0]);
+        let origin = |x: f64, y: f64| ViewOrigin::around(point(x, y).exact().unwrap());
+        // Глаз на высоте 600 м стоит в секторе с центром на 1024 м, пол остаётся на y = 0.
+        let high = origin(0.0, 600.0);
+        let ray = Ray {
+            origin: Vec3::from_array(point(2.0, 600.0).in_view(high).unwrap()),
+            direction: Vec3::NEG_Y,
+        };
+        let floor = ground_point(ray, high, 1000.0).unwrap();
+        assert_eq!(
+            WorldPoint::from_view(high, floor.to_array()),
+            point(2.0, 0.0)
+        );
+        assert!(ground_point(ray, high, 599.0).is_none());
+
+        let (left, right) = (origin(511.0, 0.0), origin(513.0, 0.0));
+        let moved = rebase(Vec3::new(511.99, 1.0, 2.0), left, right).unwrap();
+        assert_eq!(moved, Vec3::new(511.99 - 1024.0, 1.0, 2.0));
+        assert_eq!(rebase(moved, right, right), Some(moved));
     }
 }

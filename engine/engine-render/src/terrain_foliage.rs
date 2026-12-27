@@ -8,7 +8,7 @@ pub(crate) mod mesh;
 pub(crate) mod mesh_gpu;
 pub mod scatter;
 pub mod wind;
-use crate::terrain::{TerrainHeightRange, terrain_height_pyramid};
+use crate::terrain::{TerrainHeightRange, TerrainOrigin, terrain_height_pyramid};
 use crate::{Frustum, RenderError, TerrainChunkData};
 
 pub const CANDIDATE_BUDGET: u32 = 1_048_576;
@@ -220,10 +220,11 @@ pub(crate) fn select_tiles_from_masks(
     types: &[FoliageType],
     cell_size: f32,
     height_step: f32,
-    origin: [f32; 3],
+    origin: impl Into<TerrainOrigin>,
     eye: [f32; 3],
     wind: Wind,
 ) -> Vec<Tile> {
+    let origin = origin.into();
     let mut enabled = [0u64; 4];
     let mut params = [(0f32, 0f32); 256];
     for t in types {
@@ -257,8 +258,7 @@ pub(crate) fn select_tiles_from_masks(
             }
             let mut bounds = [[0.; 3]; 2];
             for (axis, start) in [(0, x0), (2, z0)] {
-                bounds[0][axis] =
-                    origin[axis] + (coord[axis / 2] as f32 * 256. + start as f32) * cell_size;
+                bounds[0][axis] = origin.at(axis, coord[axis / 2] * 256 + start as i32, cell_size);
                 bounds[1][axis] = bounds[0][axis] + 32. * cell_size;
             }
             let d = rect_distance(bounds, eye);
@@ -266,8 +266,8 @@ pub(crate) fn select_tiles_from_masks(
                 continue;
             }
             let range = chunk.height_ranges[index];
-            bounds[0][1] = origin[1] + range.min_q as f32 * height_step;
-            bounds[1][1] = origin[1] + range.max_q as f32 * height_step;
+            bounds[0][1] = origin.at(1, range.min_q, height_step);
+            bounds[1][1] = origin.at(1, range.max_q, height_step);
             bounds[0] = bounds[0].map(|v| v - r);
             bounds[1] = bounds[1].map(|v| v + r);
             out.push(Tile {
@@ -350,7 +350,7 @@ fn count_cell(
     map: [u8; 2],
     types: &[FoliageType],
     size: f32,
-    origin: [f32; 3],
+    origin: TerrainOrigin,
     eye: [f32; 3],
 ) -> u32 {
     let [id, d] = map;
@@ -358,8 +358,8 @@ fn count_cell(
         return 0;
     };
     // Conservative cell-distance gate; exact instance sphere distance is tested in cull.
-    let x = origin[0] + (coord[0] as f32 * 256. + (cell % 256) as f32) * size;
-    let z = origin[2] + (coord[1] as f32 * 256. + (cell / 256) as f32) * size;
+    let x = origin.at(0, coord[0] * 256 + (cell % 256) as i32, size);
+    let z = origin.at(2, coord[1] * 256 + (cell / 256) as i32, size);
     let bounds = [[x, 0., z], [x + size, 0., z + size]];
     if rect_distance(bounds, eye) > t.max_distance * t.max_distance {
         return 0;
@@ -371,9 +371,10 @@ pub fn count_tile(
     chunk: TerrainChunkData<'_>,
     types: &[FoliageType],
     size: f32,
-    origin: [f32; 3],
+    origin: impl Into<TerrainOrigin>,
     eye: [f32; 3],
 ) -> u32 {
+    let origin = origin.into();
     cells(tile).fold(0u32, |sum, c| {
         sum.saturating_add(count_cell(
             tile.coord,
@@ -396,9 +397,10 @@ pub fn emit(
     prefix: &Prefix,
     size: f32,
     step: f32,
-    origin: [f32; 3],
+    origin: impl Into<TerrainOrigin>,
     eye: [f32; 3],
 ) -> Vec<Instance> {
+    let origin = origin.into();
     let mut out = Vec::with_capacity(prefix.total as usize);
     for (tile, &admitted) in tiles.iter().zip(&prefix.counts) {
         if admitted == 0 {
@@ -440,7 +442,7 @@ fn scatter_instance(
     i: u32,
     size: f32,
     step: f32,
-    origin: [f32; 3],
+    origin: TerrainOrigin,
 ) -> Instance {
     let id = t.id;
     let stable_id = hash(s ^ hash(i));
@@ -454,14 +456,14 @@ fn scatter_instance(
         heights[a + 259],
         heights[a + 260],
     ]
-    .map(|v| v as f32 * step);
+    .map(|v| origin.steps(1, v) * step);
     let (y, normal) = surface(h, uv, size);
     let pack = |v: f32| (v.clamp(-1., 1.) * 32767.).round() as i16 as u16 as u32;
     Instance {
         position: [
-            origin[0] + (coord[0] as f32 * 256. + x as f32 + uv[0]) * size,
-            origin[1] + y,
-            origin[2] + (coord[1] as f32 * 256. + z as f32 + uv[1]) * size,
+            origin.base[0] + (origin.steps(0, coord[0] * 256 + x as i32) + uv[0]) * size,
+            origin.base[1] + y,
+            origin.base[2] + (origin.steps(2, coord[1] * 256 + z as i32) + uv[1]) * size,
         ],
         yaw: if t.random_yaw {
             unit(stable_id ^ 3) * std::f32::consts::TAU
@@ -514,8 +516,17 @@ pub(crate) fn leaf_sources(
                 if slot >= 16 {
                     continue;
                 }
-                let instance =
-                    scatter_instance(coord, c, chunk.heights_q, t, s, i, size, step, [0.; 3]);
+                let instance = scatter_instance(
+                    coord,
+                    c,
+                    chunk.heights_q,
+                    t,
+                    s,
+                    i,
+                    size,
+                    step,
+                    [0.; 3].into(),
+                );
                 if count <= 16 {
                     samples.push(instance)
                 } else {
@@ -1005,7 +1016,7 @@ mod tests {
         let mut order = vec![None; expected.len()];
         for (tile, offset) in tiles.iter().zip(&prefix.offsets) {
             let cells: Vec<_> = cells(tile).collect();
-            let count = |c| count_cell(tile.coord, c, map[c], &types, 1., origin, eye);
+            let count = |c| count_cell(tile.coord, c, map[c], &types, 1., origin.into(), eye);
             let mut scan: Vec<u32> = (0..lanes)
                 .map(|lane| cells[lane * run..][..run].iter().map(|&c| count(c)).sum())
                 .collect();

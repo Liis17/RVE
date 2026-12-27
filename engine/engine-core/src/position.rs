@@ -119,9 +119,134 @@ impl WorldPosition {
     }
 }
 
+/// Точка отсчёта координат одного вида камеры. `f32` внутри вида отсчитываются от неё, поэтому
+/// рядом с глазом сохраняют точность на любом удалении от начала мира.
+///
+/// `Absolute` — прежние мировые координаты `f32` для вида, позиция камеры которого не
+/// представима в [`WorldPosition`]. `Relative` с нулевым сектором — другой режим: в нём
+/// непредставимых объектов нет.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ViewOrigin {
+    #[default]
+    Absolute,
+    Relative(WorldPosition),
+}
+
+impl ViewOrigin {
+    /// Центр сектора точки: сама точка лежит в [−512, 512) м от него по каждой оси.
+    pub fn around(position: WorldPosition) -> Self {
+        Self::Relative(WorldPosition {
+            offset: [0.0; 3],
+            ..position
+        })
+    }
+
+    /// Мировые метры точки отсчёта. У центра сектора они целые и в `f64` точные.
+    pub fn to_meters(self) -> [f64; 3] {
+        match self {
+            Self::Absolute => [0.0; 3],
+            Self::Relative(origin) => origin.to_meters(),
+        }
+    }
+
+    /// Вектор `self − previous` в метрах; `None`, если режимы разные и координаты несравнимы.
+    pub fn offset_from(self, previous: Self) -> Option<[f64; 3]> {
+        match (self, previous) {
+            (Self::Absolute, Self::Absolute) => Some([0.0; 3]),
+            (Self::Relative(now), Self::Relative(previous)) => Some(now.relative_to(previous)),
+            _ => None,
+        }
+    }
+}
+
+/// Мировое размещение для отрисовки: точная позиция либо прежние метры `f32`, которые
+/// в [`WorldPosition`] не представимы.
+///
+/// ```
+/// use engine_core::position::{ViewOrigin, WorldPoint, WorldPosition};
+///
+/// let eye = WorldPosition::from_meters([10_000_000.0, 0.0, 0.0]).unwrap();
+/// let point = WorldPoint::Exact(eye.translated([0.01, 0.0, 0.0]).unwrap());
+/// let origin = ViewOrigin::around(eye);
+/// let [x, ..] = point.in_view(origin).unwrap();
+/// let [eye_x, ..] = WorldPoint::Exact(eye).in_view(origin).unwrap();
+/// assert!((x - eye_x - 0.01).abs() < 1e-4);
+/// assert!(WorldPoint::from_meters([1e20, 0.0, 0.0]).in_view(origin).is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WorldPoint {
+    Exact(WorldPosition),
+    Meters([f32; 3]),
+}
+
+impl Default for WorldPoint {
+    fn default() -> Self {
+        Self::from_meters([0.0; 3])
+    }
+}
+
+impl WorldPoint {
+    /// Точка по метрам `f32`; представимое значение становится точным без изменения.
+    pub fn from_meters(meters: [f32; 3]) -> Self {
+        WorldPosition::from_meters(meters.map(f64::from)).map_or(Self::Meters(meters), Self::Exact)
+    }
+
+    /// Точка по координатам внутри вида.
+    pub fn from_view(origin: ViewOrigin, local: [f32; 3]) -> Self {
+        match origin {
+            ViewOrigin::Absolute => Self::from_meters(local),
+            ViewOrigin::Relative(origin) => Self::Exact(origin).translated(local.map(f64::from)),
+        }
+    }
+
+    pub fn exact(self) -> Option<WorldPosition> {
+        match self {
+            Self::Exact(position) => Some(position),
+            Self::Meters(_) => None,
+        }
+    }
+
+    /// Мировые метры, на больших расстояниях `f64` округляет доли миллиметра.
+    pub fn to_meters(self) -> [f64; 3] {
+        match self {
+            Self::Exact(position) => position.to_meters(),
+            Self::Meters(meters) => meters.map(f64::from),
+        }
+    }
+
+    /// Вектор от точки отсчёта в метрах. `None` — точка не представима в точном виде.
+    pub fn relative_to(self, origin: ViewOrigin) -> Option<[f64; 3]> {
+        match (self, origin) {
+            (_, ViewOrigin::Absolute) => Some(self.to_meters()),
+            (Self::Exact(position), ViewOrigin::Relative(origin)) => {
+                Some(position.relative_to(origin))
+            }
+            (Self::Meters(_), ViewOrigin::Relative(_)) => None,
+        }
+    }
+
+    /// Координаты внутри вида: разность считается точно и округляется до `f32` один раз.
+    pub fn in_view(self, origin: ViewOrigin) -> Option<[f32; 3]> {
+        self.relative_to(origin)
+            .map(|meters| meters.map(|meters| meters as f32))
+    }
+
+    /// Точка, перенесённая на `delta` метров.
+    #[must_use]
+    pub fn translated(self, delta: [f64; 3]) -> Self {
+        if let Self::Exact(position) = self
+            && let Some(moved) = position.translated(delta)
+        {
+            return Self::Exact(moved);
+        }
+        let from = self.to_meters();
+        Self::Meters(std::array::from_fn(|i| (from[i] + delta[i]) as f32))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::WorldPosition;
+    use super::{ViewOrigin, WorldPoint, WorldPosition};
 
     const LAST: f32 = 512.0_f32.next_down();
     const MIN_METERS: f64 = i32::MIN as f64 * 1024.0 - 512.0;
@@ -332,5 +457,59 @@ mod tests {
             assert_close(moved.to_meters(), expected, 0.000_04);
             assert_close(moved.relative_to(start), [step; 3], 0.000_04);
         }
+    }
+
+    #[test]
+    fn view_origin_is_the_sector_center_and_differs_from_the_absolute_mode() {
+        let eye = WorldPosition::from_parts([-9766, 0, 9765], [511.5, -512.0, 3.25]).unwrap();
+        let origin = ViewOrigin::around(eye);
+        assert_eq!(
+            WorldPoint::Exact(eye).in_view(origin),
+            Some([511.5, -512.0, 3.25])
+        );
+        let next = ViewOrigin::around(eye.translated([1.0, 0.0, 0.0]).unwrap());
+        assert_eq!(next.offset_from(origin), Some([1024.0, 0.0, 0.0]));
+
+        let zero = ViewOrigin::around(WorldPosition::from_meters([1.0; 3]).unwrap());
+        assert_eq!(zero.to_meters(), ViewOrigin::Absolute.to_meters());
+        assert_eq!(zero.offset_from(ViewOrigin::Absolute), None);
+        assert_eq!(
+            ViewOrigin::Absolute.offset_from(ViewOrigin::Absolute),
+            Some([0.0; 3])
+        );
+
+        // Крайние сектора: абсолютные метры здесь уже не восстанавливают точку.
+        let edge = WorldPosition::from_parts([i32::MAX; 3], [LAST; 3]).unwrap();
+        assert_eq!(
+            WorldPoint::Exact(edge).in_view(ViewOrigin::around(edge)),
+            Some([LAST; 3])
+        );
+    }
+
+    #[test]
+    fn world_point_keeps_representable_meters_bitwise_and_never_enters_an_exact_view_otherwise() {
+        for value in [
+            0.0,
+            1e-10,
+            600.1,
+            -511.999_97,
+            1_023.999_9,
+            1e7,
+            -2.1e12_f32,
+        ] {
+            let point = WorldPoint::from_meters([value; 3]);
+            assert!(point.exact().is_some());
+            assert_eq!(point.in_view(ViewOrigin::Absolute), Some([value; 3]));
+        }
+        let far = WorldPoint::from_meters([1e20, 0.0, 0.0]);
+        assert_eq!(far.in_view(ViewOrigin::Absolute), Some([1e20, 0.0, 0.0]));
+        let origin = ViewOrigin::around(WorldPosition::from_meters([0.0; 3]).unwrap());
+        assert_eq!(far.in_view(origin), None);
+        let edge = WorldPoint::Exact(WorldPosition::from_parts([i32::MAX; 3], [LAST; 3]).unwrap());
+        assert_eq!(edge.translated([1.0, 0.0, 0.0]).exact(), None);
+        assert_eq!(
+            WorldPoint::from_view(origin, [0.5, 1.0, -600.0]),
+            WorldPoint::from_meters([0.5, 1.0, -600.0])
+        );
     }
 }

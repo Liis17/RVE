@@ -27,7 +27,7 @@ use engine_assets::Model;
 use engine_files::VirtualPath;
 use engine_input::GamepadBackend;
 use engine_render::DebugView;
-use engine_scene::{AntiAliasing, CameraSettings, World};
+use engine_scene::{AntiAliasing, CameraSettings, ScenePosition, World};
 use engine_script::{ParamSchema, ScriptInterruptHandle, ScriptLibrary};
 use engine_terrain::{ChunkCoord, TerrainDesc};
 use std::collections::{HashMap, HashSet};
@@ -285,7 +285,12 @@ impl ProbeBakes {
         frame: &engine_scene::SceneFrame,
         world: &engine_scene::World,
     ) -> bool {
-        let projectors = decals.iter().copied().filter(|d| d.is_static);
+        // Перенос матрицы зависит от сектора камеры, место проектора задаёт точная позиция.
+        let projectors = decals.iter().filter(|d| d.is_static).map(|decal| {
+            let mut decal = *decal;
+            decal.model[3] = [0.0, 0.0, 0.0, 1.0];
+            decal
+        });
         let mut changed = self.static_decals.iter().copied().ne(projectors.clone());
         if changed {
             self.static_decals.clear();
@@ -468,8 +473,8 @@ pub struct EditorState {
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
     pub(crate) pending_pick: Option<crate::ui::scene_view::ScenePick>,
-    pub(crate) scene_pick_lod:
-        std::collections::HashMap<String, crate::viewport::render::ScenePickLod>,
+    /// Последний отправленный кадр Scene; `None`, пока её картинки нет.
+    pub(crate) shown_scene: Option<crate::viewport::render::ShownScene>,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
@@ -480,7 +485,8 @@ pub struct EditorState {
     pub nav_bake: crate::nav_bake::NavBake,
     pub terrain_chunk_editing: bool,
     pub terrain_tools: crate::ui::scene_view::terrain_tools::Settings,
-    pub terrain_preview_segments: Vec<[glam::Vec3; 2]>,
+    /// Рамка превью генерации: место экземпляра тирейна и отрезки относительно него.
+    pub terrain_preview_segments: Vec<(engine_scene::WorldPoint, Vec<[glam::Vec3; 2]>)>,
     pub terrain_chunk_coord: [i32; 2],
     pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
     pub game_viewport_texture: Option<egui::TextureId>,
@@ -649,7 +655,7 @@ impl EditorState {
             viewport_texture: None,
             placement_preview_bounds: None,
             pending_pick: None,
-            scene_pick_lod: Default::default(),
+            shown_scene: None,
             scene_material_drag: None,
             placement_preview: None,
             scene_view: SceneViewInfo {
@@ -1093,7 +1099,7 @@ impl EditorState {
         self.hierarchy_rename = None;
         self.game_camera = None;
         self.pending_pick = None;
-        self.scene_pick_lod.clear();
+        self.shown_scene = None;
         crate::ui::scene_view::terrain_tools::hide(self);
         self.selected_terrain_chunk = None;
         self.pending_frame = None;
@@ -1317,7 +1323,7 @@ impl EditorState {
             };
             match crate::primitive_assets::ensure_asset(&project.assets_dir, *primitive) {
                 Ok(path) => {
-                    self.create_object(&NewObject::Mesh(path, [0.0; 3]), parent);
+                    self.create_object(&NewObject::Mesh(path, [0.0; 3].into()), parent);
                     self.action(Action::RefreshTree);
                 }
                 Err(error) => self.log.error(error),
@@ -1347,7 +1353,13 @@ impl EditorState {
 
     /// Создаёт объект из перетащенного ресурса: модель, префаб или тирейн;
     /// `position` — локальная позиция.
-    pub fn create_from_asset(&mut self, path: &str, parent: Option<&str>, position: [f32; 3]) {
+    pub fn create_from_asset(
+        &mut self,
+        path: &str,
+        parent: Option<&str>,
+        position: impl Into<ScenePosition>,
+    ) {
+        let position = position.into();
         let asset_kind = AssetKind::of(path);
         if asset_kind == AssetKind::Terrain {
             let Ok(virtual_path) = VirtualPath::parse(path) else {
@@ -1642,6 +1654,7 @@ settings = "/cameras/problem.camerasettings"
         let mut probes = ProbeBakes::default();
         let mut decal = engine_render::Decal {
             model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            position: Default::default(),
             size: [1.; 3],
             base_color: [1.; 3],
             texture: None,
@@ -1653,6 +1666,11 @@ settings = "/cameras/problem.camerasettings"
         decal.is_static = true;
         assert!(probes.sync_decals(&[decal], &frame, &world));
         assert!(!probes.sync_decals(&[decal], &frame, &world));
+        // Другой сектор камеры меняет только перенос матрицы, а сдвиг декали — её позицию.
+        decal.model[3][0] = -1024.0;
+        assert!(!probes.sync_decals(&[decal], &frame, &world));
+        decal.position = decal.position.translated([0.01, 0.0, 0.0]);
+        assert!(probes.sync_decals(&[decal], &frame, &world));
         world.set_layer(frame.meshes[0].object, 31).unwrap();
         let frame = world.build_frame().0;
         assert!(probes.sync_decals(&[decal], &frame, &world));

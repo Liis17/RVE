@@ -126,8 +126,9 @@ pub(crate) fn particle_mesh_frame(
     }
 }
 
-/// Действие над эмиттером: `None` — перезапуск, `Some` — выброс числа частиц по матрице.
-pub(crate) type ParticleAction = Option<(u32, [[f32; 4]; 4])>;
+/// Действие над эмиттером: `None` — перезапуск, `Some` — выброс числа частиц из точной позиции
+/// по матрице.
+pub(crate) type ParticleAction = Option<(u32, WorldPoint, [[f32; 4]; 4])>;
 
 /// Переводит команды скриптов в действия над эмиттерами.
 /// Команда объекта без эмиттера пропускается, как и заявки, пришедшие после уничтожения объекта.
@@ -141,7 +142,7 @@ pub(crate) fn resolve_particle_commands<E: Copy>(
             let (object, burst) = match placed.command {
                 ParticleCommand::Restart { object } => (object, None),
                 ParticleCommand::Burst { object, count } => {
-                    (object, Some((count, placed.transform)))
+                    (object, Some((count, placed.position, placed.transform)))
                 }
             };
             Some((*emitters.get(&object)?, burst))

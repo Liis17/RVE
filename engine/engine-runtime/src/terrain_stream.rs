@@ -10,6 +10,7 @@ use engine_files::VirtualPath;
 use engine_physics::{Aabb, TerrainChunkShape};
 use engine_render::{RenderError, Renderer, TerrainId};
 use engine_resources::ResourceHandle;
+use engine_scene::{ViewOrigin, WorldPoint};
 use engine_terrain::{ChunkCoord, TerrainDesc, TerrainFar};
 use glam::Vec3;
 use plan::{StreamArea, stream_radius};
@@ -38,8 +39,22 @@ pub(crate) struct Initial {
     reader: ResourceHandle,
 }
 
+/// XZ камеры от начала тирейна. Разность считается до округления: вдали от нуля мира выбор чанков
+/// не зависит от точности `f32`.
+pub(crate) fn camera_in_terrain(camera: WorldPoint, terrain: WorldPoint) -> [f32; 2] {
+    let [x, _, z] = terrain
+        .exact()
+        .and_then(|terrain| camera.relative_to(ViewOrigin::Relative(terrain)))
+        .unwrap_or_else(|| {
+            let (camera, terrain) = (camera.to_meters(), terrain.to_meters());
+            std::array::from_fn(|axis| camera[axis] - terrain[axis])
+        });
+    [x as f32, z as f32]
+}
+
 pub(crate) struct Start<'a> {
-    pub camera: Vec3,
+    /// Камера в координатах каждого экземпляра, см. [`camera_in_terrain`].
+    pub cameras: Vec<[f32; 2]>,
     pub origins: Vec<[f32; 3]>,
     pub moving: &'a [(Aabb, Vec3)],
     pub distances: Vec<Option<f32>>,
@@ -92,7 +107,7 @@ impl Initial {
                 .collect(),
         });
         let mut state = TerrainState::new(source.clone());
-        state.update(start.camera, &start.origins, Some(start.moving));
+        state.update(&start.cameras, &start.origins, Some(start.moving));
         let waker = Waker::from(Arc::new(Notify(thread::current())));
         let mut cx = Context::from_waker(&waker);
         while !state.is_loaded() {

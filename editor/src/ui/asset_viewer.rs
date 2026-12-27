@@ -203,9 +203,10 @@ pub(crate) fn fit(state: &mut EditorState) {
     }
     if min.is_finite() && max.is_finite() {
         let radius = min.distance(max) * 0.5;
+        let center = engine_scene::WorldPoint::from_meters(((min + max) * 0.5).to_array());
         state
             .camera
-            .focus((min + max) * 0.5, if radius > 0.0 { radius } else { 1.0 });
+            .focus(center, if radius > 0.0 { radius } else { 1.0 });
     }
     state.viewer.as_mut().unwrap().fit = false;
 }

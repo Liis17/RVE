@@ -2,6 +2,8 @@
 
 use super::{ObjectHandle, World};
 use crate::document::LodMode;
+use crate::view::ViewEye;
+use engine_core::position::ViewOrigin;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 
@@ -33,9 +35,9 @@ fn half_fov_tan(fov_narrow: f32) -> f32 {
 }
 
 impl World {
-    /// Мировая матрица объекта и его наибольший мировой масштаб.
-    fn lod_placement(&self, handle: ObjectHandle) -> Option<(Mat4, f32)> {
-        let matrix = *self.world_matrices.get(self.dense(handle)?)?;
+    /// Матрица объекта в координатах вида и его наибольший мировой масштаб.
+    fn lod_placement(&self, handle: ObjectHandle, origin: ViewOrigin) -> Option<(Mat4, f32)> {
+        let matrix = self.view_matrix(handle, origin)?;
         let scale = matrix
             .x_axis
             .truncate()
@@ -49,9 +51,16 @@ impl World {
     /// масштаба 1 и углу обзора [`LOD_REFERENCE_FOV`]. Метрика пропорциональна величине, обратной
     /// размеру объекта на экране: вдвое большой объект или вдвое меньший тангенс половины угла
     /// обзора дают вдвое меньшую метрику. Некорректный `fov_narrow` не учитывается.
-    pub fn lod_distance(&self, handle: ObjectHandle, eye: Vec3, fov_narrow: f32) -> Option<f32> {
-        let (matrix, scale) = self.lod_placement(handle)?;
-        let distance = eye.distance(matrix.w_axis.truncate());
+    /// `None` и для объекта, который точный вид пропускает.
+    pub fn lod_distance(
+        &self,
+        handle: ObjectHandle,
+        eye: impl Into<ViewEye>,
+        fov_narrow: f32,
+    ) -> Option<f32> {
+        let eye = eye.into();
+        let (matrix, scale) = self.lod_placement(handle, eye.origin)?;
+        let distance = eye.position.distance(matrix.w_axis.truncate());
         let distance = if scale > 0.0 && scale.is_finite() {
             distance / scale
         } else {
@@ -67,12 +76,15 @@ impl World {
         &self,
         handle: ObjectHandle,
         sphere: LodSphere,
-        eye: Vec3,
+        eye: impl Into<ViewEye>,
         fov_narrow: f32,
     ) -> Option<f32> {
-        let (matrix, scale) = self.lod_placement(handle)?;
+        let eye = eye.into();
+        let (matrix, scale) = self.lod_placement(handle, eye.origin)?;
         let radius = sphere.radius * scale;
-        let distance = eye.distance(matrix.transform_point3(sphere.center));
+        let distance = eye
+            .position
+            .distance(matrix.transform_point3(sphere.center));
         Some(if distance <= radius {
             f32::INFINITY
         } else {
@@ -88,10 +100,11 @@ impl World {
         &self,
         handle: ObjectHandle,
         sphere: Option<LodSphere>,
-        eye: Vec3,
+        eye: impl Into<ViewEye>,
         fov_narrow: f32,
         previous: Option<Option<usize>>,
     ) -> Option<usize> {
+        let eye = eye.into();
         let Some(group) = &self.object(handle)?.lod_group else {
             return Some(0);
         };
@@ -121,7 +134,7 @@ impl LodSelector {
         world: &World,
         handle: ObjectHandle,
         sphere: Option<LodSphere>,
-        eye: Vec3,
+        eye: impl Into<ViewEye>,
         fov_narrow: f32,
     ) -> Option<usize> {
         if world.object(handle)?.lod_group.is_none() {
@@ -144,7 +157,7 @@ impl LodSelector {
         world: &World,
         handle: ObjectHandle,
         sphere: Option<LodSphere>,
-        eye: Vec3,
+        eye: impl Into<ViewEye>,
         fov: f32,
         thresholds: &[f32],
     ) -> u8 {

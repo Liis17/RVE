@@ -51,8 +51,9 @@ pub(super) struct Plan {
 
 /// Состояние, от которого зависит план.
 pub(super) struct PlanInput<'a> {
-    pub camera: Vec3,
-    /// Положения активных объектов с этим тирейном.
+    /// XZ камеры в координатах каждого активного объекта с этим тирейном.
+    pub cameras: &'a [[f32; 2]],
+    /// Положения этих объектов в мировых метрах, как их видит физика.
     pub origins: &'a [[f32; 3]],
     /// Подвижные тела; `None` — их положение неизвестно, загруженные под ними чанки остаются.
     pub moving: Option<&'a [(Aabb, Vec3)]>,
@@ -119,8 +120,7 @@ impl StreamArea {
 
     pub(super) fn plan(&self, input: &PlanInput<'_>) -> Plan {
         let mut near = BTreeMap::<ChunkCoord, f32>::new();
-        for origin in input.origins {
-            let camera = [input.camera.x - origin[0], input.camera.z - origin[2]];
+        for &camera in input.cameras {
             self.visit(
                 camera.map(|axis| axis - self.keep),
                 camera.map(|axis| axis + self.keep),
@@ -203,10 +203,10 @@ impl StreamArea {
     }
 
     /// Расстояние от камеры до чанка ближайшего объекта.
-    pub(super) fn nearest(&self, coord: ChunkCoord, camera: Vec3, origins: &[[f32; 3]]) -> f32 {
-        origins
+    pub(super) fn nearest(&self, coord: ChunkCoord, cameras: &[[f32; 2]]) -> f32 {
+        cameras
             .iter()
-            .map(|origin| self.distance(coord, [camera.x - origin[0], camera.z - origin[2]]))
+            .map(|camera| self.distance(coord, *camera))
             .fold(f32::INFINITY, f32::min)
     }
 
@@ -252,7 +252,7 @@ mod tests {
 
     fn plan_at(area: &StreamArea, camera: [f32; 2], loaded: &BTreeSet<ChunkCoord>) -> Plan {
         area.plan(&PlanInput {
-            camera: Vec3::new(camera[0], 50.0, camera[1]),
+            cameras: &[camera],
             origins: &[[0.0; 3]],
             moving: Some(&[]),
             capacity: usize::MAX,
@@ -318,7 +318,7 @@ mod tests {
     fn capacity_keeps_the_nearest_chunks_of_diverging_instances() {
         let area = StreamArea::new(&desc(8), 480.0);
         let plan = area.plan(&PlanInput {
-            camera: Vec3::new(100.0, 0.0, 100.0),
+            cameras: &[[100.0, 100.0], [1700.0, 1700.0]],
             origins: &[[0.0; 3], [-1600.0, 0.0, -1600.0]],
             moving: Some(&[]),
             capacity: 5,
@@ -346,7 +346,7 @@ mod tests {
                 Vec3::X * speed,
             );
             area.plan(&PlanInput {
-                camera: Vec3::ZERO,
+                cameras: &[[0.0; 2]],
                 origins: &[[0.0; 3]],
                 moving: known.then_some(&[body]),
                 capacity: usize::MAX,
@@ -381,7 +381,7 @@ mod tests {
             max: Vec3::splat(1.0e12),
         };
         let plan = area.plan(&PlanInput {
-            camera: Vec3::splat(1.0e9),
+            cameras: &[[1.0e9; 2]],
             origins: &[[0.0; 3]],
             moving: Some(&[(wide, Vec3::ZERO)]),
             capacity: 0,

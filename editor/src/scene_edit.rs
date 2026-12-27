@@ -11,7 +11,7 @@ use engine_scene::{
     LodGroup, MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin,
     ParamValue, ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
     ProceduralSkyComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
-    SceneTransform, SceneWarning, SpotLightComponent,
+    ScenePosition, SceneTransform, SceneWarning, SpotLightComponent,
 };
 use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -93,9 +93,9 @@ pub enum NewObject {
     Terrain,
     Primitive(crate::primitive_assets::Primitive),
     /// Модель и локальная позиция нового объекта.
-    Mesh(VirtualPath, [f32; 3]),
+    Mesh(VirtualPath, ScenePosition),
     /// Экземпляр префаба и локальная позиция его корня.
-    Prefab(VirtualPath, [f32; 3]),
+    Prefab(VirtualPath, ScenePosition),
 }
 
 /// Вид компонента для меню Reset/Copy/Paste в Inspector.
@@ -1490,7 +1490,7 @@ impl EditorScene {
                     object.volumetric_fog = Some(fog);
                 }
                 NewObject::Mesh(path, position) => {
-                    object.transform.position = (*position).into();
+                    object.transform.position = *position;
                     ensure_asset(document, path);
                     object.mesh_renderer = Some(MeshRenderer {
                         model: path.clone(),
@@ -1522,17 +1522,17 @@ impl EditorScene {
             albedo_path.as_str().trim_start_matches('/').to_owned(),
             albedo_png,
         )]);
-        self.create_terrain_object(path, terrain, created_files, position, "Terrain")
+        self.create_terrain_object(path, terrain, created_files, position.into(), "Terrain")
     }
 
     pub fn create_terrain_from_asset(
         &mut self,
         path: VirtualPath,
         terrain: Terrain,
-        position: [f32; 3],
+        position: impl Into<ScenePosition>,
         object_name: &str,
     ) -> Result<String, String> {
-        self.create_terrain_object(path, terrain, BTreeMap::new(), position, object_name)
+        self.create_terrain_object(path, terrain, BTreeMap::new(), position.into(), object_name)
     }
 
     fn create_terrain_object(
@@ -1540,7 +1540,7 @@ impl EditorScene {
         path: VirtualPath,
         terrain: Terrain,
         created_files: BTreeMap<String, Vec<u8>>,
-        position: [f32; 3],
+        position: ScenePosition,
         object_name: &str,
     ) -> Result<String, String> {
         self.commit_terrain_stroke();
@@ -1551,7 +1551,7 @@ impl EditorScene {
             is_static: true,
             ..SceneObject::default()
         };
-        object.transform.position = position.into();
+        object.transform.position = position;
         object.terrain = Some(TerrainComponent {
             terrain: path.clone(),
             casts_shadow: true,
@@ -3712,14 +3712,17 @@ mod tests {
         let mut scene = scene();
         let model = path("/models/My Cube.v2.fbx");
         let first = scene
-            .create_object(&NewObject::Mesh(model.clone(), [1.0, 0.0, 2.0]), None)
+            .create_object(
+                &NewObject::Mesh(model.clone(), [1.0, 0.0, 2.0].into()),
+                None,
+            )
             .unwrap();
         assert_eq!(
             scene.object(&first).unwrap().transform.position,
             [1.0, 0.0, 2.0]
         );
         scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         assert_eq!(first, "My-Cube");
         assert_eq!(scene.document().assets.len(), 1);
@@ -4353,7 +4356,10 @@ mod tests {
     fn lod_group_registers_assets_and_supports_undo_redo() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/models/base.fbx"), [0.0; 3]), None)
+            .create_object(
+                &NewObject::Mesh(path("/models/base.fbx"), [0.0; 3].into()),
+                None,
+            )
             .unwrap();
         let group = LodGroup {
             levels: vec![LodLevel {
@@ -4396,7 +4402,7 @@ mod tests {
     fn invalid_lod_level_count_and_order_roll_back_with_validation_messages() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let before = scene.document().to_toml().unwrap();
         let seven = LodGroup {
@@ -4445,7 +4451,7 @@ mod tests {
     fn removing_mesh_renderer_also_removes_lod_group_and_history_restores_both() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3].into()), None)
             .unwrap();
         scene
             .set_lod_group(
@@ -4536,7 +4542,7 @@ mod tests {
     fn material_override_registers_textures_and_empty_override_is_removed() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let mut textured = material(Some(0.3));
         textured.normal_texture = Some(path("/textures/n.png"));
@@ -4573,7 +4579,7 @@ mod tests {
     fn invalid_material_values_and_objects_without_mesh_are_rejected() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let error = scene
             .set_material(&id, Some(material(Some(1.5))), None)
@@ -4594,7 +4600,7 @@ mod tests {
     fn pasted_components_register_assets_and_reset_keeps_the_mesh_model() {
         let mut scene = scene();
         let source = scene
-            .create_object(&NewObject::Mesh(path("/a.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/a.fbx"), [0.0; 3].into()), None)
             .unwrap();
         scene
             .set_mesh(&source, path("/a.fbx"), Some(path("/t.png")))
@@ -5091,7 +5097,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let clip = VirtualPath::parse("anims/walk.fbx").unwrap();
         let animator = AnimatorComponent {
@@ -5144,7 +5150,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let speed = |scene: &EditorScene| {
             scene
@@ -5194,7 +5200,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let original = AnimatorComponent {
             markers: vec![engine_scene::AnimationMarker {
@@ -7103,7 +7109,7 @@ mod tests {
         let mut source = scene();
         let parent = source
             .create_object(
-                &NewObject::Mesh(path("/models/a.fbx"), [1.0, 0.0, 0.0]),
+                &NewObject::Mesh(path("/models/a.fbx"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -7204,7 +7210,7 @@ mod tests {
             .unwrap();
         let door = path("/prefabs/door.rveprefab");
         scene
-            .create_object(&NewObject::Prefab(door.clone(), [0.0; 3]), None)
+            .create_object(&NewObject::Prefab(door.clone(), [0.0; 3].into()), None)
             .unwrap();
         let revision = scene.revision();
 

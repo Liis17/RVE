@@ -4,8 +4,10 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Decal {
-    /// Column-major world transform without the projector size.
+    /// Column-major transform in frame coordinates without the projector size.
     pub model: [[f32; 4]; 4],
+    /// Exact world placement; captures and the stale check do not depend on the view origin.
+    pub position: WorldPoint,
     /// Full box dimensions. Projection follows local -Z.
     pub size: [f32; 3],
     pub base_color: [f32; 3],
@@ -632,6 +634,7 @@ mod tests {
     fn decal() -> Decal {
         Decal {
             model: IDENTITY_MATRIX,
+            position: WorldPoint::default(),
             size: [1.; 3],
             base_color: [1.; 3],
             texture: None,

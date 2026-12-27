@@ -2,6 +2,7 @@
 use crate::{
     MaterialId, MeshId, RenderError, Renderer, TerrainFrame, Vertex, terrain_foliage::Instance,
 };
+use engine_core::position::ViewOrigin;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -68,29 +69,34 @@ impl Renderer {
         Ok(())
     }
 
+    /// Leaf-shedding instances near `eye`. Their positions are relative to the terrain origin and
+    /// never depend on the view.
     pub fn terrain_leaf_sources(
         &self,
         frame: TerrainFrame,
+        origin: ViewOrigin,
         eye: [f32; 3],
         mut visit: impl FnMut(MeshId, Option<MaterialId>, Instance, f32),
     ) {
         let Ok(resource) = self.terrain_resource(frame.id) else {
             return;
         };
+        let Some(offset) = frame.origin.relative_to(origin) else {
+            return;
+        };
+        let eye: [f32; 3] =
+            std::array::from_fn(|axis| (f64::from(eye[axis]) - offset[axis]) as f32);
         let width = resource.cell_size * 256.;
         for (&coord, chunk) in &resource.chunks {
             if chunk.leaf_sources.is_empty()
                 || [0, 2].into_iter().zip(coord).any(|(axis, c)| {
-                    let local = eye[axis] - frame.origin[axis] - c as f32 * width;
+                    let local = eye[axis] - c as f32 * width;
                     local < -40. || local > width + 40.
                 })
             {
                 continue;
             }
-            for mut inst in chunk.leaf_sources.iter().copied() {
-                for (p, o) in inst.position.iter_mut().zip(frame.origin) {
-                    *p += o
-                }
+            for inst in chunk.leaf_sources.iter().copied() {
                 let distance = (inst.position[0] - eye[0]).hypot(inst.position[2] - eye[2]);
                 if distance > 40. {
                     continue;

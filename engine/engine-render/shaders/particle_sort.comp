@@ -41,7 +41,7 @@ layout(set = 1, binding = 2, std430) buffer SortBuffer {
     uvec2 keys[];
 } sort_buffer;
 
-// Совпадает с SortPushGpu в particles.rs (32 байта).
+// Совпадает с SortPushGpu в particles.rs (48 байт).
 layout(push_constant) uniform SortPush {
     uint mode;
     uint k;
@@ -51,6 +51,7 @@ layout(push_constant) uniform SortPush {
     uint draw_count;
     uint capacity;
     uint padding;
+    vec4 view_offset;
 } push;
 
 const uint SORT_KEY_SENTINEL = 0xFFFFFFFFu;
@@ -69,7 +70,7 @@ void write_keys(uint index) {
         Particle particle = particle_buffer.particles[slot];
         float age = particle.position_age.w;
         if (age >= 0.0 && age < particle.velocity_life.w) {
-            vec3 position = particle.position_age.xyz;
+            vec3 position = particle.position_age.xyz + push.view_offset.xyz;
             float depth = -(frame.view[0][2] * position.x + frame.view[1][2] * position.y
                 + frame.view[2][2] * position.z + frame.view[3][2]);
             key = 0xFFFFFFFFu - floatBitsToUint(max(depth, 0.0));

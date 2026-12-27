@@ -3441,7 +3441,8 @@ return Hero
             }
             let hit = self.tip();
             assert_eq!(self.cracks().len(), 1);
-            let arc_end = self.trail("arc").last().unwrap().edges[1];
+            let arc_end = self.trail("arc").last().unwrap().edges[1].to_meters();
+            let arc_end = glam::DVec3::from_array(arc_end).as_vec3();
             assert!(arc_end.distance(hit) < 0.001, "{arc_end} {hit}");
             self.run(3.0);
             assert_eq!(self.cracks().len(), 1);

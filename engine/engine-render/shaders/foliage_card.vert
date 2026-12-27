@@ -73,7 +73,7 @@ void main() {
     out_instance_film=vec2(1.0);
     out_world_position=world.xyz;
     for (int i=0;i<4;i++) out_shadow_clip[i]=frame.shadow_view_projections[i]*world;
-    out_distance=length(inst.position-frame.camera_position.xyz);
+    out_distance=length(inst.position-frame.local_light_params.yzw);
     out_stable_id=inst.stable_id;
     out_type=card_push.type_id;
 }

@@ -17,7 +17,7 @@ Use Inspector for name, ID, active state, tag, layer and local Transform. Distin
 
 **Position** is in metres relative to the parent. Type values such as `10000000.01` directly: Inspector keeps centimetres at any supported distance and changes only the axis you edit. Leaving a field without typing keeps its value. Text that is not a number or a value outside the supported range keeps the last valid position. On save the editor writes `position` or, when 32-bit floats cannot hold the value, [`position_parts`](../scenes/scene-files.md#precise-positions). Values that exceed the 512 m sector, such as 600.1, usually need `position_parts`; 100.1 and 2000.25 do not.
 
-Console shows one warning when a scene with such positions opens or when the first one appears after an edit. Rendering, physics and networking still use 32-bit coordinates.
+Console shows one warning when a scene with such positions opens or when the first one appears after an edit. The scene is drawn and edited exactly, while physics, scripts and networking still use 32-bit coordinates.
 ### Transform tools
 
 Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling rounds to multiples with a minimum of one step. Handles work with 32-bit offsets, so type exact coordinates in Inspector. Rotating or scaling an object keeps its exact position.

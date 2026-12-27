@@ -282,7 +282,7 @@ impl TerrainShowcase {
             layer: 0,
             compressed_preview: false,
             id: self.resource?,
-            origin: TERRAIN_ORIGIN,
+            origin: engine_scene::WorldPoint::from_meters(TERRAIN_ORIGIN),
             casts_shadow: true,
         })
     }

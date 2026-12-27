@@ -2,6 +2,7 @@
 
 use crate::document::{require_asset_path, require_extension, virtual_path_serde};
 use crate::{ObjectHandle, SceneError};
+use engine_core::position::WorldPoint;
 use engine_files::VirtualPath;
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,8 @@ pub struct DecalInstance {
     pub object: ObjectHandle,
     /// Мировая матрица объекта без дополнительного масштаба size.
     pub model: Mat4,
+    /// Точное мировое размещение.
+    pub position: WorldPoint,
     pub decal: DecalComponent,
     pub is_static: bool,
 }

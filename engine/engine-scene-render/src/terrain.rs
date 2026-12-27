@@ -466,7 +466,7 @@ pub fn terrain_render_desc<'a>(
         });
     }
     Ok(RenderTerrainDesc {
-        cell_size: desc.cell_size as f32,
+        cell_size: desc.cell_size,
         height_step: desc.height_step,
         chunk_capacity,
         lod_base_distance: settings.lod_base_distance,
