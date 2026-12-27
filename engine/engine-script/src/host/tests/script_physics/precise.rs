@@ -446,3 +446,78 @@ kind="dynamic"
     );
     assert!(!scene.overlaps_sphere(Vec3::new(6., 0., 0.), 0.05));
 }
+
+#[test]
+fn rust_late_world_failure_rolls_back_context_transform_pose_and_audio() {
+    struct Edit(bool);
+    impl Script for Edit {
+        fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+            let parent = ctx.find("parent").unwrap();
+            let child = ctx.find("child").unwrap();
+            let point = [10_000_000.01, -10_000_000.01, 512.01];
+            if !self.0 {
+                self.0 = true;
+                assert!(child.set_world_position(ctx, [0.; 3]));
+                assert!(child.set_world_position64(ctx, point));
+                return;
+            }
+            ctx.transform.position[0] = 42.;
+            assert!(parent.set_local_position64(ctx, point));
+            let mut transform = parent.transform(ctx).unwrap();
+            transform.scale[0] = 0.;
+            assert!(parent.set_transform(ctx, transform));
+            assert!(child.set_world_position64(ctx, [3.; 3]));
+            ctx.play_clip64(
+                "audio/sample.wav",
+                rve_sdk::ClipOptions64 {
+                    position: Some(point),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            ctx.log_info("staged rust");
+        }
+    }
+    fn make(_: &Params) -> Result<Box<dyn Script>, String> {
+        Ok(Box::new(Edit(false)))
+    }
+    let module = rve_sdk::script_module! {"Edit"=>make};
+    // SAFETY: the SDK module remains alive throughout the test.
+    let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
+    let mut world = world(&format!(
+        "{SCENE}\n[[objects.heavy_scripts]]\nname='Edit'\n"
+    ));
+    let mut host = ScriptHost::load(
+        &world,
+        "scene",
+        &sources(&[("precise.lua", "return {}")]),
+        Some(&library),
+    )
+    .unwrap();
+    host.update(&mut world, DT, ScriptTime::default());
+    let child = world.handle("child").unwrap();
+    assert_eq!(
+        world.current_exact_world_position(child),
+        WorldPosition::from_meters([10_000_000.01, -10_000_000.01, 512.01])
+    );
+    let handles = [
+        child,
+        world.handle("parent").unwrap(),
+        world.handle("probe").unwrap(),
+    ];
+    let before = handles.map(|h| world.local_pose(h).unwrap());
+    host.update(&mut world, DT, ScriptTime::default());
+    let events = host.drain_events();
+    assert!(
+        events.iter().any(|e| e.message == "staged rust"),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == crate::ScriptEventLevel::Error),
+        "{events:?}"
+    );
+    assert_eq!(before, handles.map(|h| world.local_pose(h).unwrap()));
+    assert!(host.drain_audio_requests().is_empty());
+}

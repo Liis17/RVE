@@ -484,3 +484,61 @@ return S
         );
     }
 }
+
+#[test]
+fn nav64_retries_streamed_points_and_rejects_small_buffers_without_writing() {
+    let mut world = world("nav.lua", "");
+    let walker = r#"
+local S={}
+function S:on_update()
+ local path,reason=rve.nav.find_path64({x=10000001.01,y=0,z=-9999998.99},{x=10000009.01,y=0,z=-9999990.99})
+ if path then
+  assert(math.abs(path.points[1].x-10000001.01)<0.00004)
+  assert(math.abs(path.points[#path.points].z+9999990.99)<0.00004)
+ end
+ rve.log("walk "..(path and path.status or reason))
+end
+return S"#;
+    let mut host = ScriptHost::load(
+        &world,
+        "nav",
+        &BTreeMap::from([("nav.lua".to_owned(), walker.to_owned())]),
+        None,
+    )
+    .unwrap();
+    let (gate, map) = map_from_file(STREAMED, false, corner_file_at(DVec3::new(1e7, 0., -1e7)));
+    host.set_navigation_map(Some(map.clone()));
+    host.update(&mut world, 1. / 60., ScriptTime::default());
+    assert_eq!(messages(&mut host, "walk "), ["unavailable"]);
+    assert_eq!(map.stats().pending, 1);
+    gate.open();
+    walk_until(&mut host, &mut world, "complete");
+
+    let mut call = crate::abi_host::AbiCallContext::new(
+        0,
+        &mut host.transaction,
+        &EventQueue::default(),
+        "nav",
+    );
+    let abi = call.host(ScriptTime::default());
+    let query = abi.nav_find_path64.unwrap();
+    let from = [10_000_001.01, 0., -9_999_998.99];
+    let to = [10_000_009.01, 0., -9_999_990.99];
+    let mut out = [[9.; 3]; 256];
+    let mut count = 77;
+    // SAFETY: both input points and the full output buffer live through both synchronous calls.
+    unsafe {
+        assert_eq!(
+            query(abi.ctx, &from, &to, out.as_mut_ptr(), 1, &mut count),
+            rve_sdk::abi::RVE_NAV_PATH_TOO_LONG
+        );
+        assert_eq!(count, 77);
+        assert_eq!(out, [[9.; 3]; 256]);
+        assert_eq!(
+            query(abi.ctx, &from, &to, out.as_mut_ptr(), 256, &mut count),
+            rve_sdk::abi::RVE_NAV_COMPLETE
+        );
+    }
+    assert!(count > 2);
+    assert!((out[count as usize - 1][2] - to[2]).abs() < 0.00004);
+}
