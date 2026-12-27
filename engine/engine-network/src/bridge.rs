@@ -234,6 +234,14 @@ struct FaultWindow {
     count: u32,
 }
 
+/// Проверяем поток без накопления частей. Обе таблицы ограничены объектами клиента.
+struct IncomingSnapshot {
+    next: u32,
+    unseen: HashSet<NetId>,
+    deleted: HashSet<NetId>,
+    deadline: Instant,
+}
+
 /// Мост сетевого потока и мира. Создаётся один раз на сессию.
 pub struct NetworkBridge<L: NetLink> {
     link: L,
@@ -281,9 +289,10 @@ pub struct NetworkBridge<L: NetLink> {
     retry: BTreeMap<PeerId, Backlog>,
     /// Когда участнику в последний раз отправлен снимок по его запросу.
     resynced_at: HashMap<PeerId, Instant>,
-    /// Клиент: id, пришедшие в текущем снимке.
-    snapshot_seen: Option<HashSet<NetId>>,
-    snapshot_invalid: bool,
+    snapshot_generation: u64,
+    incoming: Option<IncomingSnapshot>,
+    resync_pending: bool,
+    resync_after: Option<Instant>,
     // None — повтор при следующем тике после отказа в отправке Spawn.
     snapshot_retry: HashMap<PeerId, Option<Instant>>,
     invalid_poses: HashSet<NetId>,
@@ -345,8 +354,10 @@ impl<L: NetLink> NetworkBridge<L> {
             refusals: 0,
             retry: BTreeMap::new(),
             resynced_at: HashMap::new(),
-            snapshot_seen: None,
-            snapshot_invalid: false,
+            snapshot_generation: 0,
+            incoming: None,
+            resync_pending: false,
+            resync_after: None,
             snapshot_retry: HashMap::new(),
             invalid_poses: HashSet::new(),
         };
@@ -452,6 +463,28 @@ impl<L: NetLink> NetworkBridge<L> {
             }
         } else {
             self.finish_pending(world, sink);
+            if self
+                .incoming
+                .as_ref()
+                .is_some_and(|snapshot| now >= snapshot.deadline)
+            {
+                self.invalidate_snapshot();
+            }
+            // Пока нет полного ответа, не теряем запрос даже при потере конца
+            // или отказе сервера из-за задержки предыдущего запроса в сети.
+            if self.resync_pending
+                && self.incoming.is_none()
+                && self.resync_after.is_none_or(|at| now >= at)
+                && !self.has_backlog(NetTarget::Server)
+            {
+                // Одна заявка уже хранится в resync_pending. Не добавляем её
+                // копии в backlog и отсчитываем интервал от фактической отправки.
+                let result = replication::encode(&Message::ResyncRequest, self.codec)
+                    .and_then(|bytes| self.link.send(NetTarget::Server, Channel::Reliable, &bytes));
+                if result.is_ok() {
+                    self.resync_after = Some(now + RESYNC_INTERVAL);
+                }
+            }
         }
         self.scan_removed(world);
         if self.is_server() {
@@ -535,11 +568,8 @@ impl<L: NetLink> NetworkBridge<L> {
                 match replication::decode(&bytes, self.codec) {
                     Ok(message) => self.on_message(peer, message, size, world, sink, now, out),
                     Err(err) => {
-                        if !self.is_server()
-                            && channel.is_reliable()
-                            && replication::is_snapshot_chunk(&bytes)
-                        {
-                            self.snapshot_invalid = true;
+                        if !self.is_server() && channel == Channel::Reliable {
+                            self.invalidate_snapshot();
                         }
                         warn!("сообщение репликации участника {peer} отброшено: {err}");
                         self.fault(peer, 1, now);
@@ -602,8 +632,9 @@ impl<L: NetLink> NetworkBridge<L> {
             // Сервер ушёл: клиент работает офлайн, объекты остаются последними известными.
             // Загрузки, начатые по Spawn, отменяются: их объекты не должны появиться без регистрации.
             self.mode = NetMode::Offline;
-            self.snapshot_seen = None;
-            self.snapshot_invalid = false;
+            self.incoming = None;
+            self.resync_pending = false;
+            self.resync_after = None;
             self.rpc_queue.clear();
             self.rpc_bytes = 0;
             self.deferred.clear();
@@ -656,8 +687,8 @@ impl<L: NetLink> NetworkBridge<L> {
                 | Message::SceneDeleted(_)
                 | Message::SetOwner { .. }
                 | Message::Leave { .. }
-                | Message::Snapshot(_)
-                | Message::SnapshotEnd => {
+                | Message::Snapshot(..)
+                | Message::SnapshotEnd(..) => {
                     warn!("участник {peer} прислал серверное сообщение репликации");
                     self.fault(peer, 1, now);
                 }
@@ -697,22 +728,58 @@ impl<L: NetLink> NetworkBridge<L> {
                     }),
                     Some(net) => self.on_object_rpc(net, epoch, name, value, size, world, out),
                 },
-                Message::Snapshot(items) => {
-                    self.snapshot_seen.get_or_insert_with(HashSet::new);
+                Message::Snapshot(generation, index, items) => {
+                    if generation < self.snapshot_generation {
+                        return;
+                    }
+                    if generation > self.snapshot_generation {
+                        self.snapshot_generation = generation;
+                        let unseen = self
+                            .replicas
+                            .iter()
+                            .filter_map(|(id, r)| (!matches!(r.kind, Kind::Scene)).then_some(*id))
+                            .chain(self.pending.keys().copied())
+                            .chain(self.deferred.iter().map(|b| b.root))
+                            .collect();
+                        self.incoming = Some(IncomingSnapshot {
+                            next: 0,
+                            unseen,
+                            deleted: HashSet::new(),
+                            deadline: now + RESYNC_INTERVAL,
+                        });
+                    }
+                    let Some(snapshot) = self.incoming.as_mut() else {
+                        return;
+                    };
+                    if index != snapshot.next || index == u32::MAX {
+                        self.invalidate_snapshot();
+                        return;
+                    }
+                    snapshot.next += 1;
+                    snapshot.deadline = now + RESYNC_INTERVAL;
                     for item in items {
+                        if self.incoming.is_none() {
+                            break;
+                        }
                         self.on_snapshot_item(item, world, sink);
                     }
                 }
-                Message::SnapshotEnd if self.snapshot_invalid => {
-                    self.snapshot_seen = None;
-                    self.snapshot_invalid = false;
-                    self.transmit(
-                        NetTarget::Server,
-                        Channel::Reliable,
-                        &Message::ResyncRequest,
-                    );
+                Message::SnapshotEnd(generation, count) => {
+                    if generation < self.snapshot_generation {
+                        return;
+                    }
+                    if generation > self.snapshot_generation {
+                        self.snapshot_generation = generation;
+                        self.invalidate_snapshot();
+                    } else if let Some(snapshot) = self.incoming.take() {
+                        if snapshot.next == count {
+                            self.resync_pending = false;
+                            self.finish_snapshot(snapshot, world, sink);
+                        } else {
+                            self.invalidate_snapshot();
+                        }
+                    }
                 }
-                Message::SnapshotEnd => self.finish_snapshot(world, sink),
                 Message::ResyncRequest => self.fault(peer, 1, now),
             }
         }
@@ -773,7 +840,10 @@ impl<L: NetLink> NetworkBridge<L> {
                 pose: base.merged(pose, mask),
             };
             push_sample(&mut replica.samples, sample, sync.snap_distance);
-        } else {
+        } else if self
+            .waiting_owner(object)
+            .is_none_or(|(known, _)| known == epoch)
+        {
             self.buffer(object, epoch, mask, pose);
         }
     }
@@ -862,11 +932,7 @@ impl<L: NetLink> NetworkBridge<L> {
                 if self.refusals >= 2 {
                     let _ = self.link.disconnect(SERVER_PEER_ID, SPAWN_REASON);
                 } else {
-                    self.transmit(
-                        NetTarget::Server,
-                        Channel::Reliable,
-                        &Message::ResyncRequest,
-                    );
+                    self.invalidate_snapshot();
                 }
             }
         }
@@ -1022,6 +1088,11 @@ impl<L: NetLink> NetworkBridge<L> {
         for child in stale {
             sink.despawn(world, child);
         }
+        for body in children.unwrap_or_default() {
+            if self.replicas.contains_key(&body.object) {
+                self.teleport(body.object, body.pose, body.mask, world);
+            }
+        }
         for net in registered {
             if let Some(partial) = self.buffered.remove(&net)
                 && partial.epoch == epoch
@@ -1029,23 +1100,33 @@ impl<L: NetLink> NetworkBridge<L> {
                 self.teleport(net, partial.pose, partial.mask, world);
             }
         }
-        for body in children.unwrap_or_default() {
-            if self.replicas.contains_key(&body.object) {
-                self.teleport(body.object, body.pose, body.mask, world);
-            }
-        }
     }
 
     /// Ждёт ли регистрации объект: корень или ребёнок ещё загружаемого корня.
     fn awaits(&self, net: NetId) -> bool {
-        self.pending.contains_key(&net)
-            || self.pending.values().any(|pending| {
-                pending
-                    .body
-                    .children
-                    .iter()
-                    .any(|child| child.object == net)
-            })
+        self.pending
+            .values()
+            .map(|p| &p.body)
+            .chain(&self.deferred)
+            .any(|body| body.root == net || body.children.iter().any(|child| child.object == net))
+    }
+
+    /// И корень, и дети получают владельца до завершения загрузки.
+    fn waiting_owner(&mut self, net: NetId) -> Option<(u32, &mut Option<PeerId>)> {
+        for body in self
+            .pending
+            .values_mut()
+            .map(|p| &mut p.body)
+            .chain(&mut self.deferred)
+        {
+            if body.root == net {
+                return Some((body.epoch, &mut body.owner));
+            }
+            if let Some(child) = body.children.iter_mut().find(|c| c.object == net) {
+                return Some((body.epoch, &mut child.owner));
+            }
+        }
+        None
     }
 
     /// Номер появления корня, если он известен: зарегистрирован или ждёт загрузки.
@@ -1146,16 +1227,16 @@ impl<L: NetLink> NetworkBridge<L> {
         if let Some(replica) = self.replicas.get_mut(&object) {
             replica.owner = owner;
             sink.set_object_net(replica.handle, object, owner);
-        } else if let Some(pending) = self.pending.get_mut(&object) {
-            pending.body.owner = owner;
+        } else if let Some((_, waiting)) = self.waiting_owner(object) {
+            *waiting = owner;
         }
     }
 
     fn on_snapshot_item<S: WorldSink>(&mut self, item: SnapItem, world: &mut World, sink: &mut S) {
         match item {
             SnapItem::Spawn(body) => {
-                if let Some(seen) = self.snapshot_seen.as_mut() {
-                    seen.insert(body.root);
+                if let Some(snapshot) = self.incoming.as_mut() {
+                    snapshot.unseen.remove(&body.root);
                 }
                 self.on_spawn_message(body, world, sink);
             }
@@ -1166,8 +1247,8 @@ impl<L: NetLink> NetworkBridge<L> {
                 mask,
                 pose,
             } => {
-                if let Some(seen) = self.snapshot_seen.as_mut() {
-                    seen.insert(object);
+                if let Some(snapshot) = self.incoming.as_mut() {
+                    snapshot.unseen.remove(&object);
                 }
                 if let Some(replica) = self.replicas.get_mut(&object) {
                     if replica.epoch != epoch {
@@ -1181,44 +1262,48 @@ impl<L: NetLink> NetworkBridge<L> {
                         let mask = replica.sync.map_or(0, |sync| mask & sync_mask(&sync));
                         self.teleport(object, pose, mask, world);
                     }
-                } else if let Some(pending) = self.pending.get_mut(&object) {
-                    pending.body.owner = owner;
                 } else {
+                    if let Some((waiting_epoch, waiting)) = self.waiting_owner(object) {
+                        if waiting_epoch != epoch {
+                            return;
+                        }
+                        *waiting = owner;
+                    }
                     self.buffer(object, epoch, mask, pose);
                 }
             }
-            SnapItem::Deleted(object) => self.on_despawn(object, world, sink),
+            SnapItem::Deleted(object) => {
+                if self.replicas.contains_key(&object)
+                    && let Some(snapshot) = self.incoming.as_mut()
+                {
+                    snapshot.deleted.insert(object);
+                }
+            }
         }
     }
 
-    /// Снимок полный: всё, чего в нём нет, снимается. Фильтр значимости не присылает невидимые
-    /// объекты, поэтому их снятие временное: при появлении придёт новый Spawn.
-    fn finish_snapshot<S: WorldSink>(&mut self, world: &mut World, sink: &mut S) {
-        let seen = self.snapshot_seen.take().unwrap_or_default();
-        let stale: Vec<NetId> = self
-            .replicas
-            .iter()
-            .filter(|(net, replica)| !matches!(replica.kind, Kind::Scene) && !seen.contains(*net))
-            .map(|(net, _)| *net)
-            .collect();
-        for net in stale {
+    fn invalidate_snapshot(&mut self) {
+        self.incoming = None;
+        self.resync_pending = true;
+    }
+
+    /// Удаления и выход из зоны допустимы лишь после всех частей одного поколения.
+    fn finish_snapshot<S: WorldSink>(
+        &mut self,
+        snapshot: IncomingSnapshot,
+        world: &mut World,
+        sink: &mut S,
+    ) {
+        for net in snapshot.deleted {
+            self.on_despawn(net, world, sink);
+        }
+        for &net in &snapshot.unseen {
             if let Some(epoch) = self.known_epoch(net) {
                 self.remove_temporarily(net, epoch, world, sink);
             }
         }
-        let stale_pending: Vec<NetId> = self
-            .pending
-            .keys()
-            .filter(|net| !seen.contains(*net))
-            .copied()
-            .collect();
-        for net in stale_pending {
-            if let Some(epoch) = self.known_epoch(net) {
-                self.remove_temporarily(net, epoch, world, sink);
-            }
-        }
-        // Отложенные вложенные корни, которых снимок не содержит, тоже не должны появиться.
-        self.deferred.retain(|body| seen.contains(&body.root));
+        self.deferred
+            .retain(|body| !snapshot.unseen.contains(&body.root));
     }
 
     /// Клиент: сервер снял появление корня `root` (`Leave`). Поддерево снимается временно.
@@ -1870,13 +1955,17 @@ impl<L: NetLink> NetworkBridge<L> {
                 .ok_or_else(|| NetError::InvalidMessage("неполный снимок".into()))?;
             // Сначала кодируем снимок целиком. После сбоя конец не отправляем:
             // клиент использует его как разрешение удалить невидимые корни.
-            for chunk in replication::snapshot_chunks(&items, self.codec)? {
+            self.snapshot_generation += 1;
+            let generation = self.snapshot_generation;
+            let chunks = replication::snapshot_chunks(generation, &items, self.codec)?;
+            let count = chunks.len() as u32;
+            for chunk in chunks {
                 self.try_send(target, Channel::Reliable, chunk)?;
             }
             self.try_send(
                 target,
                 Channel::Reliable,
-                replication::encode(&Message::SnapshotEnd, self.codec)?,
+                replication::encode(&Message::SnapshotEnd(generation, count), self.codec)?,
             )
         })();
         if let Err(err) = result {
@@ -2284,6 +2373,21 @@ impl<L: NetLink> NetworkBridge<L> {
     }
 
     fn transmit(&mut self, target: NetTarget, channel: Channel, message: &Message) {
+        // Снимок восстановит актуальное дерево. До его постановки нельзя
+        // прислать вложенный Spawn без родителя даже при рассылке всем.
+        if matches!(message, Message::Spawn(_)) && !self.snapshot_retry.is_empty() {
+            match target {
+                NetTarget::Peer(peer) if self.snapshot_retry.contains_key(&peer) => return,
+                NetTarget::All => {
+                    let peers: Vec<_> = self.peers.iter().copied().collect();
+                    for peer in peers {
+                        self.transmit(NetTarget::Peer(peer), channel, message);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Err(err) = replication::encode(message, self.codec)
             .and_then(|bytes| self.try_send(target, channel, bytes))
         {
@@ -2352,6 +2456,7 @@ impl<L: NetLink> NetworkBridge<L> {
             let queued = self.retry.get(&peer).map_or(0, |backlog| backlog.bytes);
             if queued + bytes.len() > RETRY_BYTES_LIMIT {
                 self.retry.remove(&peer);
+                self.snapshot_retry.remove(&peer);
                 self.peers.remove(&peer);
                 warn!("участник {peer} отключён: {RETRY_REASON}");
                 let _ = self.link.disconnect(peer, RETRY_REASON);
@@ -2381,6 +2486,9 @@ impl<L: NetLink> NetworkBridge<L> {
                         break;
                     }
                     Err(err) => {
+                        if server {
+                            self.snapshot_retry.entry(*peer).or_insert(None);
+                        }
                         let dropped = backlog.messages.len() + 1;
                         warn!(
                             "повторная отправка участнику {peer} остановлена: {err}; сообщений отброшено: {dropped}"

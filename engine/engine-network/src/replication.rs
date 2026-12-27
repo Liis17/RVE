@@ -341,8 +341,10 @@ pub enum Message {
         name: String,
         value: ParamValue,
     },
-    Snapshot(Vec<SnapItem>),
-    SnapshotEnd,
+    /// Поколение снимка, номер части с нуля, элементы.
+    Snapshot(u64, u32, Vec<SnapItem>),
+    /// Поколение и число частей, включая одну часть для пустого снимка.
+    SnapshotEnd(u64, u32),
     ResyncRequest,
 }
 
@@ -427,13 +429,18 @@ pub fn encode(message: &Message, codec: PoseCodec) -> Result<Vec<u8>, NetError> 
             put_str(&mut out, name, MAX_NAME_BYTES)?;
             put_value(&mut out, value)?;
         }
-        Message::Snapshot(items) => {
-            out.push(TAG_SNAPSHOT);
+        Message::Snapshot(generation, index, items) => {
+            let mut payload = Vec::new();
             for item in items {
-                out.extend(encode_item(item, codec)?);
+                payload.extend(encode_item(item, codec)?);
             }
+            return snapshot_chunk(*generation, *index, &payload);
         }
-        Message::SnapshotEnd => out.push(TAG_SNAPSHOT_END),
+        Message::SnapshotEnd(generation, count) => {
+            out.push(TAG_SNAPSHOT_END);
+            out.extend(generation.to_be_bytes());
+            put_u32(&mut out, *count);
+        }
         Message::ResyncRequest => out.push(TAG_RESYNC),
     }
     Ok(out)
@@ -461,26 +468,39 @@ pub fn state_batches(items: &[StateItem], codec: PoseCodec) -> Vec<Range<usize>>
     batches
 }
 
-/// Делит снимок на сообщения не больше [`SNAPSHOT_CHUNK_BYTES`]. Элементы не рвутся.
-pub fn snapshot_chunks(items: &[SnapItem], codec: PoseCodec) -> Result<Vec<Vec<u8>>, NetError> {
-    let header = [VERSION, TAG_SNAPSHOT];
-    let mut chunks = Vec::new();
-    let mut current = header.to_vec();
-    for item in items {
-        let bytes = encode_item(item, codec)?;
-        if current.len() > header.len() && current.len() + bytes.len() > SNAPSHOT_CHUNK_BYTES {
-            chunks.push(std::mem::replace(&mut current, header.to_vec()));
-        }
-        current.extend(bytes);
+const SNAPSHOT_HEADER: usize = 2 + 8 + 4 + 4;
+
+fn snapshot_chunk(generation: u64, index: u32, payload: &[u8]) -> Result<Vec<u8>, NetError> {
+    if SNAPSHOT_HEADER + payload.len() > SNAPSHOT_CHUNK_BYTES {
+        return Err(invalid("слишком большая часть снимка"));
     }
-    if current.len() > header.len() {
-        chunks.push(current);
-    }
-    Ok(chunks)
+    let mut out = vec![VERSION, TAG_SNAPSHOT];
+    out.extend(generation.to_be_bytes());
+    put_u32(&mut out, index);
+    put_u32(&mut out, payload.len() as u32);
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
-pub(crate) fn is_snapshot_chunk(bytes: &[u8]) -> bool {
-    bytes.len() < 2 || bytes.get(1) == Some(&TAG_SNAPSHOT)
+/// Делит снимок на сообщения не больше [`SNAPSHOT_CHUNK_BYTES`]. Элементы не рвутся.
+pub fn snapshot_chunks(
+    generation: u64,
+    items: &[SnapItem],
+    codec: PoseCodec,
+) -> Result<Vec<Vec<u8>>, NetError> {
+    let mut chunks = Vec::new();
+    let mut payload = Vec::new();
+    for item in items {
+        let bytes = encode_item(item, codec)?;
+        if SNAPSHOT_HEADER + payload.len() + bytes.len() > SNAPSHOT_CHUNK_BYTES {
+            chunks.push(snapshot_chunk(generation, chunks.len() as u32, &payload)?);
+            payload.clear();
+        }
+        payload.extend(bytes);
+    }
+    // Пустой снимок также требует начала: один запоздавший конец не удалит мир.
+    chunks.push(snapshot_chunk(generation, chunks.len() as u32, &payload)?);
+    Ok(chunks)
 }
 
 /// Разбирает сообщение. Любой мусор возвращает ошибку без паники и без выделения памяти
@@ -539,13 +559,22 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
             }
         }
         TAG_SNAPSHOT => {
+            let generation = reader.u64().ok_or_else(truncated)?;
+            let index = take_u32(&mut reader)?;
+            if bytes.len() > SNAPSHOT_CHUNK_BYTES
+                || take_u32(&mut reader)? as usize != reader.remaining()
+            {
+                return Err(invalid("неверная длина части снимка"));
+            }
             let mut items = Vec::new();
             while reader.remaining() > 0 {
                 items.push(read_item(&mut reader, codec)?);
             }
-            Message::Snapshot(items)
+            Message::Snapshot(generation, index, items)
         }
-        TAG_SNAPSHOT_END => Message::SnapshotEnd,
+        TAG_SNAPSHOT_END => {
+            Message::SnapshotEnd(reader.u64().ok_or_else(truncated)?, take_u32(&mut reader)?)
+        }
         TAG_RESYNC => Message::ResyncRequest,
         _ => return Err(invalid("неизвестный тип сообщения репликации")),
     };

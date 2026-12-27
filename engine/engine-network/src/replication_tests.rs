@@ -94,18 +94,22 @@ fn sample_messages() -> Vec<Message> {
             name: "hit".to_owned(),
             value: ParamValue::String("boom".to_owned()),
         },
-        Message::Snapshot(vec![
-            SnapItem::Spawn(spawn_body(8)),
-            SnapItem::Object {
-                object: NetId::scene(1).unwrap(),
-                epoch: 0,
-                owner: Some(1),
-                mask: MASK_ALL,
-                pose: pose(-2.0),
-            },
-            SnapItem::Deleted(NetId::scene(3).unwrap()),
-        ]),
-        Message::SnapshotEnd,
+        Message::Snapshot(
+            50,
+            0,
+            vec![
+                SnapItem::Spawn(spawn_body(8)),
+                SnapItem::Object {
+                    object: NetId::scene(1).unwrap(),
+                    epoch: 0,
+                    owner: Some(1),
+                    mask: MASK_ALL,
+                    pose: pose(-2.0),
+                },
+                SnapItem::Deleted(NetId::scene(3).unwrap()),
+            ],
+        ),
+        Message::SnapshotEnd(50, 1),
         Message::ResyncRequest,
     ]
 }
@@ -134,7 +138,7 @@ fn messages_without_poses_round_trip_exactly() {
     for message in sample_messages().into_iter().filter(|message| {
         !matches!(
             message,
-            Message::Spawn(_) | Message::Snapshot(_) | Message::States { .. }
+            Message::Spawn(_) | Message::Snapshot(..) | Message::States { .. }
         )
     }) {
         assert_eq!(quantized(&message), message, "{message:?}");
@@ -304,11 +308,11 @@ fn empty_state_batch_is_rejected() {
 
 #[test]
 fn truncated_messages_are_rejected() {
-    // Пакеты состояний и снимки — последовательности без счётчика: обрыв на границе элемента даёт
+    // Пакеты состояний — последовательности без счётчика: обрыв на границе элемента даёт
     // короче, но валидный пакет. Транспорт передаёт сообщение целиком, поэтому проверяем отдельно.
     for message in sample_messages()
         .into_iter()
-        .filter(|message| !matches!(message, Message::Snapshot(_) | Message::States { .. }))
+        .filter(|message| !matches!(message, Message::States { .. }))
     {
         let bytes = encode(&message, codec()).unwrap();
         for len in 0..bytes.len() {
@@ -511,12 +515,12 @@ fn snapshot_is_split_into_bounded_messages_without_losing_items() {
     let items: Vec<SnapItem> = (1..=1000)
         .map(|serial| SnapItem::Spawn(spawn_body(serial)))
         .collect();
-    let chunks = snapshot_chunks(&items, codec()).unwrap();
+    let chunks = snapshot_chunks(50, &items, codec()).unwrap();
     assert!(chunks.len() >= 2, "{} сообщений", chunks.len());
     let mut decoded = Vec::new();
     for chunk in &chunks {
         assert!(chunk.len() <= SNAPSHOT_CHUNK_BYTES, "{}", chunk.len());
-        let Message::Snapshot(part) = decode(chunk, codec()).unwrap() else {
+        let Message::Snapshot(_, _, part) = decode(chunk, codec()).unwrap() else {
             panic!("ожидался фрагмент снимка");
         };
         decoded.extend(part);
@@ -532,8 +536,11 @@ fn snapshot_is_split_into_bounded_messages_without_losing_items() {
 }
 
 #[test]
-fn empty_snapshot_has_no_chunks() {
-    assert!(snapshot_chunks(&[], codec()).unwrap().is_empty());
+fn empty_snapshot_has_one_explicit_chunk() {
+    assert_eq!(
+        snapshot_chunks(50, &[], codec()).unwrap(),
+        [encode(&Message::Snapshot(50, 0, vec![]), codec()).unwrap()]
+    );
 }
 
 #[test]
@@ -635,20 +642,24 @@ fn epochs_and_identity_fields_survive_the_wire() {
     assert_eq!(decoded.children[0].owner, child.owner);
     assert_eq!(decoded.children[0].mask, child.mask);
 
-    let snapshot = Message::Snapshot(vec![
-        SnapItem::Object {
-            object: NetId::scene(1).unwrap(),
-            epoch: 88,
-            owner: Some(1),
-            mask: MASK_POSITION,
-            pose: pose(3.0),
-        },
-        SnapItem::Spawn(SpawnBody {
-            epoch: 99,
-            ..spawn_body(6)
-        }),
-    ]);
-    let Message::Snapshot(items) = quantized(&snapshot) else {
+    let snapshot = Message::Snapshot(
+        50,
+        0,
+        vec![
+            SnapItem::Object {
+                object: NetId::scene(1).unwrap(),
+                epoch: 88,
+                owner: Some(1),
+                mask: MASK_POSITION,
+                pose: pose(3.0),
+            },
+            SnapItem::Spawn(SpawnBody {
+                epoch: 99,
+                ..spawn_body(6)
+            }),
+        ],
+    );
+    let Message::Snapshot(_, _, items) = quantized(&snapshot) else {
         panic!("ожидался снимок");
     };
     match &items[0] {
@@ -997,7 +1008,7 @@ fn far_spawn_and_state_batches_fit_transport() {
     ];
     let far = PoseCodec::new(0.001).unwrap();
     let bytes = encode(&Message::Spawn(body.clone()), far).unwrap();
-    let chunks = snapshot_chunks(&[SnapItem::Spawn(body)], far).unwrap();
+    let chunks = snapshot_chunks(50, &[SnapItem::Spawn(body)], far).unwrap();
     assert!(bytes.len() < 65536 && chunks[0].len() <= SNAPSHOT_CHUNK_BYTES);
     assert!(decode(&bytes, far).is_ok());
     eprintln!("spawn {} snapshot {}", bytes.len(), chunks[0].len());
