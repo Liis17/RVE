@@ -62,7 +62,7 @@ layout(set = 3, binding = 1, std430) readonly buffer ParticleBuffer {
     Particle particles[];
 } particle_buffer;
 
-// Совпадает с MeshPushGpu в particle_mesh_gpu.rs (48 байт). Фрагментный шейдер читает `params.x`.
+// Совпадает с MeshPushGpu в particle_mesh_gpu.rs (64 байта). Фрагментный шейдер читает `params.x`.
 layout(push_constant) uniform MeshPush {
     // x — уровень LOD (всегда 0), y — каскад или слой тени, z — первый слот, w — ёмкость.
     uvec4 params;
@@ -70,6 +70,8 @@ layout(push_constant) uniform MeshPush {
     vec4 center_step;
     // xy — живые wetness и ripple_strength, z — индекс материала bindless.
     vec4 film_material;
+    // Сдвиг базы эмиттера в координаты вида.
+    vec4 view_offset;
 } push;
 
 #ifdef SHADOW
@@ -196,7 +198,8 @@ void main() {
 
     // Отрицательный размер — признак замершей частицы, см. particle_sim.comp.
     vec3 local = (in_position - push.center_step.xyz) * (abs(particle.params.x) * sample_size(life));
-    vec4 world_position = vec4(particle.position_age.xyz + rotation * local, 1.0);
+    vec3 center = particle.position_age.xyz + push.view_offset.xyz;
+    vec4 world_position = vec4(center + rotation * local, 1.0);
 #ifdef SHADOW
 #ifdef LOCAL_SHADOW
     gl_Position = local_shadow_matrix_buffer.matrices[push.params.y] * world_position;
@@ -207,7 +210,7 @@ void main() {
     float step = push.center_step.w;
     mat3 previous_rotation =
         axis_rotation(axis, particle.params.y - particle.params.z * step) * initial;
-    vec4 previous_position = vec4(particle.position_age.xyz - particle.velocity_life.xyz * step
+    vec4 previous_position = vec4(center - particle.velocity_life.xyz * step
         + previous_rotation * local, 1.0);
     out_current_clip = frame.view_projection * world_position;
     out_previous_clip = frame.previous_view_projection * previous_position;

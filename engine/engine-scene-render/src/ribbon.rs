@@ -8,9 +8,9 @@ use engine_render::{
 };
 use engine_scene::{
     ObjectHandle, SplineComponent, SplineMeshComponent, TrailPoint, TrailRendererComponent,
-    TrailSource, World, catmull_rom_segment, segment_point, trail_alpha,
+    TrailSource, ViewOrigin, World, WorldPoint, catmull_rom_segment, segment_point, trail_alpha,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 
 /// Наибольшее число сечений ленты одного сплайна; длиннее — шаг увеличивается.
@@ -49,7 +49,8 @@ impl RibbonGeometry {
     }
 }
 
-/// Строит ленты мира. Ленты сплайнов кэшируются, пока не изменились кривая, настройки и матрица.
+/// Строит ленты мира, общие для всех видов. Ленты сплайнов кэшируются, пока не изменились кривая,
+/// настройки, точная позиция и матрица; камера в кэш не входит.
 #[derive(Default)]
 pub struct RibbonBuilder {
     splines: HashMap<ObjectHandle, CachedSpline>,
@@ -59,6 +60,8 @@ pub struct RibbonBuilder {
 struct CachedSpline {
     spline: SplineComponent,
     mesh: SplineMeshComponent,
+    position: WorldPoint,
+    /// Мировая матрица без переноса.
     matrix: Mat4,
     strip: Strip,
 }
@@ -94,9 +97,11 @@ impl RibbonBuilder {
             if let Some((mesh, spline)) = mesh
                 && (mesh.material.is_none() || ids.spline_mesh.is_some())
                 && world.active_in_hierarchy(object.handle) == Some(true)
-                && let Some(matrix) = world.world_matrix(object.handle)
+                && let Some(mut matrix) = world.world_matrix(object.handle)
+                && let Some(position) = world.world_point(object.handle)
             {
-                let strip = self.spline_strip(object.handle, spline, mesh, matrix);
+                matrix.w_axis = Vec4::W;
+                let strip = self.spline_strip(object.handle, spline, mesh, position, matrix);
                 let limited = strip.append(&mut geometry, ids.spline_mesh, RibbonGroup::Surface);
                 self.warn_limit(limited, &object.id);
             }
@@ -129,18 +134,26 @@ impl RibbonBuilder {
         handle: ObjectHandle,
         spline: &SplineComponent,
         mesh: &SplineMeshComponent,
+        position: WorldPoint,
         matrix: Mat4,
     ) -> &Strip {
         let fresh = self.splines.get(&handle).is_some_and(|cached| {
-            cached.matrix == matrix && cached.mesh == *mesh && cached.spline == *spline
+            cached.position == position
+                && cached.matrix == matrix
+                && cached.mesh == *mesh
+                && cached.spline == *spline
         });
         if !fresh {
-            let strip = spline_strip(spline, mesh, matrix);
+            let strip = Strip {
+                position,
+                ..spline_strip(spline, mesh, matrix)
+            };
             self.splines.insert(
                 handle,
                 CachedSpline {
                     spline: spline.clone(),
                     mesh: mesh.clone(),
+                    position,
                     matrix,
                     strip,
                 },
@@ -153,6 +166,8 @@ impl RibbonBuilder {
 /// Геометрия одной ленты со своими индексами.
 #[derive(Debug, Default)]
 struct Strip {
+    /// Точная опора: вершины отсчитываются от неё.
+    position: WorldPoint,
     vertices: Vec<RibbonVertex>,
     indices: Vec<u32>,
 }
@@ -238,6 +253,9 @@ impl Strip {
             material,
             first_index,
             index_count: self.indices.len() as u32,
+            first_vertex: base,
+            vertex_count: self.vertices.len() as u32,
+            position: self.position,
             group,
             center: center.to_array(),
         });
@@ -284,13 +302,47 @@ fn spline_strip(spline: &SplineComponent, mesh: &SplineMeshComponent, matrix: Ma
     strip
 }
 
+/// Точка следа от опоры ленты.
+struct AnchoredPoint {
+    edges: [Vec3; 2],
+    normal: Vec3,
+    distance: f64,
+    born: f64,
+    section: u32,
+}
+
+/// Вектор от `from` до `to`; у непредставимых точек остаются только метры.
+fn between(from: WorldPoint, to: WorldPoint) -> Vec3 {
+    let relative = from
+        .exact()
+        .and_then(|from| to.relative_to(ViewOrigin::Relative(from)))
+        .unwrap_or_else(|| {
+            let (from, to) = (from.to_meters(), to.to_meters());
+            std::array::from_fn(|axis| to[axis] - from[axis])
+        });
+    Vec3::from_array(relative.map(|meters| meters as f32))
+}
+
 fn trail_strip(
     settings: &TrailRendererComponent,
     points: &std::collections::VecDeque<TrailPoint>,
     now: f64,
 ) -> Strip {
     let mut strip = Strip::default();
-    let points = points.iter().copied().collect::<Vec<_>>();
+    let Some(first) = points.front() else {
+        return strip;
+    };
+    strip.position = first.edges[0];
+    let points = points
+        .iter()
+        .map(|point| AnchoredPoint {
+            edges: point.edges.map(|edge| between(strip.position, edge)),
+            normal: point.normal,
+            distance: point.distance,
+            born: point.born,
+            section: point.section,
+        })
+        .collect::<Vec<_>>();
     for points in points.chunk_by(|left, right| left.section == right.section) {
         let sections = match settings.source {
             TrailSource::Points => {
@@ -321,7 +373,7 @@ fn stretched_u(part: f64) -> f32 {
 
 /// U точки на пройденном пути `distance`. При `tile_length = 0` текстура растянута на участок от
 /// старого конца к новому.
-fn trail_u(settings: &TrailRendererComponent, points: &[TrailPoint], distance: f64) -> f32 {
+fn trail_u(settings: &TrailRendererComponent, points: &[AnchoredPoint], distance: f64) -> f32 {
     let (Some(first), Some(last)) = (points.first(), points.last()) else {
         return 0.0;
     };
@@ -423,11 +475,11 @@ fn flat_sections(points: &[PathPoint], width: f32, closed: bool) -> Vec<Section>
 /// Сечения дуги клинка: каждая кромка идёт по centripetal Catmull-Rom через свои точки.
 fn blade_sections(
     settings: &TrailRendererComponent,
-    points: &[TrailPoint],
+    points: &[AnchoredPoint],
     now: f64,
 ) -> Vec<Section> {
     let mut samples = Vec::with_capacity(points.len() * 2);
-    let sample = |edges, point: &TrailPoint, next: &TrailPoint, share: f64| {
+    let sample = |edges, point: &AnchoredPoint, next: &AnchoredPoint, share: f64| {
         let mix = |from: f64, to: f64| from + (to - from) * share;
         PathSample {
             edges,

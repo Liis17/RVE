@@ -231,7 +231,7 @@ impl Default for Material {
 
 /// Команда рисования меша.
 ///
-/// `model` переводит пространство модели в мировое и задаётся по столбцам.
+/// `model` переводит пространство модели в координаты кадра и задаётся по столбцам.
 /// `None` выбирает встроенный белый dielectric материал.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawCommand {
@@ -245,7 +245,9 @@ pub struct DrawCommand {
     pub mesh: MeshId,
     pub material: Option<MaterialId>,
     pub model: [[f32; 4]; 4],
-    /// Previous frame's world transform, or `None` to reuse `model`.
+    /// Точное мировое размещение для запекания отражений и листопада; `None` — его задаёт `model`.
+    pub position: Option<WorldPoint>,
+    /// Previous frame's transform in the coordinates of this frame, or `None` to reuse `model`.
     pub previous_model: Option<[[f32; 4]; 4]>,
     /// Selected mesh LOD; zero is the highest detail level.
     pub lod_level: u8,
@@ -347,15 +349,17 @@ pub struct ParticleMeshFrame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParticleEmitterFrame {
     pub emitter: ParticleEmitterId,
-    /// Мировая матрица эмиттера (столбцы).
+    /// Матрица эмиттера (столбцы). Место задаёт `position`, перенос матрицы не используется.
     pub transform: [[f32; 4]; 4],
+    /// Точное мировое размещение: частицы живут в мире, а не в координатах вида.
+    pub position: WorldPoint,
     /// Рождение новых частиц; симуляция продолжается и при `false`.
     pub emitting: bool,
     /// Модель частиц-мешей; у billboard-эмиттера не используется.
     pub mesh: Option<ParticleMeshFrame>,
 }
 
-/// Camera matrices and world-space position for one rendered view.
+/// Camera matrices and position for one rendered view, relative to [`Frame::origin`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameCamera {
     /// World-to-view matrix, stored by columns. Clustering visible local lights
@@ -386,12 +390,12 @@ pub struct ProbeStatus {
     pub error: Option<String>,
 }
 
-/// CPU-описание в мировых координатах. Ключ действует в пределах поколения сцены.
+/// CPU-описание с точным мировым центром. Ключ действует в пределах поколения сцены.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReflectionProbe {
     pub scene: u64,
     pub key: u64,
-    pub center: [f32; 3],
+    pub center: WorldPoint,
     /// Нормированные оси по столбцам.
     pub axes: [[f32; 3]; 3],
     pub half_extents: [f32; 3],
@@ -413,6 +417,9 @@ pub struct ReflectionProbe {
 /// `view` задаёт render scale, экспозицию, tonemapper и сглаживание.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
+    /// Точка отсчёта всех матриц и позиций `f32` кадра: камеры, моделей, света, теней, тумана,
+    /// декалей. Поля [`WorldPoint`] от неё не зависят.
+    pub origin: ViewOrigin,
     /// Elapsed scene time in seconds, used to animate surface effects. Use zero for stills.
     pub scene_time: f64,
     /// Global scene wind.
@@ -423,6 +430,9 @@ pub struct Frame<'a> {
     pub shadow_cascades: &'a [[[f32; 4]; 4]],
     pub light: DirectionalLight,
     pub lights: &'a [LocalLight],
+    /// Точные размещения `lights` в том же порядке для запекания отражений. Пустой срез — места
+    /// из `lights`.
+    pub light_positions: &'a [WorldPoint],
     /// Sparse point and spot shadow requests. Each entry refers to the same
     /// index in `lights`; omitted entries render that light without a shadow.
     pub local_light_shadows: &'a [LocalLightShadow],
@@ -449,6 +459,16 @@ pub struct Frame<'a> {
     /// Ленты вида: полосы вдоль сплайнов и следы.
     pub ribbons: RibbonFrame<'a>,
     pub reflection_probes: &'a [ReflectionProbe],
+    /// Статические меши для запекания: уровень детализации выбран от центра зонда, а не камеры.
+    /// Нужны, пока [`Renderer::probe_bake_pending`]; пустой срез — запекание берёт `draws`.
+    pub probe_draws: &'a [ProbeDraw],
+}
+
+/// Меш, который видит зонд `probe` ([`ReflectionProbe::key`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeDraw {
+    pub probe: u64,
+    pub draw: DrawCommand,
 }
 
 /// Настройки масштабирования и обработки цвета одного вида.

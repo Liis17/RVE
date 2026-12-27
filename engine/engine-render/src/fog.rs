@@ -3,6 +3,7 @@
 use crate::environment::inverse4x4;
 use crate::{Frame, MAX_FOG_VOLUMES, RenderError, multiply_4x4, transform_4x4};
 use ash::vk;
+use engine_core::position::ViewOrigin;
 
 /// Размер `FogVolume` в fog.frag: девять `vec4`.
 const FOG_VOLUME_VECTORS: usize = 9;
@@ -257,7 +258,7 @@ pub(crate) fn plan_fog(frame: &Frame<'_>, render_extent: vk::Extent2D) -> Option
     let mut uniforms = Vec::with_capacity(visible.len() * FOG_VOLUME_VECTORS * 16);
     let mut rects = Vec::with_capacity(visible.len());
     for (volume, model, inverse, bounds, _) in &visible {
-        for vector in volume_vectors(volume, model, inverse, frame.scene_time) {
+        for vector in volume_vectors(volume, model, inverse, frame.scene_time, frame.origin) {
             for value in vector {
                 uniforms.extend_from_slice(&value.to_ne_bytes());
             }
@@ -326,6 +327,7 @@ fn volume_vectors(
     model: &[[f32; 4]; 4],
     inverse: &[[f32; 4]; 4],
     scene_time: f64,
+    origin: ViewOrigin,
 ) -> [[f32; 4]; FOG_VOLUME_VECTORS] {
     let row = |index: usize| std::array::from_fn(|column| inverse[column][index]);
     let half = |axis: usize| {
@@ -333,7 +335,7 @@ fn volume_vectors(
         (x * x + y * y + z * z).sqrt()
     };
     let period = f64::from(volume.noise_scale) * f64::from(NOISE_BASE_CELLS);
-    let [first, second] = noise_offsets(volume, scene_time, period);
+    let [first, second] = noise_offsets(volume, scene_time, period, origin);
     let flag = |value: bool| if value { 1.0 } else { 0.0 };
     let detailed = volume.quality != FogQuality::Low;
     let [red, green, blue] = volume.color;
@@ -361,19 +363,28 @@ fn volume_vectors(
 }
 
 /// Смещения двух слоёв шума в долях периода. Дробная часть берётся в f64: шум тайловый, поэтому
-/// перенос через период не виден, а точность не падает в долгих сессиях.
-fn noise_offsets(volume: &FogVolume, scene_time: f64, period: f64) -> [[f32; 3]; 2] {
+/// перенос через период не виден, а точность не падает в долгих сессиях. Сюда же входит точка
+/// отсчёта вида: шейдер считает координату шума от неё, а сам шум неподвижен в мире.
+pub(crate) fn noise_offsets(
+    volume: &FogVolume,
+    scene_time: f64,
+    period: f64,
+    origin: ViewOrigin,
+) -> [[f32; 3]; 2] {
     const DRIFT: [[f64; 3]; 2] = [[0.61, 0.52, -0.60], [-0.55, 0.64, 0.53]];
     let time = if scene_time.is_finite() {
         scene_time
     } else {
         0.0
     };
+    let origin = origin.to_meters();
+    // Множители шейдера: координата точки отсчёта должна продолжать координату позиции.
+    let frequency = f64::from((1.0 / period) as f32);
     [(0, 1.0), (1, SECOND_LAYER_SCALE)].map(|(layer, scale)| {
         std::array::from_fn(|axis| {
             let velocity =
                 f64::from(volume.wind[axis]) + f64::from(volume.turbulence) * DRIFT[layer][axis];
-            (-velocity * time / period * scale).rem_euclid(1.0) as f32
+            ((origin[axis] * frequency - velocity * time / period) * scale).rem_euclid(1.0) as f32
         })
     })
 }
@@ -476,6 +487,9 @@ mod tests {
         projection[2][3] = -1.0;
         projection[3][2] = near * far / (near - far);
         Frame {
+            origin: ViewOrigin::Absolute,
+            light_positions: &[],
+            probe_draws: &[],
             wind: Default::default(),
             scene_time: 0.0,
             clear_color: [0.0; 4],
@@ -659,10 +673,13 @@ mod tests {
     fn noise_moves_with_time_and_stays_in_one_period() {
         let volume = volume_at(-10.0);
         let period = f64::from(volume.noise_scale) * f64::from(NOISE_BASE_CELLS);
-        let start = noise_offsets(&volume, 0.0, period);
+        let start = noise_offsets(&volume, 0.0, period, ViewOrigin::Absolute);
         assert_eq!(start, [[0.0; 3]; 2]);
-        assert_ne!(noise_offsets(&volume, 1.0, period), start);
-        let late = noise_offsets(&volume, 1.0e7, period);
+        assert_ne!(
+            noise_offsets(&volume, 1.0, period, ViewOrigin::Absolute),
+            start
+        );
+        let late = noise_offsets(&volume, 1.0e7, period, ViewOrigin::Absolute);
         assert!(
             late.iter()
                 .flatten()
@@ -673,7 +690,10 @@ mod tests {
             turbulence: 0.0,
             ..volume
         };
-        assert_eq!(noise_offsets(&calm, 50.0, period), start);
+        assert_eq!(
+            noise_offsets(&calm, 50.0, period, ViewOrigin::Absolute),
+            start
+        );
     }
 
     #[test]

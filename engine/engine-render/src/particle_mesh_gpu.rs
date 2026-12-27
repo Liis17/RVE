@@ -5,8 +5,8 @@
 
 use crate::culling::Frustum;
 use crate::particle_gpu::{
-    ParticleWork, draws, particle_stages, pod_bytes, publish_particles, record_simulation,
-    transition_depth_read_only,
+    ParticleWork, draws, offset_row, particle_stages, pod_bytes, publish_particles,
+    record_simulation, transition_depth_read_only,
 };
 use crate::terrain_foliage::mesh_gpu::vertex_input;
 use crate::*;
@@ -21,7 +21,7 @@ const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
 
-/// Push constants `particle_mesh.vert`, 48 байт. `mesh.frag` читает только `params[0]`.
+/// Push constants `particle_mesh.vert`, 64 байта. `mesh.frag` читает только `params[0]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MeshPushGpu {
@@ -31,9 +31,11 @@ struct MeshPushGpu {
     center_step: [f32; 4],
     /// (wetness, ripple_strength, индекс материала bindless, 0).
     film_material: [f32; 4],
+    /// Сдвиг базы эмиттера в координаты вида, xyz.
+    view_offset: [f32; 4],
 }
 
-const _: () = assert!(size_of::<MeshPushGpu>() == 48);
+const _: () = assert!(size_of::<MeshPushGpu>() == 64);
 
 #[derive(Clone, Copy)]
 pub(crate) struct MeshParticlePipelines {
@@ -408,10 +410,14 @@ fn record_work_draws<'a>(
         let Some(mesh_work) = &work.mesh else {
             continue;
         };
-        let (first, count) = if shadow.is_some() {
-            (mesh_work.shadow_first, mesh_work.shadow_count)
+        let (first, count, offset) = if shadow.is_some() {
+            (
+                mesh_work.shadow_first,
+                mesh_work.shadow_count,
+                mesh_work.shadow_offset,
+            )
         } else {
-            (work.draw_first, work.draw_count)
+            (work.draw_first, work.draw_count, work.view_offset)
         };
         let [x, y, z] = mesh_work.extents.center;
         for part in &mesh_work.frame.parts {
@@ -443,6 +449,7 @@ fn record_work_draws<'a>(
                     material.index() as f32,
                     0.0,
                 ],
+                view_offset: offset_row(offset),
             };
             // SAFETY: the pipeline matches the open rendering; sets, buffers and the push range
             // match its layout and stay alive until this frame's fence completes.
@@ -531,6 +538,7 @@ mod tests {
         let frame = |mesh, material: Option<usize>| ParticleEmitterFrame {
             emitter: ParticleEmitterId(0),
             transform: [[0.0; 4]; 4],
+            position: WorldPoint::default(),
             emitting: true,
             mesh: Some(ParticleMeshFrame {
                 parts: vec![ParticleMeshPart {

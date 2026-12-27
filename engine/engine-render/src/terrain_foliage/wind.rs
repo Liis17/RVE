@@ -1,21 +1,26 @@
 //! CPU mirror of the shared foliage wind shader.
 use super::Wind;
+use engine_core::position::ViewOrigin;
 /// Advected noise coordinates, reduced before converting to GPU precision.
-/// The shader wraps both lattice coordinates at the same period.
-pub(crate) fn phase(wind: Wind, time: f64) -> [f32; 2] {
+/// The shader wraps both lattice coordinates at the same period. Positions are relative to
+/// `origin`, whose own lattice coordinate is absorbed here, so gusts stay fixed in the world.
+pub(crate) fn phase(wind: Wind, time: f64, origin: ViewOrigin) -> [f32; 2] {
     let angle = wind.direction.to_radians();
-    [angle.sin(), angle.cos()].map(|direction| {
-        (f64::from(direction) * time * f64::from(wind.gust_frequency)).rem_euclid(256.) as f32
+    let [x, _, z] = origin.to_meters();
+    [(angle.sin(), x), (angle.cos(), z)].map(|(direction, origin)| {
+        ((f64::from(direction) * time - origin) * f64::from(wind.gust_frequency)).rem_euclid(256.)
+            as f32
     })
 }
-/// CPU mirror of scene_wind.glsl, also used by particle acceleration.
-pub fn velocity(wind: Wind, time: f64, position: [f32; 3]) -> [f32; 3] {
+/// CPU mirror of scene_wind.glsl, also used by particle acceleration. `position` is relative to
+/// `origin`.
+pub fn velocity(wind: Wind, time: f64, origin: ViewOrigin, position: [f32; 3]) -> [f32; 3] {
     if wind.strength == 0. {
         return [0.; 3];
     }
     let angle = wind.direction.to_radians();
     let direction = [angle.sin(), angle.cos()];
-    let phase = phase(wind, time);
+    let phase = phase(wind, time, origin);
     let q = [
         position[0] * wind.gust_frequency - phase[0],
         position[2] * wind.gust_frequency - phase[1],
@@ -51,7 +56,7 @@ pub fn displacement(
     height: f32,
     instance_height: f32,
 ) -> [f32; 3] {
-    let v = velocity(wind, time, position).map(|v| v * bend);
+    let v = velocity(wind, time, ViewOrigin::Absolute, position).map(|v| v * bend);
     let response = v.iter().map(|v| v * v).sum::<f32>().sqrt();
     let h = height.clamp(0., 1.);
     v.map(|v| v * (0.5 * instance_height / (1. + response)) * h * h)
@@ -69,8 +74,8 @@ mod tests {
         };
         let step = 1. / 60.;
         for time in [1., 100_000.] {
-            let a = phase(wind, time)[1];
-            let b = phase(wind, time + step)[1];
+            let a = phase(wind, time, ViewOrigin::Absolute)[1];
+            let b = phase(wind, time + step, ViewOrigin::Absolute)[1];
             assert!((f64::from(b - a) - step).abs() < 1e-4);
         }
         let sample = |time| displacement(wind, time, [0.3, 0., 0.7], 1., 1., 1.);

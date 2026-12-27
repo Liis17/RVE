@@ -56,9 +56,13 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cluster_params;
     mat4 previous_view_projection;
     vec4 render_params;
-#ifdef RVE_LIT_WATER_FILM
     vec4 water_time; // x: wrapped phase in radians; other frame layouts keep the same prefix
-#endif
+    vec4 wind;
+    vec4 wind_time;
+    vec4 previous_wind;
+    vec4 previous_wind_time;
+    vec4 view_origin; // xyz: world metres of the view origin; w: first ripple phase
+    vec4 ripple_phases; // the other four ripple phases of the view origin
 } frame;
 
 layout(set = 0, binding = 1) uniform texture2DArray shadow_map;
@@ -204,6 +208,13 @@ layout(set = 1, binding = 13) uniform texture2DArray terrain_far_normals;
 layout(set = 1, binding = 14) uniform texture2DArray terrain_far_weights_0;
 layout(set = 1, binding = 15) uniform texture2DArray terrain_far_weights_1;
 #endif
+
+// Positions inside the engine are relative to a view origin near the camera, so they stay exact far
+// from the world origin. The eye in the same coordinates is local_light_params.yzw.
+vec3 rve_view_eye() { return frame.local_light_params.yzw; }
+
+// Vector from the camera to the fragment in world axes, exact at any distance from the origin.
+vec3 rve_camera_relative_position() { return in_world_position - rve_view_eye(); }
 
 struct Surface {
     vec2 uv;
@@ -376,12 +387,13 @@ vec3 ripple_wave(vec3 direction, float wave_number, float phase, float slope,
 vec3 water_ripple_normal(vec3 calm_normal, float amount, vec3 position_dx, vec3 position_dy) {
     // Mix different spatial wavelengths/directions, independent of UV or object seams.
     // Integral cycle counts keep every wave continuous when the shared time phase wraps.
+    // The phases of the view origin keep the waves in place when the origin changes.
     float t = frame.water_time.x;
-    vec3 slope = ripple_wave(vec3(0.94, 0.26, 0.22), 22.0, 67.0*t, 0.21, position_dx, position_dy)
-        + ripple_wave(vec3(-0.27, 0.81, 0.52), 34.0, -103.0*t + 1.9, 0.16, position_dx, position_dy)
-        + ripple_wave(vec3(0.58, -0.76, 0.29), 52.0, 157.0*t + 3.2, 0.115, position_dx, position_dy)
-        + ripple_wave(vec3(-0.81, -0.16, 0.56), 78.0, 191.0*t + 5.1, 0.09, position_dx, position_dy)
-        + ripple_wave(vec3(0.10, 0.58, -0.81), 114.0, -263.0*t + 0.8, 0.073, position_dx, position_dy);
+    vec3 slope = ripple_wave(vec3(0.94, 0.26, 0.22), 22.0, 67.0*t + frame.view_origin.w, 0.21, position_dx, position_dy)
+        + ripple_wave(vec3(-0.27, 0.81, 0.52), 34.0, -103.0*t + 1.9 + frame.ripple_phases.x, 0.16, position_dx, position_dy)
+        + ripple_wave(vec3(0.58, -0.76, 0.29), 52.0, 157.0*t + 3.2 + frame.ripple_phases.y, 0.115, position_dx, position_dy)
+        + ripple_wave(vec3(-0.81, -0.16, 0.56), 78.0, 191.0*t + 5.1 + frame.ripple_phases.z, 0.09, position_dx, position_dy)
+        + ripple_wave(vec3(0.10, 0.58, -0.81), 114.0, -263.0*t + 0.8 + frame.ripple_phases.w, 0.073, position_dx, position_dy);
     slope -= calm_normal * dot(slope, calm_normal);
     vec3 perturbation = amount * slope;
     // No surviving ripple (e.g. at a distance): leave the original normal bit-for-bit alone.
@@ -530,7 +542,7 @@ float crown_exit(Crown crown, vec3 position, vec3 direction, float size) {
 vec2 crown_shadow(vec3 to_light) {
     if (card_push.list_offset < FAR_RANGE) return vec2(0.0, 1.0);
     Crown crown = billboard_crown();
-    vec3 view = normalize(frame.camera_position.xyz - in_world_position);
+    vec3 view = normalize(-rve_camera_relative_position());
     vec3 surface = in_world_position + view * crown_exit(crown, in_world_position, view, 1.0);
     vec3 outward = normalize((surface - crown.center) / (crown.extent * crown.extent));
     float leaves = 1.0 - LEAF_SHADE * smoothstep(0.0, 0.25, 1.0 - dot(outward, to_light));
@@ -614,7 +626,7 @@ bool rve_front_facing() {
         frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
     vec3 view = orthographic
         ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
-        : frame.camera_position.xyz - in_world_position;
+        : -rve_camera_relative_position();
     return dot(view, in_normal) >= 0.0;
 }
 #define RVE_FRONT_FACING rve_front_facing()
@@ -1126,7 +1138,7 @@ Surface terrain_surface() {
     }
     Surface result;
     result.uv = in_uv;
-    result.position = in_world_position;
+    result.position = in_world_position + frame.view_origin.xyz;
     result.albedo = albedo;
     result.opacity = 1.0;
     result.geometric_normal = geometric_normal;
@@ -1156,7 +1168,7 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
         frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
     vec3 view = orthographic
         ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
-        : safe_normalize(frame.camera_position.xyz - in_world_position, n);
+        : safe_normalize(-rve_camera_relative_position(), n);
     float facing = min(abs(dot(view, n)), 1.0);
     vec2 travel = vec2(dot(view, t), -dot(view, b))
         * (RVE_MATERIAL.emissive.w * smoothstep(0.0, 0.12, facing) / max(facing, 0.20));
@@ -1299,7 +1311,7 @@ Surface rve_default_surface() {
         result.albedo *= mix(1.0, 0.84, result.water_coverage);
     }
 #endif
-    result.position = in_world_position;
+    result.position = in_world_position + frame.view_origin.xyz;
     result.opacity = base_sample.a * RVE_MATERIAL.alpha_parameters.x;
     result.geometric_normal = geometric_normal;
     result.normal = normal;
@@ -1440,7 +1452,7 @@ void main() {
 #ifndef UNLIT
     vec3 f0 = mix(vec3(0.04), base_color, metallic);
 
-    vec3 view = safe_normalize(frame.camera_position.xyz - in_world_position, geometric_normal);
+    vec3 view = safe_normalize(-rve_camera_relative_position(), geometric_normal);
     float normal_dot_view = max(dot(normal, view), 1e-4);
 #ifdef TREE
     if (RVE_MATERIAL.tree_parameters.x > 0.5) {

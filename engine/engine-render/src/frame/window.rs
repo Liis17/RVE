@@ -60,6 +60,7 @@ impl Renderer {
                 view.anti_aliasing,
                 frame.debug_view.code(),
             ),
+            frame.origin,
             multiply_4x4(frame.camera.projection, frame.camera.view),
             frame.reset_history,
         );
@@ -160,9 +161,13 @@ impl Renderer {
             first: 0,
         };
         self.prepare_ribbons([frame.ribbons])?;
-        let ribbons = self.frames[frame_slot]
-            .write_ribbons(&instance, &device, self.physical_device, [frame.ribbons])?
-            .pass(0, frame.ribbons, self.ribbon_pipeline);
+        let ribbons = self.frames[frame_slot].write_ribbons(
+            &instance,
+            &device,
+            self.physical_device,
+            [(frame.origin, frame.ribbons)],
+        )?;
+        let ribbons = ribbons.pass(0, self.ribbon_pipeline);
         if view.anti_aliasing.is_temporal() {
             ensure_temporal_history(
                 &instance,
@@ -679,6 +684,7 @@ impl Renderer {
         let particle_works = self.particles.plan_view(
             frame.particles,
             frame.particle_step,
+            frame.origin,
             view_projection,
             frame.debug_view,
             frame.camera.position,

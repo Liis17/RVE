@@ -5,6 +5,7 @@
 
 use crate::resources::{upload_batch_capacity, upload_data_layout, upload_flush_required};
 use crate::{DEFAULT_UPLOAD_BATCH_CAPACITY, Frustum, LocalBounds, RenderError};
+use engine_core::position::{ViewOrigin, WorldPoint};
 use std::collections::BTreeMap;
 
 /// Side of a terrain chunk in cells.
@@ -245,8 +246,8 @@ pub struct TerrainFrame {
     pub compressed_preview: bool,
     /// Renderer-owned terrain identifier.
     pub id: TerrainId,
-    /// World-space translation of the terrain grid.
-    pub origin: [f32; 3],
+    /// Exact world translation of the terrain grid.
+    pub origin: WorldPoint,
     /// Whether the terrain participates in shadow passes.
     pub casts_shadow: bool,
 }
@@ -256,7 +257,7 @@ pub(crate) fn validate_terrain_frames(
     mut is_valid_id: impl FnMut(TerrainId) -> bool,
 ) -> Result<(), RenderError> {
     for frame in frames {
-        if !frame.origin.into_iter().all(f32::is_finite) {
+        if !frame.origin.to_meters().into_iter().all(f64::is_finite) {
             return Err(RenderError::InvalidConfig("terrain origin must be finite"));
         }
         if !is_valid_id(frame.id) {
@@ -877,11 +878,75 @@ impl TerrainPatch {
     }
 }
 
+/// Terrain grid placed in one view. `base` is the view position of the grid node `anchor`: cell x,
+/// height step, cell z. Every index is reduced to the anchor as an integer, so distant indices and
+/// a distant grid origin never cancel each other in `f32`. The GPU repeats the same formula.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainOrigin {
+    pub base: [f32; 3],
+    pub anchor: [i32; 3],
+}
+
+impl From<[f32; 3]> for TerrainOrigin {
+    fn from(base: [f32; 3]) -> Self {
+        Self {
+            base,
+            anchor: [0; 3],
+        }
+    }
+}
+
+impl TerrainOrigin {
+    /// Anchors the grid near `eye`. The anchor moves in whole chunks and depends on nothing but the
+    /// instance and the view, so all patches, passes and foliage of the view share it. `None` means
+    /// that the grid has no exact position and the view skips it.
+    pub(crate) fn new(
+        position: WorldPoint,
+        view: ViewOrigin,
+        eye: [f32; 3],
+        cell_size: f32,
+        height_step: f32,
+    ) -> Option<Self> {
+        if view == ViewOrigin::Absolute {
+            return position.in_view(view).map(Self::from);
+        }
+        let origin = position.relative_to(view)?;
+        let steps = [cell_size, height_step, cell_size].map(f64::from);
+        let grain = [
+            TERRAIN_CHUNK_CELLS as f64,
+            1024.0,
+            TERRAIN_CHUNK_CELLS as f64,
+        ];
+        // Far beyond any terrain index, and the difference with an index still fits i32.
+        const LIMIT: f64 = (1 << 29) as f64;
+        let anchor: [i32; 3] = std::array::from_fn(|axis| {
+            let node = (f64::from(eye[axis]) - origin[axis]) / steps[axis];
+            ((node / grain[axis]).round() * grain[axis]).clamp(-LIMIT, LIMIT) as i32
+        });
+        Some(Self {
+            base: std::array::from_fn(|axis| {
+                (origin[axis] + f64::from(anchor[axis]) * steps[axis]) as f32
+            }),
+            anchor,
+        })
+    }
+
+    /// Coordinate of the grid node `index` along `axis`.
+    pub(crate) fn at(self, axis: usize, index: i32, step: f32) -> f32 {
+        self.base[axis] + self.steps(axis, index) * step
+    }
+
+    /// Whole steps from the anchor to `index`.
+    pub(crate) fn steps(self, axis: usize, index: i32) -> f32 {
+        (i64::from(index) - i64::from(self.anchor[axis])) as f32
+    }
+}
+
 /// Camera and terrain coordinates needed by CDLOD selection and morph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TerrainView {
     pub camera: [f32; 3],
-    pub origin: [f32; 3],
+    pub origin: TerrainOrigin,
     pub cell_size: f32,
     pub lod_base_distance: f32,
     pub height_step: f32,
@@ -953,7 +1018,7 @@ fn select_terrain_patches_for_coordinates(
     leaves: &mut Vec<TerrainPatch>,
 ) {
     if !view.camera.into_iter().all(f32::is_finite)
-        || !view.origin.into_iter().all(f32::is_finite)
+        || !view.origin.base.into_iter().all(f32::is_finite)
         || !view.cell_size.is_finite()
         || view.cell_size <= 0.0
         || !view.lod_base_distance.is_finite()
@@ -1039,10 +1104,10 @@ fn select_node(
 }
 
 fn node_min_distance(x0_cell: i32, z0_cell: i32, side: u32, view: TerrainView, h_cam: f32) -> f32 {
-    let x0 = view.origin[0] + x0_cell as f32 * view.cell_size;
-    let x1 = view.origin[0] + (x0_cell as f32 + side as f32) * view.cell_size;
-    let z0 = view.origin[2] + z0_cell as f32 * view.cell_size;
-    let z1 = view.origin[2] + (z0_cell as f32 + side as f32) * view.cell_size;
+    let x0 = view.origin.at(0, x0_cell, view.cell_size);
+    let x1 = view.origin.at(0, x0_cell + side as i32, view.cell_size);
+    let z0 = view.origin.at(2, z0_cell, view.cell_size);
+    let z1 = view.origin.at(2, z0_cell + side as i32, view.cell_size);
     let dx = if view.camera[0] < x0 {
         x0 - view.camera[0]
     } else if view.camera[0] > x1 {
@@ -1200,12 +1265,13 @@ impl TerrainHeights<'_> {
 pub(crate) fn terrain_height_under_camera<'a, H: Into<TerrainHeights<'a>>>(
     chunks: impl Iterator<Item = ([i32; 2], H)>,
     camera: [f32; 3],
-    origin: [f32; 3],
+    origin: impl Into<TerrainOrigin>,
     cell_size: f32,
     height_step: f32,
 ) -> Option<f32> {
+    let origin = origin.into();
     if !camera.into_iter().all(f32::is_finite)
-        || !origin.into_iter().all(f32::is_finite)
+        || !origin.base.into_iter().all(f32::is_finite)
         || !cell_size.is_finite()
         || cell_size <= 0.0
         || !height_step.is_finite()
@@ -1213,8 +1279,8 @@ pub(crate) fn terrain_height_under_camera<'a, H: Into<TerrainHeights<'a>>>(
     {
         return None;
     }
-    let grid_x = (camera[0] - origin[0]) / cell_size;
-    let grid_z = (camera[2] - origin[2]) / cell_size;
+    let grid_x = (camera[0] - origin.base[0]) / cell_size;
+    let grid_z = (camera[2] - origin.base[2]) / cell_size;
     let mut nearest = None;
     for (coord, heights) in chunks {
         let heights: TerrainHeights<'_> = heights.into();
@@ -1223,10 +1289,10 @@ pub(crate) fn terrain_height_under_camera<'a, H: Into<TerrainHeights<'a>>>(
         }
         let step = heights.step();
         let cells = TERRAIN_CHUNK_CELLS / step;
-        let chunk_x = coord[0] as f32 * TERRAIN_CHUNK_CELLS as f32;
-        let chunk_z = coord[1] as f32 * TERRAIN_CHUNK_CELLS as f32;
-        let local_x = grid_x - chunk_x;
-        let local_z = grid_z - chunk_z;
+        let chunk_x = coord[0] * TERRAIN_CHUNK_CELLS as i32;
+        let chunk_z = coord[1] * TERRAIN_CHUNK_CELLS as i32;
+        let local_x = grid_x - origin.steps(0, chunk_x);
+        let local_z = grid_z - origin.steps(2, chunk_z);
         if (0.0..=TERRAIN_CHUNK_CELLS as f32).contains(&local_x)
             && (0.0..=TERRAIN_CHUNK_CELLS as f32).contains(&local_z)
         {
@@ -1235,7 +1301,7 @@ pub(crate) fn terrain_height_under_camera<'a, H: Into<TerrainHeights<'a>>>(
             let cell_z = (local_z.floor() as usize).min(cells - 1);
             let fx = local_x - cell_x as f32;
             let fz = local_z - cell_z as f32;
-            let q_at = |x: usize, z: usize| heights.q(x, z) as f32;
+            let q_at = |x: usize, z: usize| origin.steps(1, heights.q(x, z));
             let q00 = q_at(cell_x, cell_z);
             let q10 = q_at(cell_x + 1, cell_z);
             let q01 = q_at(cell_x, cell_z + 1);
@@ -1245,21 +1311,15 @@ pub(crate) fn terrain_height_under_camera<'a, H: Into<TerrainHeights<'a>>>(
             } else {
                 q00 * (1.0 - fz) + q01 * (fz - fx) + q11 * fx
             };
-            return Some(origin[1] + q * height_step);
+            return Some(origin.base[1] + q * height_step);
         }
 
-        let chunk_x = coord[0] * TERRAIN_CHUNK_CELLS as i32;
-        let chunk_z = coord[1] * TERRAIN_CHUNK_CELLS as i32;
-        let vertex_x = ((((camera[0] - origin[0]) / cell_size - chunk_x as f32) / step as f32)
-            .round() as i32)
-            .clamp(0, cells as i32);
-        let vertex_z = ((((camera[2] - origin[2]) / cell_size - chunk_z as f32) / step as f32)
-            .round() as i32)
-            .clamp(0, cells as i32);
+        let vertex_x = ((local_x / step as f32).round() as i32).clamp(0, cells as i32);
+        let vertex_z = ((local_z / step as f32).round() as i32).clamp(0, cells as i32);
         let gx = chunk_x + vertex_x * step as i32;
         let gz = chunk_z + vertex_z * step as i32;
-        let x = origin[0] + gx as f32 * cell_size;
-        let z = origin[2] + gz as f32 * cell_size;
+        let x = origin.at(0, gx, cell_size);
+        let z = origin.at(2, gz, cell_size);
         let dx = x - camera[0];
         let dz = z - camera[2];
         let distance_sq = dx * dx + dz * dz;
@@ -1272,7 +1332,7 @@ pub(crate) fn terrain_height_under_camera<'a, H: Into<TerrainHeights<'a>>>(
             nearest = Some(candidate);
         }
     }
-    nearest.map(|(_, _, q)| origin[1] + q as f32 * height_step)
+    nearest.map(|(_, _, q)| origin.at(1, q, height_step))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1385,14 +1445,14 @@ pub(crate) fn terrain_patch_bounds(
 ) -> Option<LocalBounds> {
     let range = height_ranges.node_range(coord, patch)?;
     let min = [
-        view.origin[0] + patch.x0 as f32 * view.cell_size,
-        view.origin[1] + range.min_q as f32 * view.height_step,
-        view.origin[2] + patch.z0 as f32 * view.cell_size,
+        view.origin.at(0, patch.x0, view.cell_size),
+        view.origin.at(1, range.min_q, view.height_step),
+        view.origin.at(2, patch.z0, view.cell_size),
     ];
     let max = [
-        view.origin[0] + patch.x1() as f32 * view.cell_size,
-        view.origin[1] + range.max_q as f32 * view.height_step,
-        view.origin[2] + patch.z1() as f32 * view.cell_size,
+        view.origin.at(0, patch.x1(), view.cell_size),
+        view.origin.at(1, range.max_q, view.height_step),
+        view.origin.at(2, patch.z1(), view.cell_size),
     ];
     Some(LocalBounds { min, max })
 }
@@ -1448,16 +1508,17 @@ pub(crate) fn canonical_terrain_vertex(
     chunk_coord: [i32; 2],
     local_cell: [i32; 2],
     q: i32,
-    origin: [f32; 3],
+    origin: impl Into<TerrainOrigin>,
     cell_size: f32,
     height_step: f32,
 ) -> [f32; 3] {
+    let origin = origin.into();
     let gx = chunk_coord[0] * TERRAIN_CHUNK_CELLS as i32 + local_cell[0];
     let gz = chunk_coord[1] * TERRAIN_CHUNK_CELLS as i32 + local_cell[1];
     [
-        origin[0] + gx as f32 * cell_size,
-        origin[1] + q as f32 * height_step,
-        origin[2] + gz as f32 * cell_size,
+        origin.at(0, gx, cell_size),
+        origin.at(1, q, height_step),
+        origin.at(2, gz, cell_size),
     ]
 }
 
@@ -2482,7 +2543,7 @@ mod tests {
             layer: 0,
             compressed_preview: false,
             id: TerrainId(1),
-            origin: [0.0, -2.0, 3.0],
+            origin: WorldPoint::from_meters([0.0, -2.0, 3.0]),
             casts_shadow: true,
         }];
         assert!(validate_terrain_frames(&valid, |id| id == TerrainId(1)).is_ok());
@@ -2492,7 +2553,7 @@ mod tests {
         ));
 
         let mut invalid_origin = valid;
-        invalid_origin[0].origin[1] = f32::NAN;
+        invalid_origin[0].origin = WorldPoint::Meters([0.0, f32::NAN, 0.0]);
         assert!(matches!(
             validate_terrain_frames(&invalid_origin, |_| true),
             Err(RenderError::InvalidConfig(_))
@@ -2601,7 +2662,7 @@ mod tests {
     fn terrain_view(camera: [f32; 3], cell_size: f32, lod_base_distance: f32) -> TerrainView {
         TerrainView {
             camera,
-            origin: [0.0, 0.0, 0.0],
+            origin: [0.0; 3].into(),
             cell_size,
             lod_base_distance,
             height_step: 1.0 / 64.0,
@@ -3119,8 +3180,8 @@ mod tests {
             })
             .expect("selection covers the sampled terrain point");
         let point = [
-            view.origin[0] + x * view.cell_size,
-            view.origin[2] + z * view.cell_size,
+            view.origin.base[0] + x * view.cell_size,
+            view.origin.base[2] + z * view.cell_size,
         ];
         let width = selected.grid_width();
         let triangle_height = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
@@ -3331,7 +3392,7 @@ mod tests {
     #[test]
     fn terrain_actual_edges_match_bit_exactly_in_all_orientations_and_lod_pairs() {
         let view = TerrainView {
-            origin: [13.25, -5.5, 2.75],
+            origin: [13.25, -5.5, 2.75].into(),
             camera: [-5_000_000.0, 100.0, 4_000_000.0],
             cell_size: 0.7,
             lod_base_distance: 60.0,
@@ -3434,7 +3495,7 @@ mod tests {
             .collect::<Vec<_>>();
         let view = TerrainView {
             camera: [0.0, 40.0, 0.0],
-            origin: [17.25, -3.0, 9.75],
+            origin: [17.25, -3.0, 9.75].into(),
             cell_size: 0.7,
             lod_base_distance: 40.0,
             height_step: 1.0 / 64.0,
@@ -3677,7 +3738,7 @@ mod tests {
             .unwrap();
             let view = TerrainView {
                 camera,
-                origin: [0.0; 3],
+                origin: [0.0; 3].into(),
                 cell_size: 1.0,
                 lod_base_distance: 60.0,
                 height_step: 0.01,

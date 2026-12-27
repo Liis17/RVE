@@ -56,6 +56,7 @@ use super::{
     validate_texture_extent, validate_texture_role,
 };
 use ash::vk::{self, Handle as _};
+use engine_core::position::ViewOrigin;
 use std::time::{Duration, Instant};
 use std::{
     collections::HashSet,
@@ -1788,6 +1789,9 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
         projection[0][0] = if aspect >= 1.0 { 1.0 / aspect } else { 1.0 };
         projection[1][1] = if aspect < 1.0 { aspect } else { 1.0 };
         let frame = Frame {
+            origin: ViewOrigin::Absolute,
+            light_positions: &[],
+            probe_draws: &[],
             scene_time: 0.0,
             wind: Default::default(),
             particles: &[],
@@ -2287,6 +2291,7 @@ fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
     let draw = |mesh, casts_shadow| DrawCommand {
+        position: None,
         layer: 0,
         is_static: false,
         wetness: None,
@@ -2317,6 +2322,7 @@ fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
 #[test]
 fn shadow_culling_uses_the_current_cascade_frustum() {
     let draw = DrawCommand {
+        position: None,
         layer: 0,
         is_static: false,
         wetness: None,
@@ -2367,6 +2373,7 @@ fn shadow_array_has_four_depth_layers_and_tracks_sample_layout_dependencies() {
 #[test]
 fn draw_validation_rejects_unknown_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        position: None,
         layer: 0,
         is_static: false,
         wetness: None,
@@ -2876,6 +2883,7 @@ fn foliage_requests_the_depth_prepass_except_in_overdraw_view() {
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {
+        position: None,
         layer: 0,
         is_static: false,
         wetness: None,
@@ -3028,6 +3036,7 @@ fn derivative_tangent_basis_maps_v_down_texels_and_preserves_mirrored_orientatio
 #[test]
 fn draw_validation_rejects_destroyed_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        position: None,
         layer: 0,
         is_static: false,
         wetness: None,
@@ -3302,6 +3311,7 @@ fn push_constants_hold_lod_and_shadow_layer() {
 
 fn instance_draw(model: [[f32; 4]; 4], previous_model: Option<[[f32; 4]; 4]>) -> DrawCommand {
     DrawCommand {
+        position: None,
         layer: 0,
         is_static: false,
         wetness: None,
@@ -3508,6 +3518,9 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     };
     let cascades = [matrix(17.0), matrix(33.0), matrix(49.0), matrix(65.0)];
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: &[],
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
@@ -3538,7 +3551,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         joint_palettes: &[],
     };
     let values = floats(&frame_uniform_bytes(&frame).unwrap());
-    assert_eq!(FRAME_UNIFORMS_SIZE, 800);
+    assert_eq!(FRAME_UNIFORMS_SIZE, 832);
     let view_projection = perspective_projection();
     assert_eq!(&values[0..16], view_projection.as_flattened());
     assert_eq!(
@@ -3559,7 +3572,9 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     assert_eq!(&values[104..108], &[7.0, 8.0, 9.0, 0.0]);
     assert_eq!(&values[108..112], &[1.0, 1.0 / 2048.0, 4.0, 0.0]);
     assert_eq!(&values[112..116], &[10.0, 11.0, 12.0, 0.0]);
-    assert_eq!(&values[136..140], &[0.0; 4]);
+    // Глаз в координатах вида; в абсолютном виде он совпадает с мировым.
+    assert_eq!(&values[136..140], &[0.0, 10.0, 11.0, 12.0]);
+    assert_eq!(&values[200..208], &[0.0; 8]);
     assert_eq!(&values[140..156], IDENTITY.as_flattened());
     assert!((values[156] - 0.1).abs() < 1e-5);
     assert!((values[157] - 20.0).abs() < 1e-3);
@@ -3586,6 +3601,14 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         // Без прошлого кадра вида ветер деревьев не создаёт скорости.
         assert_eq!(&uploaded[184..192], &uploaded[192..200]);
     }
+
+    let eye = engine_core::position::WorldPosition::from_meters([1e7, 0.0, 0.0]).unwrap();
+    let origin = ViewOrigin::around(eye);
+    let meters = origin.to_meters()[0];
+    let far = floats(&frame_uniform_bytes(&Frame { origin, ..frame }).unwrap());
+    assert_eq!(far[112], (meters + 10.0) as f32);
+    assert_eq!(&far[136..140], &values[136..140]);
+    assert_eq!(&far[200..203], &[meters as f32, 0.0, 0.0]);
 
     let normals = Frame {
         debug_view: DebugView::Normals,
@@ -3618,10 +3641,13 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
         debug_view: 0,
     };
     let mut state = super::temporal::TemporalState::default();
-    let first = state.plan(key, previous, false);
+    let first = state.plan(key, ViewOrigin::Absolute, previous, false);
     state.submitted(first);
-    let plan = state.plan(key, current, false);
+    let plan = state.plan(key, ViewOrigin::Absolute, current, false);
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: &[],
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
@@ -3677,7 +3703,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
     assert_eq!(values[186], 0.0);
     assert_eq!(
         &values[192..200],
-        super::tree::wind_uniform(previous_wind, 32.0)
+        super::tree::wind_uniform(previous_wind, 32.0, ViewOrigin::Absolute)
     );
     assert_eq!(&values[0..16], current.as_flattened());
     assert_eq!(&values[160..176], previous.as_flattened());
@@ -3697,6 +3723,9 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
         assert!(
             matches!(
                 frame_uniform_bytes(&Frame {
+                    origin: ViewOrigin::Absolute,
+                    light_positions: &[],
+                    probe_draws: &[],
                     scene_time: 0.0,
                     wind: Default::default(),
                     particles: &[],
@@ -3736,6 +3765,9 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
     invalid[2][1] = f32::NAN;
     let invalid_cascades = [invalid];
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: &[],
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
@@ -3775,6 +3807,9 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
 fn frame_uniforms_reject_more_than_four_shadow_cascades() {
     let too_many = [IDENTITY; 5];
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: &[],
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],

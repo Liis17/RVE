@@ -64,6 +64,7 @@ impl Renderer {
                     view.anti_aliasing,
                     frame.debug_view.code(),
                 ),
+                frame.origin,
                 multiply_4x4(frame.camera.projection, frame.camera.view),
                 frame.reset_history,
             );
@@ -786,6 +787,7 @@ impl Renderer {
             particle_works.push(self.particles.plan_view(
                 entry.1.particles,
                 entry.1.particle_step,
+                entry.1.origin,
                 multiply_4x4(entry.1.camera.projection, entry.1.camera.view),
                 entry.1.debug_view,
                 entry.1.camera.position,
@@ -804,7 +806,9 @@ impl Renderer {
             &instance,
             &device,
             self.physical_device,
-            rendered.iter().map(|entry| entry.1.ribbons),
+            rendered
+                .iter()
+                .map(|entry| (entry.1.origin, entry.1.ribbons)),
         )?;
         let ribbon_pipeline = self.ribbon_pipeline;
         let shadow_image = self
@@ -974,7 +978,7 @@ impl Renderer {
                             terrain: &terrain_draws[index],
                             particles,
                             mesh_particles,
-                            ribbons: ribbons.pass(index, frame.ribbons, ribbon_pipeline),
+                            ribbons: ribbons.pass(index, ribbon_pipeline),
                             stats: &draw_stats,
                         },
                         *tonemap_set,

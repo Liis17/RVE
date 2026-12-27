@@ -51,6 +51,7 @@ layout(set = 1, binding = 12) uniform utexture2DArray terrain_far_heights;
 layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
+    ivec4 anchor; // cell x, height step, cell z at the origin
 } terrain_push;
 
 #else
@@ -109,6 +110,7 @@ layout(set = 1, binding = 12) uniform utexture2DArray terrain_far_heights;
 layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
+    ivec4 anchor; // cell x, height step, cell z at the origin
 } terrain_push;
 #endif
 
@@ -135,12 +137,14 @@ int terrain_height(uint chunk_slot, ivec2 local_cell) {
     return terrain_chunk_table.chunks[chunk_slot].base + int(stored);
 }
 
+// Indices are reduced to the anchor near the camera as integers, before any float rounding, so
+// neighbouring patches still compute a shared vertex identically.
 vec3 terrain_world_position(ivec2 global_cell, int q) {
     vec2 horizontal = terrain_push.origin_cell_size.xz
-        + vec2(global_cell) * terrain_push.origin_cell_size.w;
+        + vec2(global_cell - terrain_push.anchor.xz) * terrain_push.origin_cell_size.w;
     return vec3(
         horizontal.x,
-        terrain_push.origin_cell_size.y + float(q) * terrain_push.height_lod_camera_shadow.x,
+        terrain_push.origin_cell_size.y + float(q - terrain_push.anchor.y) * terrain_push.height_lod_camera_shadow.x,
         horizontal.y
     );
 }
@@ -187,7 +191,7 @@ void main() {
         if (edge_mode == 1) {
             morph = 1.0;
         } else {
-            vec3 camera = frame.camera_position.xyz;
+            vec3 camera = frame.local_light_params.yzw;
             vec3 delta = current_world - camera;
             float distance_to_camera = sqrt(
                 delta.x * delta.x + delta.z * delta.z

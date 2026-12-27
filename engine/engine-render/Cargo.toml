@@ -8,6 +8,7 @@ license.workspace = true
 dlss = []
 
 [dependencies]
+engine-core = { path = "../engine-core" }
 engine-assets = { path = "../engine-assets", default-features = false }
 ash.workspace = true
 libloading.workspace = true

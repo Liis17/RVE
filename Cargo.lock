@@ -1369,6 +1369,7 @@ version = "0.48.1"
 dependencies = [
  "ash",
  "engine-assets",
+ "engine-core",
  "engine-platform",
  "libloading 0.9.0",
  "log",

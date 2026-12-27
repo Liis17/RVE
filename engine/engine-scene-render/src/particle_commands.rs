@@ -1,15 +1,16 @@
 //! Очередь команд эмиттеров между тиком скриптов и кадром рендера.
 
-use engine_scene::World;
 use engine_scene::world::ParticleCommand;
+use engine_scene::{World, WorldPoint};
 
 /// Сколько выбросов одного эмиттера из разных мест ждёт кадра; более новые отбрасываются.
 const MAX_PENDING_BURSTS: usize = 64;
 
-/// Команда эмиттеру и мировая матрица объекта в тике, где скрипт её отдал.
+/// Команда эмиттеру, точная позиция и мировая матрица объекта в тике, где скрипт её отдал.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacedParticleCommand {
     pub command: ParticleCommand,
+    pub position: WorldPoint,
     pub transform: [[f32; 4]; 4],
 }
 
@@ -32,9 +33,13 @@ impl ParticleCommandQueue {
         self.0
             .retain(|placed| world.object(target(placed.command)).is_some());
         for command in commands {
-            if let Some(matrix) = world.world_matrix(target(command)) {
+            let object = target(command);
+            if let Some(matrix) = world.world_matrix(object)
+                && let Some(position) = world.world_point(object)
+            {
                 self.push(PlacedParticleCommand {
                     command,
+                    position,
                     transform: matrix.to_cols_array_2d(),
                 });
             }
@@ -55,6 +60,7 @@ impl ParticleCommandQueue {
             ParticleCommand::Restart { .. } => self.0.retain(|other| !same(other)),
             ParticleCommand::Burst { count, .. } => {
                 if let Some(last) = self.0.iter_mut().rev().find(|other| same(other))
+                    && last.position == placed.position
                     && last.transform == placed.transform
                     && let ParticleCommand::Burst { count: total, .. } = &mut last.command
                 {
@@ -94,7 +100,7 @@ fn target(command: ParticleCommand) -> engine_scene::ObjectHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_scene::{ObjectHandle, SceneDocument};
+    use engine_scene::{ObjectHandle, SceneDocument, WorldPosition};
     use glam::Vec3;
 
     fn world() -> (World, ObjectHandle) {
@@ -137,6 +143,18 @@ mod tests {
         burst_at(&mut queue, &mut world, fx, 5.0);
         let burst = |count| ParticleCommand::Burst { object: fx, count };
         assert_eq!(places(&queue), [(burst(6), 1.0), (burst(3), 5.0)]);
+
+        // f32 на 10 000 км не различает сантиметр, точная позиция — различает.
+        let far = WorldPosition::from_meters([1e7, 0.0, 0.0]).unwrap();
+        let mut exact = ParticleCommandQueue::default();
+        for shift in [0.0, 0.01] {
+            let place = far.translated([shift, 0.0, 0.0]).unwrap();
+            world.set_exact_world_position(fx, place).unwrap();
+            world.recalculate_world_matrices();
+            exact.push_tick(&world, [burst(1)]);
+        }
+        assert_eq!(exact.iter().count(), 2);
+        burst_at(&mut queue, &mut world, fx, 5.0);
 
         let restart = ParticleCommand::Restart { object: fx };
         queue.push_tick(&world, [restart, burst(2)]);

@@ -53,6 +53,7 @@ pub fn decal(
 ) -> engine_render::Decal {
     engine_render::Decal {
         model: instance.model.to_cols_array_2d(),
+        position: instance.position,
         size: instance.decal.size,
         base_color: material.base_color,
         texture: material.texture,
@@ -68,7 +69,7 @@ pub fn reflection_probe(
     engine_render::ReflectionProbe {
         scene: probe.scene,
         key: probe.object.to_abi().expect("live scene object"),
-        center: probe.center.to_array(),
+        center: probe.position,
         axes: probe.axes.to_cols_array_2d(),
         half_extents: probe.half_extents.to_array(),
         sphere: probe.sphere,

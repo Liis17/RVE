@@ -1,4 +1,5 @@
-//! Ленты кадра: полосы вдоль сплайнов и следы. Геометрия в мировых координатах строится на CPU,
+//! Ленты кадра: полосы вдоль сплайнов и следы. Геометрия строится на CPU от точной опоры ленты,
+//! переносится в координаты вида,
 //! копируется в буферы слота и рисуется с альфа-смешиванием без записи глубины и velocity.
 
 use crate::*;
@@ -12,7 +13,7 @@ const FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.ribbon");
 /// Сдвиг глубины лент на поверхности (константа, наклон): прижатая лента не мерцает.
 const SURFACE_DEPTH_BIAS: (f32, f32) = (-16.0, -2.0);
 
-/// Вершина ленты в мировых координатах. Цвет умножает albedo и emissive, альфа — непрозрачность.
+/// Вершина ленты в мировых осях относительно [`RibbonDraw::position`]. Цвет умножает albedo и emissive, альфа — непрозрачность.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RibbonVertex {
@@ -42,8 +43,13 @@ pub struct RibbonDraw {
     pub material: Option<MaterialId>,
     pub first_index: u32,
     pub index_count: u32,
+    /// Вершины ленты; ленты вида их не делят.
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    /// Точная опора вершин и центра: геометрия не зависит от камеры.
+    pub position: WorldPoint,
     pub group: RibbonGroup,
-    /// Центр ленты; внутри группы дальние рисуются первыми.
+    /// Центр ленты от опоры; внутри группы дальние рисуются первыми.
     pub center: [f32; 3],
 }
 
@@ -79,23 +85,25 @@ pub(crate) struct WrittenRibbons {
     vertex_buffer: vk::Buffer,
     index_buffer: vk::Buffer,
     bases: Vec<RibbonBase>,
+    /// Ленты каждого вида с центрами в его координатах.
+    draws: Vec<Vec<RibbonDraw>>,
 }
 
 impl WrittenRibbons {
     /// `None`, если вид не рисует лент.
-    pub(crate) fn pass<'a>(
+    pub(crate) fn pass(
         &self,
         view: usize,
-        ribbons: RibbonFrame<'a>,
         pipeline: Option<vk::Pipeline>,
-    ) -> Option<RibbonPass<'a>> {
-        let pipeline = pipeline.filter(|_| !ribbons.draws.is_empty())?;
+    ) -> Option<RibbonPass<'_>> {
+        let draws = &self.draws[view];
+        let pipeline = pipeline.filter(|_| !draws.is_empty())?;
         Some(RibbonPass {
             pipeline,
             vertex_buffer: self.vertex_buffer,
             index_buffer: self.index_buffer,
             base: self.bases[view],
-            draws: ribbons.draws,
+            draws,
         })
     }
 }
@@ -125,6 +133,10 @@ pub(crate) fn validate_ribbons<T>(
         if end > ribbons.indices.len() as u64 || !draw.index_count.is_multiple_of(3) {
             return Err(RenderError::InvalidMesh("диапазон индексов ленты неверен"));
         }
+        let end = u64::from(draw.first_vertex) + u64::from(draw.vertex_count);
+        if end > ribbons.vertices.len() as u64 {
+            return Err(RenderError::InvalidMesh("диапазон вершин ленты неверен"));
+        }
         let material = draw.material.map_or(DEFAULT_MATERIAL, |id| id.0);
         if !materials.get(material).is_some_and(Option::is_some) {
             return Err(RenderError::InvalidMaterial(
@@ -135,12 +147,28 @@ pub(crate) fn validate_ribbons<T>(
     Ok(())
 }
 
-/// Складывает ленты видов подряд; индексы видов считаются от своей первой вершины.
+/// Ленты всех видов, сложенные подряд.
+#[derive(Default)]
+struct PackedRibbons {
+    vertices: Vec<RibbonVertex>,
+    indices: Vec<u32>,
+    bases: Vec<RibbonBase>,
+    draws: Vec<Vec<RibbonDraw>>,
+}
+
+/// Складывает ленты видов подряд и переносит их от опор в координаты каждого вида; индексы видов
+/// считаются от своей первой вершины. Лента без точной опоры в точный вид не попадает.
 fn pack_ribbons<'a>(
-    views: impl IntoIterator<Item = RibbonFrame<'a>>,
-) -> (Vec<RibbonVertex>, Vec<u32>, Vec<RibbonBase>) {
-    let (mut vertices, mut indices, mut bases) = (Vec::new(), Vec::new(), Vec::new());
-    for view in views {
+    views: impl IntoIterator<Item = (ViewOrigin, RibbonFrame<'a>)>,
+) -> PackedRibbons {
+    let PackedRibbons {
+        mut vertices,
+        mut indices,
+        mut bases,
+        mut draws,
+    } = PackedRibbons::default();
+    for (origin, view) in views {
+        let first = vertices.len();
         bases.push(RibbonBase {
             vertex: vertices.len() as i32,
             index: indices.len() as u32,
@@ -149,8 +177,28 @@ fn pack_ribbons<'a>(
             vertices.extend_from_slice(view.vertices);
             indices.extend_from_slice(view.indices);
         }
+        let place = |draw: &RibbonDraw| {
+            let offset = draw.position.relative_to(origin)?;
+            let shift = |point: [f32; 3]| -> [f32; 3] {
+                std::array::from_fn(|axis| (offset[axis] + f64::from(point[axis])) as f32)
+            };
+            let start = first + draw.first_vertex as usize;
+            for vertex in &mut vertices[start..start + draw.vertex_count as usize] {
+                vertex.position = shift(vertex.position);
+            }
+            Some(RibbonDraw {
+                center: shift(draw.center),
+                ..*draw
+            })
+        };
+        draws.push(view.draws.iter().filter_map(place).collect());
     }
-    (vertices, indices, bases)
+    PackedRibbons {
+        vertices,
+        indices,
+        bases,
+        draws,
+    }
 }
 
 /// Ленты группы от дальних к ближним.
@@ -187,12 +235,18 @@ impl FrameResources {
         instance: &ash::Instance,
         device: &ash::Device,
         physical_device: vk::PhysicalDevice,
-        views: impl IntoIterator<Item = RibbonFrame<'a>>,
+        views: impl IntoIterator<Item = (ViewOrigin, RibbonFrame<'a>)>,
     ) -> Result<WrittenRibbons, RenderError> {
-        let (vertices, indices, bases) = pack_ribbons(views);
+        let PackedRibbons {
+            vertices,
+            indices,
+            bases,
+            draws,
+        } = pack_ribbons(views);
         if indices.is_empty() {
             return Ok(WrittenRibbons {
                 bases,
+                draws,
                 ..WrittenRibbons::default()
             });
         }
@@ -221,6 +275,7 @@ impl FrameResources {
             vertex_buffer: handle(&self.ribbon_vertices)?,
             index_buffer: handle(&self.ribbon_indices)?,
             bases,
+            draws,
         })
     }
 }
@@ -546,6 +601,9 @@ mod tests {
             material: None,
             first_index: 0,
             index_count: 3,
+            first_vertex: 0,
+            vertex_count: 3,
+            position: WorldPoint::default(),
             group,
             center: [x, 0.0, 0.0],
         }
@@ -605,6 +663,10 @@ mod tests {
                 ..good[0]
             },
             RibbonDraw {
+                first_vertex: 1,
+                ..good[0]
+            },
+            RibbonDraw {
                 material: Some(MaterialId(1)),
                 ..good[0]
             },
@@ -648,19 +710,60 @@ mod tests {
             draws: &draws,
         };
         let views = [ribbons, RibbonFrame::default(), ribbons];
-        let (packed, indices, bases) = pack_ribbons(views);
+        let PackedRibbons {
+            vertices: packed,
+            indices,
+            bases,
+            draws,
+        } = pack_ribbons(views.map(|view| (ViewOrigin::Absolute, view)));
         assert_eq!((packed.len(), indices.len()), (6, 6));
         let base = |vertex, index| RibbonBase { vertex, index };
         assert_eq!(bases, [base(0, 0), base(3, 3), base(3, 3)]);
         let written = WrittenRibbons {
             bases,
+            draws,
             ..WrittenRibbons::default()
         };
         let pipeline = Some(vk::Pipeline::null());
+        assert_eq!(written.pass(2, pipeline).unwrap().base, base(3, 3));
+        assert!(written.pass(1, pipeline).is_none());
+    }
+
+    /// Одна лента в двух удалённых видах: вершины у глаза точные, а исходная геометрия общая.
+    #[test]
+    fn ribbons_move_to_each_view_and_skip_exact_views_without_a_position() {
+        let far = |meters: f64| {
+            engine_core::position::WorldPosition::from_meters([meters, 0.0, 0.0]).unwrap()
+        };
+        let vertices = [vertex(0.0), vertex(0.01), vertex(1.0)];
+        let draws = [RibbonDraw {
+            position: WorldPoint::Exact(far(1e7)),
+            ..draw(RibbonGroup::Surface, 0.5)
+        }];
+        let ribbons = RibbonFrame {
+            vertices: &vertices,
+            indices: &[0, 1, 2],
+            draws: &draws,
+        };
+        let origins = [1e7, 1e7 - 1024.0].map(|eye| ViewOrigin::around(far(eye)));
+        let packed = pack_ribbons(origins.map(|origin| (origin, ribbons)));
+        let x = |index: usize| packed.vertices[index].position[0];
+        assert!((x(1) - x(0) - 0.01).abs() < 1e-4);
+        assert_eq!(x(3) - x(0), 1024.0);
+        assert_eq!(packed.draws[0][0].center[0], x(0) + 0.5);
+
+        let lost = [RibbonDraw {
+            position: WorldPoint::from_meters([1e20, 0.0, 0.0]),
+            ..draws[0]
+        }];
+        let ribbons = RibbonFrame {
+            draws: &lost,
+            ..ribbons
+        };
+        let packed = pack_ribbons([(origins[0], ribbons), (ViewOrigin::Absolute, ribbons)]);
         assert_eq!(
-            written.pass(2, views[2], pipeline).unwrap().base,
-            base(3, 3)
+            packed.draws.iter().map(Vec::len).collect::<Vec<_>>(),
+            [0, 1]
         );
-        assert!(written.pass(1, views[1], pipeline).is_none());
     }
 }

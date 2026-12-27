@@ -933,6 +933,7 @@ mod tests {
 
     fn draw(model: [[f32; 4]; 4]) -> DrawCommand {
         DrawCommand {
+            position: None,
             layer: 0,
             is_static: false,
             wetness: None,

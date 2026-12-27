@@ -3,6 +3,7 @@
 #[cfg(windows)]
 use ash::vk::Handle as _;
 use ash::{Entry, vk};
+use engine_core::position::{ViewOrigin, WorldPoint};
 
 /// Версия крейта (SemVer).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -301,7 +302,7 @@ const SHADOW_INSTANCE_BINDING: u32 = 1;
 /// Привязка данных ветра в shadow-пайплайнах дерева.
 const SHADOW_TREE_BINDING: u32 = 2;
 const FRAME_UNIFORMS_SIZE: usize =
-    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 14 * size_of::<[f32; 4]>();
+    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 16 * size_of::<[f32; 4]>();
 const MATERIAL_UNIFORMS_SIZE: usize = 6 * size_of::<[f32; 4]>();
 const USER_MATERIAL_UNIFORMS_SIZE: usize = 16 * size_of::<[f32; 4]>();
 const LOCAL_LIGHT_GPU_SIZE: usize = 7 * size_of::<[f32; 4]>();
@@ -678,6 +679,9 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod view_origin_tests;
 
 #[cfg(test)]
 mod fxaa_reference_tests;
