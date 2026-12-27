@@ -29,6 +29,10 @@ For source patches, `pitch` is greater than zero and at most 4. Use a `spatial_b
 | min_distance, max_distance | number | 1, 30 | For spatial playback require 0 < min_distance < max_distance |
 | params | table | Empty | Up to 64 named finite event inputs |
 
+## Precise emitters
+
+`rve.audio.play64(path, {position = point})` takes an XYZ table in metres. `rve.audio.play(path, {position64 = point})` also accepts a precise point. Supply only one position field. `rve.audio.set_voice_position64(voice, point)` pins a spatial voice and cancels tracking. A fixed position and `follow` are mutually exclusive. Stream, fade, volume and attenuation retain their existing behavior.
+
 ## Reference
 
 ### object:get_audio_source

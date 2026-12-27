@@ -277,7 +277,7 @@ steam_audio_macos = "Plugins/libphonon.dylib"
 | `max_clients` | u32 | 8 | 1–64 clients |
 | `tick_hz` | u32 | 30 | 1–240 network ticks per second |
 | `timeout_ms` | u32 | 10000 | 1000–120000 milliseconds |
-| `position_step` | float | 0.01 | 0.00001–1, rounding error ≤ half a step |
+| `position_step` | float | 0.01 | 0.00001–1 metre. Match both peers. See [protocol 4 encoding and storage precision](../networking/replication.md#position-encoding-in-protocol-4) |
 | `interest_radius` | float | 0 | Nonnegative, zero disables distance filtering |
 
 ```toml

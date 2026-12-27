@@ -8,7 +8,11 @@ See [ribbons and trails](../../scenes/ribbons.md) for the components and their l
 
 Settings are visible to later calls in the same callback. Points and commands are applied in the order of the calls when the callback ends, after the settings. Up to 256 trail commands fit in one callback. The calls work on a dedicated server, where nothing is drawn.
 
-These methods require script ABI 41. Older hosts reject ABI 41 modules at load time. If a compatible host omits a callback, the corresponding method returns `RibbonError::Unavailable`.
+Ribbon and trail methods first appeared in ABI 41. Precise trail points require ABI 42. Older hosts reject newer modules at load time. If a compatible host omits a callback, the corresponding method returns `RibbonError::Unavailable`.
+
+## Precise trail points
+
+Use `object.add_trail_point64(ctx, [x, y, z], normal)` with `[f64; 3]` and a `Vec3` normal on ABI 42. This uses the same active-object and `points` source requirements as the original method.
 
 ## Reference
 

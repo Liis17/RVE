@@ -6,6 +6,22 @@ Find objects, edit hierarchy and transforms, and request scene transitions.
 
 Object tables have a string `name` and optional string `id`. Keep the original table. Copying its fields loses identity. Transform fields `position`, `rotation` (Euler degrees) and `scale` are local. Assign whole `{x=0,y=0,z=0}` vectors after editing. World queries include the parent transform.
 
+## Precise positions in metres
+
+Use `object:get_local_position64()` and `object:get_world_position64()` for XYZ tables of Lua numbers. They return `nil` when the precise position is unavailable. `object:set_local_position64(point)` and `object:set_world_position64(point)` return a boolean. Non-finite coordinates and values outside the world range raise an error before staging. Static objects reject motion. A pending object has no readable pose. The translation in `object:world_matrix()` remains single precision. Use `get_world_position64` to measure small movements far from the origin.
+
+```lua
+local p = self.object:get_world_position64()
+if p then
+    p.x = p.x + 0.01
+    assert(self.object:set_world_position64(p))
+end
+```
+
+Local getters see earlier local writes in this call. World getters read committed transforms, including the current parent chain. The engine commits all local poses first, then applies hierarchy and world edits in request order. A world write therefore wins over a local write even when the local call came later. A failed conversion through a singular parent rolls back the whole callback, including queued spawns and physics commands. A valid local offset can still be stored when the absolute position cannot be computed.
+
+Legacy transform writes preserve each axis that matches the pending local float value bit for bit. Legacy world writes first compare each axis with the matrix translation shown when the request was staged. A match restores that committed precise axis, even after a parent moved or a precise world write was queued. Otherwise a match with the current matrix translation keeps the current precise axis. A different float explicitly replaces it. An exact setter always replaces all three axes.
+
 ## Reference
 
 ### Component keys
@@ -16,6 +32,7 @@ Unknown keys return false. Use `script:<path>` or `transform`, `camera`, `mesh_r
 
 | Field | Type | Default | Meaning and limits |
 |---|---|---|---|
+| `position64` | XYZ table | prefab | Precise local root position in metres, including under a parent. Supplying `position` as well raises an error. |
 | position, rotation, scale | vector tables | prefab | Finite local coordinates, Euler degrees and scale |
 | velocity | vector table | no override | Initial velocity for a dynamic body |
 | name, id | strings | no override | Root name and unique ID |
@@ -209,7 +226,7 @@ Returns a local Transform userdata snapshot. Unavailable state gives nil.
 |---|---|---|---|
 | None | — | — | — |
 
-Returns a 16-number phase snapshot with translation at indices 13–15. Unavailable state gives nil.
+Returns a 16-number phase snapshot with single-precision translation at indices 13–15. For precise translation use [`object:get_world_position64()`](#precise-positions-in-metres). Unavailable state gives nil.
 
 ### `object:get_world_position`
 

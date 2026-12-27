@@ -10,6 +10,10 @@ Point indices start at 1. A point is a table with `position` and optional `in_ta
 
 An error in the callback discards its spline edits together with its other changes. Wrong types, unknown fields, nonfinite numbers and indices outside the list raise an error. An object that no longer exists, or was spawned in the same callback, gives false or nil.
 
+## Precise samples
+
+`object:spline_sample64(t)` and `object:spline_sample_distance64(distance)` return the usual sample table with a precise XYZ `position`, or `nil` for an empty curve. Sampling uses pending curve edits and the committed world transform, including parent rotation and scale. The absolute point is in metres. Control points, tangent, length, distance and parameter retain single precision.
+
 ## Reference
 
 ### `object:get_spline`
