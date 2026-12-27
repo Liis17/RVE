@@ -721,6 +721,7 @@ pub(crate) fn scripts_thread(
         let sync_started = Instant::now();
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
             let mut commands = scripts.drain_physics_commands();
+            spawn_physics.insert_returned(sync, &mut world);
             let mut changes = std::mem::take(&mut spawn_physics.changes);
             match sync.sync_world_commands(&mut world) {
                 Ok(world_commands) => {

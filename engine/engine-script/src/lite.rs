@@ -3816,7 +3816,7 @@ fn physics_raycast_function(lua: &Lua, active_call: ActiveCall) -> mlua::Result<
                 return Ok(Option::<Table>::None);
             };
             result.set("object", object)?;
-            result.set("point", vector_table(lua, hit.point.to_array())?)?;
+            result.set("point", vector_table(lua, hit.point.to_vec3().to_array())?)?;
             result.set("normal", vector_table(lua, hit.normal.to_array())?)?;
             result.set("distance", hit.distance as f64)?;
             Ok(Some(result))

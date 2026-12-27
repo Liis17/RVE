@@ -36,7 +36,7 @@ pub struct SurfacePoint {
 impl SurfacePoint {
     /// `contains` must describe manifest coverage, including unloaded chunks.
     pub fn locate(
-        origin: [f32; 3],
+        origin: [f64; 3],
         x: f64,
         z: f64,
         size: f64,
@@ -59,7 +59,7 @@ impl SurfacePoint {
                         coord,
                         cell: [lx.into(), lz.into()],
                         fraction: [u, v],
-                        origin_y: origin[1].into(),
+                        origin_y: origin[1],
                         size,
                         step,
                     });
@@ -1606,8 +1606,7 @@ fn point_rect(x: i64, z: i64) -> Result<GridRect, TerrainError> {
     ))
 }
 
-fn surface_coordinate(world: f64, origin: f32, cell_size: f64) -> Option<(i64, f64)> {
-    let origin = f64::from(origin);
+fn surface_coordinate(world: f64, origin: f64, cell_size: f64) -> Option<(i64, f64)> {
     let grid = (world - origin) / cell_size;
     let nearest = grid.round();
     let edge = origin + nearest * cell_size;

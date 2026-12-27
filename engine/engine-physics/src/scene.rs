@@ -6,20 +6,23 @@ use std::sync::Arc;
 use engine_scene::{
     CharacterControllerComponent, ColliderComponent, ColliderShape,
     CombineMode as SceneCombineMode, LocalPose, LocalTransform, ObjectHandle,
-    PhysicsMaterialSettings, RigidBodyComponent, RigidBodyKind, World, WorldObject,
+    PhysicsMaterialSettings, RigidBodyComponent, RigidBodyKind, ScenePosition, World, WorldObject,
 };
-use glam::{EulerRot, Mat3, Quat, Vec3};
+use glam::{DVec3, EulerRot, Mat3, Quat, Vec3};
 
 use crate::character::{CharacterController, CharacterError};
 use crate::hull::Hull;
 use crate::world::{
     BodyChange, BodyDesc, BodyHandle, BodyKind, ColliderDesc, PHYSICS_LAYER_COUNT, PhysicsCommand,
-    PhysicsWorld, PhysicsWorldError, StepDriver,
+    PhysicsWorld, PhysicsWorldError, StepDriver, collider_bounds,
 };
 use crate::{
-    Aabb, CombineMode, GeometryError, PendingRegions, PhysicsMaterial, Pose, Shape, TriMesh,
+    CombineMode, ExactPose, ExactPosition, GeometryError, PendingRegions, PhysicsMaterial, Shape,
+    TriMesh, WorldBounds,
 };
 
+#[cfg(test)]
+mod far_tests;
 mod joints;
 pub use joints::joint_kind;
 
@@ -72,6 +75,8 @@ pub enum PhysicsSceneError {
     PhysicsWorld(PhysicsWorldError),
     MissingObject(ObjectHandle),
     InvalidObjectTransform(ObjectHandle),
+    /// Мировая позиция объекта вне диапазона точных координат: тела у него нет.
+    OutsideWorld(ObjectHandle),
     DynamicObjectMustBeRoot(ObjectHandle),
     CharacterObjectMustBeRoot(ObjectHandle),
     ConflictingComponents(ObjectHandle),
@@ -80,7 +85,9 @@ pub enum PhysicsSceneError {
     ModelPathRepeated(String),
     UnresolvedPhysicsMaterial(String),
     MissingTerrain(String),
-    TerrainBodyLimit { requested: usize },
+    TerrainBodyLimit {
+        requested: usize,
+    },
 }
 
 impl fmt::Display for PhysicsSceneError {
@@ -99,6 +106,11 @@ impl fmt::Display for PhysicsSceneError {
                     handle.index()
                 )
             }
+            Self::OutsideWorld(handle) => write!(
+                formatter,
+                "scene object {} is outside the supported world range; its physics body is disabled until it returns",
+                handle.index()
+            ),
             Self::DynamicObjectMustBeRoot(handle) => write!(
                 formatter,
                 "dynamic scene object {} must be a root",
@@ -173,8 +185,11 @@ impl PhysicsSceneDesc {
             if world.active_in_hierarchy(object.handle) != Some(true) {
                 continue;
             }
-            if let Some(body) = scene_body(world, object, &models, &mut cache)? {
-                bodies.push(body);
+            match scene_body(world, object, &models, &mut cache) {
+                Ok(body) => bodies.extend(body),
+                // О таком объекте предупредит `PhysicsSceneSync::new`.
+                Err(PhysicsSceneError::OutsideWorld(_)) => {}
+                Err(error) => return Err(error),
             }
         }
 
@@ -201,7 +216,11 @@ impl PhysicsSceneDesc {
             if object.terrain.is_none() || scene.active_in_hierarchy(object.handle) != Some(true) {
                 continue;
             }
-            count += terrain_bodies(scene, object, cache)?.body_count();
+            count += match terrain_bodies(scene, object, cache) {
+                Ok(bodies) => bodies.body_count(),
+                Err(PhysicsSceneError::OutsideWorld(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
             if count > MAX_TERRAIN_BODIES {
                 return Err(PhysicsSceneError::TerrainBodyLimit { requested: count }.into());
             }
@@ -229,17 +248,17 @@ impl PhysicsSceneDesc {
 
     /// AABB и линейная скорость включённых dynamic- и kinematic-тел, как
     /// [`QuerySnapshot::moving_bounds`](crate::QuerySnapshot::moving_bounds), но до построения мира.
-    pub fn moving_bounds(&self) -> impl Iterator<Item = (Aabb, Vec3)> + '_ {
+    pub fn moving_bounds(&self) -> impl Iterator<Item = (WorldBounds, Vec3)> + '_ {
         self.bodies.iter().filter_map(|body| {
             let desc = &body.desc;
             if desc.kind == BodyKind::Static || !desc.collider.enabled {
                 return None;
             }
-            let pose = Pose {
-                position: desc.pose.position + desc.pose.rotation * desc.collider.offset,
-                ..desc.pose
-            };
-            Some((desc.collider.shape.aabb(pose).ok()?, Vec3::ZERO))
+            let pose = desc.pose.offset(desc.collider.offset);
+            Some((
+                collider_bounds(&desc.collider.shape, pose).ok()?,
+                Vec3::ZERO,
+            ))
         })
     }
 
@@ -313,7 +332,7 @@ pub struct PhysicsSceneSync {
     /// Загруженные чанки подгружаемых тирейнов по virtual path: из них строятся тела каждого
     /// нового экземпляра.
     streamed_chunks: HashMap<String, BTreeMap<ChunkCoord, TerrainChunkShape>>,
-    last_synced: Vec<Pose>,
+    last_synced: Vec<ExactPose>,
     // The public constructor permits multiple bodies to write one object; preserve
     // per-body readback order in that case. insert_objects never creates aliases.
     shared_objects: bool,
@@ -332,11 +351,16 @@ pub struct PhysicsSceneSync {
     /// Ошибки пересчёта привязок, которые ещё не забрал `take_warnings`.
     warnings: Vec<PhysicsSceneSyncError>,
     /// Отрезки `(поза перед последним подшагом, поза физики)` dynamic-тел для изображения.
-    interpolation: HashMap<BodyHandle, (Pose, Pose)>,
+    interpolation: HashMap<BodyHandle, (ExactPose, ExactPose)>,
     /// Положение изображения на отрезках, `0..=1`.
     interpolation_alpha: f32,
     /// Локальные позы физики с точными позициями, временно заменённые `apply_render_poses`.
     render_restore: Vec<(ObjectHandle, LocalPose)>,
+    /// Объекты без тела из-за позиции вне мира. `Some` — поза, на которой остался объект: тело
+    /// вернётся, когда её изменят извне. `None` — сама поза вне мира.
+    suspended: HashMap<ObjectHandle, Option<ExactPose>>,
+    /// Удаления тел приостановленных объектов, которые ещё не забрал `sync_joints`.
+    suspension_changes: Vec<BodyChange>,
 }
 
 impl PhysicsSceneSync {
@@ -365,7 +389,7 @@ impl PhysicsSceneSync {
                 Some((binding.body, controller))
             })
             .collect();
-        Ok(Self {
+        let mut sync = Self {
             shared_objects: shared_objects(&bindings),
             bindings,
             binding_indices,
@@ -384,7 +408,87 @@ impl PhysicsSceneSync {
             interpolation: HashMap::new(),
             interpolation_alpha: 1.0,
             render_restore: Vec::new(),
-        })
+            suspended: HashMap::new(),
+            suspension_changes: Vec::new(),
+        };
+        for object in world.objects() {
+            let physical = object.collider.is_some()
+                || object.character_controller.is_some()
+                || object.terrain.is_some();
+            if physical
+                && world.active_in_hierarchy(object.handle) == Some(true)
+                && world.exact_world_position(object.handle).is_none()
+            {
+                sync.await_return(object.handle, None);
+            }
+        }
+        Ok(sync)
+    }
+
+    /// Запоминает объект без тела до возврата в мир и предупреждает об этом один раз.
+    fn await_return(&mut self, object: ObjectHandle, pose: Option<ExactPose>) {
+        if self.suspended.insert(object, pose).is_none() {
+            self.warnings
+                .push(PhysicsSceneError::OutsideWorld(object).into());
+        }
+    }
+
+    fn suspend(&mut self, object: ObjectHandle, pose: Option<ExactPose>) {
+        let changes = self.remove_objects(&[object]);
+        self.suspension_changes.extend(changes);
+        self.await_return(object, pose);
+    }
+
+    /// Обрабатывает тела, покинувшие мир (`StepResult::lost`): объект остаётся на последней
+    /// допустимой позе без тела. Вызывается после [`Self::apply_physics_poses`].
+    pub fn apply_lost_bodies(
+        &mut self,
+        world: &mut World,
+        lost: &[(BodyHandle, ExactPose)],
+    ) -> Result<(), PhysicsSceneSyncError> {
+        for &(body, pose) in lost {
+            let Some(&index) = self.binding_indices.get(&body) else {
+                continue;
+            };
+            let object = self.bindings[index].object;
+            if let Some(position) = pose.position.to_world() {
+                world
+                    .set_exact_root_pose(object, position, pose.rotation)
+                    .map_err(|_| PhysicsSceneSyncError::MissingObject(object))?;
+            }
+            let pose = world_pose(world, object)?;
+            self.suspend(object, Some(pose));
+        }
+        Ok(())
+    }
+
+    /// Забирает приостановленные объекты, чью позу вернули в мир извне: им нужно вставить тела
+    /// через [`Self::insert_objects`]. Собственная запись последней допустимой позы не считается
+    /// возвратом.
+    pub fn take_returned_objects(&mut self, world: &mut World) -> Vec<ObjectHandle> {
+        if self.suspended.is_empty() {
+            return Vec::new();
+        }
+        world.recalculate_world_matrices();
+        let mut returned = Vec::new();
+        self.suspended.retain(|&object, stayed| {
+            if !world.is_alive(object) {
+                return false;
+            }
+            let Ok(current) = world_pose(world, object) else {
+                // Прежняя поза больше не действует: возвратом станет любая допустимая.
+                *stayed = None;
+                return true;
+            };
+            let back = stayed.is_none_or(|stayed| pose_changed(stayed, current));
+            if back {
+                returned.push(object);
+            }
+            !back
+        });
+        // Порядок вставки задаёт номера тел.
+        returned.sort_unstable_by_key(|object| (object.index(), object.generation()));
+        returned
     }
 
     /// Static chunk bodies indexed separately from ordinary pose bindings.
@@ -429,7 +533,8 @@ impl PhysicsSceneSync {
 
     /// Создаёт тела для объектов мира по хендлам, например после `World::spawn`. Объекты без
     /// коллайдера, character controller и terrain пропускаются, как и объекты, неактивные в иерархии. Все проверки выполняются до изменения
-    /// привязок: при ошибке состояние не меняется.
+    /// привязок: при ошибке состояние не меняется. Объект вне мира пропускается с предупреждением и
+    /// ждёт возврата, см. [`Self::take_returned_objects`].
     /// Terrain objects that exceed the chunk-body limit are skipped as a whole;
     /// retrieve their errors through `take_warnings`. Other objects are inserted.
     pub fn insert_objects(
@@ -447,6 +552,7 @@ impl PhysicsSceneSync {
         let mut streamed = Vec::new();
         let mut terrain_count = self.reserved_terrain_bodies();
         let mut warnings = Vec::new();
+        let mut outside = Vec::new();
         for &object in handles {
             if bound.contains(&object)
                 || self.terrain_bindings.contains_key(&object)
@@ -462,7 +568,14 @@ impl PhysicsSceneSync {
                 continue;
             }
             if scene_object.terrain.is_some() {
-                let bodies = terrain_bodies(world, scene_object, cache)?;
+                let bodies = match terrain_bodies(world, scene_object, cache) {
+                    Ok(bodies) => bodies,
+                    Err(PhysicsSceneError::OutsideWorld(_)) => {
+                        outside.push(object);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let requested = terrain_count + bodies.body_count();
                 if requested > MAX_TERRAIN_BODIES {
                     warnings.push(PhysicsSceneError::TerrainBodyLimit { requested }.into());
@@ -491,14 +604,20 @@ impl PhysicsSceneSync {
                             desc,
                             character_controller: None,
                         },
-                        Pose::IDENTITY,
+                        ExactPose::IDENTITY,
                         Some(coord),
                     ));
                 }
                 continue;
             }
-            let Some(body) = scene_body(world, scene_object, &models, cache)? else {
-                continue;
+            let body = match scene_body(world, scene_object, &models, cache) {
+                Ok(Some(body)) => body,
+                Ok(None) => continue,
+                Err(PhysicsSceneError::OutsideWorld(_)) => {
+                    outside.push(object);
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             };
             body.desc.validate().map_err(PhysicsSceneError::from)?;
             staged.push((body, world_pose(world, object)?, None));
@@ -540,6 +659,12 @@ impl PhysicsSceneSync {
         }
         self.next_body = end;
         self.warnings.extend(warnings);
+        for object in handles {
+            self.suspended.remove(object);
+        }
+        for object in outside {
+            self.await_return(object, None);
+        }
         if !streamed.is_empty() {
             for (object, terrain) in streamed {
                 self.terrain_bindings.entry(object).or_default();
@@ -655,10 +780,7 @@ impl PhysicsSceneSync {
                     .filter(move |(coord, _)| {
                         loaded.is_none_or(|loaded| !loaded.contains_key(coord))
                     })
-                    .map(move |(_, region)| Aabb {
-                        min: region.min + origin,
-                        max: region.max + origin,
-                    })
+                    .map(move |(_, region)| region.translated(origin))
             })
             .collect();
         BodyChange::PendingRegions(PendingRegions::new(regions))
@@ -668,6 +790,7 @@ impl PhysicsSceneSync {
     /// игнорируются, повторы в `handles` дают одно удаление.
     pub fn remove_objects(&mut self, handles: &[ObjectHandle]) -> Vec<BodyChange> {
         let doomed: HashSet<ObjectHandle> = handles.iter().copied().collect();
+        self.suspended.retain(|object, _| !doomed.contains(object));
         let mut changes = Vec::new();
         let streamed = self.streamed_objects.len();
         self.streamed_objects
@@ -717,18 +840,24 @@ impl PhysicsSceneSync {
     pub fn apply_physics_poses(
         &mut self,
         world: &mut World,
-        poses: &[(BodyHandle, Pose)],
+        poses: &[(BodyHandle, ExactPose)],
     ) -> Result<(), PhysicsSceneSyncError> {
         self.retired_bodies = std::mem::take(&mut self.removed_bodies);
         let updates = poses.iter().filter_map(|(body, pose)| {
             let &index = self.binding_indices.get(body)?;
             let binding = &self.bindings[index];
-            (binding.kind == BodyKind::Dynamic).then_some((index, binding.object, pose))
+            let position = pose.position.to_world()?;
+            (binding.kind == BodyKind::Dynamic).then_some((
+                index,
+                binding.object,
+                position,
+                pose.rotation,
+            ))
         });
         if self.shared_objects || poses.len() <= 1 {
-            for (index, object, pose) in updates {
+            for (index, object, position, rotation) in updates {
                 world
-                    .set_root_pose(object, pose.position, pose.rotation)
+                    .set_exact_root_pose(object, position, rotation)
                     .map_err(|_| PhysicsSceneSyncError::MissingObject(object))?;
                 self.last_synced[index] = world_pose(world, object)?;
             }
@@ -738,13 +867,13 @@ impl PhysicsSceneSync {
         // After conversion through LocalTransform, read *canonical* poses back from the
         // world cache. With unique bindings, repeated writes to a body need only its final
         // value. On error, only the successful prefix is visible, as on the scalar path.
-        let batch = world.set_root_poses(
+        let batch = world.set_exact_root_poses(
             updates
                 .clone()
-                .map(|(_, obj, p)| (obj, p.position, p.rotation)),
+                .map(|(_, object, position, rotation)| (object, position, rotation)),
         );
         let failed = batch.err().map(|(i, _)| i);
-        for (i, (index, object, _)) in updates.enumerate() {
+        for (i, (index, object, ..)) in updates.enumerate() {
             if Some(i) == failed {
                 return Err(PhysicsSceneSyncError::MissingObject(object));
             }
@@ -759,8 +888,8 @@ impl PhysicsSceneSync {
     /// а тела из его отчёта (телепорт, вставка) показываются без интерполяции.
     pub fn record_interpolation(
         &mut self,
-        poses: &[(BodyHandle, Pose)],
-        previous_poses: &[Pose],
+        poses: &[(BodyHandle, ExactPose)],
+        previous_poses: &[ExactPose],
         substeps: usize,
         alpha: f32,
     ) {
@@ -817,18 +946,23 @@ impl PhysicsSceneSync {
             let physics = world
                 .local_pose(binding.object)
                 .ok_or(PhysicsSceneSyncError::MissingObject(binding.object))?;
-            let pose = Pose {
-                position: previous.position.lerp(current.position, alpha),
-                rotation: previous.rotation.slerp(current.rotation, alpha).normalize(),
+            // Между двумя точками мира все точки отрезка тоже внутри мира.
+            let Some(position) = previous.position.lerp(current.position, alpha).to_world() else {
+                continue;
             };
-            let (yaw, pitch, roll) = pose.rotation.to_euler(EulerRot::YXZ);
+            let position = ScenePosition::from(position);
+            let rotation = previous.rotation.slerp(current.rotation, alpha).normalize();
+            let (yaw, pitch, roll) = rotation.to_euler(EulerRot::YXZ);
             let render = LocalTransform {
-                position: pose.position,
+                position: position.to_array().into(),
                 rotation_deg: Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI),
                 scale,
             };
             world
-                .set_local_transform(binding.object, render)
+                .set_local_pose(
+                    binding.object,
+                    physics.with_transform(render).with_position(position),
+                )
                 .map_err(|_| PhysicsSceneSyncError::MissingObject(binding.object))?;
             self.render_restore.push((binding.object, physics));
         }
@@ -845,7 +979,8 @@ impl PhysicsSceneSync {
         world.recalculate_world_matrices();
     }
 
-    /// Converts changed scene transforms into teleport or kinematic-target commands.
+    /// Converts changed scene transforms into teleport or kinematic-target commands. Bodies whose
+    /// objects left the supported world range are removed by the next [`Self::sync_joints`].
     pub fn sync_world_commands(
         &mut self,
         world: &mut World,
@@ -857,8 +992,16 @@ impl PhysicsSceneSync {
             }
         }
         let mut commands = Vec::new();
+        let mut outside = Vec::new();
         for (index, binding) in self.bindings.iter().enumerate() {
-            let current = world_pose(world, binding.object)?;
+            let current = match world_pose(world, binding.object) {
+                Ok(pose) => pose,
+                Err(PhysicsSceneSyncError::Scene(PhysicsSceneError::OutsideWorld(object))) => {
+                    outside.push(object);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let always_target = binding.character_controller.is_some();
             if !always_target && !pose_changed(self.last_synced[index], current) {
                 continue;
@@ -881,6 +1024,9 @@ impl PhysicsSceneSync {
             // Поза, записанная в сцену, показывается сразу, без отрезка от прежней позы физики.
             self.interpolation.remove(&binding.body);
             self.last_synced[index] = current;
+        }
+        for object in outside {
+            self.suspend(object, None);
         }
         Ok(commands)
     }
@@ -927,7 +1073,7 @@ fn reconcile_binding(
 /// Мировая поза объекта и знаковый масштаб, которым физика запекает его коллайдеры.
 #[derive(Clone, Copy)]
 pub struct ObjectWorldTransform {
-    pub pose: Pose,
+    pub pose: ExactPose,
     pub scale: Vec3,
 }
 
@@ -954,33 +1100,35 @@ pub fn object_world_transform(
     if !matrix.is_finite() || !scale.is_finite() || scale.abs().max_element() == 0.0 {
         return Err(PhysicsSceneError::InvalidObjectTransform(object));
     }
-    let pose = Pose::new(matrix.w_axis.truncate(), rotation)?;
+    let position = world
+        .exact_world_position(object)
+        .ok_or(PhysicsSceneError::OutsideWorld(object))?;
+    let pose = ExactPose::new(position, rotation)?;
     Ok(ObjectWorldTransform { pose, scale })
 }
 
-fn world_pose(world: &World, object: ObjectHandle) -> Result<Pose, PhysicsSceneSyncError> {
-    let matrix = world
-        .world_matrix(object)
-        .ok_or(PhysicsSceneSyncError::MissingObject(object))?;
+fn world_pose(world: &World, object: ObjectHandle) -> Result<ExactPose, PhysicsSceneSyncError> {
     let rotation = world
         .world_rotation(object)
         .ok_or(PhysicsSceneSyncError::MissingObject(object))?;
-    Pose::new(matrix.w_axis.truncate(), rotation)
-        .map_err(|_| PhysicsSceneSyncError::InvalidPose(object))
+    let position = world
+        .exact_world_position(object)
+        .ok_or(PhysicsSceneError::OutsideWorld(object))?;
+    ExactPose::new(position, rotation).map_err(|_| PhysicsSceneSyncError::InvalidPose(object))
 }
 
 /// Капсула персонажа в solver вертикальна, как в `CharacterController::move_capsule`: наклон взгляда
 /// объекта иначе заваливал бы коллайдер, с которым сталкиваются dynamic-тела и другие персонажи.
 /// Капсула симметрична вокруг Y, поэтому поворот отбрасывается целиком.
-fn upright_character_pose(pose: Pose) -> Pose {
-    Pose {
+fn upright_character_pose(pose: ExactPose) -> ExactPose {
+    ExactPose {
         rotation: Quat::IDENTITY,
         ..pose
     }
 }
 
-fn pose_changed(previous: Pose, current: Pose) -> bool {
-    previous.position.distance_squared(current.position) > POSE_POSITION_EPSILON_SQUARED
+fn pose_changed(previous: ExactPose, current: ExactPose) -> bool {
+    current.position.local(previous.position).length_squared() > POSE_POSITION_EPSILON_SQUARED
         || previous.rotation.dot(current.rotation).abs() < 1.0 - POSE_ROTATION_DOT_EPSILON
 }
 
@@ -1090,7 +1238,7 @@ enum MeshShapeKind {
 pub struct TerrainChunkShape {
     coord: ChunkCoord,
     /// Положение поля высот относительно объекта тирейна.
-    offset: Vec3,
+    offset: DVec3,
     field: Arc<crate::HeightField>,
 }
 
@@ -1100,7 +1248,7 @@ impl TerrainChunkShape {
         let [x, z] = chunk_origin(coord, desc.cell_size);
         Ok(Self {
             coord,
-            offset: Vec3::new(x, (f64::from(chunk.base()) * desc.height_step) as f32, z),
+            offset: DVec3::new(x, f64::from(chunk.base()) * desc.height_step, z),
             field: Arc::new(crate::HeightField::from_chunk(chunk, desc)?),
         })
     }
@@ -1110,8 +1258,8 @@ impl TerrainChunkShape {
     }
 }
 
-fn chunk_origin(coord: ChunkCoord, cell_size: f64) -> [f32; 2] {
-    [coord.x, coord.z].map(|axis| (f64::from(axis) * (CHUNK_CELLS as f64) * cell_size) as f32)
+fn chunk_origin(coord: ChunkCoord, cell_size: f64) -> [f64; 2] {
+    [coord.x, coord.z].map(|axis| f64::from(axis) * (CHUNK_CELLS as f64) * cell_size)
 }
 
 #[derive(Clone, Debug)]
@@ -1119,13 +1267,13 @@ enum CachedTerrain {
     /// Все чанки в памяти: редактор, встроенный Play и сервер.
     Full(Vec<TerrainChunkShape>),
     /// Чанки подгружаются; известны только их области.
-    Streamed(Arc<[(ChunkCoord, Aabb)]>),
+    Streamed(Arc<[(ChunkCoord, WorldBounds)]>),
 }
 
 /// Общие свойства тел всех чанков объекта тирейна.
 #[derive(Clone, Debug)]
 struct TerrainBodyTemplate {
-    origin: Vec3,
+    origin: ExactPosition,
     material: Option<PhysicsMaterial>,
     layer: u32,
 }
@@ -1138,8 +1286,8 @@ impl TerrainBodyTemplate {
         }
         let mut desc = BodyDesc::new(
             BodyKind::Static,
-            Pose {
-                position: self.origin + chunk.offset,
+            ExactPose {
+                position: self.origin.translated(chunk.offset),
                 rotation: Quat::IDENTITY,
             },
             collider,
@@ -1154,7 +1302,7 @@ struct StreamedTerrainObject {
     path: String,
     template: TerrainBodyTemplate,
     /// Области чанков относительно объекта.
-    regions: Arc<[(ChunkCoord, Aabb)]>,
+    regions: Arc<[(ChunkCoord, WorldBounds)]>,
 }
 
 enum TerrainBodies {
@@ -1204,10 +1352,10 @@ impl ShapeCache {
                 let next = ChunkCoord::new(chunk.coord().x + 1, chunk.coord().z + 1);
                 let [next_x, next_z] = chunk_origin(next, far.cell_size());
                 let [low, high] = chunk.height_range_q();
-                let height = |value: i32| (f64::from(value) * far.height_step()) as f32;
-                let region = Aabb {
-                    min: Vec3::new(x, height(low), z),
-                    max: Vec3::new(next_x, height(high), next_z),
+                let height = |value: i32| f64::from(value) * far.height_step();
+                let region = WorldBounds {
+                    min: DVec3::new(x, height(low), z),
+                    max: DVec3::new(next_x, height(high), next_z),
                 };
                 (chunk.coord(), region)
             })
@@ -1816,7 +1964,9 @@ mod tests {
             &mut scene,
             &[(
                 body,
-                Pose::new(Vec3::new(3.0, 2.0, 0.0), Quat::IDENTITY).unwrap(),
+                Pose::new(Vec3::new(3.0, 2.0, 0.0), Quat::IDENTITY)
+                    .unwrap()
+                    .into(),
             )],
         )
         .unwrap();
@@ -2086,7 +2236,7 @@ mod tests {
     fn pose_comparison_treats_quaternion_signs_as_equivalent() {
         let first = Pose::new(Vec3::ONE, Quat::from_rotation_y(0.7)).unwrap();
         let second = Pose::new(Vec3::ONE, -first.rotation).unwrap();
-        assert!(!super::pose_changed(first, second));
+        assert!(!super::pose_changed(first.into(), second.into()));
     }
 
     const BALL_PREFAB: &str = "[[objects]]\nid = \"root\"\n[objects.collider]\nshape = \"sphere\"\nradius = 0.5\n\
@@ -2229,7 +2379,7 @@ mod tests {
         assert_eq!(sync.object_for_body(second_body), Some(second));
 
         let pose = Pose::new(Vec3::Y * 4.0, Quat::IDENTITY).unwrap();
-        sync.apply_physics_poses(&mut scene, &[(second_body, pose)])
+        sync.apply_physics_poses(&mut scene, &[(second_body, pose.into())])
             .unwrap();
         assert_eq!(
             sync.object_for_body(first_body),
@@ -2438,7 +2588,7 @@ mod tests {
         };
         assert_eq!(pose.rotation, Quat::IDENTITY);
         assert!(
-            pose.position.distance(Vec3::new(2.0, 1.0, 0.0)) < 1.0e-5,
+            pose.position.to_vec3().distance(Vec3::new(2.0, 1.0, 0.0)) < 1.0e-5,
             "{pose:?}"
         );
     }
@@ -2527,9 +2677,9 @@ mod tests {
             Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
         )
         .unwrap();
-        sync.apply_physics_poses(&mut scene, &[(body, current)])
+        sync.apply_physics_poses(&mut scene, &[(body, current.into())])
             .unwrap();
-        sync.record_interpolation(&[(body, current)], &[previous], 1, 0.5);
+        sync.record_interpolation(&[(body, current.into())], &[previous.into()], 1, 0.5);
         (scene, sync, body, object, previous, current)
     }
 
@@ -2580,7 +2730,7 @@ mod tests {
         ] {
             let previous = Pose::new(previous, Quat::from_rotation_y(0.5)).unwrap();
             for alpha in [0.0, 0.25, 0.5, 1.0, 1.0] {
-                sync.record_interpolation(&[(body, current)], &[previous], 1, alpha);
+                sync.record_interpolation(&[(body, current.into())], &[previous.into()], 1, alpha);
                 sync.apply_render_poses(&mut scene).unwrap();
                 scene.recalculate_world_matrices();
                 if alpha == 0.0 {
@@ -2609,8 +2759,10 @@ mod tests {
             });
             sync.binding_indices.insert(lost, sync.bindings.len() - 1);
             sync.interpolation.clear();
-            sync.interpolation.insert(body, (previous, current));
-            sync.interpolation.insert(lost, (previous, current));
+            sync.interpolation
+                .insert(body, (previous.into(), current.into()));
+            sync.interpolation
+                .insert(lost, (previous.into(), current.into()));
             assert!(sync.apply_render_poses(&mut scene).is_err());
             assert_eq!(scene.local_pose(object), Some(physics));
             assert!(sync.render_restore.is_empty());
@@ -2633,11 +2785,11 @@ mod tests {
         for (poses_reported, substeps) in [(false, 1), (true, 0)] {
             let (mut scene, mut sync, body, object, _, current) = interpolated_box_scene();
             let poses = if poses_reported {
-                vec![(body, current)]
+                vec![(body, current.into())]
             } else {
                 Vec::new()
             };
-            sync.record_interpolation(&poses, &[current], substeps, 0.5);
+            sync.record_interpolation(&poses, &[current.into()], substeps, 0.5);
             sync.apply_render_poses(&mut scene).unwrap();
             scene.recalculate_world_matrices();
             assert_eq!(position(&scene, object), Vec3::new(2.0, 0.0, 0.0));
@@ -2741,6 +2893,7 @@ mod tests {
                 } else {
                     Vec3::new(266., 44., 20.)
                 }
+                .into()
             );
         }
         let first_field = |cache: &ShapeCache| match &cache.terrains["ground.rveterrain"] {
@@ -2857,8 +3010,16 @@ mod tests {
         assert_eq!(snapshot.pending_regions().regions().len(), 4);
         // Высоты чанка 0 — от -100 до 156 квантов по 0,25 м.
         let region = snapshot.pending_regions().regions()[0];
-        assert_eq!(region.min, Vec3::new(0.0, -25.0, 0.0));
-        assert_eq!(region.max, Vec3::new(256.0, 39.0, 256.0));
+        assert!(
+            region
+                .min
+                .abs_diff_eq(glam::DVec3::new(0.0, -25.0, 0.0), 1.0e-9)
+        );
+        assert!(
+            region
+                .max
+                .abs_diff_eq(glam::DVec3::new(256.0, 39.0, 256.0), 1.0e-9)
+        );
 
         let changes = sync
             .insert_terrain_chunks(GROUND, vec![chunk_shape(&terrain, 0)])
@@ -3162,26 +3323,26 @@ mod tests {
             .map(|(i, b)| {
                 (
                     b.body,
-                    Pose::new(Vec3::X * (i + 1) as f32, Quat::IDENTITY).unwrap(),
+                    crate::ExactPose::new(Vec3::X * (i + 1) as f32, Quat::IDENTITY).unwrap(),
                 )
             })
             .collect();
         poses.push((
             sync.terrain_bindings()[&scene.handle("terrain0").unwrap()][0].1,
-            Pose::new(Vec3::Y * 50., Quat::IDENTITY).unwrap(),
+            crate::ExactPose::new(Vec3::Y * 50., Quat::IDENTITY).unwrap(),
         ));
         sync.apply_physics_poses(&mut scene, &poses).unwrap();
         for (i, binding) in bindings.iter().enumerate() {
             assert_eq!(
                 super::world_pose(&scene, binding.object).unwrap().position,
-                Vec3::X * (i + 1) as f32
+                (Vec3::X * (i + 1) as f32).into()
             );
         }
         assert_eq!(
             super::world_pose(&scene, scene.handle("terrain0").unwrap())
                 .unwrap()
                 .position,
-            Vec3::ZERO
+            Vec3::ZERO.into()
         );
     }
 

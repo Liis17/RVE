@@ -208,7 +208,11 @@ impl ChunkReader for Reader {
 }
 
 fn move_to(state: &mut TerrainState, x: i32) {
-    state.update(&[[x as f32 * 256.0 + 128.0, 128.0]], &[[0.0; 3]], Some(&[]));
+    state.update(
+        &[[f64::from(x) * 256.0 + 128.0, 128.0]],
+        &[[0.0; 3]],
+        Some(&[]),
+    );
 }
 
 fn load(state: &mut TerrainState, reader: &Reader) {

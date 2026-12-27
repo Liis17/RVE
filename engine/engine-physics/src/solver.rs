@@ -25,7 +25,9 @@ struct ContactConstraint {
     second_body: usize,
     pair: usize,
     contact: usize,
-    point: Vec3,
+    /// Плечи точки контакта от центров масс тел.
+    first_arm: Vec3,
+    second_arm: Vec3,
     normal: Vec3,
     tangent_1: Vec3,
     tangent_2: Vec3,
@@ -36,7 +38,6 @@ struct ContactConstraint {
 pub(crate) struct SolverBody {
     handle: BodyHandle,
     kind: BodyKind,
-    center_of_mass: Vec3,
     inverse_mass: f32,
     inverse_inertia: Mat3,
     linear_velocity: Vec3,
@@ -54,7 +55,6 @@ impl SolverBody {
             } else {
                 body.kind
             },
-            center_of_mass: body.center_of_mass_world(),
             inverse_mass: body.solver_inverse_mass(),
             inverse_inertia: body.solver_inverse_inertia_world(),
             linear_velocity: own(body.linear_velocity),
@@ -68,7 +68,6 @@ impl SolverBody {
         Self {
             handle: BodyHandle(0),
             kind: BodyKind::Static,
-            center_of_mass: Vec3::ZERO,
             inverse_mass: 0.0,
             inverse_inertia: Mat3::ZERO,
             linear_velocity: Vec3::ZERO,
@@ -77,20 +76,20 @@ impl SolverBody {
         }
     }
 
-    pub(crate) fn velocity_at(&self, point: Vec3) -> Vec3 {
+    /// Скорость точки тела с плечом `arm` от центра масс.
+    pub(crate) fn velocity_at(&self, arm: Vec3) -> Vec3 {
         if self.character_controller {
             return Vec3::ZERO;
         }
-        self.linear_velocity + self.angular_velocity.cross(point - self.center_of_mass)
+        self.linear_velocity + self.angular_velocity.cross(arm)
     }
 
-    pub(crate) fn apply_impulse(&mut self, point: Vec3, impulse: Vec3) {
+    pub(crate) fn apply_impulse(&mut self, arm: Vec3, impulse: Vec3) {
         if self.kind != BodyKind::Dynamic {
             return;
         }
         self.linear_velocity += impulse * self.inverse_mass;
-        self.angular_velocity +=
-            self.inverse_inertia * (point - self.center_of_mass).cross(impulse);
+        self.angular_velocity += self.inverse_inertia * arm.cross(impulse);
     }
 
     pub(crate) fn apply_angular_impulse(&mut self, impulse: Vec3) {
@@ -165,6 +164,8 @@ impl IslandSolver {
 
             let first_body = solver.body_index(body_a);
             let second_body = solver.body_index(body_b);
+            let first_center = body_a.center_of_mass_world().local(pair.origin);
+            let second_center = body_b.center_of_mass_world().local(pair.origin);
             let material = combine_materials(&body_a.collider.material, &body_b.collider.material);
             for (index, manifold) in std::iter::once(manifold)
                 .chain(&pair.additional)
@@ -188,9 +189,10 @@ impl IslandSolver {
                 });
 
                 for (contact_index, contact) in manifold.contacts.iter().enumerate() {
-                    let relative_velocity = solver.bodies[second_body]
-                        .velocity_at(contact.position)
-                        - solver.bodies[first_body].velocity_at(contact.position);
+                    let first_arm = contact.position - first_center;
+                    let second_arm = contact.position - second_center;
+                    let relative_velocity = solver.bodies[second_body].velocity_at(second_arm)
+                        - solver.bodies[first_body].velocity_at(first_arm);
                     let normal_speed = relative_velocity.dot(manifold.normal);
                     let restitution_bias = if normal_speed < -RESTITUTION_THRESHOLD {
                         material.bounciness * normal_speed
@@ -208,7 +210,8 @@ impl IslandSolver {
                         second_body,
                         pair: pair_index,
                         contact: contact_index,
-                        point: contact.position,
+                        first_arm,
+                        second_arm,
                         normal: manifold.normal,
                         tangent_1,
                         tangent_2,
@@ -310,14 +313,15 @@ impl IslandSolver {
         let effective_mass = inverse_effective_mass(
             &self.bodies[constraint.first_body],
             &self.bodies[constraint.second_body],
-            constraint.point,
+            constraint,
             constraint.normal,
         );
         if effective_mass <= f32::MIN_POSITIVE {
             return;
         }
-        let relative_velocity = self.bodies[constraint.second_body].velocity_at(constraint.point)
-            - self.bodies[constraint.first_body].velocity_at(constraint.point);
+        let relative_velocity = self.bodies[constraint.second_body]
+            .velocity_at(constraint.second_arm)
+            - self.bodies[constraint.first_body].velocity_at(constraint.first_arm);
         let delta = -(relative_velocity.dot(constraint.normal) + constraint.restitution_bias)
             / effective_mass;
         let contact = &mut self.pairs[constraint.pair].contacts[constraint.contact];
@@ -336,15 +340,15 @@ impl IslandSolver {
             let effective_mass = inverse_effective_mass(
                 &self.bodies[constraint.first_body],
                 &self.bodies[constraint.second_body],
-                constraint.point,
+                constraint,
                 tangent,
             );
             if effective_mass <= f32::MIN_POSITIVE {
                 continue;
             }
             let relative_velocity = self.bodies[constraint.second_body]
-                .velocity_at(constraint.point)
-                - self.bodies[constraint.first_body].velocity_at(constraint.point);
+                .velocity_at(constraint.second_arm)
+                - self.bodies[constraint.first_body].velocity_at(constraint.first_arm);
             let delta = -relative_velocity.dot(tangent) / effective_mass;
             let contact = &mut self.pairs[constraint.pair].contacts[constraint.contact];
             let old_impulse = contact.tangent_impulse;
@@ -360,8 +364,9 @@ impl IslandSolver {
 
     fn slides_after_solve(&self, index: usize) -> bool {
         let constraint = &self.constraints[index];
-        let relative_velocity = self.bodies[constraint.second_body].velocity_at(constraint.point)
-            - self.bodies[constraint.first_body].velocity_at(constraint.point);
+        let relative_velocity = self.bodies[constraint.second_body]
+            .velocity_at(constraint.second_arm)
+            - self.bodies[constraint.first_body].velocity_at(constraint.first_arm);
         let tangent_speed = (relative_velocity
             - constraint.normal * relative_velocity.dot(constraint.normal))
         .length();
@@ -376,8 +381,8 @@ impl IslandSolver {
 
     fn apply_pair_impulse(&mut self, constraint_index: usize, impulse: Vec3) {
         let constraint = &self.constraints[constraint_index];
-        self.bodies[constraint.first_body].apply_impulse(constraint.point, -impulse);
-        self.bodies[constraint.second_body].apply_impulse(constraint.point, impulse);
+        self.bodies[constraint.first_body].apply_impulse(constraint.first_arm, -impulse);
+        self.bodies[constraint.second_body].apply_impulse(constraint.second_arm, impulse);
     }
 
     fn write_back(
@@ -593,11 +598,11 @@ pub(crate) fn correct_positions(
 fn inverse_effective_mass(
     body_a: &SolverBody,
     body_b: &SolverBody,
-    point: Vec3,
+    constraint: ContactConstraint,
     axis: Vec3,
 ) -> f32 {
-    let radius_a = point - body_a.center_of_mass;
-    let radius_b = point - body_b.center_of_mass;
+    let radius_a = constraint.first_arm;
+    let radius_b = constraint.second_arm;
     let angular_a = body_a.inverse_inertia * radius_a.cross(axis);
     let angular_b = body_b.inverse_inertia * radius_b.cross(axis);
     body_a.inverse_mass

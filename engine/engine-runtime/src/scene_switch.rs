@@ -2621,7 +2621,7 @@ return Script
             let engine_physics::BodyChange::Insert { desc, .. } = change else {
                 panic!("removal after insertion")
             };
-            assert_eq!(desc.pose.position.y, 5.);
+            assert_eq!(desc.pose.position.to_meters().y, 5.);
         }
         let names = rig.names();
         let changes = rig.spawn_physics.changes.len();

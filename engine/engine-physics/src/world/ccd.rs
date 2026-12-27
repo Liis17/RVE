@@ -15,7 +15,7 @@ struct Motion<'a> {
     angular_velocity: Vec3,
     radius: f32,
     threshold: f32,
-    bounds: Aabb,
+    bounds: WorldBounds,
 }
 
 impl<'a> Motion<'a> {
@@ -38,13 +38,10 @@ impl<'a> Motion<'a> {
         };
         let delta = linear_velocity * dt;
         let turn = (angular_velocity.length() * dt).min(2.) * radius;
-        let bounds = expand_aabb(
-            Aabb::new(
-                start.min + delta.min(Vec3::ZERO),
-                start.max + delta.max(Vec3::ZERO),
-            )?,
-            turn + CCD_SKIN,
-        )?;
+        if !(delta.is_finite() && turn.is_finite()) {
+            return Err(GeometryError::NonFiniteInput);
+        }
+        let bounds = start.swept(delta).expanded(turn + CCD_SKIN);
         Ok(Self {
             body,
             linear_velocity,
@@ -74,13 +71,10 @@ impl<'a> Motion<'a> {
                 CcdMode::Auto => path > self.threshold,
             }
     }
-    fn pose(&self, t: f32) -> Pose {
+    /// Поза коллайдера через `t` относительно опоры.
+    fn pose(&self, t: f32, origin: ExactPosition) -> Pose {
         let b = self.body;
-        let pose = b.predicted_pose(t);
-        Pose {
-            position: pose.position + pose.rotation * b.collider.offset,
-            rotation: pose.rotation,
-        }
+        b.predicted_pose(t).offset(b.collider.offset).local(origin)
     }
     fn mesh(&self) -> Option<Triangles<'_>> {
         match &self.body.collider.shape {
@@ -92,14 +86,16 @@ impl<'a> Motion<'a> {
 }
 
 struct Sweep<'a> {
+    /// Опора поз и точек контакта.
+    origin: ExactPosition,
     a: &'a Motion<'a>,
     b: &'a Motion<'a>,
     triangle: Option<[Vec3; 3]>,
 }
 impl Sweep<'_> {
     fn distance(&self, t: f32) -> Result<DistanceResult, QueryError> {
-        let a = self.a.pose(t);
-        let b = self.b.pose(t);
+        let a = self.a.pose(t, self.origin);
+        let b = self.b.pose(t, self.origin);
         let shape = &self.a.body.collider.shape;
         if let Some(vertices) = self.triangle {
             let world = vertices.map(|v| b.position + b.rotation * v);
@@ -137,8 +133,8 @@ impl Sweep<'_> {
     }
 
     fn depth(&self, t: f32) -> Result<f32, QueryError> {
-        let a = self.a.pose(t);
-        let b = self.b.pose(t);
+        let a = self.a.pose(t, self.origin);
+        let b = self.b.pose(t, self.origin);
         let shape = &self.a.body.collider.shape;
         if let Some(vertices) = self.triangle {
             return Ok(crate::narrow::triangle_depth(
@@ -160,8 +156,11 @@ impl Sweep<'_> {
     fn approaching(&self, t: f32, d: DistanceResult) -> bool {
         let velocity = |m: &Motion<'_>, point: Vec3| {
             m.linear_velocity
-                + m.angular_velocity
-                    .cross(point - m.body.center_of_mass_world() - m.linear_velocity * t)
+                + m.angular_velocity.cross(
+                    point
+                        - m.body.center_of_mass_world().local(self.origin)
+                        - m.linear_velocity * t,
+                )
         };
         (velocity(self.a, d.point_a) - velocity(self.b, d.point_b)).dot(d.normal) > EPS
     }
@@ -299,7 +298,8 @@ impl Sweep<'_> {
 
 #[derive(Default)]
 struct Segment {
-    hits: BTreeMap<(PairKey, u32), (f32, DistanceResult)>,
+    /// Время, контакт и опора, от которой отсчитаны его точки.
+    hits: BTreeMap<(PairKey, u32), (f32, DistanceResult, ExactPosition)>,
     blocked: HashSet<BodyHandle>,
     dependencies: Vec<(BodyHandle, BodyHandle)>,
     triggers: Vec<(f32, bool, PairKey)>,
@@ -325,8 +325,8 @@ impl Segment {
                             ends.push(item.bounds.max[axis]);
                         }
                     }
-                    starts.sort_by(f32::total_cmp);
-                    ends.sort_by(f32::total_cmp);
+                    starts.sort_by(f64::total_cmp);
+                    ends.sort_by(f64::total_cmp);
                     for (i, item) in items.iter().enumerate() {
                         if output.pair_compared(i, i) != tail || item.paired == paired {
                             continue;
@@ -395,12 +395,18 @@ impl Segment {
             std::mem::swap(&mut a, &mut b);
         }
         let key = PairKey::new(a.body.handle.0, b.body.handle.0);
+        let origin = pair_origin(a.body, b.body);
         let trigger = a.body.collider.trigger || b.body.collider.trigger;
         let mut intervals = Vec::new();
         let mut earliest = f32::INFINITY;
         let mut normals = Vec::<(u32, f32, DistanceResult)>::new();
         let mut check = |id, triangle| -> Result<(), QueryError> {
-            let sweep = Sweep { a, b, triangle };
+            let sweep = Sweep {
+                origin,
+                a,
+                b,
+                triangle,
+            };
             if trigger {
                 if a.angular_speed() + b.angular_speed() > 0. {
                     sweep.rotating_intervals(dt, &mut intervals)?;
@@ -426,12 +432,13 @@ impl Segment {
             Ok(())
         };
         if let Some(mesh) = b.mesh() {
-            let pose = b.pose(0.);
+            let pose = b.pose(0., origin);
             let inverse = pose.rotation.inverse();
             let delta = b.linear_velocity * dt;
+            let swept = a.bounds.local(origin)?;
             let swept = Aabb::new(
-                a.bounds.min - delta.max(Vec3::ZERO),
-                a.bounds.max - delta.min(Vec3::ZERO),
+                swept.min - delta.max(Vec3::ZERO),
+                swept.max - delta.min(Vec3::ZERO),
             )?;
             let local = Aabb::from_points(&swept.corners().map(|p| inverse * (p - pose.position)))?;
             let mut ids = mesh.query_aabb(expand_aabb(local, b.angular_speed() * dt)?);
@@ -446,7 +453,7 @@ impl Segment {
             check(0, None)?;
         }
         for (id, t, d) in normals {
-            self.hits.insert((key, id), (t, d));
+            self.hits.insert((key, id), (t, d, origin));
         }
         intervals.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut last = None;
@@ -473,14 +480,17 @@ impl Segment {
 
 // A speculative contact may still be separated by the CCD skin on the
 // next refresh. Recompute its witnesses instead of reusing stale points.
-pub(super) fn near_contact(a: &Body, b: &Body) -> Result<Option<ContactManifold>, QueryError> {
+pub(super) fn near_contact(
+    a: &Body,
+    b: &Body,
+    origin: ExactPosition,
+) -> Result<Option<ContactManifold>, QueryError> {
     let mut segment = Segment::default();
     segment.pair(&Motion::new(a, 0.)?, &Motion::new(b, 0.)?, 0.)?;
-    Ok(segment
-        .hits
-        .into_values()
-        .next()
-        .map(|(_, d)| single_contact(d.normal, d.point_a, d.point_b, 0., 0)))
+    Ok(segment.hits.into_values().next().map(|(_, d, hit_origin)| {
+        let shift = hit_origin.local(origin);
+        single_contact(d.normal, d.point_a + shift, d.point_b + shift, 0., 0)
+    }))
 }
 
 impl PhysicsWorld {
@@ -557,6 +567,7 @@ impl PhysicsWorld {
         events: &mut Vec<PhysicsEvent>,
         budget: &mut usize,
     ) -> Result<HashSet<BodyHandle>, PhysicsWorldError> {
+        self.drop_lost_bodies(events);
         let mut remaining = dt;
         let mut broad = BroadPhase::default();
         let mut stopped = HashSet::new();
@@ -616,6 +627,7 @@ impl PhysicsWorld {
                             key,
                             entry.insert(ActivePair {
                                 kind: PairKind::Trigger,
+                                origin: ExactPosition::ZERO,
                                 additional: vec![],
                                 manifold: None,
                             }),
@@ -636,16 +648,17 @@ impl PhysicsWorld {
             remaining -= time;
             let mut touched = HashSet::new();
             let mut contacts = BTreeMap::new();
-            for ((key, id), (t, d)) in segment.hits {
+            for ((key, id), (t, d, origin)) in segment.hits {
                 if t - time > dt * 1.0e-6 {
                     continue;
                 }
                 let a = BodyHandle(key.first);
                 let b = BodyHandle(key.second);
                 touched.extend([a, b]);
-                let group = contacts
+                // Опора пары на отрезке одна, поэтому она общая для всех нормалей группы.
+                let (_, group) = contacts
                     .entry(key)
-                    .or_insert_with(Vec::<ContactManifold>::new);
+                    .or_insert_with(|| (origin, Vec::<ContactManifold>::new()));
                 if !group.iter().any(|m| m.normal.dot(d.normal) > 0.99999) {
                     group.push(single_contact(
                         d.normal,
@@ -660,6 +673,9 @@ impl PhysicsWorld {
             let mut islands = self.islands_for_step();
             islands.retain(|island| island.bodies.iter().any(|h| touched.contains(h)));
             self.solve_islands(dt, &islands, false, events);
+            // Решение удара могло дать телу неконечную скорость.
+            self.drop_lost_bodies(events);
+            stopped.retain(|handle| self.bodies.contains_key(handle));
             if remaining <= 0. {
                 return Ok(stopped);
             }
@@ -696,6 +712,7 @@ mod tests {
             a: &a,
             b: &b,
             triangle: None,
+            origin: ExactPosition::ZERO,
         };
         let (time, _) = sweep.first(0., 1., false).unwrap().unwrap();
         assert!((2.9..3.1).contains(&(omega * time)), "{time}");

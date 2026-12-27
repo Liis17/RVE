@@ -11,13 +11,13 @@ use std::time::Instant;
 struct Interest {
     /// Экземпляры каждого тирейна: положение для тел и камера в их координатах.
     terrains: HashMap<String, Instances>,
-    moving: Option<Vec<(Aabb, Vec3)>>,
+    moving: Option<Vec<(WorldBounds, Vec3)>>,
 }
 
 #[derive(Default)]
 struct Instances {
-    origins: Vec<[f32; 3]>,
-    cameras: Vec<[f32; 2]>,
+    origins: Vec<[f64; 3]>,
+    cameras: Vec<[f64; 2]>,
 }
 
 struct Bodies {
@@ -184,7 +184,7 @@ impl Worker {
     pub fn update(
         &self,
         frame: &engine_scene::world::SceneFrame,
-        moving: Option<Vec<(Aabb, Vec3)>>,
+        moving: Option<Vec<(WorldBounds, Vec3)>>,
     ) -> Arc<Output> {
         let mut interest = Interest {
             moving,
@@ -195,7 +195,7 @@ impl Worker {
                 .terrains
                 .entry(terrain.path.as_str().to_owned())
                 .or_default();
-            instances.origins.push(terrain.origin);
+            instances.origins.push(terrain.position.to_meters());
             instances.cameras.push(camera_in_terrain(
                 frame.world_camera.position,
                 terrain.position,

@@ -72,7 +72,7 @@ fn physics_clear(world: &World, models: &[ModelGeometry], points: &[Vec3]) -> bo
             let collider = &body.desc.collider;
             let mut pose = body.desc.pose;
             pose.position += pose.rotation * collider.offset;
-            engine_physics::raycast(&ray, &collider.shape, pose)
+            engine_physics::raycast(&ray, &collider.shape, pose.to_pose())
                 .unwrap()
                 .is_none()
         })

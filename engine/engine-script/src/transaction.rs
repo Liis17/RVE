@@ -21,9 +21,10 @@ use crate::types::{
 };
 use crate::ui::{UiJournal, UiScriptState};
 use engine_physics::{
-    BodyDesc, BodyHandle, BodyKind, CharacterHit, CharacterMoveResult, ColliderDesc,
-    PhysicsCommand, Pose, PrimitiveShape, QueryFilter, QueryHit, QueryOverrides, Ray, Shape,
-    character_controller_scaled, object_world_transform, primitive_collider_shape,
+    BodyDesc, BodyHandle, BodyKind, CharacterHit, CharacterMoveResult, ColliderDesc, ExactPose,
+    ExactPosition, GeometryError, PhysicsCommand, Pose, PrimitiveShape, QueryFilter, QueryHit,
+    QueryOverrides, Ray, Shape, character_controller_scaled, object_world_transform,
+    primitive_collider_shape,
 };
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
@@ -1801,13 +1802,16 @@ impl ScriptTransaction {
             .and_then(|update| update.controller)
             .or(binding.character_controller)
             .ok_or_else(|| "object does not have a character controller".to_owned())?;
-        let mut transform = self
-            .local_transform(object)
+        let local = self
+            .pending_pose(object)
             .ok_or_else(|| "character object no longer exists".to_owned())?;
-        let rotation = Vec3::from_array(transform.rotation) * (std::f32::consts::PI / 180.0);
+        let rotation = local.transform().rotation_deg * (std::f32::consts::PI / 180.0);
         let rotation = Quat::from_euler(EulerRot::YXZ, rotation.y, rotation.x, rotation.z);
-        let pose = Pose::new(Vec3::from_array(transform.position), rotation)
-            .map_err(|error| error.to_string())?;
+        let position = local
+            .position()
+            .exact()
+            .ok_or_else(|| GeometryError::OutsideWorld.to_string())?;
+        let pose = ExactPose::new(position, rotation).map_err(|error| error.to_string())?;
         let (snapshot, mut overrides) = {
             let physics = self.physics.borrow();
             let snapshot = physics.shared_snapshot()?;
@@ -1830,8 +1834,11 @@ impl ScriptTransaction {
                 &overrides,
             )
             .map_err(|error| error.to_string())?;
-        transform.position = (Vec3::from_array(transform.position) + result.translation).to_array();
-        if !self.set_local_transform(object, transform) {
+        // Точная позиция меняется только на пройденный путь: привычные `f32` далеко округляются.
+        let position = position
+            .translated(result.translation.as_dvec3().to_array())
+            .ok_or_else(|| GeometryError::OutsideWorld.to_string())?;
+        if !self.stage_pose(object, local.with_position(position.into())) {
             return Err("could not stage character transform".to_owned());
         }
         self.pending_grounded.insert(object, result.grounded);
@@ -3394,7 +3401,7 @@ impl ScriptTransaction {
             .flatten();
         Ok(crate::terrain::TerrainQuery {
             snapshot,
-            origin: object.transform.position.to_array(),
+            origin: object.exact_position.to_meters(),
             x,
             z,
         })
@@ -3541,15 +3548,18 @@ impl ScriptTransaction {
         handle: ObjectHandle,
         transform: ScriptTransform,
     ) -> bool {
+        let Some(pose) = self.pending_pose(handle) else {
+            return false;
+        };
+        self.stage_pose(handle, pose.with_transform(local_transform(transform)))
+    }
+
+    fn stage_pose(&mut self, handle: ObjectHandle, pose: LocalPose) -> bool {
         // Статический объект не двигается: отказ здесь не срывает остальные заявки вызова.
         if !self.writable || self.world().and_then(|world| world.is_static(handle)) != Some(false) {
             return false;
         }
-        let Some(pose) = self.pending_pose(handle) else {
-            return false;
-        };
-        self.pending_transforms
-            .insert(handle, pose.with_transform(local_transform(transform)));
+        self.pending_transforms.insert(handle, pose);
         true
     }
 
@@ -4314,10 +4324,10 @@ fn physics_command_is_finite(command: PhysicsCommand) -> bool {
     match command {
         PhysicsCommand::SetVelocity { velocity, .. } => velocity.is_finite(),
         PhysicsCommand::AddImpulse { impulse, point, .. } => {
-            impulse.is_finite() && point.is_none_or(Vec3::is_finite)
+            impulse.is_finite() && point.is_none_or(ExactPosition::is_finite)
         }
         PhysicsCommand::AddForce { force, point, .. } => {
-            force.is_finite() && point.is_none_or(Vec3::is_finite)
+            force.is_finite() && point.is_none_or(ExactPosition::is_finite)
         }
         PhysicsCommand::Teleport { pose, .. } | PhysicsCommand::KinematicTarget { pose, .. } => {
             pose.position.is_finite() && pose.rotation.is_finite()

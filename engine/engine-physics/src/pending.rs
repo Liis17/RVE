@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::Aabb;
+use crate::WorldBounds;
 
 /// Неизменяемый набор областей «чанк есть в мире, но его тела ещё нет». Область — прямоугольник XZ
 /// чанка с наименьшей и наибольшей высотой его поверхности.
@@ -12,23 +12,23 @@ pub struct PendingRegions(Arc<PendingRegionIndex>);
 #[derive(Debug, Default, PartialEq)]
 struct PendingRegionIndex {
     /// По возрастанию `min.x`.
-    regions: Vec<Aabb>,
-    max_width: f32,
+    regions: Vec<WorldBounds>,
+    max_width: f64,
 }
 
 impl PendingRegions {
-    pub fn new(mut regions: Vec<Aabb>) -> Self {
+    pub fn new(mut regions: Vec<WorldBounds>) -> Self {
         regions.sort_unstable_by(|a, b| {
             (a.min.x.total_cmp(&b.min.x)).then_with(|| a.min.z.total_cmp(&b.min.z))
         });
         let max_width = regions
             .iter()
             .map(|region| region.max.x - region.min.x)
-            .fold(0.0, f32::max);
+            .fold(0.0, f64::max);
         Self(Arc::new(PendingRegionIndex { regions, max_width }))
     }
 
-    pub fn regions(&self) -> &[Aabb] {
+    pub fn regions(&self) -> &[WorldBounds] {
         &self.0.regions
     }
 
@@ -37,7 +37,7 @@ impl PendingRegions {
     }
 
     /// Пересекает ли `bounds` хотя бы одну область по XZ и по диапазону высот.
-    pub fn overlaps(&self, bounds: Aabb) -> bool {
+    pub fn overlaps(&self, bounds: WorldBounds) -> bool {
         let regions = &self.0.regions;
         // Одно ulp ширины закрывает округление min.x + ширина.
         let first = bounds.min.x - self.0.max_width.next_up();
@@ -49,16 +49,9 @@ impl PendingRegions {
     }
 }
 
-/// AABB, растянутый вдоль перемещения.
-pub(crate) fn swept(bounds: Aabb, displacement: glam::Vec3) -> Aabb {
-    bounds.union(Aabb {
-        min: bounds.min + displacement,
-        max: bounds.max + displacement,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::Aabb;
     use glam::{Quat, Vec3};
 
     use super::*;
@@ -74,15 +67,18 @@ mod tests {
     #[test]
     fn overlap_checks_the_rectangle_and_the_height_range() {
         let pending = PendingRegions::new(vec![
-            region(256.0, 0.0),
-            region(-256.0, -256.0),
-            region(0.0, 0.0),
+            region(256.0, 0.0).into(),
+            region(-256.0, -256.0).into(),
+            region(0.0, 0.0).into(),
         ]);
         let probe = |x: f32, y: f32, z: f32| {
-            pending.overlaps(Aabb {
-                min: Vec3::new(x, y, z) - 0.5,
-                max: Vec3::new(x, y, z) + 0.5,
-            })
+            pending.overlaps(
+                Aabb {
+                    min: Vec3::new(x, y, z) - 0.5,
+                    max: Vec3::new(x, y, z) + 0.5,
+                }
+                .into(),
+            )
         };
         assert!(probe(10.0, 0.0, 10.0));
         assert!(probe(511.0, 5.4, 10.0));
@@ -91,7 +87,7 @@ mod tests {
         assert!(!probe(10.0, -2.0, 10.0));
         assert!(!probe(-100.0, 0.0, 100.0));
         assert!(!probe(600.0, 0.0, 10.0));
-        assert!(!PendingRegions::default().overlaps(region(0.0, 0.0)));
+        assert!(!PendingRegions::default().overlaps(region(0.0, 0.0).into()));
     }
 
     const DT: f32 = 1.0 / 60.0;
@@ -103,7 +99,7 @@ mod tests {
             .into_iter()
             .map(|desc| world.insert_body(desc).unwrap())
             .collect();
-        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0)]));
+        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0).into()]));
         (StepDriver::new(world, 60, 8).unwrap(), handles)
     }
 
@@ -212,7 +208,7 @@ mod tests {
                     BodyChange::Remove {
                         handle: BodyHandle(1000),
                     },
-                    BodyChange::PendingRegions(PendingRegions::new(vec![region(0.0, 0.0)])),
+                    BodyChange::PendingRegions(PendingRegions::new(vec![region(0.0, 0.0).into()])),
                 ],
                 [],
             )
@@ -349,11 +345,11 @@ mod tests {
                 [
                     PhysicsCommand::KinematicTarget {
                         body: bodies[0],
-                        pose: at(101.0, 0.0, 100.0),
+                        pose: at(101.0, 0.0, 100.0).into(),
                     },
                     PhysicsCommand::Teleport {
                         body: bodies[1],
-                        pose: at(60.0, 1.0, 50.0),
+                        pose: at(60.0, 1.0, 50.0).into(),
                     },
                 ],
             )
@@ -366,7 +362,7 @@ mod tests {
                 DT,
                 [PhysicsCommand::Teleport {
                     body: bodies[1],
-                    pose: at(-60.0, 1.0, 50.0),
+                    pose: at(-60.0, 1.0, 50.0).into(),
                 }],
             )
             .unwrap();
@@ -385,19 +381,19 @@ mod tests {
         let joint = JointDesc::from_poses(
             JointKind::Fixed,
             (held, anchor),
-            Some((free, mobile)),
+            Some((free, mobile.into())),
             Vec3::ZERO,
             Vec3::Y,
         );
         world.insert_joint(JointHandle(1), joint).unwrap();
-        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0)]));
+        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0).into()]));
         let mut driver = StepDriver::new(world, 60, 8).unwrap();
         driver
             .advance_step(
                 DT,
                 [PhysicsCommand::Teleport {
                     body: free,
-                    pose: at(-2.0, 3.0, 4.0),
+                    pose: at(-2.0, 3.0, 4.0).into(),
                 }],
             )
             .unwrap();
@@ -420,7 +416,7 @@ mod tests {
                     },
                     PhysicsCommand::Teleport {
                         body,
-                        pose: at(40.0, 3.0, 40.0),
+                        pose: at(40.0, 3.0, 40.0).into(),
                     },
                 ],
             )

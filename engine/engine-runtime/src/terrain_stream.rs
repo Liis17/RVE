@@ -7,7 +7,7 @@ pub(crate) use worker::{Output, Worker};
 
 use crate::prefabs::LoadError;
 use engine_files::VirtualPath;
-use engine_physics::{Aabb, TerrainChunkShape};
+use engine_physics::{TerrainChunkShape, WorldBounds};
 use engine_render::{RenderError, Renderer, TerrainId};
 use engine_resources::ResourceHandle;
 use engine_scene::{ViewOrigin, WorldPoint};
@@ -39,9 +39,9 @@ pub(crate) struct Initial {
     reader: ResourceHandle,
 }
 
-/// XZ камеры от начала тирейна. Разность считается до округления: вдали от нуля мира выбор чанков
+/// XZ камеры от начала тирейна. Разность считается по секторам: вдали от нуля мира выбор чанков
 /// не зависит от точности `f32`.
-pub(crate) fn camera_in_terrain(camera: WorldPoint, terrain: WorldPoint) -> [f32; 2] {
+pub(crate) fn camera_in_terrain(camera: WorldPoint, terrain: WorldPoint) -> [f64; 2] {
     let [x, _, z] = terrain
         .exact()
         .and_then(|terrain| camera.relative_to(ViewOrigin::Relative(terrain)))
@@ -49,14 +49,14 @@ pub(crate) fn camera_in_terrain(camera: WorldPoint, terrain: WorldPoint) -> [f32
             let (camera, terrain) = (camera.to_meters(), terrain.to_meters());
             std::array::from_fn(|axis| camera[axis] - terrain[axis])
         });
-    [x as f32, z as f32]
+    [x, z]
 }
 
 pub(crate) struct Start<'a> {
     /// Камера в координатах каждого экземпляра, см. [`camera_in_terrain`].
-    pub cameras: Vec<[f32; 2]>,
-    pub origins: Vec<[f32; 3]>,
-    pub moving: &'a [(Aabb, Vec3)],
+    pub cameras: Vec<[f64; 2]>,
+    pub origins: Vec<[f64; 3]>,
+    pub moving: &'a [(WorldBounds, Vec3)],
     pub distances: Vec<Option<f32>>,
     pub collides: bool,
     pub disabled: &'a HashSet<u8>,

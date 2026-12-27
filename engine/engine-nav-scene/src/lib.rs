@@ -295,7 +295,7 @@ fn collect_object(
             }
             let field = HeightField::from_chunk(chunk, desc).map_err(|error| fail(error.into()))?;
             let chunk_size = CHUNK_CELLS as f64 * desc.cell_size;
-            let offset = transform.pose.position
+            let offset = transform.pose.position.to_vec3()
                 + Vec3::new(
                     (f64::from(coord.x) * chunk_size) as f32,
                     (f64::from(chunk.base()) * desc.height_step) as f32,
@@ -313,7 +313,10 @@ fn collect_object(
         return Ok(());
     };
     let scale = transform.scale;
-    let place = Placement::new(transform.pose, Vec3::from_array(collider.offset) * scale);
+    let place = Placement::new(
+        transform.pose.to_pose(),
+        Vec3::from_array(collider.offset) * scale,
+    );
     match collider.shape {
         ColliderShape::Box | ColliderShape::Sphere | ColliderShape::Capsule => {
             let shape = primitive_collider_shape(collider.clone(), scale)

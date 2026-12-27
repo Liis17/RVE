@@ -12,6 +12,7 @@ use engine_physics::{
 use engine_scene::{LocalTransform, ObjectEdit, ObjectHandle, World};
 use glam::{Quat, Vec3};
 
+mod far;
 mod joints;
 mod ribbons;
 
@@ -41,7 +42,19 @@ impl Loop {
         models: &[ModelGeometry],
         library: Option<&ScriptLibrary>,
     ) -> Self {
-        let world = world(scene);
+        Self::prepare(scene, scripts, models, library, |_| {})
+    }
+
+    /// `prepare` меняет мир до построения физики.
+    fn prepare(
+        scene: &str,
+        scripts: &[(&str, &str)],
+        models: &[ModelGeometry],
+        library: Option<&ScriptLibrary>,
+        prepare: impl FnOnce(&mut World),
+    ) -> Self {
+        let mut world = world(scene);
+        prepare(&mut world);
         let desc = PhysicsSceneDesc::from_world(&world, models, Vec3::new(0.0, -9.81, 0.0), 60, 8)
             .unwrap();
         let (driver, bindings) = desc.build().unwrap();

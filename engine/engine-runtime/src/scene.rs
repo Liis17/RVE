@@ -1255,7 +1255,7 @@ fn prepare_terrain_assets(
                 cameras: instances()
                     .map(|t| crate::terrain_stream::camera_in_terrain(camera, t.position))
                     .collect(),
-                origins: instances().map(|t| t.origin).collect(),
+                origins: instances().map(|t| t.position.to_meters()).collect(),
                 distances: components.iter().map(|t| t.stream_distance).collect(),
                 moving: &moving,
                 collides,
@@ -4333,7 +4333,7 @@ id = "camera"
                         .unwrap();
                     assert_eq!(sync.object_for_body(hit.body), Some(ground));
                     let height = terrain.height_at(f64::from(x) + 64.0, 63.0).unwrap();
-                    assert!((f64::from(hit.point.y) - height).abs() < 1e-4);
+                    assert!((hit.point.to_meters().y - height).abs() < 1e-4);
                 }
                 engine_script::ScriptHost::load(&prepared.world, scene, &prepared.sources, None)
                     .unwrap();
@@ -6584,7 +6584,7 @@ distance = 10.0
             assert!(!sample.approximate);
             assert_eq!(sample.height, expected);
             assert!(
-                (f64::from(hit.point.y) - expected).abs() < 1e-3,
+                (hit.point.to_meters().y - expected).abs() < 1e-3,
                 "{hit:?} expected {expected}"
             );
         }

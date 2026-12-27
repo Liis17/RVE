@@ -1354,6 +1354,7 @@ impl PlaySession {
         let mut physics_step = Duration::ZERO;
         if let Some(physics) = &mut self.physics {
             let mut commands = self.host.drain_physics_commands();
+            physics.insert_returned(&mut self.world);
             let synced = physics
                 .sync
                 .sync_world_commands(&mut self.world)
@@ -2061,6 +2062,23 @@ impl PlayPhysics {
         }
     }
 
+    /// Возвращает тела объектам, которые выходили за границы мира и возвращены в него извне.
+    fn insert_returned(&mut self, world: &mut World) {
+        let returned = self.sync.take_returned_objects(world);
+        if returned.is_empty() {
+            return;
+        }
+        match self
+            .sync
+            .insert_objects(world, &returned, &self.geometry, &mut self.shapes)
+        {
+            Ok(inserted) => self.changes.extend(inserted),
+            Err(error) => self.warnings.push(format!(
+                "физика: тела возвращённых объектов не созданы: {error}"
+            )),
+        }
+    }
+
     fn receive(&mut self, world: &mut World, host: &mut ScriptHost) -> Result<(), String> {
         match self
             .client
@@ -2077,6 +2095,9 @@ impl PlayPhysics {
                 }
                 self.sync
                     .apply_physics_poses(world, &result.poses)
+                    .map_err(|error| error.to_string())?;
+                self.sync
+                    .apply_lost_bodies(world, &result.lost)
                     .map_err(|error| error.to_string())?;
                 host.set_physics_snapshot_with_sync(result.snapshot, &self.sync);
                 self.sync.apply_joint_breaks(world, &result.events);
@@ -2379,7 +2400,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .raycast(&ray, engine_physics::QueryFilter::default())
             .unwrap()
             .unwrap();
-        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+        assert!((hit.point.to_meters().y - expected).abs() < 1e-5);
     }
 
     #[test]
@@ -2443,7 +2464,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .raycast(&ray, engine_physics::QueryFilter::default())
             .unwrap()
             .unwrap();
-        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+        assert!((hit.point.to_meters().y - expected).abs() < 1e-5);
 
         let mut session = PlaySession::start_with_world_and_physics(
             &document,
@@ -2544,7 +2565,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
                 _ => None,
             })
             .unwrap();
-        let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose)
+        let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose.to_pose())
             .unwrap()
             .unwrap();
         assert!((f64::from(hit.point.y) - expected * 2.0).abs() < 1e-5);

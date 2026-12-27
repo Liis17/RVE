@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 
 use glam::{Mat3, Quat, Vec3};
 
-use crate::Pose;
 use crate::solver::SolverBody;
 use crate::world::{Body, BodyHandle, PhysicsWorldError, SOLVER_ITERATIONS};
+use crate::{ExactPose, ExactPosition, Pose};
 
 /// Наибольший сдвиг центра масс коррекцией соединений за подшаг, м.
 const MAX_LINEAR_CORRECTION: f32 = 0.2;
@@ -61,8 +61,11 @@ pub struct JointDesc {
     pub kind: JointKind,
     /// Якорь в локальных координатах владельца, без масштаба.
     pub anchor: Vec3,
-    /// Якорь в локальных координатах второго тела или в мировых, если его нет.
+    /// Якорь в локальных координатах второго тела, а если его нет — смещение от `world_origin`
+    /// в осях мира.
     pub connected_anchor: Vec3,
+    /// Опора якоря, закреплённого в мире; со вторым телом не используется.
+    pub world_origin: ExactPosition,
     /// Ось шарнира в локальных координатах владельца; нормируется при вставке.
     pub axis: Vec3,
     /// Поворот владельца относительно второго тела (или мира), который соединение считает нулевым.
@@ -80,31 +83,49 @@ impl JointDesc {
     /// становится нулевым.
     pub fn from_poses(
         kind: JointKind,
-        body: (BodyHandle, Pose),
-        connected: Option<(BodyHandle, Pose)>,
+        body: (BodyHandle, impl Into<ExactPose>),
+        connected: Option<(BodyHandle, ExactPose)>,
         anchor: Vec3,
         axis: Vec3,
     ) -> Self {
-        let frame = connected.map_or(Pose::IDENTITY, |(_, pose)| pose);
-        let world_anchor = body.1.position + body.1.rotation * anchor;
+        let (body, pose) = (body.0, body.1.into());
+        let world_origin = pose.point(anchor);
+        let (connected, frame) = connected.unzip();
+        let frame = frame.unwrap_or(ExactPose {
+            position: world_origin,
+            rotation: Quat::IDENTITY,
+        });
         Self {
-            body: body.0,
-            connected: connected.map(|(handle, _)| handle),
+            body,
+            connected,
             kind,
             anchor,
-            connected_anchor: frame.rotation.inverse() * (world_anchor - frame.position),
+            connected_anchor: frame.rotation.inverse() * world_origin.local(frame.position),
+            world_origin,
             axis,
-            relative_rotation: (frame.rotation.inverse() * body.1.rotation).normalize(),
+            relative_rotation: (frame.rotation.inverse() * pose.rotation).normalize(),
             collide_connected: false,
             break_force: None,
             break_torque: None,
         }
     }
 
+    /// Система второго якоря: поза второго тела или опора в мире.
+    fn frame(&self, connected: Option<&Body>) -> ExactPose {
+        connected.map_or(
+            ExactPose {
+                position: self.world_origin,
+                rotation: Quat::IDENTITY,
+            },
+            |body| body.pose,
+        )
+    }
+
     /// Проверяет числа и участников без обращения к миру.
     pub fn validate(&self) -> Result<(), PhysicsWorldError> {
         let finite = self.anchor.is_finite()
             && self.connected_anchor.is_finite()
+            && self.world_origin.to_world().is_some()
             && self.axis.is_finite()
             && self.relative_rotation.is_finite()
             && self.relative_rotation.length_squared() > 1.0e-6;
@@ -450,8 +471,8 @@ fn hinge_angle(rotation: Quat, reference: Quat, axis: Vec3, [min, max]: [f32; 2]
 }
 
 /// Направление от второго якоря к якорю владельца и расстояние между ними.
-fn separation(first: Vec3, second: Vec3) -> (Vec3, f32) {
-    let delta = first - second;
+fn separation(first: ExactPosition, second: ExactPosition) -> (Vec3, f32) {
+    let delta = first.local(second);
     let length = delta.length();
     if length > 1.0e-6 {
         (delta / length, length)
@@ -477,8 +498,9 @@ pub(crate) struct JointConstraint {
     pub(crate) impulses: JointImpulses,
     first: usize,
     second: usize,
-    first_point: Vec3,
-    second_point: Vec3,
+    /// Плечи якорей от центров масс участников.
+    first_radius: Vec3,
+    second_radius: Vec3,
     block: Option<Block>,
     axial: Option<Axial>,
     axial_is_linear: bool,
@@ -497,18 +519,18 @@ impl JointConstraint {
         dt: f32,
     ) -> Self {
         let desc = &joint.desc;
-        let first_point = first_body.pose.position + first_body.pose.rotation * desc.anchor;
-        let frame = second_body.map_or(Pose::IDENTITY, |body| body.pose);
-        let second_point = frame.position + frame.rotation * desc.connected_anchor;
+        let first_point = first_body.pose.point(desc.anchor);
+        let frame = desc.frame(second_body);
+        let second_point = frame.point(desc.connected_anchor);
         let first_arm = Arm {
             inverse_mass: first_body.solver_inverse_mass(),
             inverse_inertia: first_body.solver_inverse_inertia_world(),
-            radius: first_point - first_body.center_of_mass_world(),
+            radius: first_point.local(first_body.center_of_mass_world()),
         };
         let second_arm = second_body.map_or(Arm::WORLD, |body| Arm {
             inverse_mass: body.solver_inverse_mass(),
             inverse_inertia: body.solver_inverse_inertia_world(),
-            radius: second_point - body.center_of_mass_world(),
+            radius: second_point.local(body.center_of_mass_world()),
         });
         let hinge_axis = first_body.pose.rotation * desc.axis;
         let block = desc
@@ -519,8 +541,8 @@ impl JointConstraint {
             impulses: joint.impulses,
             first,
             second,
-            first_point,
-            second_point,
+            first_radius: first_arm.radius,
+            second_radius: second_arm.radius,
             block,
             axial: None,
             axial_is_linear: false,
@@ -658,8 +680,8 @@ impl JointConstraint {
     }
 
     fn relative_velocity(&self, bodies: &[SolverBody]) -> Vec3 {
-        bodies[self.first].velocity_at(self.first_point)
-            - bodies[self.second].velocity_at(self.second_point)
+        bodies[self.first].velocity_at(self.first_radius)
+            - bodies[self.second].velocity_at(self.second_radius)
     }
 
     fn relative_angular_velocity(&self, bodies: &[SolverBody]) -> Vec3 {
@@ -686,9 +708,9 @@ impl JointConstraint {
     }
 
     fn apply(&self, bodies: &mut [SolverBody], linear: Vec3, angular: Vec3) {
-        bodies[self.first].apply_impulse(self.first_point, linear);
+        bodies[self.first].apply_impulse(self.first_radius, linear);
         bodies[self.first].apply_angular_impulse(angular);
-        bodies[self.second].apply_impulse(self.second_point, -linear);
+        bodies[self.second].apply_impulse(self.second_radius, -linear);
         bodies[self.second].apply_angular_impulse(-angular);
     }
 }
@@ -696,7 +718,7 @@ impl JointConstraint {
 /// Поза участника во время коррекции.
 #[derive(Clone, Copy)]
 struct CorrectionBody {
-    center: Vec3,
+    center: ExactPosition,
     rotation: Quat,
     center_local: Vec3,
     inverse_mass: f32,
@@ -704,13 +726,15 @@ struct CorrectionBody {
 }
 
 impl CorrectionBody {
-    const WORLD: Self = Self {
-        center: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-        center_local: Vec3::ZERO,
-        inverse_mass: 0.0,
-        inverse_inertia_local: Mat3::ZERO,
-    };
+    fn world(origin: ExactPosition) -> Self {
+        Self {
+            center: origin,
+            rotation: Quat::IDENTITY,
+            center_local: Vec3::ZERO,
+            inverse_mass: 0.0,
+            inverse_inertia_local: Mat3::ZERO,
+        }
+    }
 
     fn from_body(body: &Body) -> Self {
         Self {
@@ -726,16 +750,16 @@ impl CorrectionBody {
         }
     }
 
-    fn point(&self, local: Vec3) -> Vec3 {
+    fn point(&self, local: Vec3) -> ExactPosition {
         self.center + self.rotation * (local - self.center_local)
     }
 
-    fn arm(&self, point: Vec3) -> Arm {
+    fn arm(&self, point: ExactPosition) -> Arm {
         let rotation = Mat3::from_quat(self.rotation);
         Arm {
             inverse_mass: self.inverse_mass,
             inverse_inertia: rotation * self.inverse_inertia_local * rotation.transpose(),
-            radius: point - self.center,
+            radius: point.local(self.center),
         }
     }
 
@@ -751,7 +775,7 @@ impl CorrectionBody {
 pub(crate) fn position_targets(
     bodies: &BTreeMap<BodyHandle, Body>,
     joints: &BTreeMap<JointHandle, Joint>,
-) -> Vec<(BodyHandle, Pose)> {
+) -> Vec<(BodyHandle, ExactPose)> {
     let awake = |handle: BodyHandle| {
         bodies
             .get(&handle)
@@ -792,7 +816,7 @@ pub(crate) fn position_targets(
             continue;
         }
         let start = CorrectionBody::from_body(body);
-        let shift = state.center - start.center;
+        let shift = state.center.local(start.center);
         let turn = rotation_vector(state.rotation * start.rotation.inverse());
         if (shift == Vec3::ZERO && state.rotation == start.rotation)
             || !shift.is_finite()
@@ -805,7 +829,7 @@ pub(crate) fn position_targets(
         let rotation = (turn * start.rotation).normalize();
         targets.push((
             handle,
-            Pose {
+            ExactPose {
                 position: center - rotation * start.center_local,
                 rotation,
             },
@@ -841,13 +865,13 @@ fn correct_joint(desc: &JointDesc, states: &mut BTreeMap<BodyHandle, CorrectionB
     let mut second = desc
         .connected
         .and_then(|handle| states.get(&handle).copied())
-        .unwrap_or(CorrectionBody::WORLD);
+        .unwrap_or_else(|| CorrectionBody::world(desc.world_origin));
     let mut corrected = false;
     if desc.has_block() {
         let first_point = first.point(desc.anchor);
         let second_point = second.point(desc.connected_anchor);
         let lock = desc.locks(first.rotation * desc.axis);
-        let linear = first_point - second_point;
+        let linear = first_point.local(second_point);
         let reference = second.rotation * desc.relative_rotation;
         let angular = angular_error(first.rotation, reference, lock);
         if linear.length() > LINEAR_TOLERANCE || angular.length() > ANGULAR_TOLERANCE {

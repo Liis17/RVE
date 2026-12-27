@@ -3066,7 +3066,7 @@ impl ScriptHost {
                     first,
                     second,
                     ScriptPhysicsEventKind::CollisionEnter,
-                    point,
+                    point.to_vec3(),
                     normal,
                 )),
                 PhysicsEvent::CollisionExit { first, second } => Some((

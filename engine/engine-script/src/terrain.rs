@@ -22,7 +22,7 @@ pub enum TerrainMiss {
 impl TerrainSnapshot {
     fn locate(
         &self,
-        origin: [f32; 3],
+        origin: [f64; 3],
         x: f64,
         z: f64,
     ) -> Result<(SurfacePoint, Option<&TerrainChunk>), TerrainMiss> {
@@ -52,13 +52,13 @@ impl TerrainSnapshot {
         Ok((point, chunk))
     }
 
-    pub fn is_loaded(&self, origin: [f32; 3], x: f64, z: f64) -> bool {
+    pub fn is_loaded(&self, origin: [f64; 3], x: f64, z: f64) -> bool {
         matches!(self.locate(origin, x, z), Ok((_, Some(_))))
     }
 
     pub fn sample(
         &self,
-        origin: [f32; 3],
+        origin: [f64; 3],
         x: f64,
         z: f64,
         allow_approximate: bool,
@@ -79,7 +79,7 @@ impl TerrainSnapshot {
 
 pub(crate) struct TerrainQuery {
     pub snapshot: Option<TerrainSnapshot>,
-    pub origin: [f32; 3],
+    pub origin: [f64; 3],
     pub x: f64,
     pub z: f64,
 }
