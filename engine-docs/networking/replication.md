@@ -6,7 +6,7 @@ Use network identity for shared object lifetime and addressing. Add network tran
 
 Each machine loads its own scene and prefab assets. Scene objects with identity have stable network numbers derived from object IDs. A collision fails scene validation. Rename one object consistently across builds. Server-spawned objects use a separate range of numbers.
 
-When a peer joins, the server sends a snapshot including visible spawns, ownership, poses and scene deletions. Subsequent spawn, despawn and ownership changes travel reliably. A client can receive state while a heavy prefab loads. It keeps the latest state and cancels pending creation if the object disappears. Messages sent earlier in the game are not replayed to late joiners. Send current scores or inventory explicitly when a peer joins.
+When a peer joins, the server sends a snapshot including visible spawns, ownership, poses and scene deletions. Subsequent spawn, despawn and ownership changes travel reliably. While a heavy prefab loads, the client tracks ownership of the root and its children, including nested spawns waiting for a parent. It applies the initial child pose before buffered state from the same appearance. Despawning the root cancels pending creation. Messages sent earlier in the game are not replayed to late joiners. Send current scores or inventory explicitly when a peer joins.
 
 ## Reference
 
@@ -48,9 +48,17 @@ The position mask uses bits 3 and 4 for one encoding across all three local axes
 
 The sender tries the integer forms in order. It divides metres by the negotiated `f32` step in double precision and rounds halfway values away from zero. Integer encoding contributes at most half a step per axis before storage rounding. Around ±10,000 km allow another 0.00002 m per axis. Sector parts preserve the stored position. They trigger a delta after any axis moves more than half a step from the last position accepted by the outgoing queue for that peer. Smaller changes accumulate. Movement below the resolution of the stored offset can be lost.
 
-State packets carry at most 1,000 payload bytes, with up to 27, 25 or 19 complete poses for 9, 12 or 24 position bytes. Snapshots use chunks up to 60 KiB. A failed snapshot is retried without confirming missing objects as deleted. Interpolation, snap distance and interest tests use relative differences before conversion to single precision.
+State packets carry at most 1,000 payload bytes, with up to 27, 25 or 19 complete poses for 9, 12 or 24 position bytes. Interpolation, snap distance and interest tests use relative differences before conversion to single precision.
 
 Rotation interpolation takes the short path. The client keeps up to 32 samples per object. Periodic keyframes refresh state approximately once per second.
+
+### Snapshot recovery
+
+Each attempt has a new generation. Chunks use up to 60 KiB each, including an 18-byte header with version, tag, generation, zero-based index and payload length. The final message carries the generation and chunk count. Even an empty snapshot includes one chunk.
+
+The client applies valid chunks in order as they arrive. It waits for a matching end and a complete sequence before applying scene deletions or removing objects absent from the snapshot. A gap, duplicate chunk or decoding error invalidates the attempt. A new generation starts a fresh sequence. Previously applied poses and spawns can remain visible until the next successful snapshot.
+
+If a snapshot or a spawn cannot be sent, the server retries the snapshot for the affected peer. New spawns for that peer wait for the snapshot to enter the reliable queue so that parents arrive first. The client combines recovery requests and retries at intervals of at least five seconds until a complete reply arrives. The server counts more frequent requests as protocol errors.
 
 ### Spawns and interest
 
