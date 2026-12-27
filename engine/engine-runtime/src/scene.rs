@@ -8,7 +8,7 @@ use engine_animation::PaletteRemap;
 use engine_assets::lit::{LitMap, LitTexture, SLOTS};
 use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
-use engine_nav::NavGraph;
+use engine_nav::NavMap;
 use engine_physics::{
     ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsSceneDesc, PhysicsSceneSync, ShapeCache,
     StepDriver,
@@ -377,7 +377,7 @@ pub(crate) struct PreparedScene {
     pub render_assets: PreparedRenderAssets,
     pub physics_shapes: ShapeCache,
     /// Навигационная сетка; `None`, если сцена её не использует или файл непригоден.
-    pub navigation: Option<Arc<NavGraph>>,
+    pub navigation: Option<Arc<NavMap>>,
     pub prefabs: PreparedPrefabs,
     /// Документы `.rveui` сцены и быстрых префабов с их ассетами.
     pub ui: PreparedUi,
@@ -1010,22 +1010,19 @@ fn prepare_scene_with_loaders_interruptible(
     })
 }
 
-/// Читает `.rvenav` рядом со сценой. Непригодная сетка не мешает загрузке: в лог идёт
+/// Открывает `.rvenav` рядом со сценой: малую сетку читает целиком, плитки большой подгружаются по
+/// запросам. Непригодная сетка не мешает загрузке: в лог идёт
 /// предупреждение, а запросы пути возвращают ошибку. Хеш входов сверяется только с исходными
 /// файлами проекта; в релизной сборке его гарантирует `rve-build`.
 fn load_navigation(
     resources: &ResourceHandle,
     scene_path: &str,
     prepared: &PreparedScene,
-) -> Option<Arc<NavGraph>> {
+) -> Option<Arc<NavMap>> {
     prepared.world.navigation()?;
     let sidecar = engine_nav_scene::sidecar_path(Path::new(scene_path))?;
     let sidecar = sidecar.to_string_lossy();
-    let load = || -> Result<NavGraph, String> {
-        let bytes = resources
-            .read_all(&sidecar)
-            .and_then(|request| request.wait())
-            .map_err(|error| error.to_string())?;
+    let load = || -> Result<NavMap, String> {
         let expected = if *resources.source_mode() == SourceMode::Registry {
             None
         } else {
@@ -1051,10 +1048,11 @@ fn load_navigation(
             .map_err(|error| error.to_string())?;
             Some(hash)
         };
-        engine_nav_scene::load(&bytes, expected).map_err(|error| error.to_string())
+        engine_nav_scene::open_resource(resources, &sidecar, expected)
+            .map_err(|error| error.to_string())
     };
     match load() {
-        Ok(graph) => Some(Arc::new(graph)),
+        Ok(map) => Some(Arc::new(map)),
         Err(error) => {
             log::warn!(
                 "[navigation] {sidecar}: {error}; bake the scene in the editor to use path queries"
@@ -1255,7 +1253,7 @@ fn prepare_terrain_assets(
                 cameras: instances()
                     .map(|t| crate::terrain_stream::camera_in_terrain(camera, t.position))
                     .collect(),
-                origins: instances().map(|t| t.origin).collect(),
+                origins: instances().map(|t| t.position.to_meters()).collect(),
                 distances: components.iter().map(|t| t.stream_distance).collect(),
                 moving: &moving,
                 collides,
@@ -4333,7 +4331,7 @@ id = "camera"
                         .unwrap();
                     assert_eq!(sync.object_for_body(hit.body), Some(ground));
                     let height = terrain.height_at(f64::from(x) + 64.0, 63.0).unwrap();
-                    assert!((f64::from(hit.point.y) - height).abs() < 1e-4);
+                    assert!((hit.point.to_meters().y - height).abs() < 1e-4);
                 }
                 engine_script::ScriptHost::load(&prepared.world, scene, &prepared.sources, None)
                     .unwrap();
@@ -6584,7 +6582,7 @@ distance = 10.0
             assert!(!sample.approximate);
             assert_eq!(sample.height, expected);
             assert!(
-                (f64::from(hit.point.y) - expected).abs() < 1e-3,
+                (hit.point.to_meters().y - expected).abs() < 1e-3,
                 "{hit:?} expected {expected}"
             );
         }

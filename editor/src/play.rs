@@ -751,7 +751,7 @@ pub struct PlayScene {
     model_geometry: Vec<ModelGeometry>,
     animation_models: std::collections::HashMap<String, Result<Arc<Model>, String>>,
     animation_clips: std::collections::HashMap<String, Result<Arc<Vec<ModelAnimation>>, String>>,
-    navigation: Option<Arc<engine_nav::NavGraph>>,
+    navigation: Option<Arc<engine_nav::NavMap>>,
 }
 
 impl PlayScene {
@@ -814,11 +814,11 @@ impl PlayScene {
     /// Читает навигационную сетку рядом со сценой; `Err` — предупреждение, сцена остаётся без неё.
     pub fn load_navigation(
         &mut self,
-        assets_root: &std::path::Path,
+        resources: &engine_resources::ResourceHandle,
         terrains: &crate::terrain_edit::EditorTerrains,
     ) -> Result<(), String> {
         self.navigation = crate::nav_bake::load_for_play(
-            assets_root,
+            resources,
             Some(&self.path),
             &self.world,
             &self.model_geometry,
@@ -1354,6 +1354,7 @@ impl PlaySession {
         let mut physics_step = Duration::ZERO;
         if let Some(physics) = &mut self.physics {
             let mut commands = self.host.drain_physics_commands();
+            physics.insert_returned(&mut self.world);
             let synced = physics
                 .sync
                 .sync_world_commands(&mut self.world)
@@ -1577,8 +1578,8 @@ impl PlaySession {
     }
 
     /// Навигационная сетка стартовой сцены; вызывается до первого шага.
-    pub fn set_navigation(&mut self, navigation: Option<Arc<engine_nav::NavGraph>>) {
-        self.host.set_navigation(navigation);
+    pub fn set_navigation(&mut self, navigation: Option<Arc<engine_nav::NavMap>>) {
+        self.host.set_navigation_map(navigation);
     }
 
     /// Запрос `rve.scene.load`, принятый последним кадром. Его выполняет редактор через
@@ -1681,7 +1682,7 @@ impl PlaySession {
             .host
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
         // Старые скрипты уже получили on_destroy с прежней сеткой, новые ещё не запускались.
-        self.host.set_navigation(navigation);
+        self.host.set_navigation_map(navigation);
         self.host.set_terrains(prefabs.script_terrains);
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
@@ -2061,6 +2062,14 @@ impl PlayPhysics {
         }
     }
 
+    /// Возвращает тела объектам, которые выходили за границы мира и возвращены в него извне.
+    fn insert_returned(&mut self, world: &mut World) {
+        let inserted = self
+            .sync
+            .insert_returned_objects(world, &self.geometry, &mut self.shapes);
+        self.changes.extend(inserted);
+    }
+
     fn receive(&mut self, world: &mut World, host: &mut ScriptHost) -> Result<(), String> {
         match self
             .client
@@ -2077,6 +2086,9 @@ impl PlayPhysics {
                 }
                 self.sync
                     .apply_physics_poses(world, &result.poses)
+                    .map_err(|error| error.to_string())?;
+                self.sync
+                    .apply_lost_bodies(world, &result.lost)
                     .map_err(|error| error.to_string())?;
                 host.set_physics_snapshot_with_sync(result.snapshot, &self.sync);
                 self.sync.apply_joint_breaks(world, &result.events);
@@ -2379,7 +2391,62 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .raycast(&ray, engine_physics::QueryFilter::default())
             .unwrap()
             .unwrap();
-        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+        assert!((hit.point.to_meters().y - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_returned_body_is_created_next_to_an_object_that_cannot_have_one() {
+        let ball = |id: &str| {
+            format!(
+                "[[objects]]\nid='{id}'\n[objects.transform]\nposition=[1e30,0,0]\n[objects.collider]\n"
+            )
+        };
+        let document = document(&format!(
+            "[[objects]]\nid='camera'\n[objects.camera]\n{}{}",
+            ball("broken"),
+            ball("good")
+        ));
+        let world = World::from_document(&document).unwrap();
+        let mut session = PlaySession::start_with_world_and_physics(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(String::new()),
+            PlayPrefabs::default(),
+            Vec::new(),
+            &PhysicsSettings::default(),
+            AudioConfig {
+                output: false,
+                mono_output: false,
+                ..AudioConfig::default()
+            },
+            AnimationBridge::default(),
+        )
+        .unwrap();
+        let handles = ["broken", "good"].map(|id| session.world.handle(id).unwrap());
+        for handle in handles {
+            let mut transform = session.world.object(handle).unwrap().transform;
+            transform.position = glam::Vec3::ZERO;
+            if handle == handles[0] {
+                transform.scale = glam::Vec3::ZERO;
+            }
+            session
+                .world
+                .set_local_transform(handle, transform)
+                .unwrap();
+        }
+        let physics = session.physics.as_mut().unwrap();
+        let _ = physics.sync.take_warnings();
+        for _ in 0..3 {
+            physics.insert_returned(&mut session.world);
+        }
+        assert!(matches!(
+            physics.changes.as_slice(),
+            [BodyChange::Insert { .. }]
+        ));
+        assert_eq!(physics.sync.bindings()[0].object, handles[1]);
+        assert_eq!(physics.sync.take_warnings().len(), 1);
     }
 
     #[test]
@@ -2443,7 +2510,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .raycast(&ray, engine_physics::QueryFilter::default())
             .unwrap()
             .unwrap();
-        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+        assert!((hit.point.to_meters().y - expected).abs() < 1e-5);
 
         let mut session = PlaySession::start_with_world_and_physics(
             &document,
@@ -2544,7 +2611,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
                 _ => None,
             })
             .unwrap();
-        let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose)
+        let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose.to_pose())
             .unwrap()
             .unwrap();
         assert!((f64::from(hit.point.y) - expected * 2.0).abs() < 1e-5);
@@ -4847,12 +4914,9 @@ return Script
                     models: &[],
                     terrain: &|_| None,
                 };
-                let mesh = engine_nav_scene::bake(inputs, &|| false).unwrap();
-                std::fs::write(
-                    files.root.join(name).with_extension("rvenav"),
-                    mesh.to_bytes().unwrap(),
-                )
-                .unwrap();
+                let path = files.root.join(name).with_extension("rvenav");
+                let mut file = std::fs::File::create(path).unwrap();
+                engine_nav_scene::bake(inputs, &mut file, &|| false).unwrap();
             }
             let mut scene = PlayScene::prepare(
                 name,
@@ -4862,7 +4926,7 @@ return Script
                 &assets,
             )
             .unwrap();
-            let loaded = scene.load_navigation(&files.root, &Default::default());
+            let loaded = scene.load_navigation(&files.resources.handle(), &Default::default());
             assert_eq!(loaded.is_ok(), baked, "{name}: {loaded:?}");
             scene
         };

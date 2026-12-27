@@ -10,7 +10,7 @@ use super::{
     object_world_transform,
 };
 use crate::world::{BodyChange, BodyHandle, BodyKind, PhysicsEvent, PhysicsWorldError};
-use crate::{HingeMotor, JointDesc, JointHandle, JointKind, Pose};
+use crate::{ExactPose, ExactPosition, HingeMotor, JointDesc, JointHandle, JointKind};
 
 /// Участник действующего соединения. Смена тела или его вида требует нового соединения.
 type Participant = (BodyHandle, BodyKind);
@@ -47,8 +47,9 @@ impl PhysicsSceneSync {
             .filter(|binding| world.joint(binding.object).is_some())
             .copied()
             .collect();
+        let suspended = std::mem::take(&mut self.suspension_changes);
         if owners.is_empty() && self.joints.is_empty() {
-            return Vec::new();
+            return suspended;
         }
 
         let mut changes = Vec::new();
@@ -102,6 +103,8 @@ impl PhysicsSceneSync {
                 &mut changes,
             );
         }
+        // Удаление тела сняло бы соединения само; порядок важен только для одинакового вывода.
+        changes.extend(suspended);
         changes
     }
 
@@ -287,7 +290,7 @@ fn scene_joint_desc(
         .and_then(|id| world.handle(id))
         .map(|target| object_world_transform(world, target))
         .transpose()?;
-    let placeholder = |pose: Pose| (BodyHandle(0), pose);
+    let placeholder = |pose: ExactPose| (BodyHandle(0), pose);
     // Якорь масштабируется так же, как смещение коллайдера.
     let mut desc = JointDesc::from_poses(
         joint_kind(component),
@@ -297,6 +300,8 @@ fn scene_joint_desc(
         Vec3::from_array(component.axis),
     );
     if let Some(anchor) = component.connected_anchor {
+        // Якорь без второго тела задан в мировых метрах.
+        desc.world_origin = ExactPosition::ZERO;
         desc.connected_anchor =
             Vec3::from_array(anchor) * target.map_or(Vec3::ONE, |target| target.scale);
     }

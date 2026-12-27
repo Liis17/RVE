@@ -2,10 +2,11 @@ use crate::acoustics::{atomic_replace_file, require_sidecar_file};
 use crate::error::BuildError;
 use crate::models::ModelPreparationMode;
 use engine_files::VirtualPath;
-use engine_nav_scene::NavInputs;
+use engine_nav::{BakeError, NavFormatError};
+use engine_nav_scene::{NavInputs, NavSceneError};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -67,17 +68,14 @@ impl NavigationPreparer {
             if self.mode != ModelPreparationMode::Build {
                 return Ok(sidecar);
             }
-            let bytes = engine_nav_scene::bake(inputs, &|| false)
-                .map_err(scene_error)?
-                .to_bytes()
-                .map_err(|error| {
-                    BuildError::input(format!("навигационная сетка сцены /{scene_path}: {error}"))
+            write_cache(&cache_file, |output| {
+                engine_nav_scene::bake(inputs, output, &|| false).map_err(|error| match error {
+                    NavSceneError::Bake(BakeError::Write(kind)) => {
+                        cache_error(&cache_file, kind.into())
+                    }
+                    error => scene_error(error),
                 })?;
-            write_cache(&cache_file, &bytes).map_err(|error| {
-                BuildError::operational(format!(
-                    "не удалось записать кеш навигации {}: {error}",
-                    cache_file.display()
-                ))
+                Ok(())
             })?;
         }
         self.files.insert(sidecar.clone(), cache_file);
@@ -97,21 +95,42 @@ pub(crate) fn navigation_cache_dir(project_dir: &Path) -> PathBuf {
     project_dir.join(".rve").join("nav-cache")
 }
 
-/// Файл существует, читается как навигационная сетка и запечён по тем же входам.
+/// Файл существует, цел и запечён по тем же входам. Проверка читает его частями.
 fn is_current(path: &Path, hash: [u8; 32]) -> Result<bool, BuildError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(engine_nav_scene::load(&bytes, Some(hash)).is_ok()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(BuildError::operational(format!(
+    let unreadable = |error: io::Error| {
+        BuildError::operational(format!(
             "не удалось прочитать навигационную сетку {}: {error}",
             path.display()
-        ))),
+        ))
+    };
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unreadable(error)),
+    };
+    match engine_nav_scene::verify(&mut BufReader::new(file), hash, &|| false) {
+        Ok(current) => Ok(current),
+        Err(NavFormatError::Io(kind)) => Err(unreadable(kind.into())),
+        // Прежняя версия или повреждение: файл запекается заново.
+        Err(_) => Ok(false),
     }
 }
 
-fn write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn cache_error(path: &Path, error: io::Error) -> BuildError {
+    BuildError::operational(format!(
+        "не удалось записать кеш навигации {}: {error}",
+        path.display()
+    ))
+}
+
+/// Публикует файл кеша только целиком: `write` пишет во временный файл рядом с ним.
+fn write_cache(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), BuildError>,
+) -> Result<(), BuildError> {
+    let failed = |error| cache_error(path, error);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(failed)?;
     }
     let temp = path.with_file_name(format!(
         ".{}.tmp-{}-{}",
@@ -119,7 +138,13 @@ fn write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id(),
         NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = fs::write(&temp, bytes).and_then(|()| atomic_replace_file(&temp, path));
+    let result = File::create(&temp).map_err(failed).and_then(|file| {
+        let mut output = BufWriter::new(file);
+        write(&mut output)?;
+        output.flush().map_err(failed)?;
+        drop(output);
+        atomic_replace_file(&temp, path).map_err(failed)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -230,9 +255,30 @@ mod tests {
         assert!(current.files[&sidecar()].ends_with("scenes/main.rvenav"));
         assert!(cached_files(root.path()).is_empty());
 
-        fs::write(&file, b"corrupt").unwrap();
-        let rebuilt = prepare_project_for_build(root.path()).unwrap();
-        assert_eq!(fs::read(&rebuilt.files[&sidecar()]).unwrap(), bytes);
+        // Прежняя версия формата, повреждённая плитка и усечённый файл запекаются в кеш.
+        let mut old = bytes.clone();
+        old[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let mut damaged = bytes.clone();
+        damaged[240] ^= 1;
+        for broken in [&old[..], &damaged, &bytes[..bytes.len() - 1], b"corrupt"] {
+            fs::write(&file, broken).unwrap();
+            let rebuilt = prepare_project_for_build(root.path()).unwrap();
+            assert_eq!(fs::read(&rebuilt.files[&sidecar()]).unwrap(), bytes);
+            assert_eq!(fs::read(&file).unwrap(), broken);
+        }
+
+        // Повторная сборка берёт готовый кеш, а повреждённый кеш запекает заново.
+        let [cached] = &cached_files(root.path())[..] else {
+            panic!("one cached mesh is expected");
+        };
+        let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        let before = written(cached);
+        prepare_project_for_build(root.path()).unwrap();
+        assert_eq!(written(cached), before);
+        fs::write(cached, &damaged).unwrap();
+        prepare_project_for_build(root.path()).unwrap();
+        assert_eq!(fs::read(cached).unwrap(), bytes);
+        assert_eq!(cached_files(root.path()), std::slice::from_ref(cached));
 
         fs::write(&file, &bytes).unwrap();
         let moved = SCENE.replace("half_extents = [4.0", "half_extents = [6.0");
@@ -254,7 +300,7 @@ mod tests {
             root.path(),
             &SCENE.replace(
                 "half_extents = [4.0, 0.5, 4.0]",
-                "half_extents = [4000.0, 0.5, 4000.0]",
+                "half_extents = [4.0, 10000.0, 4.0]",
             ),
         );
         let error = prepare_project_for_build(root.path()).unwrap_err();
@@ -263,6 +309,7 @@ mod tests {
             error.to_string().contains("/scenes/main.rvescene"),
             "{error}"
         );
+        assert!(cached_files(root.path()).is_empty());
     }
 
     #[test]

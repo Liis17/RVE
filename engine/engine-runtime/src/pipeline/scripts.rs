@@ -167,7 +167,7 @@ pub(crate) fn scripts_thread(
     };
     scripts.set_audio_spatializer(spatializer);
     scripts.set_fog_quality(fog_quality);
-    scripts.set_navigation(navigation);
+    scripts.set_navigation_map(navigation);
     if let Some(path) = save_path
         && let Err(error) = scripts.load_save_file(&path, &save_schema)
     {
@@ -721,6 +721,7 @@ pub(crate) fn scripts_thread(
         let sync_started = Instant::now();
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
             let mut commands = scripts.drain_physics_commands();
+            spawn_physics.insert_returned(sync, &mut world);
             let mut changes = std::mem::take(&mut spawn_physics.changes);
             match sync.sync_world_commands(&mut world) {
                 Ok(world_commands) => {

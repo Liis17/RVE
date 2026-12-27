@@ -34,7 +34,7 @@ use crate::trail::{TrailCommand, TrailState, blade_edges};
 use crate::ui_canvas::UiCanvasComponent;
 use crate::view::{WorldCamera, matrix_in_view};
 use crate::{ReflectionProbeComponent, ReflectionProbeInstance};
-use engine_core::position::{ViewOrigin, WorldPoint};
+use engine_core::position::{ViewOrigin, WorldPoint, WorldPosition};
 use engine_files::VirtualPath;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use std::cell::RefCell;
@@ -280,7 +280,7 @@ impl LocalPose {
     }
 
     /// Явно заменяет позицию вместе с её проекцией `f32`.
-    fn with_position(mut self, position: ScenePosition) -> Self {
+    pub fn with_position(mut self, position: ScenePosition) -> Self {
         self.transform.position = Vec3::from_array(position.to_array());
         self.position = position;
         self
@@ -1238,9 +1238,20 @@ impl World {
         position: Vec3,
         rotation: Quat,
     ) -> Result<(), SceneError> {
-        self.write_root_pose(handle, position, rotation)?;
+        self.write_root_pose(handle, position, None, rotation)?;
         self.recalculate_world_matrices();
         Ok(())
+    }
+
+    /// Как [`World::set_root_pose`], но с точной позицией: сравнения с текущим `f32` нет.
+    pub fn set_exact_root_pose(
+        &mut self,
+        handle: ObjectHandle,
+        position: WorldPosition,
+        rotation: Quat,
+    ) -> Result<(), SceneError> {
+        self.set_exact_root_poses([(handle, position, rotation)])
+            .map_err(|(_, error)| error)
     }
 
     /// Sets root poses in input order, preserving scales. Updates world transforms once for
@@ -1250,12 +1261,30 @@ impl World {
         &mut self,
         poses: impl IntoIterator<Item = (ObjectHandle, Vec3, Quat)>,
     ) -> Result<(), (usize, SceneError)> {
+        self.write_root_poses(poses.into_iter().map(|(h, p, q)| (h, p, None, q)))
+    }
+
+    /// Пакетная запись точных поз с теми же правилами, что у [`World::set_root_poses`].
+    pub fn set_exact_root_poses(
+        &mut self,
+        poses: impl IntoIterator<Item = (ObjectHandle, WorldPosition, Quat)>,
+    ) -> Result<(), (usize, SceneError)> {
+        self.write_root_poses(poses.into_iter().map(|(h, p, q)| {
+            let shown = ScenePosition::from(p).to_array().into();
+            (h, shown, Some(p), q)
+        }))
+    }
+
+    fn write_root_poses(
+        &mut self,
+        poses: impl Iterator<Item = (ObjectHandle, Vec3, Option<WorldPosition>, Quat)>,
+    ) -> Result<(), (usize, SceneError)> {
         let mut changed = false;
         let result = poses
-            .into_iter()
             .enumerate()
-            .try_for_each(|(i, (handle, p, q))| {
-                self.write_root_pose(handle, p, q).map_err(|e| (i, e))?;
+            .try_for_each(|(i, (handle, p, exact, q))| {
+                self.write_root_pose(handle, p, exact, q)
+                    .map_err(|e| (i, e))?;
                 changed = true;
                 Ok(())
             });
@@ -1269,6 +1298,7 @@ impl World {
         &mut self,
         handle: ObjectHandle,
         position: Vec3,
+        exact: Option<WorldPosition>,
         rotation: Quat,
     ) -> Result<(), SceneError> {
         let length_squared = rotation.length_squared();
@@ -1301,7 +1331,10 @@ impl World {
             rotation_deg: Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI),
             scale: object.transform.scale,
         };
-        let pose = self.pose_at(index).with_transform(transform);
+        let mut pose = self.pose_at(index).with_transform(transform);
+        if let Some(exact) = exact {
+            pose = pose.with_position(exact.into());
+        }
         self.write_pose(index, pose);
         Ok(())
     }

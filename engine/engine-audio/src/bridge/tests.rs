@@ -1424,7 +1424,7 @@ fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
     assert_eq!(shape.object, wall);
     assert_eq!(shape.instance, None);
     assert_eq!(shape.shape.group, "house");
-    assert_eq!(shape.transform[12..15], [0.0, 0.0, -2.0]);
+    assert_eq!(shape.placement.position.to_meters(), [0.0, 0.0, -2.0]);
 
     // An unchanged world sends nothing; a move sends the new transform.
     bridge.sync_positions(&world);
@@ -1436,7 +1436,7 @@ fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
     bridge.sync_positions(&world);
     let snapshots = acoustic_snapshots(&commands);
     assert_eq!(snapshots.len(), 1);
-    assert_eq!(snapshots[0][0].transform[12], 1.0);
+    assert_eq!(snapshots[0][0].placement.position.to_meters()[0], 1.0);
 
     world.set_active(wall, false).unwrap();
     bridge.sync_positions(&world);
@@ -1450,7 +1450,7 @@ fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
 }
 
 #[test]
-fn bridge_sends_probe_volumes_and_clears_previous_baked_data() {
+fn bridge_sends_probe_volumes_after_replacing_the_world() {
     let (handle, commands) = AudioHandle::detached_acoustics();
     let mut bridge = AudioBridge::new_with_seed(handle, 1);
     let world = world(
@@ -1463,13 +1463,30 @@ fn bridge_sends_probe_volumes_and_clears_previous_baked_data() {
     assert!(matches!(
         messages.as_slice(),
         [
-            crate::acoustics::AcousticCommand::WorldReplaced,
-            crate::acoustics::AcousticCommand::BakedData(None),
+            crate::acoustics::AcousticCommand::WorldReplaced(1),
             crate::acoustics::AcousticCommand::Geometry { shapes, probes }
         ] if shapes.is_empty()
             && probes.len() == 1
             && probes[0].component.spacing == 1.0
     ));
+}
+
+/// Runs frames until the bridge sends a matching acoustic command.
+fn poll_until<T>(
+    bridge: &mut AudioBridge,
+    world: &World,
+    commands: &Receiver<crate::acoustics::AcousticCommand>,
+    mut find: impl FnMut(crate::acoustics::AcousticCommand) -> Option<T>,
+) -> Option<T> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        bridge.sync_positions(world);
+        if let Some(found) = commands.try_iter().find_map(&mut find) {
+            return Some(found);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    None
 }
 
 #[test]
@@ -1515,8 +1532,8 @@ fn play_bridge_reads_sidecars_from_loose_and_packed_project_resources() {
         let mut bridge = AudioBridge::new_with_seed(handle, 1).with_resources(resources.handle());
         let world = world(SOURCE);
         bridge.start(&world, &SoundEventCatalog::default());
-        let loaded = commands.try_iter().find_map(|command| match command {
-            crate::acoustics::AcousticCommand::BakedData(Some(bytes)) => Some(bytes),
+        let loaded = poll_until(&mut bridge, &world, &commands, |command| match command {
+            crate::acoustics::AcousticCommand::BakedData(bytes) => Some(bytes),
             _ => None,
         });
         assert_eq!(loaded.as_deref(), Some(bytes.as_slice()));
@@ -1526,15 +1543,179 @@ fn play_bridge_reads_sidecars_from_loose_and_packed_project_resources() {
     }
 }
 
+fn loose_resources(root: &std::path::Path) -> ResourceSystem {
+    ResourceSystem::start(ResourceConfig {
+        root: root.to_owned(),
+        source_mode: SourceMode::Loose,
+        worker_count: 1,
+        ..ResourceConfig::default()
+    })
+    .unwrap()
+}
+
 #[test]
-fn bounded_baked_resource_read_requests_at_most_max_plus_one_bytes() {
-    let mut requested = None;
-    let result = read_bounded_resource(100, 4, |range| {
-        requested = Some(range.clone());
-        Ok(vec![0; range.end as usize])
+fn a_failed_sidecar_read_is_reported_once_and_repeated_later() {
+    let root = std::env::temp_dir().join(format!(
+        "rve-audio-bake-retry-{}-{}",
+        std::process::id(),
+        NEXT_BAKE_RESOURCE_ROOT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let sidecar = root.join("scenes/test.rveacoustics");
+    // A directory in place of the file fails every read.
+    fs::create_dir_all(&sidecar).unwrap();
+    let mut resources = loose_resources(&root);
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1).with_resources(resources.handle());
+    let world = world("[[objects]]\nid = \"camera\"\n[objects.camera]\n");
+    bridge.start(&world, &SoundEventCatalog::default());
+    let frames = |bridge: &mut AudioBridge, seconds: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            bridge.sync_positions_at(&world, Duration::from_secs(seconds));
+            let attempts = bridge.sidecar.as_ref().map_or(0, SidecarLoad::attempts);
+            let baked = commands.try_iter().find_map(|command| match command {
+                crate::acoustics::AcousticCommand::BakedData(bytes) => Some(bytes),
+                _ => None,
+            });
+            if baked.is_some() || attempts as u64 > seconds {
+                return (baked, attempts);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the sidecar read did not finish");
+    };
+    assert_eq!(frames(&mut bridge, 0), (None, 1));
+    assert_eq!(frames(&mut bridge, 1), (None, 2));
+    assert_eq!(bridge.take_warnings().len(), 1);
+    fs::remove_dir(&sidecar).unwrap();
+    fs::write(&sidecar, [1, 2, 3]).unwrap();
+    // The next attempt is due two seconds after the second failure.
+    bridge.sync_positions_at(&world, Duration::from_secs(2));
+    assert!(bridge.sidecar.is_some());
+    assert_eq!(frames(&mut bridge, 3).0, Some(vec![1, 2, 3]));
+    drop(bridge);
+    resources.shutdown().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_sidecar_answer_for_the_previous_world_is_dropped() {
+    let root = std::env::temp_dir().join(format!(
+        "rve-audio-bake-late-{}-{}",
+        std::process::id(),
+        NEXT_BAKE_RESOURCE_ROOT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(root.join("scenes")).unwrap();
+    fs::write(root.join("scenes/first.rveacoustics"), [1]).unwrap();
+    fs::write(root.join("scenes/second.rveacoustics"), [2]).unwrap();
+    let mut resources = loose_resources(&root);
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    // The first world's read is held until the world is replaced.
+    let (release, held) = flume::bounded::<()>(0);
+    let hook_resources = resources.handle().with_job_hook(Arc::new(move |path, _| {
+        if path.contains("first") {
+            let _ = held.recv();
+        }
+    }));
+    let mut bridge = AudioBridge::new_with_seed(handle, 1).with_resources(hook_resources);
+    let named = |name: &str| {
+        let document = SceneDocument::parse(
+            format!("scenes/{name}.rvescene"),
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        World::from_document(&document).unwrap()
+    };
+    bridge.start(&named("first"), &SoundEventCatalog::default());
+    let second = named("second");
+    bridge.scene_replaced(&second, &SoundEventCatalog::default());
+    drop(release);
+    let baked = poll_until(&mut bridge, &second, &commands, |command| match command {
+        crate::acoustics::AcousticCommand::BakedData(bytes) => Some(bytes),
+        _ => None,
     });
-    assert!(result.is_err());
-    assert_eq!(requested, Some(0..5));
+    assert_eq!(baked, Some(vec![2]));
+    drop(bridge);
+    resources.shutdown().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Positions of the listener and of everything the bridge sends, relative to the listener.
+#[test]
+fn sources_and_zones_keep_exact_offsets_ten_thousand_kilometers_away() {
+    const SCENE: &str = r#"
+[[assets]]
+path = "/audio/hum.wav"
+[[objects]]
+id = "camera"
+parent = "ship"
+[objects.camera]
+[[objects]]
+id = "ship"
+[objects.transform]
+position_parts = { sector = [SECTOR, 0, SECTOR], offset = [511.95, 0.0, 0.0] }
+[[objects]]
+id = "radio"
+parent = "ship"
+[objects.transform]
+position = [0.01, 0.0, -2.0]
+[objects.audio_source]
+clip = "/audio/hum.wav"
+play_on_start = true
+spatial_blend = 1.0
+looping = true
+[[objects]]
+id = "wind"
+parent = "ship"
+[objects.transform]
+position = [2.01, 0.0, 0.0]
+[objects.audio_zone]
+shape = { kind = "box", half_extents = [1.0, 1.0, 1.0] }
+margin = 2.0
+loop = "/audio/hum.wav"
+"#;
+    for sector in [0, 9_765, -9_766] {
+        let mut scene = world(&SCENE.replace("SECTOR", &sector.to_string()));
+        let mut rig = Rig::new();
+        rig.bridge.start(&scene, &SoundEventCatalog::default());
+        let ship = scene.handle("ship").unwrap();
+        for step in 0..8 {
+            // The whole group crosses the sector border.
+            let next = scene
+                .exact_world_position(ship)
+                .unwrap()
+                .translated([0.01, 0.0, 0.0])
+                .unwrap();
+            scene.set_exact_world_position(ship, next).unwrap();
+            scene.recalculate_world_matrices();
+            rig.bridge
+                .sync_positions_at(&scene, Duration::from_millis(step * 16));
+        }
+        let lanes: Vec<_> = rig
+            .take()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Play { emitter, .. } => Some(emitter),
+                _ => None,
+            })
+            .collect();
+        let spatial = rig.handle.spatial();
+        let listener = spatial.listener().unwrap();
+        assert_eq!(listener.position.parts().0[0], sector + 1);
+        let offsets: Vec<_> = lanes
+            .iter()
+            .map(|lane| listener.offset_to(spatial.emitter_at(*lane).unwrap()))
+            .collect();
+        assert_eq!(offsets.len(), 2, "sector {sector}");
+        for (offset, expected) in offsets.iter().zip([[0.01, 0.0, -2.0], [1.01, 0.0, 0.0]]) {
+            for axis in 0..3 {
+                assert!(
+                    (offset[axis] - expected[axis]).abs() < 1e-3,
+                    "sector {sector}: {offsets:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1648,7 +1829,9 @@ fn starting_or_replacing_a_world_clears_acoustic_group_modes() {
     let clears = |commands: &Receiver<crate::acoustics::AcousticCommand>| {
         commands
             .try_iter()
-            .filter(|command| matches!(command, crate::acoustics::AcousticCommand::WorldReplaced))
+            .filter(|command| {
+                matches!(command, crate::acoustics::AcousticCommand::WorldReplaced(_))
+            })
             .count()
     };
     bridge.start(&world, &catalog);

@@ -1699,7 +1699,7 @@ unsafe extern "C" fn host_physics_raycast(
             };
             result = RveRaycastHit {
                 object,
-                point: hit.point.to_array(),
+                point: hit.point.to_vec3().to_array(),
                 normal: hit.normal.to_array(),
                 distance: hit.distance,
             };
@@ -3129,7 +3129,7 @@ fn query_hit_abi(
     let object = context.transaction.physics_object(hit.body)?;
     Some(RveRaycastHit {
         object: context.transaction.abi_handle(object)?,
-        point: hit.point.to_array(),
+        point: hit.point.to_vec3().to_array(),
         normal: hit.normal.to_array(),
         distance: hit.distance,
     })

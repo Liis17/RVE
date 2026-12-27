@@ -15,7 +15,9 @@ An object is skipped when it, or any of its parents, has a dynamic or kinematic 
 
 The mesh is fixed after the bake. Opening doors, spawned prefabs, moving bodies and objects kept by `keep_on_load` do not change it. After a scene change scripts use the mesh of the new scene, or none if that scene has no usable mesh.
 
-The mesh remembers the settings, transforms, colliders, collision models and terrain heights it was baked from. When any of them changes, the file is stale. When running a loose project, the player checks full-resolution heights across the entire terrain, including chunks outside the streaming distance. Rebake meshes made with the previous terrain hash in the editor. `rve-build` regenerates stale meshes automatically.
+The mesh is stored in tiles of 256 × 256 cells, 51.2 metres wide at the default `cell_size`, anchored at the world origin. Only tiles with walkable surface exist, so long roads and distant islands cost only their own area. A small mesh is loaded with the scene. A mesh larger than 8 MiB or 16,384 polygons is read in the background around the paths scripts ask for, with up to 64 MiB of tiles in memory. Positions stay accurate to a centimetre 10,000 km from the origin.
+
+The mesh remembers the settings, exact transforms, colliders, collision models and terrain heights it was baked from. When any of them changes, the file is stale. When running a loose project, the player checks full-resolution heights across the entire terrain, including chunks outside the streaming distance. Meshes written by earlier engine versions are stale: bake them again in the editor. `rve-build` regenerates stale meshes automatically.
 
 | Where the scene runs | Missing, stale or damaged mesh |
 |---|---|
@@ -61,18 +63,18 @@ The bake uses the scene as it is in the editor, including unsaved edits. The sce
 
 | Limit | Value |
 |---|---|
-| Cells along one horizontal axis | 4096 |
-| Cell surfaces in one scene | 16,777,216 |
-| Walkable cells | about 500,000, or 20,000 square metres at `cell_size` 0.2 |
-| Polygons | 65,535 |
+| Polygons in one tile | 65,535 |
+| Height range of one tile | 16,384 metres |
+| Tiles in one scene | 524,288 |
+| Tile index of one scene | 64 MiB |
 | Points in one path | 256 |
-| Polygons visited by one query | 65,536 |
+| Search steps of one query | 65,536 |
 
-A bake over a limit fails and names it. Increase `cell_size` or exclude layers. One default 256 × 256 metre terrain chunk needs a `cell_size` of about 0.4 or more.
+There is no fixed limit on the size of the walkable area. A road 100 km long and 5 metres wide with a cell size of 0.2 fits. A bake over a limit fails and names it. Increase `cell_size` or exclude layers.
 
 ### Path queries
 
-[`rve.nav.find_path`](../scripting/lua/navigation.md) in Lua and [`Navigation::find_path`](../scripting/rust/navigation.md) in Rust return world points from the start to the end. The query runs immediately on the scripts thread. The dedicated server supports it.
+[`rve.nav.find_path`](../scripting/lua/navigation.md) in Lua and [`Navigation::find_path`](../scripting/rust/navigation.md) in Rust return world points from the start to the end. On a small mesh the answer always comes in the same call. On a large one this happens for short searches whose tiles are already in memory. Otherwise the search continues in the background and the query reports that navigation is unavailable until the answer is ready: [repeat it with the same points](../scripting/lua/navigation.md#collect-the-answer-on-a-large-mesh). The game never waits for reading. The dedicated server supports it.
 
 ## Examples
 

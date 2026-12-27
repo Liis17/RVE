@@ -2,7 +2,7 @@
 //! к публикации. Состояние не знает о потоках: его ведут и подготовка сцены, и поток подгрузки.
 
 use super::plan::{Plan, PlanInput, StreamArea};
-use engine_physics::{Aabb, TerrainChunkShape};
+use engine_physics::{TerrainChunkShape, WorldBounds};
 use engine_render::{PreparedTerrainChunk, TerrainChunkFormat};
 use engine_resources::{ResourceError, ResourceHandle};
 use engine_scene_render::terrain_chunk_data_from;
@@ -123,9 +123,9 @@ impl TerrainState {
     /// Пересчитывает нужные чанки. Чтения и данные остальных чанков сбрасываются.
     pub(super) fn update(
         &mut self,
-        cameras: &[[f32; 2]],
-        origins: &[[f32; 3]],
-        moving: Option<&[(Aabb, Vec3)]>,
+        cameras: &[[f64; 2]],
+        origins: &[[f64; 3]],
+        moving: Option<&[(WorldBounds, Vec3)]>,
     ) {
         let source = Arc::clone(&self.source);
         let mut plan = source.area.plan(&PlanInput {
@@ -358,7 +358,7 @@ impl TerrainState {
     }
 
     /// Опубликованные чанки, которые больше не нужны, дальние первыми.
-    pub(super) fn surplus_full(&self, cameras: &[[f32; 2]]) -> Vec<ChunkCoord> {
+    pub(super) fn surplus_full(&self, cameras: &[[f64; 2]]) -> Vec<ChunkCoord> {
         let mut surplus: Vec<_> = self
             .full
             .iter()

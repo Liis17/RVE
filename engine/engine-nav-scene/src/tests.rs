@@ -1,8 +1,9 @@
 use super::*;
-use engine_nav::{PathError, PathStatus, RaycastResult};
+use engine_nav::{NavRead, NavReadError, PathError, PathResult, PathStatus, RaycastResult};
 use engine_physics::ModelMesh;
 use engine_scene::SceneDocument;
-use engine_terrain::{ChunkCoord, TerrainDesc, TerrainLayer};
+use engine_terrain::{CHUNK_CELLS, ChunkCoord, TerrainDesc, TerrainLayer};
+use glam::Vec3;
 
 const FLOOR: &str = "[[objects]]\nid='floor'\n[objects.transform]\nposition=[0,-0.5,0]\n\
      [objects.collider]\nshape='box'\nhalf_extents=[8,0.5,8]\n";
@@ -25,8 +26,65 @@ fn inputs<'a>(world: &'a World, models: &'a [ModelGeometry]) -> NavInputs<'a> {
     }
 }
 
-fn graph(world: &World, models: &[ModelGeometry]) -> NavGraph {
-    NavGraph::new(bake(inputs(world, models), &|| false).unwrap())
+fn bake_bytes(
+    inputs: NavInputs<'_>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, NavSceneError> {
+    let mut output = Cursor::new(Vec::new());
+    bake(inputs, &mut output, cancelled)?;
+    Ok(output.into_inner())
+}
+
+struct Memory(Vec<u8>);
+
+impl NavReader for Memory {
+    fn read(&self, range: std::ops::Range<u64>) -> NavRead {
+        let bytes = self.0.get(range.start as usize..range.end as usize);
+        let error = || NavReadError::Failed("out of range".to_owned());
+        Box::pin(std::future::ready(
+            bytes.map(<[u8]>::to_vec).ok_or_else(error),
+        ))
+    }
+}
+
+/// Целая сетка и сетка для запросов из одного файла: их ответы сверяются.
+struct Baked {
+    whole: NavGraph,
+    map: NavMap,
+}
+
+impl Baked {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            whole: load(&bytes, None).unwrap(),
+            map: open(Arc::new(Memory(bytes)), None).unwrap(),
+        }
+    }
+
+    fn find_path(&self, from: Vec3, to: Vec3) -> Result<PathResult, PathError> {
+        let whole = self.whole.find_path(from, to);
+        let path = match self.map.find_path(from.as_dvec3(), to.as_dvec3()) {
+            Ok(path) => Ok(PathResult {
+                status: path.status,
+                points: path.points.iter().map(|point| point.as_vec3()).collect(),
+            }),
+            Err(engine_nav::NavQueryError::Path(error)) => Err(error),
+            Err(error) => panic!("a small mesh answers at once: {error:?}"),
+        };
+        match (&path, &whole) {
+            (Ok(path), Ok(whole)) => assert_eq!(path.status, whole.status),
+            _ => assert_eq!(path, whole),
+        }
+        path
+    }
+
+    fn raycast(&self, from: Vec3, to: Vec3) -> RaycastResult {
+        self.whole.raycast(from, to)
+    }
+}
+
+fn graph(world: &World, models: &[ModelGeometry]) -> Baked {
+    Baked::new(bake_bytes(inputs(world, models), &|| false).unwrap())
 }
 
 /// Стена 1 x 4 x 1 с основанием в начале координат.
@@ -72,7 +130,7 @@ fn physics_clear(world: &World, models: &[ModelGeometry], points: &[Vec3]) -> bo
             let collider = &body.desc.collider;
             let mut pose = body.desc.pose;
             pose.position += pose.rotation * collider.offset;
-            engine_physics::raycast(&ray, &collider.shape, pose)
+            engine_physics::raycast(&ray, &collider.shape, pose.to_pose())
                 .unwrap()
                 .is_none()
         })
@@ -222,7 +280,7 @@ fn terrain_is_walkable_and_a_steep_ridge_splits_it() {
             models: &[],
             terrain: &lookup,
         };
-        let graph = NavGraph::new(bake(inputs, &|| false).unwrap());
+        let graph = Baked::new(bake_bytes(inputs, &|| false).unwrap());
         let path = graph
             .find_path(
                 Vec3::new(20.0 * cell, 0.0, 20.0 * cell),
@@ -231,7 +289,7 @@ fn terrain_is_walkable_and_a_steep_ridge_splits_it() {
             .unwrap();
         assert_eq!(path.status, status, "ridge {ridge}");
     }
-    let missing = bake(inputs(&world, &[]), &|| false).unwrap_err();
+    let missing = bake_bytes(inputs(&world, &[]), &|| false).unwrap_err();
     assert!(missing.to_string().contains("ground"), "{missing}");
 }
 
@@ -283,16 +341,14 @@ fn terrain_hash_follows_heights() {
 fn load_checks_the_hash_and_the_format() {
     let world = world("", FLOOR);
     let hash = input_hash(inputs(&world, &[])).unwrap();
-    let mesh = bake(inputs(&world, &[]), &|| false).unwrap();
-    assert_eq!(mesh.input_hash, hash);
-    let bytes = mesh.to_bytes().unwrap();
-    assert_eq!(
-        bytes,
-        bake(inputs(&world, &[]), &|| false)
-            .unwrap()
-            .to_bytes()
-            .unwrap()
-    );
+    let bytes = bake_bytes(inputs(&world, &[]), &|| false).unwrap();
+    assert_eq!(bytes, bake_bytes(inputs(&world, &[]), &|| false).unwrap());
+    let verified = |hash| verify(&mut Cursor::new(&bytes), hash, &|| false);
+    assert_eq!(verified(hash), Ok(true));
+    assert_eq!(verified([1; 32]), Ok(false));
+    let opened = |hash| open(Arc::new(Memory(bytes.clone())), Some(hash));
+    assert!(opened(hash).is_ok());
+    assert_eq!(opened([1; 32]).err(), Some(NavSceneError::Stale));
 
     assert!(load(&bytes, Some(hash)).is_ok());
     assert!(load(&bytes, None).is_ok());
@@ -304,7 +360,7 @@ fn load_checks_the_hash_and_the_format() {
     );
     assert_eq!(
         error(b"not a mesh", None),
-        NavSceneError::Format(NavFormatError::Truncated)
+        NavSceneError::Format(NavFormatError::InvalidMagic)
     );
     let mut foreign = bytes.clone();
     foreign[0] ^= 0xff;
@@ -327,7 +383,7 @@ fn missing_section_model_and_cancellation_are_reported() {
         SceneDocument::parse("plain", "[[objects]]\nid='camera'\n[objects.camera]\n").unwrap();
     let plain = World::from_document(&document).unwrap();
     assert_eq!(
-        bake(inputs(&plain, &[]), &|| false).unwrap_err(),
+        bake_bytes(inputs(&plain, &[]), &|| false).unwrap_err(),
         NavSceneError::Disabled
     );
 
@@ -336,10 +392,10 @@ fn missing_section_model_and_cancellation_are_reported() {
         collider_models(&world),
         BTreeSet::from(["models/wall.fbx".to_owned()])
     );
-    let error = bake(inputs(&world, &[]), &|| false).unwrap_err();
+    let error = bake_bytes(inputs(&world, &[]), &|| false).unwrap_err();
     assert!(error.to_string().contains("wall"), "{error}");
     assert_eq!(
-        bake(inputs(&world, &[wall_model()]), &|| true).unwrap_err(),
+        bake_bytes(inputs(&world, &[wall_model()]), &|| true).unwrap_err(),
         NavSceneError::Bake(BakeError::Cancelled)
     );
 }
@@ -351,4 +407,48 @@ fn sidecar_path_replaces_the_scene_extension() {
         Some(PathBuf::from("Levels/room.rvenav"))
     );
     assert_eq!(sidecar_path(Path::new("room.rveprefab")), None);
+}
+
+fn far_text(sector: i32, offset: f32) -> String {
+    let up = -sector;
+    format!("position_parts={{sector=[{sector},{up},{sector}],offset=[{offset},0.25,-3.5]}}")
+}
+
+#[test]
+fn a_distant_centimetre_changes_the_hash_and_the_path_stays_exact() {
+    let scene = |sector: i32, offset: f32| {
+        let objects = format!(
+            "[[objects]]\nid='area'\n[objects.transform]\n{}\n\
+             [[objects]]\nid='floor'\nparent='area'\n[objects.transform]\nposition=[0,-0.5,0]\n\
+             [objects.collider]\nshape='box'\nhalf_extents=[40,0.5,40]\n\
+             [[objects]]\nid='wall'\nparent='area'\n[objects.transform]\nposition=[0,0,-10]\n\
+             [objects.collider]\nshape='box'\nhalf_extents=[0.52,3,31]\n",
+            far_text(sector, offset)
+        );
+        world("agent_radius=0.3", &objects)
+    };
+    let hash = |world: &World| input_hash(inputs(world, &[])).unwrap();
+    for sector in [9766, -9766] {
+        let base = scene(sector, 100.0);
+        let moved = scene(sector, 100.01);
+        assert_eq!(hash(&base), hash(&scene(sector, 100.0)));
+        assert_ne!(hash(&base), hash(&moved));
+
+        let [x, y, z] = [sector, -sector, sector].map(|sector| f64::from(sector) * 1024.0);
+        let area = DVec3::new(x + 100.0, y + 0.25, z - 3.5);
+        let (from, to) = (DVec3::new(-20.0, 0.0, -5.0), DVec3::new(20.0, 0.0, -5.0));
+        let bytes = bake_bytes(inputs(&base, &[]), &|| false).unwrap();
+        let map = open(Arc::new(Memory(bytes)), None).unwrap();
+        let path = map.find_path(area + from, area + to).unwrap();
+        assert_eq!(path.status, PathStatus::Found);
+        assert!(path.points[0].distance(area + from) < 1.0e-6);
+        assert!(path.points[path.points.len() - 1].distance(area + to) < 1.0e-6);
+        for point in &path.points {
+            assert!((point.y - area.y).abs() < 1.0e-6, "{point}");
+        }
+        // Стена, радиус и клетка: обход проходит не ближе радиуса и не дальше двух клеток от него.
+        let far = path.points.iter().map(|point| point.z - area.z);
+        let turn = far.fold(f64::NEG_INFINITY, f64::max);
+        assert!((21.3..21.3 + 0.6).contains(&turn), "{turn}");
+    }
 }

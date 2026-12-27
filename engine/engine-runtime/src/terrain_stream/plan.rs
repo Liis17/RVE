@@ -1,12 +1,12 @@
 //! Какие чанки тирейна нужны при данной камере и телах: радиус, ёмкость и порядок загрузки.
 
-use engine_physics::Aabb;
+use engine_physics::WorldBounds;
 use engine_terrain::{CHUNK_CELLS, ChunkCoord, TerrainDesc};
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Запас вокруг AABB подвижного тела, метры. К нему добавляется путь тела за секунду.
-const BODY_MARGIN: f32 = 32.0;
+const BODY_MARGIN: f64 = 32.0;
 
 /// Радиус полных чанков объекта: заданный в компоненте или по LOD и растительности `foliage`.
 /// Заданный радиус меньше дальности самого грубого LOD поднимается до неё; `Err` — такой радиус
@@ -30,11 +30,11 @@ pub(super) fn stream_radius(
 pub(super) struct StreamArea {
     coords: BTreeSet<ChunkCoord>,
     /// Сторона чанка в метрах.
-    side: f32,
+    side: f64,
     /// Дальше этого расстояния от камеры до прямоугольника чанка он не нужен.
-    load: f32,
+    load: f64,
     /// Загруженный чанк выгружается дальше этого расстояния.
-    keep: f32,
+    keep: f64,
 }
 
 /// Чанки тирейна, которые нужны сейчас.
@@ -52,11 +52,11 @@ pub(super) struct Plan {
 /// Состояние, от которого зависит план.
 pub(super) struct PlanInput<'a> {
     /// XZ камеры в координатах каждого активного объекта с этим тирейном.
-    pub cameras: &'a [[f32; 2]],
+    pub cameras: &'a [[f64; 2]],
     /// Положения этих объектов в мировых метрах, как их видит физика.
-    pub origins: &'a [[f32; 3]],
+    pub origins: &'a [[f64; 3]],
     /// Подвижные тела; `None` — их положение неизвестно, загруженные под ними чанки остаются.
-    pub moving: Option<&'a [(Aabb, Vec3)]>,
+    pub moving: Option<&'a [(WorldBounds, Vec3)]>,
     pub capacity: usize,
     pub loaded_full: &'a dyn Fn(ChunkCoord) -> bool,
     pub loaded_bodies: &'a BTreeSet<ChunkCoord>,
@@ -64,8 +64,8 @@ pub(super) struct PlanInput<'a> {
 
 impl StreamArea {
     pub(super) fn new(desc: &TerrainDesc, radius: f32) -> Self {
-        let side = (CHUNK_CELLS as f64 * desc.cell_size) as f32;
-        let load = radius + side * 0.5;
+        let side = CHUNK_CELLS as f64 * desc.cell_size;
+        let load = f64::from(radius) + side * 0.5;
         Self {
             coords: desc.chunks.iter().copied().collect(),
             side,
@@ -95,7 +95,7 @@ impl StreamArea {
     /// Наибольшее число чанков, которые один объект может держать полными при любом положении
     /// камеры. Оценка сверху с точностью до клетки размером в чанк.
     pub(super) fn capacity(&self) -> usize {
-        let reach = f64::from(self.keep) / f64::from(self.side);
+        let reach = self.keep / self.side;
         let extent = reach.ceil().min(f64::from(u16::MAX)) as i64 + 1;
         // Смещение чанка от клетки камеры: между ними `|offset| - 1` целых сторон.
         let gap = |offset: i64| (offset.abs() - 1).max(0) as f64;
@@ -119,14 +119,14 @@ impl StreamArea {
     }
 
     pub(super) fn plan(&self, input: &PlanInput<'_>) -> Plan {
-        let mut near = BTreeMap::<ChunkCoord, f32>::new();
+        let mut near = BTreeMap::<ChunkCoord, f64>::new();
         for &camera in input.cameras {
             self.visit(
                 camera.map(|axis| axis - self.keep),
                 camera.map(|axis| axis + self.keep),
                 |coord| {
                     let distance = self.distance(coord, camera);
-                    let known = near.entry(coord).or_insert(f32::INFINITY);
+                    let known = near.entry(coord).or_insert(f64::INFINITY);
                     *known = known.min(distance);
                 },
             );
@@ -155,8 +155,8 @@ impl StreamArea {
             None => kept.clone_from(input.loaded_bodies),
             Some(moving) => {
                 for (bounds, velocity) in moving {
-                    let min = bounds.min.min(bounds.min + *velocity) - BODY_MARGIN;
-                    let max = bounds.max.max(bounds.max + *velocity) + BODY_MARGIN;
+                    let WorldBounds { min, max } = bounds.swept(*velocity);
+                    let (min, max) = (min - BODY_MARGIN, max + BODY_MARGIN);
                     for origin in input.origins {
                         let min = [min.x - origin[0], min.z - origin[2]];
                         let max = [max.x - origin[0], max.z - origin[2]];
@@ -194,25 +194,25 @@ impl StreamArea {
     }
 
     /// Расстояние по XZ от точки до прямоугольника чанка в координатах тирейна.
-    fn distance(&self, coord: ChunkCoord, point: [f32; 2]) -> f32 {
-        let axis = |coord: i32, point: f32| {
-            let min = coord as f32 * self.side;
+    fn distance(&self, coord: ChunkCoord, point: [f64; 2]) -> f64 {
+        let axis = |coord: i32, point: f64| {
+            let min = f64::from(coord) * self.side;
             (min - point).max(point - (min + self.side)).max(0.0)
         };
         axis(coord.x, point[0]).hypot(axis(coord.z, point[1]))
     }
 
     /// Расстояние от камеры до чанка ближайшего объекта.
-    pub(super) fn nearest(&self, coord: ChunkCoord, cameras: &[[f32; 2]]) -> f32 {
+    pub(super) fn nearest(&self, coord: ChunkCoord, cameras: &[[f64; 2]]) -> f64 {
         cameras
             .iter()
             .map(|camera| self.distance(coord, *camera))
-            .fold(f32::INFINITY, f32::min)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Существующие чанки, чьи прямоугольники пересекают прямоугольник `min..=max`.
-    fn visit(&self, min: [f32; 2], max: [f32; 2], mut visit: impl FnMut(ChunkCoord)) {
-        if min.into_iter().chain(max).any(f32::is_nan) {
+    fn visit(&self, min: [f64; 2], max: [f64; 2], mut visit: impl FnMut(ChunkCoord)) {
+        if min.into_iter().chain(max).any(f64::is_nan) {
             return;
         }
         let low = min.map(|axis| (axis / self.side).floor() as i32);
@@ -241,6 +241,7 @@ impl StreamArea {
 mod tests {
     use super::*;
     use engine_terrain::TerrainLayer;
+    use glam::DVec3;
 
     fn desc(side: i32) -> TerrainDesc {
         let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "/ground.png")]);
@@ -250,7 +251,7 @@ mod tests {
         desc
     }
 
-    fn plan_at(area: &StreamArea, camera: [f32; 2], loaded: &BTreeSet<ChunkCoord>) -> Plan {
+    fn plan_at(area: &StreamArea, camera: [f64; 2], loaded: &BTreeSet<ChunkCoord>) -> Plan {
         area.plan(&PlanInput {
             cameras: &[camera],
             origins: &[[0.0; 3]],
@@ -307,7 +308,7 @@ mod tests {
         assert!(capacity < 100, "{capacity}");
         let everything = area.coords.clone();
         for step in 0..=64 {
-            let shift = step as f32 * 4.0;
+            let shift = f64::from(step) * 4.0;
             for camera in [[4000.0 + shift, 4000.0], [4000.0 + shift, 4000.0 + shift]] {
                 assert!(plan_at(&area, camera, &everything).full.len() <= capacity);
             }
@@ -336,10 +337,10 @@ mod tests {
     #[test]
     fn moving_bodies_need_chunks_along_their_path_and_keep_them_with_hysteresis() {
         let area = StreamArea::new(&desc(32), 480.0);
-        let plan = |x: f32, speed: f32, loaded: &BTreeSet<ChunkCoord>, known: bool| {
-            let center = Vec3::new(x, 10.0, 5000.0);
+        let plan = |x: f64, speed: f32, loaded: &BTreeSet<ChunkCoord>, known: bool| {
+            let center = DVec3::new(x, 10.0, 5000.0);
             let body = (
-                Aabb {
+                WorldBounds {
                     min: center - 0.5,
                     max: center + 0.5,
                 },
@@ -371,14 +372,54 @@ mod tests {
     }
 
     #[test]
+    fn distant_instances_and_large_fractional_chunk_indexes_pick_exact_chunks() {
+        let index = 40_000_000;
+        let mut desc = desc(0);
+        desc.cell_size = 0.3;
+        desc.chunks = [-index - 1, -index, index, index + 1]
+            .map(|x| ChunkCoord::new(x, -7))
+            .to_vec();
+        let area = StreamArea::new(&desc, 1.0);
+        let side = CHUNK_CELLS as f64 * desc.cell_size;
+        let origins = [[-1.0e7, 0.0, 3.3], [1.0e7, 5.0, -8.8]];
+        for (origin, x) in origins.into_iter().zip([index, -index]) {
+            // Тело в сантиметре от шва, путь за секунду остаётся в чанке; запас захватывает соседа.
+            let seam = f64::from(x) * side;
+            let center = DVec3::new(origin[0] + seam + 32.52, 0.0, origin[2] - 6.5 * side);
+            let body = |shift: f64| {
+                let center = center + DVec3::X * shift;
+                let bounds = WorldBounds {
+                    min: center - 0.5,
+                    max: center + 0.5,
+                };
+                (bounds, Vec3::ZERO)
+            };
+            let plan = |moving: &[(WorldBounds, Vec3)]| {
+                area.plan(&PlanInput {
+                    cameras: &[[f64::MAX; 2]],
+                    origins: &[origin],
+                    moving: Some(moving),
+                    capacity: usize::MAX,
+                    loaded_full: &|_| false,
+                    loaded_bodies: &BTreeSet::new(),
+                })
+                .bodies
+            };
+            let near = |x| ChunkCoord::new(x, -7);
+            assert_eq!(plan(&[body(0.0)]), [near(x)]);
+            assert_eq!(plan(&[body(-0.04)]).len(), 1 + usize::from(x == -index));
+        }
+    }
+
+    #[test]
     fn unusual_positions_do_not_hang_or_overflow() {
         let area = StreamArea::new(&desc(4), 480.0);
-        for camera in [[f32::MAX, 0.0], [f32::NAN, 0.0], [-1.0e9, 1.0e9]] {
+        for camera in [[f64::MAX, 0.0], [f64::NAN, 0.0], [-1.0e9, 1.0e9]] {
             assert!(plan_at(&area, camera, &BTreeSet::new()).full.is_empty());
         }
-        let wide = Aabb {
-            min: Vec3::splat(-1.0e12),
-            max: Vec3::splat(1.0e12),
+        let wide = WorldBounds {
+            min: DVec3::splat(-1.0e12),
+            max: DVec3::splat(1.0e12),
         };
         let plan = area.plan(&PlanInput {
             cameras: &[[1.0e9; 2]],

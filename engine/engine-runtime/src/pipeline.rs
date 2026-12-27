@@ -567,7 +567,7 @@ pub(crate) struct ScriptThreadConfig {
     pub enabled_scenes: Vec<String>,
     pub sources: std::collections::BTreeMap<String, String>,
     /// Навигационная сетка стартовой сцены.
-    pub navigation: Option<Arc<engine_nav::NavGraph>>,
+    pub navigation: Option<Arc<engine_nav::NavMap>>,
     pub sound_events: engine_scene::SoundEventCatalog,
     pub input_settings: engine_project::InputSettings,
     /// `[audio] spatializer` проекта: начальное значение `rve.audio.get_spatializer()`.

@@ -1144,7 +1144,7 @@ fn demo_bullet_collision_spawns_a_hole_and_destroys_the_bullet() {
     host.queue_physics_events([engine_physics::PhysicsEvent::CollisionEnter {
         first: engine_physics::BodyHandle(11),
         second: engine_physics::BodyHandle(12),
-        point: glam::Vec3::new(0.0, 0.0, -4.0),
+        point: glam::Vec3::new(0.0, 0.0, -4.0).into(),
         normal: glam::Vec3::Z,
     }]);
 

@@ -22,26 +22,35 @@ pub enum TerrainMiss {
 impl TerrainSnapshot {
     fn locate(
         &self,
-        origin: [f32; 3],
+        origin: [f64; 3],
         x: f64,
         z: f64,
     ) -> Result<(SurfacePoint, Option<&TerrainChunk>), TerrainMiss> {
         let (point, chunk) = match self {
             Self::Full(t) => {
                 let desc = t.desc();
-                let p = SurfacePoint::locate(origin, x, z, desc.cell_size, desc.height_step, |c| {
-                    t.chunk(c).is_some()
-                })
+                let p = SurfacePoint::locate_exact(
+                    origin,
+                    x,
+                    z,
+                    desc.cell_size,
+                    desc.height_step,
+                    |c| t.chunk(c).is_some(),
+                )
                 .ok_or(TerrainMiss::Outside)?;
                 let chunk = t.chunk(p.coord());
                 (p, chunk)
             }
             Self::Streaming { far, chunks, stale } => {
-                let p =
-                    SurfacePoint::locate(origin, x, z, far.cell_size(), far.height_step(), |c| {
-                        far.chunk(c).is_some()
-                    })
-                    .ok_or(TerrainMiss::Outside)?;
+                let p = SurfacePoint::locate_exact(
+                    origin,
+                    x,
+                    z,
+                    far.cell_size(),
+                    far.height_step(),
+                    |c| far.chunk(c).is_some(),
+                )
+                .ok_or(TerrainMiss::Outside)?;
                 if stale.contains(&p.coord()) {
                     return Err(TerrainMiss::NotLoaded);
                 }
@@ -53,12 +62,28 @@ impl TerrainSnapshot {
     }
 
     pub fn is_loaded(&self, origin: [f32; 3], x: f64, z: f64) -> bool {
-        matches!(self.locate(origin, x, z), Ok((_, Some(_))))
+        self.is_loaded_exact(origin.map(f64::from), x, z)
     }
 
     pub fn sample(
         &self,
         origin: [f32; 3],
+        x: f64,
+        z: f64,
+        allow_approximate: bool,
+    ) -> Result<TerrainSurface, TerrainMiss> {
+        self.sample_exact(origin.map(f64::from), x, z, allow_approximate)
+    }
+
+    /// [`Self::is_loaded`] with an origin that `f32` cannot represent far from zero.
+    pub fn is_loaded_exact(&self, origin: [f64; 3], x: f64, z: f64) -> bool {
+        matches!(self.locate(origin, x, z), Ok((_, Some(_))))
+    }
+
+    /// [`Self::sample`] with an origin that `f32` cannot represent far from zero.
+    pub fn sample_exact(
+        &self,
+        origin: [f64; 3],
         x: f64,
         z: f64,
         allow_approximate: bool,
@@ -79,7 +104,7 @@ impl TerrainSnapshot {
 
 pub(crate) struct TerrainQuery {
     pub snapshot: Option<TerrainSnapshot>,
-    pub origin: [f32; 3],
+    pub origin: [f64; 3],
     pub x: f64,
     pub z: f64,
 }
@@ -88,13 +113,13 @@ impl TerrainQuery {
     pub fn is_loaded(&self) -> bool {
         self.snapshot
             .as_ref()
-            .is_some_and(|s| s.is_loaded(self.origin, self.x, self.z))
+            .is_some_and(|s| s.is_loaded_exact(self.origin, self.x, self.z))
     }
 
     pub fn sample(&self, allow: bool) -> Result<TerrainSurface, TerrainMiss> {
         self.snapshot
             .as_ref()
             .ok_or(TerrainMiss::NotLoaded)?
-            .sample(self.origin, self.x, self.z, allow)
+            .sample_exact(self.origin, self.x, self.z, allow)
     }
 }

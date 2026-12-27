@@ -1257,7 +1257,12 @@ impl ScriptHost {
     /// прежнюю. Вызывающий код меняет её сразу после создания хоста и после успешного
     /// [`Self::replace_scene`]: старые `on_destroy` видят прежнюю сетку, новые `on_start` — новую.
     pub fn set_navigation(&mut self, graph: Option<Arc<engine_nav::NavGraph>>) {
-        self.scene_state.borrow_mut().navigation = graph;
+        self.scene_state.borrow_mut().navigation = graph.map(crate::navigation::Navigation::Graph);
+    }
+
+    /// Как [`Self::set_navigation`], но для сетки с точными координатами, которая читается частями.
+    pub fn set_navigation_map(&mut self, map: Option<Arc<engine_nav::NavMap>>) {
+        self.scene_state.borrow_mut().navigation = map.map(crate::navigation::Navigation::Map);
     }
 
     /// Имя текущей сцены: путь, с которым она загружена или на который заменена.
@@ -3066,7 +3071,7 @@ impl ScriptHost {
                     first,
                     second,
                     ScriptPhysicsEventKind::CollisionEnter,
-                    point,
+                    point.to_vec3(),
                     normal,
                 )),
                 PhysicsEvent::CollisionExit { first, second } => Some((

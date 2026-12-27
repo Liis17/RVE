@@ -598,7 +598,7 @@ fn hit_table(lua: &Lua, active_call: &ActiveCall, hit: &QueryHit) -> mlua::Resul
         "object",
         object_table(lua, handle, id, name, active_call.clone())?,
     )?;
-    result.set("point", vector_table(lua, hit.point.to_array())?)?;
+    result.set("point", vector_table(lua, hit.point.to_vec3().to_array())?)?;
     result.set("normal", vector_table(lua, hit.normal.to_array())?)?;
     result.set("distance", f64::from(hit.distance))?;
     Ok(Some(result))

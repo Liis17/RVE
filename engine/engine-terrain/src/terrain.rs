@@ -43,6 +43,18 @@ impl SurfacePoint {
         step: f64,
         contains: impl Fn(ChunkCoord) -> bool,
     ) -> Option<Self> {
+        Self::locate_exact(origin.map(f64::from), x, z, size, step, contains)
+    }
+
+    /// [`Self::locate`] with an origin that `f32` cannot represent far from zero.
+    pub fn locate_exact(
+        origin: [f64; 3],
+        x: f64,
+        z: f64,
+        size: f64,
+        step: f64,
+        contains: impl Fn(ChunkCoord) -> bool,
+    ) -> Option<Self> {
         let (gx, fx) = surface_coordinate(x, origin[0], size)?;
         let (gz, fz) = surface_coordinate(z, origin[2], size)?;
         for (cx, u) in adjacent_cells(gx, fx).into_iter().flatten() {
@@ -59,7 +71,7 @@ impl SurfacePoint {
                         coord,
                         cell: [lx.into(), lz.into()],
                         fraction: [u, v],
-                        origin_y: origin[1].into(),
+                        origin_y: origin[1],
                         size,
                         step,
                     });
@@ -1606,8 +1618,7 @@ fn point_rect(x: i64, z: i64) -> Result<GridRect, TerrainError> {
     ))
 }
 
-fn surface_coordinate(world: f64, origin: f32, cell_size: f64) -> Option<(i64, f64)> {
-    let origin = f64::from(origin);
+fn surface_coordinate(world: f64, origin: f64, cell_size: f64) -> Option<(i64, f64)> {
     let grid = (world - origin) / cell_size;
     let nearest = grid.round();
     let edge = origin + nearest * cell_size;

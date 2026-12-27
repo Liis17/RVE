@@ -47,7 +47,7 @@ use engine_physics::{BodyChange, BodyKind};
 use engine_physics::{
     PhysicsClient, PhysicsCommand, PhysicsEvent, PhysicsInitialization, PhysicsReply,
     PhysicsRequest, PhysicsSceneDesc, PhysicsSceneSync, PhysicsServer, PhysicsStepResult,
-    PhysicsWorld, Pose,
+    PhysicsWorld,
 };
 use engine_project::{InputAction, InputSettings};
 use engine_render::{
@@ -3604,6 +3604,7 @@ fn physics_step_sent_after_host_stopped_physics_is_not_a_failure() {
             substeps: 0,
             poses: Vec::new(),
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot,
@@ -3731,6 +3732,7 @@ return Clock
             substeps: 0,
             poses: Vec::new(),
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot: Arc::clone(&snapshot),
@@ -3756,6 +3758,7 @@ return Clock
                         substeps: 0,
                         poses: Vec::new(),
                         previous_poses: Vec::new(),
+                        lost: Vec::new(),
                         interpolation_alpha: 0.0,
                         events: Vec::<PhysicsEvent>::new(),
                         snapshot: Arc::clone(&snapshot),
@@ -4003,7 +4006,7 @@ return Move
                         matches!(
                             command,
                             PhysicsCommand::Teleport { body: target, pose }
-                                if *target == body && pose.position.x == 4.0
+                                if *target == body && pose.position.to_vec3().x == 4.0
                         )
                     });
                     step_tx.send((dt, has_teleport)).unwrap();
@@ -4015,6 +4018,7 @@ return Move
                         substeps: step.substeps,
                         poses: step.poses,
                         previous_poses: step.previous_poses,
+                        lost: step.lost,
                         interpolation_alpha: step.interpolation_alpha,
                         events: step.events,
                         snapshot,
@@ -4128,9 +4132,11 @@ fn physics_pose_sync_remains_finite_after_runtime_scale_becomes_zero() {
             substeps: 0,
             poses: vec![(
                 bindings[0].body,
-                Pose::new(Vec3::new(0.0, 2.0, 0.0), glam::Quat::IDENTITY).unwrap(),
+                engine_physics::ExactPose::new(Vec3::new(0.0, 2.0, 0.0), glam::Quat::IDENTITY)
+                    .unwrap(),
             )],
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot: initialization.result.snapshot,
@@ -4201,6 +4207,7 @@ fn physics_reply_disconnect_sets_runtime_exit_code_one() {
             substeps: 0,
             poses: Vec::new(),
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot,
@@ -5103,6 +5110,7 @@ fn fake_physics(
                         substeps: step.substeps,
                         poses: step.poses,
                         previous_poses: step.previous_poses,
+                        lost: step.lost,
                         interpolation_alpha: step.interpolation_alpha,
                         events: step.events,
                         snapshot,

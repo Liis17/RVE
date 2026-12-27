@@ -4,12 +4,14 @@ use crate::console::LogLevel;
 use crate::state::EditorState;
 use crate::terrain_edit::EditorTerrains;
 use engine_assets::Assets;
-use engine_nav::NavGraph;
+use engine_nav::NavMap;
 use engine_nav_scene::NavInputs;
 use engine_physics::ModelGeometry;
+use engine_resources::ResourceHandle;
 use engine_scene::World;
 use engine_terrain::Terrain;
 use std::collections::BTreeMap;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,43 +180,46 @@ fn run(request: &Request, cancelled: &AtomicBool) -> Result<usize, String> {
         models: &models,
         terrain: &|path| request.terrains.get(path).map(Arc::as_ref),
     };
-    let mesh = engine_nav_scene::bake(inputs, &|| cancelled.load(Ordering::Relaxed))
-        .map_err(|error| error.to_string())?;
-    let bytes = mesh.to_bytes().map_err(|error| error.to_string())?;
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("cancelled".to_owned());
-    }
-    crate::scene_edit::write_atomic(&request.file, &bytes)?;
-    Ok(mesh.polygons.len())
+    let cancelled = || cancelled.load(Ordering::Relaxed);
+    crate::scene_edit::write_atomic_with(&request.file, |file| {
+        let mut output = BufWriter::new(file);
+        let summary = engine_nav_scene::bake(inputs, &mut output, &cancelled)
+            .map_err(|error| error.to_string())?;
+        output.flush().map_err(|error| error.to_string())?;
+        if cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        Ok(summary.polygons)
+    })
 }
 
 /// Loads the mesh next to the scene for embedded Play. `Err` is a warning: Play runs without
 /// path queries.
 pub fn load_for_play(
-    assets_root: &Path,
+    resources: &ResourceHandle,
     scene_path: Option<&str>,
     world: &World,
     models: &[ModelGeometry],
     terrains: &EditorTerrains,
-) -> Result<Option<Arc<NavGraph>>, String> {
+) -> Result<Option<Arc<NavMap>>, String> {
     if world.navigation().is_none() {
         return Ok(None);
     }
-    let load = || -> Result<NavGraph, String> {
+    let load = || -> Result<NavMap, String> {
         let scene = scene_path.ok_or("the scene is not saved")?;
-        let file = assets_root.join(scene.trim_start_matches('/'));
-        let file = engine_nav_scene::sidecar_path(&file).ok_or("not a .rvescene file")?;
-        let bytes = std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+        let file = engine_nav_scene::sidecar_path(Path::new(scene.trim_start_matches('/')))
+            .ok_or("not a .rvescene file")?;
         let hash = engine_nav_scene::input_hash(NavInputs {
             world,
             models,
             terrain: &|path| Some(terrains.by_path(path)?.terrain()),
         })
         .map_err(|error| error.to_string())?;
-        engine_nav_scene::load(&bytes, Some(hash)).map_err(|error| error.to_string())
+        engine_nav_scene::open_resource(resources, &file.to_string_lossy(), Some(hash))
+            .map_err(|error| error.to_string())
     };
     load()
-        .map(|graph| Some(Arc::new(graph)))
+        .map(|map| Some(Arc::new(map)))
         .map_err(|error| format!("[navigation] {error}; bake navigation to use path queries"))
 }
 
@@ -255,10 +260,10 @@ mod tests {
         (root, state)
     }
 
-    fn play_graph(root: &Path, state: &EditorState) -> Result<Option<Arc<NavGraph>>, String> {
+    fn play_map(state: &EditorState) -> Result<Option<Arc<NavMap>>, String> {
         let scene = state.scene.as_ref().unwrap();
         load_for_play(
-            &root.join("Assets"),
+            &state.project.as_ref().unwrap().resource_handle(),
             scene.path().map(VirtualPath::as_str),
             &World::from_document(scene.view()).unwrap(),
             &[],
@@ -269,15 +274,14 @@ mod tests {
     #[test]
     fn the_baked_file_serves_play_until_the_scene_changes() {
         let (root, mut state) = state(SCENE);
-        let missing = play_graph(&root, &state).err().unwrap();
+        let missing = play_map(&state).err().unwrap();
         assert!(missing.contains("bake navigation"), "{missing}");
 
         let request = prepare(&state).unwrap();
         assert!(run(&request, &AtomicBool::new(false)).unwrap() > 0);
-        let graph = play_graph(&root, &state).unwrap().unwrap();
+        let map = play_map(&state).unwrap().unwrap();
         assert!(
-            graph
-                .find_path([-2.0, 0.5, 0.0].into(), [2.0, 0.5, 0.0].into())
+            map.find_path([-2.0, 0.5, 0.0].into(), [2.0, 0.5, 0.0].into())
                 .is_ok()
         );
 
@@ -290,10 +294,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(play_graph(&root, &state).err().unwrap().contains("stale"));
+        assert!(play_map(&state).err().unwrap().contains("stale"));
 
         std::fs::write(root.join("Assets/scenes/main.rvenav"), b"broken").unwrap();
-        assert!(play_graph(&root, &state).is_err());
+        assert!(play_map(&state).is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -349,7 +353,7 @@ mod tests {
     #[test]
     fn scenes_without_the_section_need_no_mesh_and_cannot_be_baked() {
         let (root, mut state) = state(&SCENE.replace("[navigation]\n", ""));
-        assert!(play_graph(&root, &state).unwrap().is_none());
+        assert!(play_map(&state).unwrap().is_none());
         assert_eq!(
             start(&mut state).unwrap_err(),
             "the scene has no navigation settings"

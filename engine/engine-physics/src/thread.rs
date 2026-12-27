@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use flume::{Receiver, RecvError, Selector, Sender};
 
-use crate::Pose;
+use crate::ExactPose;
 use crate::joint::JointHandle;
 use crate::query::{QueryError, QuerySnapshot};
 use crate::scene::{PhysicsSceneBinding, PhysicsSceneDesc};
@@ -29,9 +29,11 @@ pub enum PhysicsRequest {
 pub struct PhysicsStepResult {
     pub sequence: u64,
     pub substeps: usize,
-    pub poses: Vec<(BodyHandle, Pose)>,
+    pub poses: Vec<(BodyHandle, ExactPose)>,
     /// Позы тел из `poses` перед последним подшагом, см. `StepResult::previous_poses`.
-    pub previous_poses: Vec<Pose>,
+    pub previous_poses: Vec<ExactPose>,
+    /// Тела, покинувшие мир, см. `StepResult::lost`.
+    pub lost: Vec<(BodyHandle, ExactPose)>,
     /// Доля fixed step в остатке аккумулятора, см. `StepResult::interpolation_alpha`.
     pub interpolation_alpha: f32,
     pub events: Vec<PhysicsEvent>,
@@ -525,6 +527,7 @@ fn snapshot_result(
         substeps: step.substeps,
         poses: step.poses,
         previous_poses: step.previous_poses,
+        lost: step.lost,
         interpolation_alpha: step.interpolation_alpha,
         events: step.events,
         snapshot,
@@ -618,6 +621,7 @@ mod tests {
                 substeps: 0,
                 poses: Vec::new(),
                 previous_poses: Vec::new(),
+                lost: Vec::new(),
                 interpolation_alpha: 0.0,
                 events: Vec::new(),
                 snapshot: PhysicsWorld::new(Vec3::ZERO)
@@ -1006,7 +1010,7 @@ mod tests {
                     },
                     PhysicsCommand::Teleport {
                         body: removed,
-                        pose: Pose::IDENTITY,
+                        pose: Pose::IDENTITY.into(),
                     },
                     PhysicsCommand::SetVelocity {
                         body: kept,
@@ -1071,7 +1075,7 @@ mod tests {
                     },
                     PhysicsCommand::Teleport {
                         body,
-                        pose: Pose::IDENTITY,
+                        pose: Pose::IDENTITY.into(),
                     },
                 ],
             )

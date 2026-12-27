@@ -3,6 +3,7 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GeometryError {
     NonFiniteInput,
+    OutsideWorld,
     InvalidDimensions,
     InvalidMass,
     InvalidRay,
@@ -23,6 +24,7 @@ impl fmt::Display for GeometryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::NonFiniteInput => "geometry input must be finite",
+            Self::OutsideWorld => "position is outside the supported world range",
             Self::InvalidDimensions => "shape dimensions are invalid",
             Self::InvalidMass => "mass must be positive and finite",
             Self::InvalidRay => {

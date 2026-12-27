@@ -1,48 +1,17 @@
+//! Байты целой сетки `NavMesh`. Файл сцены `.rvenav` хранит плитки и имеет другую версию формата,
+//! поэтому эти байты он не заменяет.
+
 use glam::Vec3;
 
-use crate::NavConfig;
 use crate::navmesh::{MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavMesh, NavPolygon, NavPortal};
+use crate::{NavConfig, NavFormatError};
 
-pub const NAV_FORMAT_VERSION: u16 = 1;
+const MESH_FORMAT_VERSION: u16 = 1;
 const MAGIC: &[u8; 8] = b"RVENAV\0\0";
 const HEADER_SIZE: usize = 140;
 const MAX_NAV_VERTICES: usize = MAX_DETAIL_TRIANGLES * 3;
 const MAX_NAV_PORTALS: usize = MAX_NAV_POLYGONS * 8;
 const MAX_NAV_FILE_BYTES: usize = 192 * 1024 * 1024;
-
-/// Ошибка чтения или записи бинарного `.rvenav`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavFormatError {
-    InvalidMagic,
-    UnsupportedVersion,
-    Truncated,
-    TrailingBytes,
-    InvalidHeader,
-    InvalidConfig,
-    InvalidIndex,
-    InvalidPolygon,
-    InvalidPortal,
-    BudgetExceeded,
-}
-
-impl std::fmt::Display for NavFormatError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidMagic => "file is not a .rvenav navigation mesh",
-            Self::UnsupportedVersion => ".rvenav format version is not supported",
-            Self::Truncated => ".rvenav is truncated",
-            Self::TrailingBytes => ".rvenav has trailing data",
-            Self::InvalidHeader => ".rvenav has an invalid header",
-            Self::InvalidConfig => ".rvenav has invalid bake parameters",
-            Self::InvalidIndex => ".rvenav has an index out of range",
-            Self::InvalidPolygon => ".rvenav has an invalid polygon",
-            Self::InvalidPortal => ".rvenav has an invalid portal",
-            Self::BudgetExceeded => ".rvenav exceeds the supported size",
-        })
-    }
-}
-
-impl std::error::Error for NavFormatError {}
 
 #[derive(Clone, Copy)]
 struct Header {
@@ -65,7 +34,7 @@ pub(crate) fn encode(mesh: &NavMesh) -> Result<Vec<u8>, NavFormatError> {
     }
     let mut bytes = Vec::with_capacity(encoded_len);
     bytes.extend_from_slice(MAGIC);
-    push_u16(&mut bytes, NAV_FORMAT_VERSION);
+    push_u16(&mut bytes, MESH_FORMAT_VERSION);
     push_u16(&mut bytes, 0);
     push_u32(&mut bytes, 0);
     push_config(&mut bytes, mesh.config);
@@ -294,7 +263,7 @@ fn read_header(bytes: &[u8]) -> Result<(Header, usize), NavFormatError> {
         return Err(NavFormatError::InvalidMagic);
     }
     let mut offset = 8;
-    if read_u16(bytes, &mut offset)? != NAV_FORMAT_VERSION {
+    if read_u16(bytes, &mut offset)? != MESH_FORMAT_VERSION {
         return Err(NavFormatError::UnsupportedVersion);
     }
     if read_u16(bytes, &mut offset)? != 0 || read_u32(bytes, &mut offset)? != 0 {
@@ -490,7 +459,7 @@ mod tests {
             Err(NavFormatError::InvalidMagic)
         );
         let mut bad_version = bytes.clone();
-        bad_version[8..10].copy_from_slice(&(NAV_FORMAT_VERSION + 1).to_le_bytes());
+        bad_version[8..10].copy_from_slice(&(MESH_FORMAT_VERSION + 1).to_le_bytes());
         assert_eq!(
             NavMesh::from_bytes(&bad_version),
             Err(NavFormatError::UnsupportedVersion)

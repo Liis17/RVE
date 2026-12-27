@@ -1,13 +1,16 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 
-use crate::Aabb;
+use crate::{Aabb, WorldBounds};
 
 pub const MAX_BROADPHASE_ITEMS: usize = 16_384;
 pub const MAX_BROADPHASE_PAIRS: usize = 1_000_000;
 pub const MAX_BROADPHASE_COMPARISONS: usize = 1_000_000;
 /// Смена оси требует, чтобы оценка новой оси была больше текущей минимум в полтора раза.
 const AXIS_SWITCH_RATIO: f64 = 1.5;
+/// Разброс центров, м, с которого тела считаются разнесёнными на отдельные области.
+const DISTANT_SPREAD: f64 = 8192.0;
 /// Если изменилась больше доли `1 / FULL_SORT_CHURN_DIVISOR` тел, порядок пересортировывается целиком.
 const FULL_SORT_CHURN_DIVISOR: usize = 8;
 /// Сортировка вставками делает не больше `INSERTION_SWAPS_PER_BODY · N` перестановок; дальше порядок
@@ -44,7 +47,7 @@ impl std::error::Error for BroadPhaseError {}
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BroadItem {
     pub key: u64,
-    pub bounds: Aabb,
+    pub bounds: WorldBounds,
     /// `false` — тело не сравнивается с другими непарными телами (неактивная статика, спящее тело).
     pub paired: bool,
 }
@@ -158,7 +161,18 @@ impl BroadPhase {
         if items.len() < 2 {
             return false;
         }
-        let scores = [0, 1, 2].map(|axis| axis_score(items, axis));
+        // Дисперсию областей, разнесённых по миру, задаёт расстояние между ними, а не плотность
+        // тел внутри: там ось выбирается по заполнению.
+        let distant = [0, 1, 2]
+            .iter()
+            .any(|&axis| spread(items, axis) > DISTANT_SPREAD);
+        let scores = [0, 1, 2].map(|axis| {
+            if distant {
+                occupancy_score(items, axis)
+            } else {
+                axis_score(items, axis)
+            }
+        });
         let mut best = 0;
         for (axis, &score) in scores.iter().enumerate().skip(1) {
             if score > scores[best] {
@@ -265,15 +279,44 @@ fn insertion_sort(order: &mut [usize], items: &[BroadItem], axis: usize, budget:
     true
 }
 
+fn spread(items: &[BroadItem], axis: usize) -> f64 {
+    let (low, high) = items
+        .iter()
+        .map(|item| 0.5 * (item.bounds.min[axis] + item.bounds.max[axis]))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), center| {
+            (low.min(center), high.max(center))
+        });
+    high - low
+}
+
+/// Насколько равномерно центры заполняют отрезки оси шириной в среднее тело: величина обратна
+/// ожидаемому числу сравнений на тело.
+fn occupancy_score(items: &[BroadItem], axis: usize) -> f64 {
+    let count = items.len() as f64;
+    let width = items
+        .iter()
+        .map(|item| item.bounds.max[axis] - item.bounds.min[axis])
+        .sum::<f64>()
+        / count;
+    let cell = width.max(1.0e-6);
+    let mut cells = HashMap::<i64, u32>::with_capacity(items.len());
+    for item in items {
+        let center = 0.5 * (item.bounds.min[axis] + item.bounds.max[axis]);
+        *cells.entry((center / cell).floor() as i64).or_default() += 1;
+    }
+    let shared = cells
+        .values()
+        .map(|&bodies| f64::from(bodies) * f64::from(bodies))
+        .sum::<f64>();
+    count / shared
+}
+
 /// Дисперсия центров по оси, делённая на квадрат средней ширины тел. Считается в f64 двумя
 /// проходами, поэтому координаты порядка ±1e30 не переполняют и не дают NaN.
 fn axis_score(items: &[BroadItem], axis: usize) -> f64 {
     let count = items.len() as f64;
-    let center = |item: &BroadItem| {
-        0.5 * (f64::from(item.bounds.min[axis]) + f64::from(item.bounds.max[axis]))
-    };
-    let width =
-        |item: &BroadItem| f64::from(item.bounds.max[axis]) - f64::from(item.bounds.min[axis]);
+    let center = |item: &BroadItem| 0.5 * (item.bounds.min[axis] + item.bounds.max[axis]);
+    let width = |item: &BroadItem| item.bounds.max[axis] - item.bounds.min[axis];
     let mean_center = items.iter().map(center).sum::<f64>() / count;
     let mean_width = items.iter().map(width).sum::<f64>() / count;
     let variance = items
@@ -307,7 +350,7 @@ pub fn sweep_and_prune_pairable(
         .enumerate()
         .map(|(index, &bounds)| BroadItem {
             key: index as u64,
-            bounds,
+            bounds: bounds.into(),
             paired: paired(index),
         })
         .collect();
@@ -406,11 +449,16 @@ mod tests {
         Ok(pairs)
     }
 
-    fn brute_force_pairs(bounds: &[Aabb], paired: &[bool]) -> Vec<CandidatePair> {
+    fn brute_force_pairs(
+        bounds: &[impl Into<crate::WorldBounds> + Copy],
+        paired: &[bool],
+    ) -> Vec<CandidatePair> {
         let mut pairs = Vec::new();
         for first in 0..bounds.len() {
             for second in first + 1..bounds.len() {
-                if (paired[first] || paired[second]) && bounds[first].overlaps(bounds[second]) {
+                if (paired[first] || paired[second])
+                    && bounds[first].into().overlaps(bounds[second].into())
+                {
                     pairs.push(CandidatePair { first, second });
                 }
             }
@@ -422,7 +470,7 @@ mod tests {
         map.iter()
             .map(|(&key, &(bounds, paired))| BroadItem {
                 key,
-                bounds,
+                bounds: bounds.into(),
                 paired,
             })
             .collect()
@@ -530,7 +578,7 @@ mod tests {
         let mut phase = BroadPhase::default();
         for round in 0..6 {
             let items = items_from(&bodies);
-            let bounds: Vec<Aabb> = items.iter().map(|item| item.bounds).collect();
+            let bounds: Vec<crate::WorldBounds> = items.iter().map(|item| item.bounds).collect();
             let paired: Vec<bool> = items.iter().map(|item| item.paired).collect();
             let output = phase.update(&items).unwrap();
             assert_eq!(
@@ -570,7 +618,8 @@ mod tests {
                     BroadItem {
                         key,
                         bounds: Aabb::new(Vec3::new(x, 0.0, z), Vec3::new(x + 1.0, 1.0, z + 1.0))
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                         paired: true,
                     }
                 })
@@ -618,7 +667,7 @@ mod tests {
             .enumerate()
             .map(|(key, &bounds)| BroadItem {
                 key: key as u64,
-                bounds,
+                bounds: bounds.into(),
                 paired: true,
             })
             .collect();
@@ -640,7 +689,8 @@ mod tests {
                     Vec3::new(key as f32, 0.0, 0.0),
                     Vec3::new(key as f32 + 10.0, 1.0, 1.0),
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
                 paired: true,
             })
             .collect();
@@ -662,7 +712,8 @@ mod tests {
                 BroadItem {
                     key,
                     bounds: Aabb::new(Vec3::new(0.0, 0.0, z), Vec3::new(1.0, 1.0, z + 1.0))
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     paired: true,
                 }
             })
@@ -677,7 +728,7 @@ mod tests {
 
         let single = [BroadItem {
             key: 7,
-            bounds: Aabb::new(Vec3::ZERO, Vec3::ONE).unwrap(),
+            bounds: Aabb::new(Vec3::ZERO, Vec3::ONE).unwrap().into(),
             paired: true,
         }];
         let output = phase.update(&single).unwrap();
@@ -694,7 +745,8 @@ mod tests {
                 BroadItem {
                     key,
                     bounds: Aabb::new(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0))
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     paired: true,
                 }
             })
@@ -725,7 +777,7 @@ mod tests {
         let ascending: Vec<BroadItem> = (0..count)
             .map(|key| BroadItem {
                 key,
-                bounds: box_at(key as f32),
+                bounds: box_at(key as f32).into(),
                 paired: true,
             })
             .collect();
@@ -734,12 +786,12 @@ mod tests {
         let reversed: Vec<BroadItem> = (0..count)
             .map(|key| BroadItem {
                 key,
-                bounds: box_at((count - 1 - key) as f32),
+                bounds: box_at((count - 1 - key) as f32).into(),
                 paired: true,
             })
             .collect();
         let output = phase.update(&reversed).unwrap();
-        let bounds: Vec<Aabb> = reversed.iter().map(|item| item.bounds).collect();
+        let bounds: Vec<crate::WorldBounds> = reversed.iter().map(|item| item.bounds).collect();
         let paired = vec![true; reversed.len()];
         assert_eq!(output.cut, None);
         assert_eq!(output.pairs, brute_force_pairs(&bounds, &paired));
@@ -767,7 +819,7 @@ mod tests {
         let mut phase = BroadPhase::default();
         for round in 0..8u64 {
             let items = items_from(&bodies);
-            let bounds: Vec<Aabb> = items.iter().map(|item| item.bounds).collect();
+            let bounds: Vec<crate::WorldBounds> = items.iter().map(|item| item.bounds).collect();
             let paired: Vec<bool> = items.iter().map(|item| item.paired).collect();
             let output = phase.update(&items).unwrap();
             let mut fresh = BroadPhase::default();

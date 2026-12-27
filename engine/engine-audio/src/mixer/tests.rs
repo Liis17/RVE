@@ -654,11 +654,11 @@ fn ended_queue_keeps_events_until_the_sink_accepts_them() {
 #[test]
 fn seqlock_read_gives_up_after_bounded_attempts_while_a_write_is_open() {
     let slot = SeqSlot::<3>::new();
-    slot.store([1.0, 2.0, 3.0]);
-    assert_eq!(slot.try_load(), Some([1.0, 2.0, 3.0]));
+    slot.store_bits([1, 2, 3]);
+    assert_eq!(slot.try_load_bits(), Some([1, 2, 3]));
     slot.seq
         .store(slot.seq.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-    assert_eq!(slot.try_load(), None);
+    assert_eq!(slot.try_load_bits(), None);
 }
 
 #[test]
@@ -2413,6 +2413,7 @@ fn publish_direct(mixer: &Mixer, lane: usize, device_generation: u64, params: Di
         DirectTag {
             lane_generation: mixer.spatial.lane_generation(lane),
             device_generation,
+            ..DirectTag::default()
         },
         params,
     );
@@ -2440,6 +2441,7 @@ fn simulated_occlusion_reaches_its_voice_and_stale_results_are_ignored() {
         DirectTag {
             lane_generation: mixer.spatial.lane_generation(0) + 1,
             device_generation: 7,
+            ..DirectTag::default()
         },
         occluded(0.1),
     );
@@ -2498,6 +2500,19 @@ fn occlusion_lowers_a_voice_in_acoustic_voice_selection() {
 fn reverb_mixer(reverb_send: f32) -> (Mixer, Arc<std::sync::atomic::AtomicU64>) {
     let spatial = Arc::new(Spatial::new());
     spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    reverb_mixer_with(spatial, reverb_send)
+}
+
+/// Renders one callback block; the serial of the IR in use and whether new sound goes into it.
+pub(crate) fn render_reverb(mixer: &mut Mixer) -> (Option<u64>, bool) {
+    let _ = render_stereo(mixer, ACOUSTIC_BLOCK_FRAMES);
+    (mixer.reverb_ir.map(|ir| ir.serial), mixer.reverb_current)
+}
+
+pub(crate) fn reverb_mixer_with(
+    spatial: Arc<Spatial>,
+    reverb_send: f32,
+) -> (Mixer, Arc<std::sync::atomic::AtomicU64>) {
     spatial.set_emitter(0, [0.0, 0.0, -2.0]);
     let (backend, _, _, _) = TestAcousticBackend::new(RATE, 1);
     let serial = Arc::clone(&backend.reverb_serial);
@@ -2523,6 +2538,7 @@ fn publish_reverb(mixer: &Mixer, serial: u64, device_generation: u64) {
         ir_size: RATE as i32,
         serial,
         device_generation,
+        epoch: ListenerEpoch::default(),
     });
 }
 
@@ -2681,4 +2697,123 @@ fn occluded_and_reverberant_render_does_not_allocate_in_the_callback_path() {
     assert_eq!(CALLBACK_ALLOCATIONS.with(Cell::get), 0);
     assert_eq!(mixer.voices[0].as_ref().unwrap().direct, occluded(0.3));
     assert_eq!(mixer.spatial.reverb_acknowledged(), 9);
+}
+
+/// The same relative motion must sound the same at the world origin and 10,000 km away.
+#[test]
+fn panning_and_attenuation_do_not_depend_on_the_distance_from_the_world_origin() {
+    let render = |sector: [i32; 3]| {
+        let spatial = Arc::new(Spatial::new());
+        // The pair crosses a sector border together.
+        let listener_at = |x: f64| {
+            WorldPosition::from_parts(sector, [511.0, 0.0, 0.0])
+                .unwrap()
+                .translated([x, 0.0, 0.0])
+                .unwrap()
+        };
+        let mut mixer = Mixer::new(RATE, Arc::clone(&spatial));
+        let place = |x: f64| {
+            let position = listener_at(x);
+            spatial.set_listener_at(WorldListener {
+                position,
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 0.0, -1.0],
+            });
+            spatial.set_emitter_at(0, position.translated([1.25, 0.0, -1.5]).unwrap());
+        };
+        place(0.0);
+        play(
+            &mut mixer,
+            1,
+            0,
+            clip(RATE, 1, vec![0.5; BLOCK_FRAMES * 64]),
+            spatial_request(true),
+        );
+        let mut out = Vec::new();
+        for step in 0..40 {
+            place(f64::from(step) * 0.05);
+            out.extend(render_stereo(&mut mixer, BLOCK_FRAMES));
+        }
+        out
+    };
+    let near = render([0; 3]);
+    let settled = &near[BLOCK_FRAMES * 4..];
+    assert!(settled.iter().any(|sample| *sample != 0.0));
+    let difference = |other: &[f32]| {
+        other
+            .iter()
+            .zip(&near)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    for sector in [[9_765, 0, 0], [-9_766, 0, 9_765]] {
+        assert!(difference(&render(sector)) < 1e-4, "{sector:?}");
+    }
+}
+
+#[test]
+fn a_jump_or_a_new_world_drops_results_of_the_previous_place() {
+    type Jump = fn(&Spatial);
+    let jumps: [(&str, Jump); 4] = [
+        ("listener", |spatial| {
+            spatial.set_listener([500.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        }),
+        ("emitter", |spatial| {
+            spatial.set_emitter(0, [500.0, 0.0, 0.0])
+        }),
+        ("world", |spatial| {
+            spatial.replace_scene();
+        }),
+        // The origin or probe batch changed: a delayed answer is for the previous one.
+        ("simulated scene", |spatial| {
+            spatial.accept_direct(1);
+            spatial.expire_reverb(1);
+            spatial.keep_reverb_since(1);
+        }),
+    ];
+    for (name, jump) in jumps {
+        let (mut mixer, serial) = reverb_mixer(1.0);
+        let place = |mixer: &Mixer| DirectTag {
+            lane_generation: mixer.spatial.lane_generation(0),
+            emitter_generation: mixer.spatial.emitter_generation(0),
+            listener: mixer.spatial.direct_epoch(),
+            device_generation: 1,
+        };
+        let ir = |serial: u64, epoch: ListenerEpoch| ReverbIr {
+            ir: 0x1000,
+            num_channels: 4,
+            ir_size: RATE as i32,
+            serial,
+            device_generation: 1,
+            epoch,
+        };
+        let before = place(&mixer);
+        mixer.spatial.publish_direct(0, before, occluded(0.25));
+        mixer.spatial.publish_reverb(ir(5, before.listener));
+        let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        assert_eq!(mixer.voices[0].as_ref().unwrap().direct, occluded(0.25));
+        assert!(mixer.reverb_current);
+
+        jump(&mixer.spatial);
+        // The answer for the old place arrives after the jump, newer than the one in use.
+        mixer.spatial.publish_direct(0, before, occluded(0.5));
+        mixer.spatial.publish_reverb(ir(6, before.listener));
+        let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        let direct = mixer.voices[0].as_ref().unwrap().direct;
+        assert_eq!(direct, DirectParams::NEUTRAL, "{name}");
+        // A source jump does not change the listener's room.
+        let same_room = name == "emitter";
+        assert_eq!(mixer.reverb_current, same_room, "{name}");
+        let expected_serial = if same_room { 6 } else { 5 };
+        assert_eq!(serial.load(AtomicOrdering::Relaxed), expected_serial);
+
+        let after = place(&mixer);
+        assert_ne!(after, before);
+        mixer.spatial.publish_direct(0, after, occluded(0.75));
+        mixer.spatial.publish_reverb(ir(7, after.listener));
+        let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        assert_eq!(mixer.voices[0].as_ref().unwrap().direct, occluded(0.75));
+        assert!(mixer.reverb_current, "{name}");
+        assert_eq!(serial.load(AtomicOrdering::Relaxed), 7);
+    }
 }

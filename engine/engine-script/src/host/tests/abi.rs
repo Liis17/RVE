@@ -1578,7 +1578,7 @@ id = "second"
     host.queue_physics_events([engine_physics::PhysicsEvent::CollisionEnter {
         first: engine_physics::BodyHandle(101),
         second: engine_physics::BodyHandle(102),
-        point: glam::Vec3::X,
+        point: glam::Vec3::X.into(),
         normal: glam::Vec3::X,
     }]);
 

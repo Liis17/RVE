@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use engine_assets::Model;
 use engine_physics::{
-    Hull, ObjectWorldTransform, Pose, Shape, TriMesh, character_capsule_shape,
-    object_world_transform, primitive_collider_shape,
+    Hull, Pose, Shape, TriMesh, character_capsule_shape, object_world_transform,
+    primitive_collider_shape,
 };
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
@@ -49,7 +49,7 @@ pub struct ColliderWire {
 /// Физические компоненты объекта мира, из которых строятся рёбра.
 #[derive(Clone)]
 pub struct WireSource {
-    pub transform: ObjectWorldTransform,
+    pub transform: ViewTransform,
     pub collider: Option<ColliderComponent>,
     pub character: Option<CharacterControllerComponent>,
     /// Модель `mesh_renderer`: из неё строятся выпуклая оболочка и trimesh.
@@ -138,15 +138,27 @@ pub fn acoustic_probes_wire(transform: Mat4, probes: AcousticProbesComponent) ->
     }
 }
 
-/// Поза объекта, как её строит физика, в координатах вида `origin`.
+/// Поза объекта, как её строит физика, в координатах вида.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewTransform {
+    pub pose: Pose,
+    pub scale: Vec3,
+}
+
+/// Поза объекта в координатах вида `origin`.
 pub fn view_transform(
     world: &World,
     object: ObjectHandle,
     origin: ViewOrigin,
-) -> Option<ObjectWorldTransform> {
-    let mut transform = object_world_transform(world, object).ok()?;
-    transform.pose.position = world.view_matrix(object, origin)?.w_axis.truncate();
-    Some(transform)
+) -> Option<ViewTransform> {
+    let transform = object_world_transform(world, object).ok()?;
+    Some(ViewTransform {
+        pose: Pose {
+            position: world.view_matrix(object, origin)?.w_axis.truncate(),
+            rotation: transform.pose.rotation,
+        },
+        scale: transform.scale,
+    })
 }
 
 /// Соединение объекта: метки обоих якорей, линии от центров тел через якоря и ось шарнира.
@@ -227,7 +239,7 @@ pub struct Placement {
 }
 
 impl Placement {
-    pub fn new(transform: ObjectWorldTransform, offset: Vec3) -> Self {
+    pub fn new(transform: ViewTransform, offset: Vec3) -> Self {
         Self {
             pose: transform.pose,
             origin: offset * transform.scale,
@@ -570,7 +582,7 @@ mod tests {
 
     #[test]
     fn audio_zone_shapes_draw_transformed_box_sphere_and_line_wires() {
-        let transform = ObjectWorldTransform {
+        let transform = ViewTransform {
             pose: Pose::new(
                 Vec3::new(4.0, 5.0, 6.0),
                 Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
@@ -974,7 +986,7 @@ connected_anchor = [-1.0, 0.0, 0.0]
     #[test]
     fn mesh_collider_of_a_model_that_is_not_loaded_draws_nothing() {
         let source = WireSource {
-            transform: ObjectWorldTransform {
+            transform: ViewTransform {
                 pose: Pose::IDENTITY,
                 scale: Vec3::ONE,
             },
@@ -993,7 +1005,7 @@ connected_anchor = [-1.0, 0.0, 0.0]
     #[test]
     fn source_without_model_for_mesh_shape_reports_missing_renderer() {
         let source = WireSource {
-            transform: ObjectWorldTransform {
+            transform: ViewTransform {
                 pose: Pose::IDENTITY,
                 scale: Vec3::ONE,
             },
