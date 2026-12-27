@@ -414,7 +414,7 @@ fn state_message(object: NetId, x: f32) -> Message {
             epoch: 0,
             mask: MASK_POSITION,
             pose: Pose {
-                position: Vec3::new(x, 0.0, 0.0),
+                position: Vec3::new(x, 0.0, 0.0).into(),
                 rotation: glam::Quat::IDENTITY,
                 scale: Vec3::ONE,
             },
@@ -1347,7 +1347,7 @@ impl Session {
     /// Создаёт корень префаба на сервере в точке `x` на оси X и регистрирует его в мосте.
     fn spawn_at(&mut self, prefab: &str, x: f32) -> ObjectHandle {
         let options = SpawnOptions {
-            position: Some(Vec3::new(x, 0.0, 0.0)),
+            position: Some(Vec3::new(x, 0.0, 0.0).into()),
             ..SpawnOptions::default()
         };
         let handle = self
@@ -1372,7 +1372,7 @@ fn state_message_at(object: NetId, epoch: u32, x: f32) -> Message {
             epoch,
             mask: MASK_POSITION,
             pose: Pose {
-                position: Vec3::new(x, 0.0, 0.0),
+                position: Vec3::new(x, 0.0, 0.0).into(),
                 rotation: glam::Quat::IDENTITY,
                 scale: Vec3::ONE,
             },
@@ -2193,18 +2193,18 @@ fn filtered_resync_snapshot_carries_only_visible_objects_and_returns_them_later(
 }
 
 /// Маски сети меняют только свои поля; точная позиция переживает поворот, масштаб и запись
-/// неизменённых осей.
+/// всех осей сетевой позы явно заменяет её.
 #[test]
-fn applied_pose_keeps_precise_axes_that_did_not_change() {
+fn applied_pose_replaces_position_only_with_position_mask() {
     let mut world = scene_world();
     let object = world.objects()[0].handle;
     let far = engine_scene::WorldPosition::from_meters([10_000_000.01, 600.1, -0.3]).unwrap();
     world.set_exact_local_position(object, far).unwrap();
     let shown = position_of(&world, object);
     let pose = |position: Vec3| Pose {
-        position,
+        position: position.into(),
         scale: Vec3::splat(2.0),
-        ..Pose::from_local(world.local_transform(object).unwrap())
+        ..Pose::from_local(world.local_pose(object).unwrap())
     };
     let elsewhere = pose(Vec3::splat(7.0));
     let same = pose(shown);
@@ -2222,10 +2222,53 @@ fn applied_pose_keeps_precise_axes_that_did_not_change() {
         Vec3::splat(2.0)
     );
     apply_pose(&mut world, object, same, MASK_POSITION);
-    assert_eq!(world.exact_local_position(object), Some(far));
+    assert_eq!(world.exact_local_position(object), same.position.exact());
     apply_pose(&mut world, object, fallen, MASK_POSITION);
-    assert_eq!(
-        world.exact_local_position(object),
-        engine_scene::WorldPosition::from_meters([10_000_000.01, -4.0, f64::from(-0.3_f32)])
-    );
+    assert_eq!(world.exact_local_position(object), fallen.position.exact());
+}
+
+#[test]
+fn centimeter_motion_survives_snapshot_owner_and_lost_state() {
+    let mut session = Session::new();
+    let root = session.spawn_on_server(OWNED);
+    let net = session.net_of(root);
+    let point = |x| engine_scene::WorldPosition::from_meters([x, -x, x]).unwrap();
+    let check = |node: &Node, x: f64| {
+        let handle = mirror(node, net).unwrap();
+        let actual = node.world.exact_local_position(handle).unwrap().to_meters();
+        for (a, b) in actual.into_iter().zip([x, -x, x]) {
+            assert!((a - b).abs() < 0.00502, "{a} instead of {b}");
+        }
+    };
+    let x = 10_000_000.01;
+    session
+        .server
+        .world
+        .set_exact_local_position(root, point(x))
+        .unwrap();
+    session.connect();
+    session.connect();
+    session.step_n(3, STEP);
+    check(session.client(2), x);
+    session.own(root, 1);
+    session.step_n(3, STEP);
+    let owner = mirror(session.client(1), net).unwrap();
+    session
+        .client_mut(1)
+        .world
+        .set_exact_local_position(owner, point(x + 0.01))
+        .unwrap();
+    session.step_n(30, STEP);
+    check(&session.server, x + 0.01);
+    check(session.client(2), x + 0.01);
+    session.hub.borrow_mut().drop_state = true;
+    session
+        .client_mut(1)
+        .world
+        .set_exact_local_position(owner, point(x - 0.01))
+        .unwrap();
+    session.step_n(20, STEP);
+    session.hub.borrow_mut().drop_state = false;
+    session.step_n(150, STEP);
+    check(session.client(2), x - 0.01);
 }

@@ -782,6 +782,17 @@ mod tests {
     /// Hello версии 2 получает короткий отказ с заголовком версии 2 и текстом о версии. Состояние
     /// соединения не создаётся.
     #[test]
+    fn v3_hello_gets_a_version_reject_without_state() {
+        let mut server = server();
+        let mut datagram = crate::handshake::hello_datagram(&hello());
+        datagram[4..6].copy_from_slice(&3u16.to_be_bytes());
+        let out = server.handle_datagram(from(), &datagram, Instant::now());
+        assert_eq!(Header::decode_any(&out.datagrams[0].1).unwrap().0, 3);
+        assert!(reason_of(&out).contains("сервер 4, клиент 3"));
+        assert!(server.halves.is_empty());
+    }
+
+    #[test]
     fn v2_hello_gets_a_version_reject_without_state() {
         let mut server = server();
         let v2 = crate::handshake::hello_v2_datagram(&hello());
@@ -792,7 +803,7 @@ mod tests {
         assert_eq!(header.kind, Kind::Reject);
         assert_eq!(
             reason_of(&out),
-            "версия сетевого протокола не совпадает: сервер 3, клиент 2"
+            "версия сетевого протокола не совпадает: сервер 4, клиент 2"
         );
         let body = &out.datagrams[0].1[HEADER_LEN..];
         assert_eq!(

@@ -531,7 +531,7 @@ impl std::fmt::Display for SceneWarning {
 /// Неуказанные поля берутся из префаба.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpawnOptions {
-    pub position: Option<Vec3>,
+    pub position: Option<ScenePosition>,
     pub rotation_deg: Option<Vec3>,
     pub scale: Option<Vec3>,
     pub parent: Option<ObjectHandle>,
@@ -2522,10 +2522,11 @@ impl World {
                 format!("превышен лимит живых объектов {MAX_LIVE_OBJECTS}"),
             ));
         }
-        if [options.position, options.rotation_deg, options.scale]
-            .into_iter()
-            .flatten()
-            .any(|value| !value.is_finite())
+        if options.position.is_some_and(|p| !p.is_finite())
+            || [options.rotation_deg, options.scale]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_finite())
         {
             return Err(SceneError::new(
                 source,
@@ -2640,8 +2641,8 @@ impl World {
             let mut spawned = world_object(handle, &scene_object, parent);
             if is_root {
                 if let Some(position) = options.position {
-                    spawned.transform.position = position;
-                    spawned.exact_position = position.into();
+                    spawned.transform.position = Vec3::from_array(position.to_array());
+                    spawned.exact_position = position;
                 }
                 let transform = &mut spawned.transform;
                 transform.rotation_deg = options.rotation_deg.unwrap_or(transform.rotation_deg);

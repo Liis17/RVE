@@ -7,17 +7,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use engine_scene::ScenePosition;
 use engine_scene::network::NetId;
-use glam::Vec3;
 
 /// Во сколько раз зона выхода шире зоны входа.
-pub const HYSTERESIS: f32 = 1.1;
+pub const HYSTERESIS: f64 = 1.1;
 
 /// Корень spawn-поддерева с данными для решения видимости.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RootInfo {
     pub net: NetId,
-    pub position: Vec3,
+    pub position: ScenePosition,
     pub always: bool,
     /// Ближайший корень-предок: вложенный корень виден только вместе с ним.
     pub parent: Option<NetId>,
@@ -31,10 +31,11 @@ pub struct RootInfo {
 pub fn visible_roots(
     radius: f32,
     roots: &[RootInfo],
-    observers: &[Vec3],
+    observers: &[ScenePosition],
     forced: &HashSet<NetId>,
     previous: &BTreeMap<NetId, u32>,
 ) -> BTreeSet<NetId> {
+    let radius = f64::from(radius);
     let enter = radius * radius;
     let leave = (radius * HYSTERESIS) * (radius * HYSTERESIS);
     let mut visible = BTreeSet::new();
@@ -45,8 +46,10 @@ pub fn visible_roots(
         let shown = root.always || forced.contains(&root.net) || {
             let distance = observers
                 .iter()
-                .map(|observer| observer.distance_squared(root.position))
-                .fold(f32::INFINITY, f32::min);
+                .map(|observer| {
+                    crate::replication::separation(*observer, root.position).length_squared()
+                })
+                .fold(f64::INFINITY, f64::min);
             distance <= enter || (previous.contains_key(&root.net) && distance <= leave)
         };
         if shown {
@@ -65,7 +68,7 @@ mod tests {
     fn root(raw: u32, x: f32) -> RootInfo {
         RootInfo {
             net: NetId::from_raw(0x8000_0000 | raw),
-            position: Vec3::new(x, 0.0, 0.0),
+            position: [x, 0.0, 0.0].into(),
             always: false,
             parent: None,
             depth: 0,
@@ -77,7 +80,13 @@ mod tests {
     }
 
     fn decide(roots: &[RootInfo], previous: &BTreeMap<NetId, u32>) -> BTreeSet<NetId> {
-        visible_roots(RADIUS, roots, &[Vec3::ZERO], &HashSet::new(), previous)
+        visible_roots(
+            RADIUS,
+            roots,
+            &[ScenePosition::ZERO],
+            &HashSet::new(),
+            previous,
+        )
     }
 
     #[test]
@@ -105,7 +114,7 @@ mod tests {
         let visible = visible_roots(
             RADIUS,
             &[always, root(2, 1000.0)],
-            &[Vec3::ZERO],
+            &[ScenePosition::ZERO],
             &forced,
             &BTreeMap::new(),
         );

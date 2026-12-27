@@ -14,7 +14,7 @@ fn codec() -> PoseCodec {
 
 fn pose(x: f32) -> Pose {
     Pose {
-        position: Vec3::new(x, 2.0, 3.0),
+        position: Vec3::new(x, 2.0, 3.0).into(),
         rotation: quat_from_yxz_degrees(Vec3::new(10.0, 20.0, 30.0)),
         scale: Vec3::ONE,
     }
@@ -75,7 +75,7 @@ fn sample_messages() -> Vec<Message> {
                     mask: MASK_POSITION,
                     // Поля вне маски при разборе приходят значениями по умолчанию.
                     pose: Pose {
-                        position: Vec3::new(-1.0, 2.0, 3.0),
+                        position: Vec3::new(-1.0, 2.0, 3.0).into(),
                         rotation: Quat::IDENTITY,
                         scale: Vec3::ZERO,
                     },
@@ -189,7 +189,7 @@ fn spawn_children_keep_owner_mask_and_pose() {
     assert_eq!(got.object, child.object);
     assert_eq!(got.owner, Some(5));
     assert_eq!(got.mask, MASK_POSITION);
-    assert!((got.pose.position - child.pose.position).length() <= 0.005 + 1e-4);
+    assert!((separation(got.pose.position, child.pose.position)).length() <= 0.005 + 1e-4);
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn state_carries_only_the_masked_fields() {
         panic!("ожидался пакет состояний");
     };
     assert_eq!(items[0].mask, MASK_POSITION);
-    assert!((items[0].pose.position - pose(5.0).position).length() <= 0.005 + 1e-4);
+    assert!((separation(items[0].pose.position, pose(5.0).position)).length() <= 0.005 + 1e-4);
     assert_eq!(items[0].pose.rotation, Quat::IDENTITY);
 }
 
@@ -372,7 +372,7 @@ fn malformed_headers_and_bodies_are_errors() {
 #[test]
 fn non_finite_pose_values_are_rejected_both_ways() {
     let mut bad = pose(0.0);
-    bad.position.x = f32::NAN;
+    bad.position = [f32::NAN, 0.0, 0.0].into();
     assert!(
         encode(
             &Message::States {
@@ -388,7 +388,7 @@ fn non_finite_pose_values_are_rejected_both_ways() {
     );
 
     let mut bad = pose(0.0);
-    bad.position.y = f32::INFINITY;
+    bad.position = [0.0, f32::INFINITY, 0.0].into();
     assert!(
         encode(
             &Message::States {
@@ -588,7 +588,7 @@ fn pose_lerp_takes_the_short_way_around() {
         angle_deg(halfway.rotation, Quat::IDENTITY) < 1.0,
         "короткий путь"
     );
-    assert!((halfway.position.x - 5.0).abs() < 1e-4);
+    assert!((halfway.position.to_meters()[0] - 5.0).abs() < 1e-4);
 }
 
 #[test]
@@ -680,7 +680,7 @@ fn position_error_stays_within_half_a_step() {
             epoch: 0,
             mask: MASK_POSITION,
             pose: Pose {
-                position: Vec3::new(value, -value, value * 0.5),
+                position: Vec3::new(value, -value, value * 0.5).into(),
                 ..Pose::default()
             },
         };
@@ -716,13 +716,13 @@ fn position_error_stays_within_half_a_step() {
 #[test]
 fn out_of_range_position_is_sent_raw_and_exactly() {
     let codec = PoseCodec::new(0.01).unwrap();
-    let far = Vec3::new(1.0e6, -2.5e6, 0.125);
+    let far = Vec3::new(1.0e15, -2.5e15, 0.125);
     let item = StateItem {
         object: NetId::spawned(4).unwrap(),
         epoch: 0,
         mask: MASK_POSITION,
         pose: Pose {
-            position: far,
+            position: far.into(),
             ..Pose::default()
         },
     };
@@ -740,7 +740,7 @@ fn out_of_range_position_is_sent_raw_and_exactly() {
         panic!("ожидался пакет");
     };
     assert_eq!(items[0].mask, MASK_POSITION);
-    assert_eq!(items[0].pose.position, far);
+    assert_eq!(items[0].pose.position, ScenePosition::from(far));
 }
 
 #[test]
@@ -892,4 +892,141 @@ fn truncated_child_list_flag_round_trips() {
     )
     .unwrap();
     assert_eq!(decoded, quantized(&Message::Spawn(body)));
+}
+
+fn precise(x: f64) -> Pose {
+    Pose {
+        position: WorldPosition::from_meters([x, -x, x]).unwrap().into(),
+        ..Pose::default()
+    }
+}
+
+#[test]
+fn adaptive_positions_preserve_steps_and_bytes() {
+    let threshold = 1.0f32 / 32768.0;
+    for step in [1e-5, threshold, threshold.next_up(), 0.001, 0.01, 1.0] {
+        let codec = PoseCodec::new(step).unwrap();
+        let unit = f64::from(step);
+        for x in [
+            0.,
+            0.01,
+            unit * 0.5,
+            511.99,
+            512.,
+            512.01,
+            8388607. * unit,
+            8388608. * unit,
+            2147483647. * unit,
+            2147483648. * unit,
+            10_000_000.,
+            10_000_000.01,
+        ] {
+            for x in [x, -x] {
+                let input = precise(x);
+                let mut bytes = vec![];
+                put_pose(&mut bytes, &input, MASK_POSITION, codec).unwrap();
+                assert_eq!(bytes.len(), pose_len(&input, MASK_POSITION, codec));
+                let (_, output) = read_pose(&mut Reader::new(&bytes), codec).unwrap();
+                for (value, expected) in output.position.to_meters().into_iter().zip([x, -x, x]) {
+                    assert!(
+                        (value - expected).abs() <= unit * 0.5 + 0.00002,
+                        "{x} {step}: {value}"
+                    );
+                }
+                let mut again = vec![];
+                put_pose(&mut again, &output, MASK_POSITION, codec).unwrap();
+                assert_eq!(again, bytes, "{x} {step}");
+                assert!(!input.differs(&output, MASK_POSITION, codec));
+            }
+        }
+    }
+    let edge = Pose {
+        position: WorldPosition::from_parts([i32::MIN, i32::MAX, 0], [-512., 511.99997, 0.])
+            .unwrap()
+            .into(),
+        ..Pose::default()
+    };
+    let mut bytes = vec![];
+    put_pose(&mut bytes, &edge, MASK_POSITION, codec()).unwrap();
+    assert_eq!(
+        read_pose(&mut Reader::new(&bytes), codec())
+            .unwrap()
+            .1
+            .position,
+        edge.position
+    );
+    let tiny = PoseCodec::new(0.001).unwrap();
+    assert!(!precise(1e7).differs(&precise(1e7 + 0.0004), MASK_POSITION, tiny));
+    assert!(precise(1e7).differs(&precise(1e7 + 0.0008), MASK_POSITION, tiny));
+}
+
+#[test]
+fn invalid_position_encodings_are_refused() {
+    for (tag, word) in [
+        (0, 0x80000000u32),
+        (POSITION_I32, 0x80000000),
+        (MASK_RAW_POSITION, 0),
+        (POSITION_PARTS, 512f32.to_bits()),
+        (32, 0),
+    ] {
+        let mut bytes = vec![MASK_POSITION | tag];
+        if tag == POSITION_PARTS {
+            bytes.extend([0; 12]);
+        }
+        bytes.extend(word.to_be_bytes());
+        bytes.extend([0; 8]);
+        assert!(read_pose(&mut Reader::new(&bytes), codec()).is_err());
+    }
+    assert!(decode(&[3, TAG_SNAPSHOT_END], codec()).is_err());
+}
+
+#[test]
+fn far_spawn_and_state_batches_fit_transport() {
+    let mut body = spawn_body(1);
+    body.pose = precise(1e7 + 0.01);
+    body.id = "x".repeat(MAX_ID_BYTES);
+    body.prefab = "p".repeat(MAX_PREFAB_BYTES);
+    body.children = vec![
+        ChildBody {
+            object: NetId::spawned(2).unwrap(),
+            owner: Some(1),
+            mask: MASK_ALL,
+            pose: body.pose
+        };
+        MAX_SPAWN_CHILDREN
+    ];
+    let far = PoseCodec::new(0.001).unwrap();
+    let bytes = encode(&Message::Spawn(body.clone()), far).unwrap();
+    let chunks = snapshot_chunks(&[SnapItem::Spawn(body)], far).unwrap();
+    assert!(bytes.len() < 65536 && chunks[0].len() <= SNAPSHOT_CHUNK_BYTES);
+    assert!(decode(&bytes, far).is_ok());
+    eprintln!("spawn {} snapshot {}", bytes.len(), chunks[0].len());
+    for (x, codec, expected) in [(1., codec(), 9), (1e7, codec(), 12), (1e7, far, 24)] {
+        let items = vec![
+            StateItem {
+                pose: precise(x),
+                mask: MASK_ALL,
+                ..one_state(0.)
+            };
+            100
+        ];
+        let ranges = state_batches(&items, codec);
+        for range in &ranges {
+            let bytes = encode(
+                &Message::States {
+                    tick: 1,
+                    items: items[range.clone()].to_vec(),
+                },
+                codec,
+            )
+            .unwrap();
+            assert_eq!(bytes.len(), 6 + range.len() * (8 + 1 + expected + 6 + 12));
+            assert!(bytes.len() <= 1000);
+        }
+        eprintln!(
+            "xyz {expected} batches {} capacity {}",
+            ranges.len(),
+            ranges[0].len()
+        );
+    }
 }

@@ -2621,7 +2621,7 @@ fn spawn_args(
     let Some(options) = options else {
         return Ok(args);
     };
-    args.options.position = optional_vector(options, "position")?;
+    args.options.position = optional_vector(options, "position")?.map(Into::into);
     args.options.rotation_deg = optional_vector(options, "rotation")?;
     args.options.scale = optional_vector(options, "scale")?;
     args.velocity = optional_vector(options, "velocity")?;
@@ -3502,10 +3502,7 @@ fn add_hierarchy_object_api(
             };
             let position = read_vector(&table, "set_world_position")?;
             with_active_call(&set_position_call, |transaction| {
-                Ok(transaction.stage_edit(ObjectEdit::SetWorldPosition {
-                    object: handle,
-                    position: Vec3::from_array(position),
-                }))
+                Ok(transaction.stage_world_position(handle, Vec3::from_array(position)))
             })
         })?,
     )?;

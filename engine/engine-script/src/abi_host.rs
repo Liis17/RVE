@@ -2319,7 +2319,7 @@ unsafe fn spawn_args(options: *const RveSpawnOptions) -> Result<SpawnArgs, Strin
     }
     let has = |bit: u32| options.flags & bit != 0;
     if has(RVE_SPAWN_HAS_POSITION) {
-        args.options.position = Some(Vec3::from_array(options.position));
+        args.options.position = Some(options.position.into());
     }
     if has(RVE_SPAWN_HAS_ROTATION) {
         args.options.rotation_deg = Some(Vec3::from_array(options.rotation_deg));
@@ -3246,12 +3246,7 @@ unsafe extern "C" fn host_object_set_world_position(
         ) else {
             return false;
         };
-        context
-            .transaction
-            .stage_edit(ObjectEdit::SetWorldPosition {
-                object: handle,
-                position,
-            })
+        context.transaction.stage_world_position(handle, position)
     })
 }
 

@@ -526,7 +526,7 @@ fn spawn_scene_replacement_and_slot_reuse_carry_precise_positions() {
 
     // Явная позиция спавна сбрасывает дробь, даже если её f32 тот же.
     let options = SpawnOptions {
-        position: Some(Vec3::new(FAR as f32, 0.0, 0.0)),
+        position: Some(Vec3::new(FAR as f32, 0.0, 0.0).into()),
         ..SpawnOptions::default()
     };
     let second = spawn(&mut world, &template, options);

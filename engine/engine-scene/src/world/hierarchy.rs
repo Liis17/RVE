@@ -41,6 +41,16 @@ pub enum ObjectEdit {
         object: ObjectHandle,
         position: Vec3,
     },
+    SetExactWorldPosition {
+        object: ObjectHandle,
+        position: WorldPosition,
+    },
+    SetScriptWorldPosition {
+        object: ObjectHandle,
+        position: Vec3,
+        shown: Vec3,
+        exact: WorldPosition,
+    },
     SetWorldRotation {
         object: ObjectHandle,
         rotation_deg: Vec3,
@@ -284,7 +294,9 @@ impl World {
     ) -> Result<(), SceneError> {
         let index = self.live_index_or_error(handle)?;
         self.reject_static(index)?;
-        self.write_exact_position(index, position)
+        let local = self.checked_exact_position(index, position)?;
+        self.write_pose(index, self.pose_at(index).with_position(local));
+        Ok(())
     }
 
     /// Явно задаёт точную мировую позицию, пересчитывая локальную через точный базис родителя.
@@ -295,6 +307,25 @@ impl World {
         position: WorldPosition,
     ) -> Result<(), SceneError> {
         let index = self.live_index_or_error(handle)?;
+        let local = self.exact_local_for_world(index, position)?;
+        self.write_pose(index, self.pose_at(index).with_position(local));
+        Ok(())
+    }
+
+    pub fn check_exact_world_position(
+        &self,
+        handle: ObjectHandle,
+        position: WorldPosition,
+    ) -> Result<(), SceneError> {
+        self.exact_local_for_world(self.live_index_or_error(handle)?, position)
+            .map(|_| ())
+    }
+
+    fn exact_local_for_world(
+        &self,
+        index: usize,
+        position: WorldPosition,
+    ) -> Result<ScenePosition, SceneError> {
         self.reject_static(index)?;
         let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
         let local = ExactFrame::at(position)
@@ -302,14 +333,14 @@ impl World {
             .ok_or_else(|| {
                 self.object_error(index, "мировая позиция не переносится в систему родителя")
             })?;
-        self.write_exact_position(index, local)
+        self.checked_exact_position(index, local)
     }
 
-    fn write_exact_position(
-        &mut self,
+    fn checked_exact_position(
+        &self,
         index: usize,
         position: WorldPosition,
-    ) -> Result<(), SceneError> {
+    ) -> Result<ScenePosition, SceneError> {
         let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
         let position = ScenePosition::from(position);
         if ExactFrame::new(parent.as_ref(), position, DMat3::IDENTITY)
@@ -318,9 +349,7 @@ impl World {
         {
             return Err(self.object_error(index, "точная мировая позиция объекта не вычислима"));
         }
-        let pose = self.pose_at(index).with_position(position);
-        self.write_pose(index, pose);
-        Ok(())
+        Ok(position)
     }
 
     /// Ставит мировую позицию, пересчитывая локальную относительно родителя. Ось, которая не
@@ -331,7 +360,7 @@ impl World {
         position: Vec3,
     ) -> Result<(), SceneError> {
         let index = self.live_index_or_error(handle)?;
-        let position = self.local_position_for_world(index, position)?;
+        let position = self.local_position_for_world(index, position, None)?;
         let pose = self.pose_at(index).with_position(position);
         self.write_pose(index, pose);
         Ok(())
@@ -344,13 +373,15 @@ impl World {
         position: Vec3,
     ) -> Result<(), SceneError> {
         let index = self.live_index_or_error(handle)?;
-        self.local_position_for_world(index, position).map(|_| ())
+        self.local_position_for_world(index, position, None)
+            .map(|_| ())
     }
 
     fn local_position_for_world(
         &self,
         index: usize,
         position: Vec3,
+        staged: Option<(Vec3, WorldPosition)>,
     ) -> Result<ScenePosition, SceneError> {
         self.reject_static(index)?;
         if !position.is_finite() {
@@ -369,13 +400,39 @@ impl World {
         }
         let shown = self.fresh_world_matrix(index).w_axis.truncate().to_array();
         let next = position.to_array();
+        let current = self.fresh_exact_frame(index).position();
+        // Скрипт видел подтверждённый мир до любых записей этого вызова.
+        // Совпавшие с ним оси имеют приоритет над текущим положением.
+        if let Some((before, original)) = staged
+            && let Some(current) = current
+        {
+            let mut target = current.parts();
+            let old = original.parts();
+            let mut preserve = shown;
+            for axis in 0..3 {
+                if before[axis].to_bits() == next[axis].to_bits() {
+                    target.0[axis] = old.0[axis];
+                    target.1[axis] = old.1[axis];
+                    preserve[axis] = next[axis];
+                }
+            }
+            if let Some(target) = WorldPosition::from_parts(target.0, target.1)
+                .and_then(|p| merge_axes(p, preserve, next))
+            {
+                if target == current {
+                    return Ok(self.objects[index].exact_position);
+                }
+                let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
+                return Ok(ExactFrame::at(target)
+                    .local_position(parent.as_ref())
+                    .map_or_else(|| local.into(), ScenePosition::from));
+            }
+        }
         if shown.map(f32::to_bits) == next.map(f32::to_bits) {
             return Ok(self.objects[index].exact_position);
         }
         let parent = self.parent_index(index).map(|p| self.fresh_exact_frame(p));
-        let exact = self
-            .fresh_exact_frame(index)
-            .position()
+        let exact = current
             .and_then(|current| merge_axes(current, shown, next))
             .and_then(|target| ExactFrame::at(target).local_position(parent.as_ref()));
         // Вне диапазона точных координат остаётся прежний расчёт f32.
@@ -469,6 +526,21 @@ impl World {
             } => self.set_parent(*object, *parent, *keep_world),
             ObjectEdit::SetWorldPosition { object, position } => {
                 self.set_world_position(*object, *position)
+            }
+            ObjectEdit::SetExactWorldPosition { object, position } => {
+                self.set_exact_world_position(*object, *position)
+            }
+            ObjectEdit::SetScriptWorldPosition {
+                object,
+                position,
+                shown,
+                exact,
+            } => {
+                let index = self.live_index_or_error(*object)?;
+                let local =
+                    self.local_position_for_world(index, *position, Some((*shown, *exact)))?;
+                self.write_pose(index, self.pose_at(index).with_position(local));
+                Ok(())
             }
             ObjectEdit::SetWorldRotation {
                 object,

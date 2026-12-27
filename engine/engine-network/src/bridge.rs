@@ -12,12 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use engine_scene::ScenePosition;
 use engine_scene::network::{
     NetAuthority, NetEvent, NetId, NetMode, NetRequest, NetTarget, NetworkTransformComponent,
     PeerId, SERVER_PEER_ID, scene_net_id,
 };
 use engine_scene::{ObjectHandle, ParamValue, SpawnOptions, World};
-use glam::Vec3;
 use log::{debug, error, warn};
 
 use crate::interest::{self, RootInfo};
@@ -153,7 +153,7 @@ enum Stream {
 struct InterestTable {
     roots: Vec<RootInfo>,
     depths: HashMap<NetId, usize>,
-    observers: HashMap<PeerId, Vec<Vec3>>,
+    observers: HashMap<PeerId, Vec<ScenePosition>>,
     forced: HashMap<PeerId, HashSet<NetId>>,
 }
 struct Replica {
@@ -283,6 +283,9 @@ pub struct NetworkBridge<L: NetLink> {
     resynced_at: HashMap<PeerId, Instant>,
     /// Клиент: id, пришедшие в текущем снимке.
     snapshot_seen: Option<HashSet<NetId>>,
+    snapshot_invalid: bool,
+    snapshot_retry: HashMap<PeerId, Instant>,
+    invalid_poses: HashSet<NetId>,
 }
 
 impl<L: NetLink> NetworkBridge<L> {
@@ -342,6 +345,9 @@ impl<L: NetLink> NetworkBridge<L> {
             retry: BTreeMap::new(),
             resynced_at: HashMap::new(),
             snapshot_seen: None,
+            snapshot_invalid: false,
+            snapshot_retry: HashMap::new(),
+            invalid_poses: HashSet::new(),
         };
         let scene: Vec<(NetId, ObjectHandle)> = world
             .objects()
@@ -451,6 +457,18 @@ impl<L: NetLink> NetworkBridge<L> {
             if self.filtering() {
                 self.refresh_all(world, true);
             }
+            if !self.snapshot_retry.is_empty() {
+                let retry: Vec<_> = self
+                    .snapshot_retry
+                    .iter()
+                    .filter_map(|(&peer, &at)| {
+                        (now >= at && self.peers.contains(&peer)).then_some(peer)
+                    })
+                    .collect();
+                for peer in retry {
+                    self.send_snapshot(peer, world, now);
+                }
+            }
             self.send_states(world, now);
         } else {
             self.send_owned_states(world, now);
@@ -499,7 +517,7 @@ impl<L: NetLink> NetworkBridge<L> {
                     self.sync_state(sink);
                 }
             }
-            NetworkEvent::Connected { peer } => self.on_connected(peer, world, sink, out),
+            NetworkEvent::Connected { peer } => self.on_connected(peer, world, sink, out, now),
             NetworkEvent::Disconnected { peer, reason } => {
                 self.on_disconnected(peer, reason, world, sink, out)
             }
@@ -511,6 +529,9 @@ impl<L: NetLink> NetworkBridge<L> {
                 match replication::decode(&bytes, self.codec) {
                     Ok(message) => self.on_message(peer, message, size, world, sink, now, out),
                     Err(err) => {
+                        if !self.is_server() && replication::is_snapshot_chunk(&bytes) {
+                            self.snapshot_invalid = true;
+                        }
                         warn!("сообщение репликации участника {peer} отброшено: {err}");
                         self.fault(peer, 1, now);
                     }
@@ -525,6 +546,7 @@ impl<L: NetLink> NetworkBridge<L> {
         world: &mut World,
         sink: &mut S,
         out: &mut Vec<NetEvent>,
+        now: Instant,
     ) {
         match self.mode {
             NetMode::Offline => {}
@@ -539,7 +561,7 @@ impl<L: NetLink> NetworkBridge<L> {
                     let table = self.interest_table(world);
                     self.refresh_peer(peer, world, &table, false);
                 }
-                self.send_snapshot(peer, world);
+                self.send_snapshot(peer, world, now);
                 out.push(NetEvent::PeerConnected { peer });
                 self.sync_state(sink);
             }
@@ -563,6 +585,7 @@ impl<L: NetLink> NetworkBridge<L> {
         self.faults.remove(&peer);
         self.retry.remove(&peer);
         self.resynced_at.remove(&peer);
+        self.snapshot_retry.remove(&peer);
         self.visible.remove(&peer);
         self.sent.retain(|(sent_peer, _), _| *sent_peer != peer);
         out.push(NetEvent::PeerDisconnected { peer, reason });
@@ -571,6 +594,7 @@ impl<L: NetLink> NetworkBridge<L> {
             // Загрузки, начатые по Spawn, отменяются: их объекты не должны появиться без регистрации.
             self.mode = NetMode::Offline;
             self.snapshot_seen = None;
+            self.snapshot_invalid = false;
             self.rpc_queue.clear();
             self.rpc_bytes = 0;
             self.deferred.clear();
@@ -670,6 +694,15 @@ impl<L: NetLink> NetworkBridge<L> {
                         self.on_snapshot_item(item, world, sink);
                     }
                 }
+                Message::SnapshotEnd if self.snapshot_invalid => {
+                    self.snapshot_seen = None;
+                    self.snapshot_invalid = false;
+                    self.transmit(
+                        NetTarget::Server,
+                        Channel::Reliable,
+                        &Message::ResyncRequest,
+                    );
+                }
                 Message::SnapshotEnd => self.finish_snapshot(world, sink),
                 Message::ResyncRequest => self.fault(peer, 1, now),
             }
@@ -721,7 +754,7 @@ impl<L: NetLink> NetworkBridge<L> {
             }
             let base = match replica.samples.back() {
                 Some(last) => last.pose,
-                None => match world.local_transform(replica.handle) {
+                None => match world.local_pose(replica.handle) {
                     Some(local) => Pose::from_local(local),
                     None => return,
                 },
@@ -1458,10 +1491,18 @@ impl<L: NetLink> NetworkBridge<L> {
     /// Собирает данные значимости за один проход: мировые позиции объектов, корни с предками и
     /// глубиной, наблюдателей и принудительно видимые корни каждого участника.
     fn interest_table(&self, world: &World) -> InterestTable {
-        let positions: HashMap<NetId, Vec3> = self
+        let positions: HashMap<NetId, ScenePosition> = self
             .replicas
             .iter()
-            .filter_map(|(net, replica)| Some((*net, world.world_position(replica.handle)?)))
+            .filter_map(|(net, replica)| {
+                Some((
+                    *net,
+                    world
+                        .current_exact_world_position(replica.handle)
+                        .map(ScenePosition::from)
+                        .or_else(|| world.world_position(replica.handle).map(Into::into))?,
+                ))
+            })
             .collect();
         let parents: HashMap<NetId, Option<NetId>> = self
             .replicas
@@ -1469,7 +1510,7 @@ impl<L: NetLink> NetworkBridge<L> {
             .filter(|(_, replica)| matches!(replica.kind, Kind::Root(_)))
             .map(|(net, _)| (*net, self.parent_root(*net, world)))
             .collect();
-        let mut observers: HashMap<PeerId, Vec<Vec3>> = HashMap::new();
+        let mut observers: HashMap<PeerId, Vec<ScenePosition>> = HashMap::new();
         for (net, replica) in &self.replicas {
             if let (Some(owner), Some(position)) = (replica.owner, positions.get(net)) {
                 observers.entry(owner).or_default().push(*position);
@@ -1754,7 +1795,7 @@ impl<L: NetLink> NetworkBridge<L> {
             id: replication::spawn_id(net, prefab),
             owner: replica.owner,
             parent,
-            pose: Pose::from_local(&object.transform),
+            pose: Pose::from_local(world.local_pose(replica.handle)?),
             children,
             children_complete,
         })
@@ -1793,7 +1834,7 @@ impl<L: NetLink> NetworkBridge<L> {
             let Some(replica) = self.replicas.get(&net) else {
                 continue;
             };
-            let Some(local) = world.local_transform(child) else {
+            let Some(local) = world.local_pose(child) else {
                 continue;
             };
             children.push(ChildBody {
@@ -1811,25 +1852,38 @@ impl<L: NetLink> NetworkBridge<L> {
         (children, complete)
     }
 
-    fn send_snapshot(&mut self, peer: PeerId, world: &World) {
-        let items = self.snapshot_items(peer, world);
-        match replication::snapshot_chunks(&items, self.codec) {
-            Ok(chunks) => {
-                for chunk in chunks {
-                    self.send_bytes(NetTarget::Peer(peer), Channel::Reliable, chunk);
-                }
-                self.transmit(
-                    NetTarget::Peer(peer),
-                    Channel::Reliable,
-                    &Message::SnapshotEnd,
-                );
+    fn send_snapshot(&mut self, peer: PeerId, world: &World, now: Instant) {
+        let target = NetTarget::Peer(peer);
+        let result = (|| {
+            let items = self
+                .snapshot_items(peer, world)
+                .ok_or_else(|| NetError::InvalidMessage("неполный снимок".into()))?;
+            // Сначала кодируем снимок целиком. После сбоя конец не отправляем:
+            // клиент использует его как разрешение удалить невидимые корни.
+            for chunk in replication::snapshot_chunks(&items, self.codec)? {
+                self.try_send(target, Channel::Reliable, chunk)?;
             }
-            Err(err) => error!("снимок для участника {peer} не собран: {err}"),
+            self.try_send(
+                target,
+                Channel::Reliable,
+                replication::encode(&Message::SnapshotEnd, self.codec)?,
+            )
+        })();
+        if let Err(err) = result {
+            if self
+                .snapshot_retry
+                .insert(peer, now + KEYFRAME_INTERVAL)
+                .is_none()
+            {
+                error!("снимок для участника {peer} отложен: {err}");
+            }
+        } else {
+            self.snapshot_retry.remove(&peer);
         }
     }
 
     /// Снимок для участника: при фильтре только видимые ему объекты, предки раньше потомков.
-    fn snapshot_items(&self, peer: PeerId, world: &World) -> Vec<SnapItem> {
+    fn snapshot_items(&self, peer: PeerId, world: &World) -> Option<Vec<SnapItem>> {
         let mut items = Vec::new();
         let mut roots: Vec<(usize, NetId)> = self
             .replicas
@@ -1841,18 +1895,15 @@ impl<L: NetLink> NetworkBridge<L> {
             .collect();
         roots.sort();
         for (_, net) in roots {
-            if let Some(mut body) = self.spawn_body(net, world) {
-                body.epoch = self.view(peer, net).unwrap_or(0);
-                items.push(SnapItem::Spawn(body));
-            }
+            let mut body = self.spawn_body(net, world)?;
+            body.epoch = self.view(peer, net)?;
+            items.push(SnapItem::Spawn(body));
         }
         for (net, replica) in &self.replicas {
             let Some(epoch) = self.view(peer, *net) else {
                 continue;
             };
-            let Some(local) = world.local_transform(replica.handle) else {
-                continue;
-            };
+            let local = world.local_pose(replica.handle)?;
             let mask = replica.sync.map_or(0, |sync| sync_mask(&sync));
             items.push(SnapItem::Object {
                 object: *net,
@@ -1863,7 +1914,7 @@ impl<L: NetLink> NetworkBridge<L> {
             });
         }
         items.extend(self.deleted_scene.iter().map(|net| SnapItem::Deleted(*net)));
-        items
+        Some(items)
     }
 
     /// Серверные состояния всем участникам: по `send_rate_hz` при изменении и keyframe раз в секунду.
@@ -1922,7 +1973,7 @@ impl<L: NetLink> NetworkBridge<L> {
 
     /// Состояния, которые пора отправить потоку. Не меняет последнюю отправленную позу: её обновляет
     /// [`Self::send_stream`] для состояний, которые приняла очередь.
-    fn due_states(&self, world: &World, now: Instant, stream: Stream) -> Vec<StateItem> {
+    fn due_states(&mut self, world: &World, now: Instant, stream: Stream) -> Vec<StateItem> {
         let mut due = Vec::new();
         for (net, replica) in &self.replicas {
             let Some(epoch) = self.epoch_in(stream, *net, replica) else {
@@ -1935,10 +1986,20 @@ impl<L: NetLink> NetworkBridge<L> {
             if mask == 0 {
                 continue;
             }
-            let Some(local) = world.local_transform(replica.handle) else {
+            let Some(local) = world.local_pose(replica.handle) else {
                 continue;
             };
             let pose = Pose::from_local(local);
+            if !pose.valid(mask) {
+                if self.invalid_poses.insert(*net) {
+                    warn!(
+                        "некорректная поза сетевого объекта {:#010x} пропущена",
+                        net.get()
+                    );
+                }
+                continue;
+            }
+            self.invalid_poses.remove(net);
             let send = match self.last_sent(stream, *net, replica) {
                 None => true,
                 Some((previous, at)) => {
@@ -2209,7 +2270,7 @@ impl<L: NetLink> NetworkBridge<L> {
             return;
         }
         self.resynced_at.insert(peer, now);
-        self.send_snapshot(peer, world);
+        self.send_snapshot(peer, world, now);
     }
 
     fn transmit(&mut self, target: NetTarget, channel: Channel, message: &Message) {
@@ -2374,20 +2435,21 @@ fn owned_by(replica: &Replica, local: Option<PeerId>) -> bool {
 
 /// Применяет поля позы, отмеченные в маске, к локальной трансформации объекта.
 pub(crate) fn apply_pose(world: &mut World, handle: ObjectHandle, pose: Pose, mask: u8) {
-    let Some(current) = world.local_transform(handle).copied() else {
+    let Some(current) = world.local_pose(handle) else {
         return;
     };
-    let mut next = current;
-    if mask & MASK_POSITION != 0 {
-        next.position = pose.position;
-    }
+    let mut next = current.transform();
     if mask & MASK_ROTATION != 0 {
         next.rotation_deg = pose.rotation_yxz_degrees();
     }
     if mask & MASK_SCALE != 0 {
         next.scale = pose.scale;
     }
+    let mut next = current.with_transform(next);
+    if mask & MASK_POSITION != 0 {
+        next = next.with_position(pose.position);
+    }
     if next != current {
-        let _ = world.set_local_transform(handle, next);
+        let _ = world.set_local_pose(handle, next);
     }
 }

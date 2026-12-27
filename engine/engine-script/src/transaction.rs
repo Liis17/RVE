@@ -2674,6 +2674,25 @@ impl ScriptTransaction {
 
     /// Ставит изменение мира в очередь. Цель должна быть живым объектом; состав правок
     /// проверяет коммит на копии мира, поэтому отказ отбрасывает весь вызов.
+    pub(crate) fn stage_world_position(&mut self, object: ObjectHandle, position: Vec3) -> bool {
+        let Some(world) = self.world() else {
+            return false;
+        };
+        let edit = match (
+            world.world_position(object),
+            world.current_exact_world_position(object),
+        ) {
+            (Some(shown), Some(exact)) => ObjectEdit::SetScriptWorldPosition {
+                object,
+                position,
+                shown,
+                exact,
+            },
+            _ => ObjectEdit::SetWorldPosition { object, position },
+        };
+        self.stage_edit(edit)
+    }
+
     pub(crate) fn stage_edit(&mut self, edit: ObjectEdit) -> bool {
         let target = match &edit {
             ObjectEdit::SetActive { object, .. }
@@ -2681,12 +2700,16 @@ impl ScriptTransaction {
             | ObjectEdit::SetTag { object, .. }
             | ObjectEdit::SetLayer { object, .. }
             | ObjectEdit::SetParent { object, .. }
+            | ObjectEdit::SetExactWorldPosition { object, .. }
+            | ObjectEdit::SetScriptWorldPosition { object, .. }
             | ObjectEdit::SetWorldPosition { object, .. }
             | ObjectEdit::SetWorldRotation { object, .. } => *object,
         };
         let moves = matches!(
             &edit,
             ObjectEdit::SetParent { .. }
+                | ObjectEdit::SetExactWorldPosition { .. }
+                | ObjectEdit::SetScriptWorldPosition { .. }
                 | ObjectEdit::SetWorldPosition { .. }
                 | ObjectEdit::SetWorldRotation { .. }
         );
@@ -2791,7 +2814,13 @@ impl ScriptTransaction {
                         return Err("script edited an unknown object".to_owned());
                     }
                 }
-                ObjectEdit::SetWorldPosition { object, position } => world
+                ObjectEdit::SetExactWorldPosition { object, position } => world
+                    .check_exact_world_position(*object, *position)
+                    .map_err(|error| error.to_string())?,
+                ObjectEdit::SetScriptWorldPosition {
+                    object, position, ..
+                }
+                | ObjectEdit::SetWorldPosition { object, position } => world
                     .check_world_position(*object, *position)
                     .map_err(|error| error.to_string())?,
                 ObjectEdit::SetWorldRotation {
@@ -2818,7 +2847,9 @@ impl ScriptTransaction {
             .pending_edits
             .iter()
             .filter_map(|edit| match edit {
-                ObjectEdit::SetWorldPosition { object, .. }
+                ObjectEdit::SetExactWorldPosition { object, .. }
+                | ObjectEdit::SetScriptWorldPosition { object, .. }
+                | ObjectEdit::SetWorldPosition { object, .. }
                 | ObjectEdit::SetWorldRotation { object, .. } => Some(*object),
                 _ => None,
             })
