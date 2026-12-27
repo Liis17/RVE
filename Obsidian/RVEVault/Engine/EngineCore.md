@@ -11,7 +11,7 @@ Parent: [[Index]]
 | Файл | Значимый символ | Роль |
 |---|---|---|
 | `engine/engine-core/src/lib.rs` | `Time` | Время с запуска, delta между тиками и номер тика |
-| `engine/engine-core/src/position.rs` | `WorldPosition` | Мировые координаты, перенос и разность точек в метрах |
+| `engine/engine-core/src/position.rs` | `WorldPosition`, `ViewOrigin`, `WorldPoint` | Мировые координаты, перенос и разность точек в метрах, точка отсчёта вида |
 | `engine/engine-core/Cargo.toml` | `engine-core` | Manifest библиотеки без зависимостей |
 
 ## Публичные контракты
@@ -42,7 +42,7 @@ Parent: [[Index]]
 
 ## Зависимости и взаимодействия
 
-Используется в [[Engine/Sandbox]] для времени кадров и меняющегося clear color. Модуль `profile` используют [[Engine/EngineRuntime]] (отчёты потоков, старт и оверлей F3), [[Engine/RveEditor]] (вкладка Profiler) и `engine-ui` (таблица `profiler`). `engine-resources` зависит от `engine-core` ради `ResourceSampler`: группа `Resources` строится там же, где лежит `ResourceStats`, и её используют и runtime, и редактор. `engine-render` и `engine-script` пишут длительности через `std::time::Duration` и на `engine-core` не опираются.
+Используется в [[Engine/Sandbox]] для времени кадров и меняющегося clear color. Модуль `profile` используют [[Engine/EngineRuntime]] (отчёты потоков, старт и оверлей F3), [[Engine/RveEditor]] (вкладка Profiler) и `engine-ui` (таблица `profiler`). `engine-resources` зависит от `engine-core` ради `ResourceSampler`: группа `Resources` строится там же, где лежит `ResourceStats`, и её используют и runtime, и редактор. `engine-render` берёт отсюда `ViewOrigin` и `WorldPoint`, но длительности, как и `engine-script`, пишет через `std::time::Duration`.
 
 ## Ограничения и важные детали
 

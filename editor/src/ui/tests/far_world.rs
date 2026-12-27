@@ -206,34 +206,40 @@ fn focus_frames_a_far_object_at_its_exact_place() {
 
 #[test]
 fn brush_stroke_over_a_sector_boundary_matches_the_stroke_near_zero() {
-    let stroke = |x: f64| {
+    use engine_terrain::ChunkCoord;
+    let coords = [ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+    // Мазок вдоль X с центром в локальной точке `center` рельефа, стоящего в `x`.
+    let stroke = |x: f64, center: f64| {
         let mut h = terrain_brush_harness();
         let scene = h.scene_mut();
         let id = scene.selection().unwrap().to_owned();
+        scene.add_terrain_chunk(&id, coords[1]).unwrap();
         let mut transform = scene.object(&id).unwrap().transform;
         transform.position = at(x, 0.0, 0.0).into();
         scene.set_transform(&id, transform, None).unwrap();
-        let focus = at(x + 128.0, 0.0, 128.0);
+        let focus = at(x + center, 0.0, 128.0);
         h.state.camera.focus(WorldPoint::Exact(focus), 30.0);
         h.state.terrain_tools.tool = 2;
         h.panel(Vec::new(), scene_view::show);
         let encoded = |h: &Harness| {
             let terrains = h.scene().terrains();
-            let entry = terrains.by_path("Terrain.rveterrain").unwrap();
-            let chunk = entry.terrain().chunk(engine_terrain::ChunkCoord::new(0, 0));
-            chunk.unwrap().encode().unwrap()
+            let terrain = terrains.by_path("Terrain.rveterrain").unwrap().terrain();
+            coords.map(|coord| terrain.chunk(coord).unwrap().encode().unwrap())
         };
         let before = encoded(&h);
-        let from = screen(&h, at(x + 123.0, 0.0, 128.0));
-        let to = screen(&h, at(x + 133.0, 0.0, 128.0));
+        let from = screen(&h, at(x + center - 5.0, 0.0, 128.0));
+        let to = screen(&h, at(x + center + 5.0, 0.0, 128.0));
         h.drag(from, to, PointerButton::Primary, scene_view::show);
         let after = encoded(&h);
-        assert_ne!(before, after);
-        after
+        let changed = [0, 1].map(|chunk| before[chunk] != after[chunk]);
+        (changed, after)
     };
-    // Мазок пересекает x = 512 м в секторе у нуля и такую же границу в 10 000 км от него.
-    let near = stroke(384.0);
-    for sectors in [9_765.0, -9_766.0] {
-        assert_eq!(stroke(sectors * 1024.0 + 384.0), near);
+    // Мазок пересекает границу сектора x = 512 м внутри чанка и точно по шву двух чанков.
+    for (x, center, changed) in [(384.0, 128.0, [true, false]), (256.0, 256.0, [true, true])] {
+        let near = stroke(x, center);
+        assert_eq!(near.0, changed);
+        for sectors in [9_765.0, -9_766.0] {
+            assert!(stroke(sectors * 1024.0 + x, center) == near);
+        }
     }
 }

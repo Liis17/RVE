@@ -3594,6 +3594,7 @@ fn render_scene_frame(
         placement_bounds,
     ) = {
         let Some(mut parts) = state.frame_parts() else {
+            scene.finish_motion_frame([false; 3], false);
             return render_ui_only(renderer, ui, thumbnail, window_clear)
                 .map(|status| (status, false));
         };
@@ -3782,6 +3783,7 @@ fn render_scene_frame(
                 play.restore_particle_dt(particle_dt);
             }
         }
+        scene.finish_motion_frame([false; 3], false);
         return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
     };
     let capture_camera = capture_frame
