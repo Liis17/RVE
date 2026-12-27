@@ -148,6 +148,7 @@ The same calls in the [Rust SDK](../rust/navigation.md).
 - An object pivot in the middle of a tall body can be higher above the floor than the agent height. Subtract the pivot offset before the query.
 - A path is a snapshot. Moving bodies and spawned objects are not on the mesh; combine paths with [character movement](physics.md#objectmove) for collisions.
 - Each query costs time on the scripts thread. Spread queries of many agents over several frames.
+- On a large mesh a moving agent must not ask from a new position before the previous answer arrives: a long search may then never deliver it. Keep the points of the pending query and walk the received path from its nearest point.
 - `"unavailable"` does not tell a mesh that is still being read from a missing one. Limit the wait; a missing or stale mesh is reported in the log when the scene loads.
 - Points are 32-bit numbers. 10,000 km from the origin they are rounded to about 1 metre, although the search itself is exact.
 

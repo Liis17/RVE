@@ -74,7 +74,7 @@ There is no fixed limit on the size of the walkable area. A road 100 km long and
 
 ### Path queries
 
-[`rve.nav.find_path`](../scripting/lua/navigation.md) in Lua and [`Navigation::find_path`](../scripting/rust/navigation.md) in Rust return world points from the start to the end. On a small mesh, and where the tiles are already in memory, the answer comes in the same call. Otherwise the search continues in the background and the query reports that navigation is unavailable until the answer is ready: [repeat it with the same points](../scripting/lua/navigation.md#collect-the-answer-on-a-large-mesh). The game never waits for reading. The dedicated server supports it.
+[`rve.nav.find_path`](../scripting/lua/navigation.md) in Lua and [`Navigation::find_path`](../scripting/rust/navigation.md) in Rust return world points from the start to the end. On a small mesh the answer always comes in the same call. On a large one this happens for short searches whose tiles are already in memory. Otherwise the search continues in the background and the query reports that navigation is unavailable until the answer is ready: [repeat it with the same points](../scripting/lua/navigation.md#collect-the-answer-on-a-large-mesh). The game never waits for reading. The dedicated server supports it.
 
 ## Examples
 
