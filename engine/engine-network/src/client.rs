@@ -645,7 +645,7 @@ mod tests {
             out.events,
             vec![NetworkEvent::Disconnected {
                 peer: SERVER_PEER_ID,
-                reason: "сервер использует версию протокола 2, клиент 3".into()
+                reason: "сервер использует версию протокола 2, клиент 4".into()
             }]
         );
     }
@@ -681,7 +681,7 @@ mod tests {
         ));
     }
 
-    /// Первый Hello уходит только версией 3. Диагностический Hello версии 2 добавляется на повторе,
+    /// Первый Hello уходит только версией 4. Диагностический Hello версии 2 добавляется на повторе,
     /// когда ответа на первый нет, и версию 4 не заменяет.
     #[test]
     fn hello_resends_include_the_v2_diagnostic_probe() {
@@ -787,20 +787,21 @@ mod tests {
 
     /// Неподписанный отказ на раннем этапе запоминается и показывается, когда рукопожатие истекает.
     #[test]
-    fn early_plain_reject_becomes_the_timeout_reason() {
+    fn v3_server_reject_to_a_v4_hello_becomes_the_timeout_reason() {
         use crate::handshake::reject_datagram;
 
         let server = SocketAddr::from(([127, 0, 0, 1], 7777));
         let now = Instant::now();
         let mut client = Client::new(config(Some([3; 32]), false), now).unwrap();
-        let out = client.handle_datagram(server, &reject_datagram("протокол не совпадает"), now);
+        let reason = "версия сетевого протокола не совпадает: сервер 3, клиент 4";
+        let out = client.handle_datagram(server, &reject_datagram(reason), now);
         assert!(out.events.is_empty(), "обрыв откладывается до таймаута");
         let out = client.update(now + HANDSHAKE_TIMEOUT);
         assert_eq!(
             out.events,
             vec![NetworkEvent::Disconnected {
                 peer: SERVER_PEER_ID,
-                reason: "протокол не совпадает".into()
+                reason: reason.into()
             }]
         );
     }
@@ -860,7 +861,7 @@ mod tests {
             out.events,
             vec![NetworkEvent::Disconnected {
                 peer: SERVER_PEER_ID,
-                reason: "сервер использует версию протокола 2, клиент 3".into()
+                reason: "сервер использует версию протокола 2, клиент 4".into()
             }]
         );
     }

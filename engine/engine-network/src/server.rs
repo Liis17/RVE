@@ -779,7 +779,7 @@ mod tests {
         crate::handshake::parse_reject(&datagram[HEADER_LEN..])
     }
 
-    /// Hello версии 2 получает короткий отказ с заголовком версии 2 и текстом о версии. Состояние
+    /// Hello версии 3 получает короткий отказ с заголовком версии 3 и текстом о версии. Состояние
     /// соединения не создаётся.
     #[test]
     fn v3_hello_gets_a_version_reject_without_state() {
