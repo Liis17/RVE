@@ -257,7 +257,7 @@ id = "camera"
 
 Wind is a visual effect without network synchronization. This format stores parameters; rendering support depends on the consuming subsystem. Do not put `[wind]` in a `.rveprefab`.
 
-Precise positions keep coordinates exact in files, in the editor and in the object hierarchy. Rendering, physics, sound, scripts and network replication still use 32-bit world coordinates. Far from the origin objects can jitter or appear shifted, collisions can move and network peers can diverge. The editor, player, dedicated server and `rve-build` print one warning per loaded scene or prefab that uses `position_parts` or whose 32-bit world position differs from the exact one by more than 0.1 mm. The warning does not stop loading or packaging.
+Precise positions keep coordinates exact in files, in the editor, in the object hierarchy and in rendering. Every view draws the scene relative to its own camera, so a 1 cm shift stays visible 10 000 km from the origin in the player, Scene, Game and captures. Physics, sound, navigation, scripts and network replication still use 32-bit world coordinates. Far from the origin collisions can move, objects moved by physics or scripts can jump between representable positions and network peers can diverge. The editor, player, dedicated server and `rve-build` print one warning per loaded scene or prefab that uses `position_parts` or whose 32-bit world position differs from the exact one by more than 0.1 mm. The warning does not stop loading or packaging.
 
 Engine versions without precise positions reject files that contain `position_parts`. Keep a backup before you share such a project with an older version, or move the objects so that every position fits `position` and save the scene again.
 

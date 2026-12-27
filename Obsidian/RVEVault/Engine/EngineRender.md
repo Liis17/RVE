@@ -230,6 +230,18 @@ CookedLayer передаёт готовые цепочки. Для каждог�
 - `tessellation_shader` отражает и включает поддерживаемый Vulkan feature, но tessellation shaders и pipeline отсутствуют.
 - Scene color и `Frame::clear_color` — линейные HDR RGB; композит постобработки (экспозиция, grading, tonemapper, vignette) переводит их в LDR перед выводом, см. [[EnginePostProcess]].
 
+## Координаты относительно вида
+
+`Frame.origin: ViewOrigin` задаёт точку отсчёта кадра — центр сектора глаза. `FrameCamera`, матрицы draw'ов, каскады и локальный свет приходят в координатах около глаза; `rve_camera_relative_position()` в `mesh.frag` возвращает вектор от камеры. Старые поля остаются мировыми: `Surface.position` и `frame.camera_position.xyz` складываются с точкой отсчёта в `f32`. Матрицы `frame` внутренние и привязаны к виду.
+
+- **Точное место.** `DrawCommand.position`, `Frame.light_positions`, `Decal.position`, `ReflectionProbe.center`, `TerrainFrame.origin` и `ParticleEmitterFrame.position` — `WorldPoint`. Они нужны там, где результат переживает вид: зонды, частицы, листья, история.
+- **История.** `TemporalState` помнит точку отсчёта прошлого кадра и переводит прошлую матрицу в текущую систему. Переход сектора не сбрасывает TAA и motion blur, смена режима `Absolute`/`Relative` сбрасывает.
+- **Узоры.** Фазы ветра, тумана и ряби получают поправку на точку отсчёта в `f64` на CPU, поэтому узор не прыгает на границе сектора. Каскады привязаны к мировой сетке текселей.
+- **Частицы.** База эмиттера — центр его сектора — не зависит от камеры и меняется, когда источник ушёл дальше 1024 м; живые частицы переносятся на GPU один раз и фиксируются только при успешной отправке кадра.
+- **Зонды.** Каждый зонд запекается от собственного центра по `Frame.probe_draws` (`ProbeDraw { probe, draw }`). `None` означает, что набора для запекания в кадре нет; `probe_bake_pending(view, probes)` говорит, нужен ли он. Совместимость зонда сравнивает мировые данные, поэтому движение камеры не запускает перезапекание.
+
+`shaderFloat64` и новые возможности устройства не используются.
+
 ## Материалы: bindless и обычный путь
 
 Renderer один раз при создании устройства выбирает, как материалы получают текстуры и параметры. Выбор виден в `Capabilities::bindless_materials` и в журнале; изображение и публичные контракты (`Material`, `TextureId`, `MaterialId`, `.rvemat`, `.rveshader`, `sample_NAME`) от него не зависят.
@@ -286,7 +298,7 @@ Renderer один раз при создании устройства выбир
 
 ## GPU-частицы
 
-Эмиттеры создаются `Renderer::create_particle_emitter(ParticleEmitterDesc)`, освобождаются через `destroy_particle_emitter` (отложенно, `RetiredResource::ParticleEmitter`) и перезапускаются `restart_particle_emitter` (сбрасывает кольцо и таймер). `emit_particle_burst(id, count, transform)` ставит одноразовый выброс с собственной матрицей: он рождается на следующем шаге симуляции даже при `emitting = false` и обрезается свободным местом ёмкости (`ParticleEmitterState::queue_burst`). Выбросы из одного места складываются; очередь хранит не больше 64 мест (`MAX_QUEUED_BURSTS`), лишние отбрасываются. `ParticleEmitterFrame.emitting` выключает только рождение; живые частицы продолжают симуляцию. `Frame.particles` перечисляет эмиттеры вида, `Frame.particle_step` задаёт шаг симуляции в секундах (0 — только отрисовка; обрезается до `MAX_PARTICLE_STEP = 0.1`; неконечный или отрицательный шаг даёт `InvalidConfig`). Чистая логика находится в `engine-render/src/particles.rs` (кольцо, bounds, план шага, владелец симуляции, layout-ы, валидация, CPU-эталон bitonic-сети), Vulkan — в `engine-render/src/particle_gpu.rs`, отрисовка мешей — в `engine-render/src/particle_mesh_gpu.rs`.
+Эмиттеры создаются `Renderer::create_particle_emitter(ParticleEmitterDesc)`, освобождаются через `destroy_particle_emitter` (отложенно, `RetiredResource::ParticleEmitter`) и перезапускаются `restart_particle_emitter` (сбрасывает кольцо и таймер). `emit_particle_burst(id, count, position, transform)` ставит одноразовый выброс с собственной матрицей: он рождается на следующем шаге симуляции даже при `emitting = false` и обрезается свободным местом ёмкости (`ParticleEmitterState::queue_burst`). Выбросы из одного места складываются; очередь хранит не больше 64 мест (`MAX_QUEUED_BURSTS`), лишние отбрасываются. `ParticleEmitterFrame.emitting` выключает только рождение; живые частицы продолжают симуляцию. `Frame.particles` перечисляет эмиттеры вида, `Frame.particle_step` задаёт шаг симуляции в секундах (0 — только отрисовка; обрезается до `MAX_PARTICLE_STEP = 0.1`; неконечный или отрицательный шаг даёт `InvalidConfig`). Чистая логика находится в `engine-render/src/particles.rs` (кольцо, bounds, план шага, владелец симуляции, layout-ы, валидация, CPU-эталон bitonic-сети), Vulkan — в `engine-render/src/particle_gpu.rs`, отрисовка мешей — в `engine-render/src/particle_mesh_gpu.rs`.
 
 - Поток кадра: `record_scene` пишет частицы после wireframe и тумана и до финальных depth-барьеров. Spawn и sim — compute (`particle_spawn.comp`, `particle_sim.comp`) только у вида-владельца. Для alpha `particle_sort.comp` строит ключи по view depth и сортирует bitonic-сетью: блок 128 элементов в shared-памяти, глобальные шаги `(k, j)`. Ключи сравниваются парами (ключ, индекс), поэтому ничьи детерминированы; вершина с индексом вне диапазона отрисовки (паддинг сортировки) пропускается. Сортировка выполняется в каждом виде, где эмиттер рисуется. Рисование — billboards (`particle.vert`, `particle.frag`): сначала аддитивные в порядке кадра, затем альфа от дальних по центру bounds.
 - Границы профайлера `ParticleSimulation`, `ParticleSort` и `ParticleDraw` ставятся после каждой стадии, вне `cmd_begin_rendering`; условия — в разделе GPU-профайлера выше.
@@ -396,7 +408,7 @@ Renderer рисует тирейн из чанков, которые получ�
 
 - Стоимость фрагмента, sandbox `--scene terrain`, slope, Opaque, RTX 5070 Ti, 720p: plain 0.35 мс; Voronoi `All` 0.90 мс; `TopOnly` 0.60 мс. Замер сделан на одной траектории камеры.
 - Velocity при morph не учитывает сдвиг вершины от смены морфа: при TAA возможен лёгкий ghosting на границе LOD.
-- Координаты и высоты в f32 до фазы 10: camera-relative не сделан, тирейн рисуется в тех же мировых координатах, что и остальная сцена.
+- Чанки, CDLOD и scatter считаются от целого якоря, кратного чанку, на экземпляр и вид; положение экземпляра задаёт `TerrainFrame.origin: WorldPoint`. Высоты и сетка остаются в `f32`.
 - Память: слой чанка ≈ 902 KiB (высота R16 257², нормаль R8G8 257² и две карты весов RGBA8 257² и карта растительности RG8_UINT 256²). Потолок ёмкости 1024 даёт ≈ 902 MiB. При загрузке нужен staging около 0.9 MiB на чанк. Sandbox использует ёмкость 27 (≈ 23.8 MiB): худший `advance` в sandbox требует 26 слоёв без освобождения (9 стартовых, 9 при замене, 8 при удалении).
 - Validation layer на этих прогонах не запускался. Проверено: сборка всех вариантов шейдеров через naga в `build.rs`, юнит-тесты CPU-зеркал и GPU-прогон sandbox на Windows.
 - macOS и MoltenVK: форматы и сочетания проверяются при создании, runtime не проверялся.
