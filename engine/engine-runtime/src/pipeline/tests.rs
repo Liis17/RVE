@@ -41,6 +41,7 @@ use engine_animation::AnimationBridge;
 #[cfg(feature = "dev-console")]
 use engine_console::CommandLine;
 use engine_console::{ConsoleBuffer, ConsoleLevel, ConsoleLogger};
+use engine_core::position::WorldPosition;
 use engine_core::profile::{ProfileBoard, ProfileValue};
 use engine_physics::{BodyChange, BodyKind};
 use engine_physics::{
@@ -57,8 +58,10 @@ use engine_scene::CameraSettings;
 use engine_scene::camera::Camera;
 use engine_scene::world::LightState;
 use engine_scene::world::MeshMaterialParams;
-use engine_scene::{LocalLightState, ObjectHandle, SceneDocument, SpawnOptions, World};
-use engine_scene_render::ParticleCommandQueue;
+use engine_scene::{
+    LocalLightState, ObjectHandle, SceneDocument, SpawnOptions, ViewOrigin, World, WorldPoint,
+};
+use engine_scene_render::{ParticleCommandQueue, PlacedModel};
 use engine_script::ScriptLoadOptions;
 use engine_script::{
     Key, ScriptEvent, ScriptEventLevel, ScriptHost, ScriptInterruptHandle, ScriptTime,
@@ -452,19 +455,37 @@ fn motion_history_tracks_submitted_models_by_object_handle() {
     let mut snapshot = motion_snapshot(camera_a, &[(first, first_model), (second, second_model)]);
 
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
-    assert_eq!(history.previous_models.get(&first), Some(&first_model));
-    assert_eq!(history.previous_models.get(&second), Some(&second_model));
-    assert_eq!(history.previous_model(first, false), Some(first_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
+    assert_eq!(
+        history.previous_model(second, false, ViewOrigin::Absolute),
+        Some(second_model)
+    );
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
 
     let mut snapshot = motion_snapshot(camera_a, &[(first, next_model)]);
-    assert_eq!(history.previous_model(first, false), Some(first_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
     assert_eq!(history.previous_models.len(), 1);
-    assert_eq!(history.previous_models.get(&first), Some(&next_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(next_model)
+    );
     assert!(!history.previous_models.contains_key(&second));
 
     // Re-rendering the same latest snapshot uses its already-submitted transform.
-    assert_eq!(history.previous_model(first, false), Some(next_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(next_model)
+    );
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
     assert_eq!(backend.renders, 3);
     assert!(!snapshot.reset_history);
@@ -506,7 +527,124 @@ fn motion_history_advances_only_after_a_successful_queue_submission() {
         submitted: true,
     });
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
-    assert_eq!(history.previous_models.get(&first), Some(&model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(model)
+    );
+}
+
+#[test]
+fn motion_history_survives_a_sector_change_without_false_velocity() {
+    let (camera, _, first, _) = motion_test_handles();
+    let point = |x: f64| WorldPoint::Exact(WorldPosition::from_meters([x, 0.25, 0.0]).unwrap());
+    let placed = |x: f64, origin: ViewOrigin| {
+        let mut model = glam::Mat4::IDENTITY.to_cols_array_2d();
+        model[3][..3].copy_from_slice(&point(x).in_view(origin).unwrap());
+        PlacedModel {
+            position: point(x),
+            model,
+        }
+    };
+    for base in [0.0, 9_999_360.0, -10_000_384.0] {
+        let origin = |x: f64| ViewOrigin::around(point(base + x).exact().unwrap());
+        let (before, after) = (origin(511.9), origin(512.1));
+        assert_ne!(before, after);
+        let mut history = MotionHistory {
+            active_camera: Some(camera),
+            ..Default::default()
+        };
+        history
+            .previous_models
+            .insert(first, placed(base + 500.37, before));
+        // Неподвижный объект: матрицы двух видов совпадают до бита, скорость нулевая.
+        assert_eq!(
+            history.previous_model(first, false, after),
+            Some(placed(base + 500.37, after).model)
+        );
+        // Сдвинутый на 1 см объект сохраняет ровно этот сдвиг.
+        let previous = history.previous_model(first, false, after).unwrap();
+        let current = placed(base + 500.38, after).model;
+        assert!((current[3][0] - previous[3][0] - 0.01).abs() < 1e-4);
+        assert_eq!(history.previous_model(first, true, after), None);
+    }
+}
+
+fn exact_snapshot(camera: [f64; 3], gpu_scene: &mut GpuSceneTable, shift: f64) -> FrameSnapshot {
+    let place = |[x, y, z]: [f64; 3]| {
+        let x = x + shift;
+        let sector = ((x + 512.0) / 1024.0).floor();
+        format!(
+            "[objects.transform]\nposition_parts={{sector=[{sector},0,0],offset=[{:?},{y:?},{z:?}]}}\n",
+            x - sector * 1024.0,
+        )
+    };
+    let text = format!(
+        "[[assets]]\npath='/mark.rvemat'\n[[objects]]\nid='camera'\n{}[objects.camera]\n[[objects]]\nid='mark'\nstatic=true\n{}[objects.decal]\nsize=[1.0,1.0,1.0]\nmaterial='/mark.rvemat'\n[[objects]]\nid='lamp'\n{}[objects.point_light]\n[[objects]]\nid='probe'\n{}[objects.reflection_probe]\nshape='box'\nsize=[8.0,8.0,8.0]\n",
+        place(camera),
+        place([500.37, 0.25, -3.0]),
+        place([530.12, 4.0, 2.0]),
+        place([505.5, 1.0, 0.0]),
+    );
+    let document = SceneDocument::parse("exact.rvescene", &text).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let mark = world.handle("mark").unwrap();
+    gpu_scene.decals = HashMap::from([(
+        mark,
+        engine_scene_render::DecalMaterial {
+            base_color: [1.0; 3],
+            texture: None,
+            texture_scale: 1.0,
+        },
+    )]);
+    let (frame, _) = world.build_frame();
+    let origin = frame.world_camera.origin();
+    make_snapshot(
+        frame.into_view(origin),
+        &world,
+        gpu_scene,
+        &AnimationBridge::default(),
+        &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn snapshots_shifted_by_whole_sectors_are_equal_to_the_bit() {
+    let mut gpu_scene = GpuSceneTable::default();
+    let near = exact_snapshot([511.0, 2.0, 5.0], &mut gpu_scene, 0.0);
+    for sectors in [9_765.0, -9_766.0] {
+        let far = exact_snapshot([511.0, 2.0, 5.0], &mut gpu_scene, sectors * 1024.0);
+        assert_ne!(near.origin, far.origin);
+        assert_eq!(near.camera, far.camera);
+        assert_eq!(near.decals[0].model, far.decals[0].model);
+        assert_eq!(near.local_lights, far.local_lights);
+    }
+}
+
+#[test]
+fn crossing_a_sector_does_not_rebake_probes() {
+    let mut gpu_scene = GpuSceneTable::default();
+    let mut inputs = super::snapshot::ProbeInputs::default();
+    let mut before = exact_snapshot([511.0, 2.0, 5.0], &mut gpu_scene, 0.0);
+    inputs.finish(&mut before);
+    let mut settled = exact_snapshot([511.0, 2.0, 5.0], &mut gpu_scene, 0.0);
+    let mut backend = super::backend::ProbeDecals::default();
+    assert!(backend.changed(&before));
+    let mut after = exact_snapshot([513.0, 2.0, 5.0], &mut gpu_scene, 0.0);
+    assert_ne!(settled.origin, after.origin);
+    assert_ne!(settled.decals[0].model, after.decals[0].model);
+    // Номер сцены у каждого `World` свой, остальные данные зонда не меняются.
+    after.reflection_probes[0].scene = settled.reflection_probes[0].scene;
+    assert_eq!(settled.reflection_probes, after.reflection_probes);
+    assert!(!backend.changed(&settled));
+    assert!(!backend.changed(&after));
+    inputs.finish(&mut settled);
+    inputs.finish(&mut after);
+    assert_eq!(settled.probe_revision, after.probe_revision);
+    let mut moved = exact_snapshot([513.0, 2.0, 5.0], &mut gpu_scene, 1024.0);
+    assert!(backend.changed(&moved));
+    inputs.finish(&mut moved);
 }
 
 #[test]
@@ -527,7 +665,10 @@ fn camera_reset_persists_until_submission_then_is_consumed_once() {
     render_test_snapshot(&mut backend, &mut switched_frame, &mut history, false).unwrap();
     assert!(switched_frame.reset_history);
     assert_eq!(history.active_camera, Some(camera_a));
-    assert_eq!(history.previous_models.get(&first), Some(&first_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
 
     backend.outcome = Some(FrameOutcome {
         status: FrameStatus::Presented,
@@ -536,7 +677,10 @@ fn camera_reset_persists_until_submission_then_is_consumed_once() {
     render_test_snapshot(&mut backend, &mut switched_frame, &mut history, false).unwrap();
     assert!(switched_frame.reset_history);
     assert_eq!(history.active_camera, Some(camera_b));
-    assert_eq!(history.previous_models.get(&first), Some(&second_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(second_model)
+    );
 
     render_test_snapshot(&mut backend, &mut switched_frame, &mut history, false).unwrap();
     assert!(!switched_frame.reset_history);
@@ -576,7 +720,7 @@ distance=2.0
             &world,
             object,
             None,
-            eye,
+            eye.into(),
             engine_scene::LOD_REFERENCE_FOV,
             &level_meshes,
         )
@@ -887,6 +1031,11 @@ fn empty_snapshot() -> FrameSnapshot {
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
+        origin: ViewOrigin::Absolute,
+        local_light_positions: Vec::new(),
+        probe_draws: None,
+        probe_revision: 0,
+        probe_wanted: Arc::default(),
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
             target: Vec3::ZERO,
@@ -907,6 +1056,14 @@ fn empty_snapshot() -> FrameSnapshot {
         draws: Vec::<DrawCommand>::new(),
         joint_palettes: Vec::new(),
         object_motion: HashMap::new(),
+    }
+}
+
+fn placed(model: [[f32; 4]; 4]) -> PlacedModel {
+    let [x, y, z, _] = model[3];
+    PlacedModel {
+        position: WorldPoint::from_meters([x, y, z]),
+        model,
     }
 }
 
@@ -944,6 +1101,11 @@ fn motion_snapshot(
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
+        origin: ViewOrigin::Absolute,
+        local_light_positions: Vec::new(),
+        probe_draws: None,
+        probe_revision: 0,
+        probe_wanted: Arc::default(),
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
             target: Vec3::ZERO,
@@ -969,7 +1131,7 @@ fn motion_snapshot(
                 (
                     *object,
                     super::ObjectMotion {
-                        model: *model,
+                        placed: placed(*model),
                         draw_range: 0..0,
                     },
                 )
@@ -1187,7 +1349,7 @@ fn snapshots_take_probes_only_from_the_current_scene() {
         "[[objects]]\nid='room'\n[objects.transform]\nposition=[1.0,2.0,3.0]\nscale=[2.0,3.0,4.0]\n[objects.reflection_probe]\nshape='box'\nsize=[2.0,2.0,2.0]\nblend_distance=0.25",
     );
     let probe = first.reflection_probes[0];
-    assert_eq!(probe.center, [1., 2., 3.]);
+    assert_eq!(probe.center, WorldPoint::from_meters([1., 2., 3.]));
     assert_eq!(probe.half_extents, [2., 3., 4.]);
     assert_eq!(probe.blend_distance, 0.25);
     assert!(!probe.sphere);
@@ -1204,11 +1366,12 @@ fn player_probe_bake_tracks_static_decals_and_receiver_layers_only() {
     snapshot.object_motion.insert(
         object,
         super::ObjectMotion {
-            model,
+            placed: placed(model),
             draw_range: 0..1,
         },
     );
     snapshot.draws.push(DrawCommand {
+        position: None,
         layer: 0,
         is_static: true,
         wetness: None,
@@ -1224,6 +1387,7 @@ fn player_probe_bake_tracks_static_decals_and_receiver_layers_only() {
     });
     snapshot.decals.push(engine_render::Decal {
         model,
+        position: WorldPoint::default(),
         size: [1.; 3],
         base_color: [1.; 3],
         texture: None,
@@ -1242,6 +1406,11 @@ fn player_probe_bake_tracks_static_decals_and_receiver_layers_only() {
     moving.is_static = false;
     snapshot.decals.push(moving);
     assert!(!state.changed(&snapshot));
+    // Смена сектора камеры меняет только запись матрицы в координатах вида, а не место.
+    snapshot.decals[0].model[3][0] -= 1024.0;
+    assert!(!state.changed(&snapshot));
+    snapshot.decals[0].position = WorldPoint::from_meters([0.01, 0.0, 0.0]);
+    assert!(state.changed(&snapshot));
     snapshot.decals.remove(0);
     assert!(state.changed(&snapshot));
     assert!(!state.changed(&snapshot));
@@ -1488,9 +1657,15 @@ fn background_ticks_collect_trail_points_and_age_them_without_snapshots() {
         if visible {
             let xs = frame
                 .ribbons
-                .vertices
+                .draws
                 .iter()
-                .map(|vertex| vertex.position[0])
+                .flat_map(|draw| {
+                    let first = draw.first_vertex as usize;
+                    let anchor = draw.position.to_meters()[0] as f32;
+                    frame.ribbons.vertices[first..first + draw.vertex_count as usize]
+                        .iter()
+                        .map(move |vertex| anchor + vertex.position[0])
+                })
                 .collect::<Vec<_>>();
             assert!(xs.contains(&1.0) && xs.contains(&3.0), "{xs:?}");
         }
@@ -5926,12 +6101,21 @@ fn motion_history_does_not_carry_over_to_a_recycled_handle() {
     let camera = motion_test_handles().0;
     let mut history = MotionHistory::default();
     history.submitted(&motion_snapshot(camera, &[(old, model)]));
-    assert_eq!(history.previous_model(old, false), Some(model));
-    assert_eq!(history.previous_model(recycled, false), None);
+    assert_eq!(
+        history.previous_model(old, false, ViewOrigin::Absolute),
+        Some(model)
+    );
+    assert_eq!(
+        history.previous_model(recycled, false, ViewOrigin::Absolute),
+        None
+    );
 
     // Удалённый объект выпадает из истории при следующей отправке кадра.
     history.submitted(&motion_snapshot(camera, &[]));
-    assert_eq!(history.previous_model(old, false), None);
+    assert_eq!(
+        history.previous_model(old, false, ViewOrigin::Absolute),
+        None
+    );
 }
 
 #[test]

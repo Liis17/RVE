@@ -342,6 +342,7 @@ pub(crate) fn scripts_thread(
     let mut animation = build_animation(&world, &gpu_scene);
     // История выбора LOD активной камеры для гистерезиса между кадрами.
     let mut lod_selector = LodSelector::default();
+    let mut probe_inputs = ProbeInputs::default();
     let mut ribbons = RibbonBuilder::default();
     drop_mismatched_skins(&world, &mut gpu_scene, &animation);
     animation.apply(scripts.drain_animation_requests());
@@ -808,6 +809,9 @@ pub(crate) fn scripts_thread(
             .as_ref()
             .map(|worker| worker.update(&scene_frame, moving.take()));
         timings.terrain.clone_from(&terrain_output);
+        let origin = scene_frame.world_camera.origin();
+        let scene_frame = scene_frame.into_view(origin);
+        let probe_draws = probe_inputs.collect(&scene_frame, &world, &gpu_scene);
         let made = make_snapshot(
             scene_frame,
             &world,
@@ -818,6 +822,8 @@ pub(crate) fn scripts_thread(
         )
         .map(|mut snapshot| {
             snapshot.terrain_output = terrain_output;
+            snapshot.probe_draws = probe_draws;
+            probe_inputs.finish(&mut snapshot);
             snapshot.sim_time = sim_time;
             snapshot.particle_commands = std::mem::take(&mut particle_queue);
             snapshot.ui = ui_paint;

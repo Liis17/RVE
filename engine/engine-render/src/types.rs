@@ -460,8 +460,8 @@ pub struct Frame<'a> {
     pub ribbons: RibbonFrame<'a>,
     pub reflection_probes: &'a [ReflectionProbe],
     /// Статические меши для запекания: уровень детализации выбран от центра зонда, а не камеры.
-    /// Нужны, пока [`Renderer::probe_bake_pending`]; пустой срез — запекание берёт `draws`.
-    pub probe_draws: &'a [ProbeDraw],
+    /// Нужны, пока [`Renderer::probe_bake_pending`]; `None` — запекание берёт `draws`.
+    pub probe_draws: Option<&'a [ProbeDraw]>,
 }
 
 /// Меш, который видит зонд `probe` ([`ReflectionProbe::key`]).

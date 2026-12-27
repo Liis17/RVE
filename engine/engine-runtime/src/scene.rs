@@ -1249,14 +1249,13 @@ fn prepare_terrain_assets(
             } else {
                 Vec::new()
             };
+            let instances = || frame.terrains.iter().filter(|t| t.path.as_str() == path);
+            let camera = frame.world_camera.position;
             let start = crate::terrain_stream::Start {
-                camera: frame.camera.position,
-                origins: frame
-                    .terrains
-                    .iter()
-                    .filter(|t| t.path.as_str() == path)
-                    .map(|t| t.origin)
+                cameras: instances()
+                    .map(|t| crate::terrain_stream::camera_in_terrain(camera, t.position))
                     .collect(),
+                origins: instances().map(|t| t.origin).collect(),
                 distances: components.iter().map(|t| t.stream_distance).collect(),
                 moving: &moving,
                 collides,

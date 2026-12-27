@@ -334,7 +334,7 @@ impl Renderer {
                 lights: &lights,
                 light_positions: &[],
                 fog_volumes: &[],
-                probe_draws: &[],
+                probe_draws: None,
                 ribbons: RibbonFrame::default(),
                 view: ViewSettings {
                     anti_aliasing: AntiAliasing::None,
@@ -554,11 +554,10 @@ fn capture_draws(frame: &Frame<'_>, key: u64, origin: ViewOrigin) -> Vec<DrawCom
             ..*draw
         })
     };
-    if frame.probe_draws.is_empty() {
+    let Some(probe_draws) = frame.probe_draws else {
         return frame.draws.iter().filter_map(place).collect();
-    }
-    frame
-        .probe_draws
+    };
+    probe_draws
         .iter()
         .filter(|entry| entry.probe == key)
         .filter_map(|entry| place(&entry.draw))

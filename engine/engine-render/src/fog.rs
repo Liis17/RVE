@@ -489,7 +489,7 @@ mod tests {
         Frame {
             origin: ViewOrigin::Absolute,
             light_positions: &[],
-            probe_draws: &[],
+            probe_draws: None,
             wind: Default::default(),
             scene_time: 0.0,
             clear_color: [0.0; 4],

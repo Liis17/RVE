@@ -42,13 +42,13 @@ use engine_render::{
     EnvironmentSource, Exposure, Frame, FrameCamera, FrameEnvironment, FrameOutcome, FrameProfile,
     FrameStatus, LatencyHandle, LatencyMarker, LocalLight, LocalLightShadow,
     LocalLightShadowMatrices, MaterialId, MeshId, ParticleEmitterDesc, ParticleEmitterFrame,
-    ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess, ProceduralSky,
+    ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess, ProbeDraw, ProceduralSky,
     RenderError, Renderer, SHADOW_MAP_RESOLUTION, TerrainFrame, TerrainId, TextureId,
     Tonemapper as RenderTonemapper, ViewSettings,
 };
-use engine_render::{ColorLutId, SkinBinding, SkinId};
+use engine_render::{ColorLutId, SkinBinding, SkinId, ViewportId};
 #[cfg(feature = "dev-console")]
-use engine_render::{UiImage, UiPrimitive, UiVertex, ViewportId};
+use engine_render::{UiImage, UiPrimitive, UiVertex};
 use engine_resources::ResourceHandle;
 use engine_scene::camera::Camera;
 use engine_scene::light::{
@@ -57,10 +57,10 @@ use engine_scene::light::{
 use engine_scene::{
     AntiAliasing, AudioRequest, CameraSettings, EnvironmentState, LightState, LocalLightState,
     LodSelector, LodSphere, NetMode, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper,
-    VoiceId, World, activity_audio_requests,
+    ViewEye, ViewOrigin, VoiceId, World, WorldPoint, activity_audio_requests,
 };
 use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
-use engine_scene_render::{ParticleCommandQueue, fog_volume};
+use engine_scene_render::{ParticleCommandQueue, PlacedModel, fog_volume};
 #[cfg(feature = "dev-console")]
 use engine_script::CommandError;
 use engine_script::{
@@ -117,6 +117,8 @@ pub(crate) struct FrameSnapshot {
     /// Номер снимка в цикле скриптов; растёт, пока есть отправки. По нему render thread понимает,
     /// какие снимки ещё ссылаются на освобождаемый префаб.
     pub sequence: u64,
+    /// Точка отсчёта вида: от неё отсчитаны камера, матрицы, свет и туман снимка.
+    pub origin: ViewOrigin,
     pub camera: Camera,
     pub active_camera: ObjectHandle,
     pub view: CameraSettings,
@@ -128,6 +130,8 @@ pub(crate) struct FrameSnapshot {
     pub light: LightState,
     pub local_lights: Vec<LocalLight>,
     pub local_light_shadows: Vec<LocalLightShadow>,
+    /// Точные позиции локальных источников, по индексам `local_lights`.
+    pub local_light_positions: Vec<WorldPoint>,
     pub environment: Option<SceneEnvironmentSnapshot>,
     pub draws: Vec<DrawCommand>,
     /// Палитры skinning кадра; draw ссылается на них по индексу в `SkinBinding::palette`.
@@ -137,6 +141,12 @@ pub(crate) struct FrameSnapshot {
     pub fog_volumes: Vec<engine_render::FogVolume>,
     pub decals: Vec<engine_render::Decal>,
     pub reflection_probes: Vec<engine_render::ReflectionProbe>,
+    /// Меши для запекания зондов, см. [`ProbeInputs`]; `None` — запекание не ожидалось.
+    pub probe_draws: Option<Vec<ProbeDraw>>,
+    /// Номер статических входов запекания; новый номер приходит вместе с `probe_draws`.
+    pub probe_revision: u64,
+    /// Render thread просит меши зондов со следующим снимком.
+    pub probe_wanted: Arc<AtomicBool>,
     /// Активные экземпляры тирейна кадра.
     pub terrain_output: Option<Arc<crate::terrain_stream::Output>>,
     pub terrains: Vec<TerrainFrame>,
@@ -157,7 +167,7 @@ pub(crate) struct FrameSnapshot {
 
 #[derive(Clone, Debug)]
 struct ObjectMotion {
-    model: [[f32; 4]; 4],
+    placed: PlacedModel,
     draw_range: std::ops::Range<usize>,
 }
 
@@ -189,6 +199,7 @@ pub(crate) enum EnvironmentCacheKey {
 #[derive(Clone, Debug)]
 pub(crate) struct ParticleSnapshot {
     pub object: ObjectHandle,
+    pub position: WorldPoint,
     pub transform: [[f32; 4]; 4],
     /// Рождаются ли частицы в этом кадре (`particles:play`/`stop` из скриптов).
     pub emitting: bool,

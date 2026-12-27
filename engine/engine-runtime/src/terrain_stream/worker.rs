@@ -9,9 +9,15 @@ use std::time::Instant;
 
 #[derive(Default)]
 struct Interest {
-    camera: Vec3,
-    origins: HashMap<String, Vec<[f32; 3]>>,
+    /// Экземпляры каждого тирейна: положение для тел и камера в их координатах.
+    terrains: HashMap<String, Instances>,
     moving: Option<Vec<(Aabb, Vec3)>>,
+}
+
+#[derive(Default)]
+struct Instances {
+    origins: Vec<[f32; 3]>,
+    cameras: Vec<[f32; 2]>,
 }
 
 struct Bodies {
@@ -174,22 +180,26 @@ impl Worker {
         Ok(())
     }
 
+    /// `frame` — кадр мира до перевода в координаты вида.
     pub fn update(
         &self,
         frame: &engine_scene::world::SceneFrame,
         moving: Option<Vec<(Aabb, Vec3)>>,
     ) -> Arc<Output> {
         let mut interest = Interest {
-            camera: frame.camera.position,
             moving,
             ..Default::default()
         };
         for terrain in &frame.terrains {
-            interest
-                .origins
+            let instances = interest
+                .terrains
                 .entry(terrain.path.as_str().to_owned())
-                .or_default()
-                .push(terrain.origin);
+                .or_default();
+            instances.origins.push(terrain.origin);
+            instances.cameras.push(camera_in_terrain(
+                frame.world_camera.position,
+                terrain.position,
+            ));
         }
         *self.shared.interest.lock().unwrap() = Some(interest);
         self.thread.as_ref().unwrap().thread().unpark();
@@ -201,6 +211,7 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
     let waker = Waker::from(Arc::new(Notify(thread::current())));
     let mut context = Context::from_waker(&waker);
     let mut interest = Interest::default();
+    let nowhere = Instances::default();
     let mut started = false;
     let mut read = RollingStat::new(240);
     let mut prepare = RollingStat::new(240);
@@ -213,12 +224,12 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
             interest = new;
             started = true;
             for (key, item) in &mut active {
-                let origins = interest
-                    .origins
-                    .get(&key.path)
-                    .map_or(&[][..], Vec::as_slice);
-                item.state
-                    .update(interest.camera, origins, interest.moving.as_deref());
+                let instances = interest.terrains.get(&key.path).unwrap_or(&nowhere);
+                item.state.update(
+                    &instances.cameras,
+                    &instances.origins,
+                    interest.moving.as_deref(),
+                );
             }
         }
         if !started {
@@ -289,11 +300,8 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
                 }
             }
             if can_publish {
-                let origins = interest
-                    .origins
-                    .get(&key.path)
-                    .map_or(&[][..], Vec::as_slice);
-                let mut coords = state.surplus_full(interest.camera, origins);
+                let instances = interest.terrains.get(&key.path).unwrap_or(&nowhere);
+                let mut coords = state.surplus_full(&instances.cameras);
                 coords.truncate(2);
                 let mut add = Vec::new();
                 if coords.is_empty() {

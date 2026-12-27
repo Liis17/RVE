@@ -123,13 +123,13 @@ impl TerrainState {
     /// Пересчитывает нужные чанки. Чтения и данные остальных чанков сбрасываются.
     pub(super) fn update(
         &mut self,
-        camera: Vec3,
+        cameras: &[[f32; 2]],
         origins: &[[f32; 3]],
         moving: Option<&[(Aabb, Vec3)]>,
     ) {
         let source = Arc::clone(&self.source);
         let mut plan = source.area.plan(&PlanInput {
-            camera,
+            cameras,
             origins,
             moving,
             capacity: source.capacity,
@@ -358,7 +358,7 @@ impl TerrainState {
     }
 
     /// Опубликованные чанки, которые больше не нужны, дальние первыми.
-    pub(super) fn surplus_full(&self, camera: Vec3, origins: &[[f32; 3]]) -> Vec<ChunkCoord> {
+    pub(super) fn surplus_full(&self, cameras: &[[f32; 2]]) -> Vec<ChunkCoord> {
         let mut surplus: Vec<_> = self
             .full
             .iter()
@@ -368,7 +368,7 @@ impl TerrainState {
             .map(|(coord, _)| *coord)
             .collect();
         surplus.sort_by(|a, b| {
-            let distance = |coord| self.source.area.nearest(coord, camera, origins);
+            let distance = |coord| self.source.area.nearest(coord, cameras);
             distance(*b).total_cmp(&distance(*a)).then(a.cmp(b))
         });
         surplus

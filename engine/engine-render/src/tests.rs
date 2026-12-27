@@ -1791,7 +1791,7 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
         let frame = Frame {
             origin: ViewOrigin::Absolute,
             light_positions: &[],
-            probe_draws: &[],
+            probe_draws: None,
             scene_time: 0.0,
             wind: Default::default(),
             particles: &[],
@@ -3520,7 +3520,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     let frame = Frame {
         origin: ViewOrigin::Absolute,
         light_positions: &[],
-        probe_draws: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
@@ -3647,7 +3647,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
     let frame = Frame {
         origin: ViewOrigin::Absolute,
         light_positions: &[],
-        probe_draws: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
@@ -3725,7 +3725,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
                 frame_uniform_bytes(&Frame {
                     origin: ViewOrigin::Absolute,
                     light_positions: &[],
-                    probe_draws: &[],
+                    probe_draws: None,
                     scene_time: 0.0,
                     wind: Default::default(),
                     particles: &[],
@@ -3767,7 +3767,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
     let frame = Frame {
         origin: ViewOrigin::Absolute,
         light_positions: &[],
-        probe_draws: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
@@ -3809,7 +3809,7 @@ fn frame_uniforms_reject_more_than_four_shadow_cascades() {
     let frame = Frame {
         origin: ViewOrigin::Absolute,
         light_positions: &[],
-        probe_draws: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
