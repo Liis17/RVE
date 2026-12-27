@@ -284,7 +284,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         let mut layer_descs = Vec::with_capacity(desc.layers.len());
         let mut render_desc = terrain_render_desc(desc, &maps, capacity, &mut layer_descs)
             .map_err(RenderError::InvalidTerrain)?;
-        render_desc.cell_size *= self.cell_multiplier as f32;
+        render_desc.cell_size *= f64::from(self.cell_multiplier);
         render_desc.lod_base_distance *= self.cell_multiplier as f32;
         let mut resources = FoliageGpuResources::default();
         // A layer PNG reload also replaces the GPU terrain backing the compression preview.

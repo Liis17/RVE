@@ -1,7 +1,7 @@
 //! Математика гизмо Move/Rotate/Scale: от положения курсора к локальной трансформации.
 
 use super::camera::{Ray, rebase};
-use engine_scene::{ScenePosition, SceneTransform, ViewOrigin};
+use engine_scene::{SceneTransform, ViewOrigin};
 use glam::{DMat3, DVec3, EulerRot, Mat4, Quat, Vec3};
 
 const MIN_SCALE: f32 = 0.001;
@@ -224,6 +224,10 @@ impl GizmoDrag {
         if frame.length <= 1e-5 || !frame.length.is_finite() || targets.is_empty() {
             return None;
         }
+        let frame = GizmoFrame {
+            axes: frame.axes.map(clean_axis),
+            ..frame
+        };
         let linear = |direction| {
             Some(Motion::Linear {
                 direction,
@@ -426,7 +430,8 @@ fn scale_snapped(
 
 /// Переносит объект на смещение, заданное в мировом пространстве. Как и Inspector, складывает
 /// позицию точно: если `f32` не передаёт результат без потерь, он хранится по частям. Оси без
-/// сдвига сохраняют прежнее значение. `None` — смещение не переводится в систему родителя.
+/// сдвига сохраняют прежнее значение. `None` — смещение не переводится в систему родителя или
+/// выводит точную позицию за границы мира.
 pub fn translate(
     start: SceneTransform,
     parent_world: Mat4,
@@ -440,32 +445,46 @@ pub fn translate(
         parent_world.y_axis,
         parent_world.z_axis,
     ];
-    let inverse =
-        DMat3::from_cols_array_2d(&axes.map(|axis| axis.truncate().as_dvec3().to_array()))
-            .inverse();
+    let inverse = DMat3::from_cols_array_2d(
+        &axes.map(|axis| clean_axis(axis.truncate()).as_dvec3().to_array()),
+    )
+    .inverse();
     let delta = local_delta(inverse, world_delta.as_dvec3());
     if !delta.is_finite() {
         return None;
     }
-    let position = start
-        .position
-        .exact()
-        .and_then(|position| position.translated(delta.to_array()))
-        .map_or_else(
-            || (Vec3::from_array(start.position.to_array()) + delta.as_vec3()).into(),
-            ScenePosition::from,
-        );
+    let position = match start.position.exact() {
+        Some(position) => position.translated(delta.to_array())?.into(),
+        None => {
+            let moved = Vec3::from_array(start.position.to_array()) + delta.as_vec3();
+            moved.is_finite().then(|| moved.into())?
+        }
+    };
     Some(SceneTransform { position, ..start })
 }
 
-/// Смещение в осях родителя. Составляющая меньше погрешности осей `f32` — след их округления, а
-/// не движение: без обнуления она меняла бы нетронутую ось точной позиции.
+/// Погрешность повёрнутого базиса `f32` относительно длины его оси.
+const AXIS_NOISE: f32 = 4.0 * f32::EPSILON;
+
+/// Ось без следов поворота на прямой угол: косинус 90° в `f32` не равен нулю.
+fn clean_axis(axis: Vec3) -> Vec3 {
+    let noise = axis.abs().max_element() * AXIS_NOISE;
+    Vec3::from_array(
+        axis.to_array()
+            .map(|value| if value.abs() <= noise { 0.0 } else { value }),
+    )
+}
+
+/// Смещение в осях родителя. Составляющая, которая меньше погрешности собственных слагаемых, —
+/// остаток их взаимного вычитания, а не движение: без обнуления она меняла бы нетронутую ось точной
+/// позиции. Большой сдвиг по другой оси, не входящей в сумму, её не скрывает.
 fn local_delta(inverse: DMat3, world: DVec3) -> DVec3 {
     let noise = DMat3::from_cols(
         inverse.x_axis.abs(),
         inverse.y_axis.abs(),
         inverse.z_axis.abs(),
-    ) * DVec3::splat(world.abs().max_element() * 4.0 * f64::from(f32::EPSILON));
+    ) * world.abs()
+        * f64::from(AXIS_NOISE);
     let local = inverse * world;
     DVec3::from_array(std::array::from_fn(|axis| {
         if local[axis].abs() <= noise[axis] {
@@ -511,7 +530,8 @@ pub fn scale(start: SceneTransform, axis_index: usize, factor: f32) -> SceneTran
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_scene::world::LocalTransform;
+    use engine_scene::{ScenePosition, WorldPosition, world::LocalTransform};
+    use std::f32::consts::FRAC_PI_2;
 
     fn world_matrix(transform: SceneTransform, parent_world: Mat4) -> Mat4 {
         parent_world * LocalTransform::from(transform).matrix()
@@ -836,6 +856,94 @@ mod tests {
         }
         // Нулевой масштаб родителя не переводит смещение в локальное: прежняя поза остаётся.
         assert_eq!(translate(start, Mat4::ZERO, Vec3::X), None);
+    }
+
+    #[test]
+    fn a_small_shift_survives_a_huge_one_along_another_axis() {
+        let start = placed(exact(10_000_000.01, 600.1));
+        for parent in [Mat4::IDENTITY, Mat4::from_rotation_y(FRAC_PI_2)] {
+            for sign in [1.0, -1.0] {
+                let delta = Vec3::new(100_000.0 * sign, 0.01, 0.0);
+                let moved = translate(start, parent, delta).unwrap().position;
+                let (moved, before) = (
+                    moved.exact().unwrap().to_meters(),
+                    start.position.exact().unwrap().to_meters(),
+                );
+                assert!((moved[1] - before[1] - 0.01).abs() < 1e-4, "{moved:?}");
+                // Поворот родителя на 90° уводит большой сдвиг в ось Z и не трогает X.
+                let still = if parent == Mat4::IDENTITY { 2 } else { 0 };
+                assert_eq!(moved[still], before[still]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_right_angle_axis_does_not_leak_into_the_other_axes() {
+        let rotation = Quat::from_rotation_z(FRAC_PI_2);
+        let frame = GizmoFrame {
+            origin: Vec3::ZERO,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| rotation * axis),
+            length: 1.0,
+        };
+        let ray = |y: f32| Ray {
+            origin: Vec3::new(0.0, y, 10.0),
+            direction: Vec3::NEG_Z,
+        };
+        let start = placed(exact(0.1, 600.1));
+        let drag = GizmoDrag::begin(
+            GizmoTool::Move,
+            GizmoHandle::Axis(0),
+            ray(0.0),
+            ViewOrigin::Absolute,
+            frame,
+            Vec3::X,
+            vec![target("a", start)],
+        )
+        .unwrap();
+        let moved = drag.update(ray(400.0), None).single().position;
+        let (after, before) = (moved.exact().unwrap(), start.position.exact().unwrap());
+        assert_eq!(after.to_meters()[0], before.to_meters()[0]);
+        assert!((after.to_meters()[1] - 1000.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_move_past_the_world_edge_changes_nothing_in_the_whole_group() {
+        let at = |sector: i32, offset: f32| {
+            WorldPosition::from_parts([sector, 9766, 0], [offset, -383.99, 0.0]).unwrap()
+        };
+        for (edge, inward) in [(at(i32::MAX, 511.75), -0.5), (at(i32::MIN, -511.75), 0.5)] {
+            let start = placed(edge.into());
+            assert_eq!(translate(start, Mat4::IDENTITY, Vec3::X * -inward), None);
+            let moved = translate(start, Mat4::IDENTITY, Vec3::X * inward).unwrap();
+            assert_eq!(moved.position.exact().unwrap().parts().1[1], -383.99);
+
+            let frame = GizmoFrame {
+                origin: Vec3::ZERO,
+                axes: [Vec3::X, Vec3::Y, Vec3::Z],
+                length: 1.0,
+            };
+            let drag = GizmoDrag::begin(
+                GizmoTool::Move,
+                GizmoHandle::Axis(0),
+                ray_at(0.0),
+                ViewOrigin::Absolute,
+                frame,
+                Vec3::X,
+                vec![
+                    target("free", placed(exact(1.0, 0.0))),
+                    target("edge", start),
+                ],
+            )
+            .unwrap();
+            assert!(drag.update(ray_at(-inward), None).is_none());
+            assert_eq!(drag.update(ray_at(inward), None).unwrap().len(), 2);
+        }
+        // Неточная старая позиция складывается в `f32`, но не становится нечисловой.
+        let legacy = placed([1e20, 1.0, 0.0].into());
+        let moved = translate(legacy, Mat4::IDENTITY, Vec3::Y).unwrap();
+        assert_eq!(moved.position, [1e20, 2.0, 0.0]);
+        let huge = placed([f32::MAX, 0.0, 0.0].into());
+        assert_eq!(translate(huge, Mat4::IDENTITY, Vec3::X * f32::MAX), None);
     }
 
     #[test]

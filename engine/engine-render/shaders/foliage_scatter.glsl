@@ -61,5 +61,7 @@ uint count_cell(Tile t, uvec2 cell, uvec2 entry) {
 }
 float height_at(Tile t, uvec2 cell) {
     uint stored = texelFetch(usampler2DArray(heights, nearest_sampler), ivec3(ivec2(cell), int(t.layer)), 0).r;
-    return float(t.base + int(stored) - int(push.counts.z)) * push.eye_step.w;
+    // q - anchor as in terrain.vert: the anchor is a multiple of 1024, their difference may not fit i32.
+    int q = t.base + int(stored);
+    return (float((q >> 10) - (int(push.counts.z) >> 10)) * 1024.0 + float(q & 1023)) * push.eye_step.w;
 }

@@ -680,6 +680,9 @@ mod tests {
         for (module, outputs) in [(&colour, true), (&depth, false)] {
             assert!(has(module, "tree_base_sample") && has(module, "foliage_coverage"));
             assert_eq!(uniform_offset(module, "tree_parameters"), Some(20 * 4));
+            // Точка отсчёта вида и фазы ряби: те же места, что в `frame_uniform_bytes`.
+            assert_eq!(uniform_offset(module, "view_origin"), Some(200 * 4));
+            assert_eq!(uniform_offset(module, "ripple_phases"), Some(204 * 4));
             assert_eq!(module.entry_points[0].function.result.is_some(), outputs);
         }
         // One dither decides between a mesh and its billboard in depth, colour and shadows.

@@ -3610,6 +3610,35 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     assert_eq!(&far[136..140], &values[136..140]);
     assert_eq!(&far[200..203], &[meters as f32, 0.0, 0.0]);
 
+    // Вид с разными сдвигами по осям: мировой глаз, точка отсчёта и фазы ряби лежат в своих полях.
+    let eye = engine_core::position::WorldPosition::from_meters([1e7, 2100.0, -3e6]).unwrap();
+    let origin = ViewOrigin::around(eye);
+    let center = origin.to_meters();
+    assert_eq!(center, [9766.0 * 1024.0, 2048.0, -2930.0 * 1024.0]);
+    let far = floats(&frame_uniform_bytes(&Frame { origin, ..frame }).unwrap());
+    let eye = [10.0, 11.0, 12.0];
+    for axis in 0..3 {
+        assert_eq!(far[112 + axis], (center[axis] + eye[axis]) as f32);
+        assert_eq!(far[137 + axis], eye[axis] as f32);
+        assert_eq!(far[200 + axis], center[axis] as f32);
+    }
+    // Волны `water_ripple_normal` из mesh.frag.
+    let waves = [
+        ([0.94_f32, 0.26, 0.22], 22.0_f32),
+        ([-0.27, 0.81, 0.52], 34.0),
+        ([0.58, -0.76, 0.29], 52.0),
+        ([-0.81, -0.16, 0.56], 78.0),
+        ([0.10, 0.58, -0.81], 114.0),
+    ];
+    for (index, (direction, wave_number)) in waves.into_iter().enumerate() {
+        let phase: f64 = (0..3)
+            .map(|axis| f64::from(direction[axis] * wave_number) * center[axis])
+            .sum();
+        let packed = far[203 + index];
+        assert!(packed > 0.0, "фаза {index} не упакована");
+        assert!((f64::from(packed) - phase.rem_euclid(std::f64::consts::TAU)).abs() < 1e-5);
+    }
+
     let normals = Frame {
         debug_view: DebugView::Normals,
         ..frame

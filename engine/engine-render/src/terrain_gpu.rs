@@ -236,7 +236,7 @@ impl TerrainChunkFormat {
     /// Takes the grid, layer tiling and foliage ids of `desc`.
     pub fn new(desc: &TerrainDesc<'_>) -> Self {
         Self {
-            cell_size: desc.cell_size,
+            cell_size: desc.cell_size as f32,
             height_step: desc.height_step as f32,
             layer_tiling: desc.layers.iter().map(|layer| layer.tiling).collect(),
             foliage_types: desc.foliage_types.clone(),
@@ -470,6 +470,8 @@ pub(crate) struct TerrainResource {
     chunk_table_bytes: Vec<u8>,
     pub(crate) cell_size: f32,
     pub(crate) height_step: f32,
+    /// `cell_size` and `height_step` of the manifest for the anchor of a distant view.
+    exact_steps: [f64; 2],
     pub(crate) lod_base_distance: f32,
     format: Arc<TerrainChunkFormat>,
     far: Option<TerrainFar>,
@@ -890,8 +892,8 @@ impl Renderer {
                     terrain_frame.origin,
                     source.frame.origin,
                     source.frame.camera.position,
-                    resource.cell_size,
-                    resource.height_step,
+                    resource.exact_steps[0],
+                    resource.exact_steps[1],
                 ) else {
                     continue;
                 };
@@ -1614,8 +1616,9 @@ impl Renderer {
                 0;
                 desc.chunk_capacity as usize * TERRAIN_CHUNK_TABLE_ENTRY_SIZE
             ],
-            cell_size: desc.cell_size,
+            cell_size: desc.cell_size as f32,
             height_step: desc.height_step as f32,
+            exact_steps: [desc.cell_size, desc.height_step],
             lod_base_distance: desc.lod_base_distance,
             format,
             far,

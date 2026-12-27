@@ -56,8 +56,9 @@ pub struct TerrainId(pub(crate) usize);
 /// CPU description used to create a terrain resource.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainDesc<'a> {
-    /// Horizontal distance between adjacent terrain vertices, in metres.
-    pub cell_size: f32,
+    /// Horizontal distance between adjacent terrain vertices, in metres. Kept in `f64`: a distant
+    /// index multiplies the rounding of a decimal step.
+    pub cell_size: f64,
     /// Height represented by one stored quantum, in metres.
     pub height_step: f64,
     /// Fixed number of full chunk-array layers allocated for this terrain.
@@ -271,7 +272,8 @@ pub(crate) fn validate_terrain_frames(
 
 /// Validates the CPU-visible terrain descriptor before resource allocation.
 pub(crate) fn validate_terrain_desc(desc: &TerrainDesc<'_>) -> Result<(), RenderError> {
-    if !desc.cell_size.is_finite() || desc.cell_size <= 0.0 {
+    let cell_size = desc.cell_size as f32;
+    if !cell_size.is_finite() || cell_size <= 0.0 {
         return Err(invalid_terrain("cell_size must be finite and positive"));
     }
     if !desc.height_step.is_finite()
@@ -286,7 +288,7 @@ pub(crate) fn validate_terrain_desc(desc: &TerrainDesc<'_>) -> Result<(), Render
     if desc.chunk_capacity == 0 || desc.chunk_capacity > MAX_TERRAIN_CHUNKS {
         return Err(invalid_terrain("chunk_capacity must be in 1..=1024"));
     }
-    let min_distance = 2.5 * std::f32::consts::SQRT_2 * PATCH_CELLS as f32 * desc.cell_size;
+    let min_distance = 2.5 * std::f32::consts::SQRT_2 * PATCH_CELLS as f32 * cell_size;
     if !desc.lod_base_distance.is_finite()
         || desc.lod_base_distance < min_distance
         || !(desc.lod_base_distance * (1_u32 << MAX_LOD) as f32).is_finite()
@@ -904,24 +906,28 @@ impl TerrainOrigin {
         position: WorldPoint,
         view: ViewOrigin,
         eye: [f32; 3],
-        cell_size: f32,
-        height_step: f32,
+        cell_size: f64,
+        height_step: f64,
     ) -> Option<Self> {
         if view == ViewOrigin::Absolute {
             return position.in_view(view).map(Self::from);
         }
         let origin = position.relative_to(view)?;
-        let steps = [cell_size, height_step, cell_size].map(f64::from);
+        let steps = [cell_size, height_step, cell_size];
         let grain = [
             TERRAIN_CHUNK_CELLS as f64,
             1024.0,
             TERRAIN_CHUNK_CELLS as f64,
         ];
-        // Far beyond any terrain index, and the difference with an index still fits i32.
+        // Horizontally far beyond any terrain index, and the difference with an index still fits
+        // i32. Heights take every i32; their difference is split in `steps` and in the shaders.
         const LIMIT: f64 = (1 << 29) as f64;
+        const HEIGHT: [f64; 2] = [i32::MIN as f64, i32::MAX as f64 - 1023.0];
+        let limits = [[-LIMIT, LIMIT], HEIGHT, [-LIMIT, LIMIT]];
         let anchor: [i32; 3] = std::array::from_fn(|axis| {
             let node = (f64::from(eye[axis]) - origin[axis]) / steps[axis];
-            ((node / grain[axis]).round() * grain[axis]).clamp(-LIMIT, LIMIT) as i32
+            let [low, high] = limits[axis];
+            ((node / grain[axis]).round() * grain[axis]).clamp(low, high) as i32
         });
         Some(Self {
             base: std::array::from_fn(|axis| {
@@ -2701,7 +2707,7 @@ mod tests {
         invalid.cell_size = 0.0;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
         invalid = base.clone();
-        invalid.cell_size = f32::NAN;
+        invalid.cell_size = f64::NAN;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
         invalid = base.clone();
         invalid.height_step = f64::INFINITY;
@@ -2723,7 +2729,7 @@ mod tests {
         assert_invalid_terrain(validate_terrain_desc(&invalid));
         invalid = base.clone();
         invalid.lod_base_distance = f32::MAX;
-        invalid.cell_size = f32::MAX;
+        invalid.cell_size = f64::from(f32::MAX);
         assert_invalid_terrain(validate_terrain_desc(&invalid));
         invalid = base.clone();
         invalid.height_blend_depth = 0.0;

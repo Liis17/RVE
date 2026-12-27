@@ -5,7 +5,7 @@ use crate::fog::noise_offsets;
 use crate::frame::ripple_origin_phases;
 use crate::particles::*;
 use crate::temporal::{Extent, TemporalKey, TemporalState};
-use crate::terrain::TerrainOrigin;
+use crate::terrain::{TERRAIN_CHUNK_CELLS, TerrainOrigin};
 use crate::terrain_foliage::{Wind, wind};
 use crate::*;
 use engine_core::position::WorldPosition;
@@ -111,9 +111,9 @@ fn temporal_history_survives_sector_changes_and_resets_with_the_mode() {
 fn terrain_nodes_keep_their_step_far_from_the_world_origin() {
     let [view, _] = origins();
     let eye = [100.0, 3.0, -40.0];
-    let (cell, height) = (0.5_f32, 0.01_f32);
+    let (cell, height) = (0.5_f32, 0.01_f64);
     // Ландшафт начинается в нуле мира: индексы узлов у камеры — десятки миллионов.
-    let origin = TerrainOrigin::new(WorldPoint::default(), view, eye, cell, height).unwrap();
+    let origin = TerrainOrigin::new(WorldPoint::default(), view, eye, 0.5, height).unwrap();
     let exact = view.to_meters();
     let first = ((exact[0] + 100.0) / 0.5) as i32;
     for index in first..first + 8 {
@@ -129,7 +129,7 @@ fn terrain_nodes_keep_their_step_far_from_the_world_origin() {
         WorldPoint::from_meters([13.25, -5.5, 2.75]),
         ViewOrigin::Absolute,
         eye,
-        cell,
+        0.5,
         height,
     );
     assert_eq!(absolute, Some([13.25, -5.5, 2.75].into()));
@@ -138,11 +138,83 @@ fn terrain_nodes_keep_their_step_far_from_the_world_origin() {
             WorldPoint::from_meters([1e20, 0.0, 0.0]),
             view,
             eye,
-            cell,
+            0.5,
             height
         )
         .is_none()
     );
+}
+
+/// Вид с глазом в мировой точке и её координатами в этом виде.
+fn view_at(eye: [f64; 3]) -> (ViewOrigin, [f32; 3]) {
+    let eye = WorldPosition::from_meters(eye).unwrap();
+    let view = ViewOrigin::around(eye);
+    (view, WorldPoint::Exact(eye).in_view(view).unwrap())
+}
+
+#[test]
+fn decimal_terrain_steps_follow_the_manifest_at_the_last_chunks() {
+    let (cell, height) = (1.2_f64, 0.01_f64);
+    for coord in [31_250, -31_250, 32_767, -32_767] {
+        let node = coord * TERRAIN_CHUNK_CELLS as i32;
+        let exact = f64::from(node) * cell;
+        let (view, eye) = view_at([exact, 0.0, -exact]);
+        let origin = TerrainOrigin::new(WorldPoint::default(), view, eye, cell, height).unwrap();
+        let center = view.to_meters();
+        for step in -80..=80 {
+            for (axis, index) in [(0, node + step), (2, -node + step)] {
+                let expected = f64::from(index) * cell - center[axis];
+                let shown = f64::from(origin.at(axis, index, cell as f32));
+                assert!(
+                    (shown - expected).abs() < 1e-3,
+                    "{index}: {shown} {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// Формула `terrain_height_steps` из terrain.vert и foliage_scatter.glsl; переполнение i32 здесь — паника.
+fn shader_height_steps(q: i32, anchor: i32) -> f32 {
+    ((q >> 10) - (anchor >> 10)) as f32 * 1024.0 + (q & 1023) as f32
+}
+
+#[test]
+fn terrain_heights_keep_one_step_over_the_whole_index_range() {
+    let height = 1.0 / 64.0;
+    for q in [0, 640_000_000, -640_000_000, i32::MAX - 1, i32::MIN] {
+        let exact = f64::from(q) * height;
+        let (view, eye) = view_at([0.0, exact, 0.0]);
+        let origin = TerrainOrigin::new(WorldPoint::default(), view, eye, 1.0, height).unwrap();
+        assert_eq!(origin.anchor[1] % 1024, 0);
+        let shown = origin.at(1, q, height as f32);
+        assert!((f64::from(shown) - (exact - view.to_meters()[1])).abs() < 1e-3);
+        assert_eq!(origin.at(1, q + 1, height as f32) - shown, height as f32);
+        // Дальний рельеф и трава складывают ту же высоту из базы чанка и отсчёта.
+        assert_eq!(shader_height_steps(q, origin.anchor[1]), origin.steps(1, q));
+    }
+    // Глаз и рельеф на разных краях диапазона: разность не помещается в i32.
+    for eye_q in [i32::MIN, -640_000_000, 0, 640_000_000, i32::MAX] {
+        let (view, eye) = view_at([0.0, f64::from(eye_q) * height, 0.0]);
+        let origin = TerrainOrigin::new(WorldPoint::default(), view, eye, 1.0, height).unwrap();
+        for q in [
+            i32::MIN,
+            i32::MIN + 1,
+            -640_000_001,
+            -1,
+            0,
+            1023,
+            640_000_001,
+            i32::MAX,
+        ] {
+            assert_eq!(shader_height_steps(q, origin.anchor[1]), origin.steps(1, q));
+            assert_eq!(shader_height_steps(q, 0), q as f32);
+        }
+    }
+    // Глаз выше любой высоты: опора остаётся в i32.
+    let (view, eye) = view_at([0.0, 1e12, 0.0]);
+    let origin = TerrainOrigin::new(WorldPoint::default(), view, eye, 1.0, height).unwrap();
+    assert_eq!(origin.anchor[1], i32::MAX - 1023);
 }
 
 fn step(position: WorldPosition) -> StepInput<'static> {

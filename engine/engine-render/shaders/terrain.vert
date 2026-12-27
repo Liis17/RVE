@@ -137,6 +137,12 @@ int terrain_height(uint chunk_slot, ivec2 local_cell) {
     return terrain_chunk_table.chunks[chunk_slot].base + int(stored);
 }
 
+// q - anchor.y as float. The difference of two i32 heights may not fit i32, so whole blocks of 1024
+// steps, the grain of the anchor, are subtracted apart; the only rounding is the final addition.
+float terrain_height_steps(int q) {
+    return float((q >> 10) - (terrain_push.anchor.y >> 10)) * 1024.0 + float(q & 1023);
+}
+
 // Indices are reduced to the anchor near the camera as integers, before any float rounding, so
 // neighbouring patches still compute a shared vertex identically.
 vec3 terrain_world_position(ivec2 global_cell, int q) {
@@ -144,7 +150,7 @@ vec3 terrain_world_position(ivec2 global_cell, int q) {
         + vec2(global_cell - terrain_push.anchor.xz) * terrain_push.origin_cell_size.w;
     return vec3(
         horizontal.x,
-        terrain_push.origin_cell_size.y + float(q - terrain_push.anchor.y) * terrain_push.height_lod_camera_shadow.x,
+        terrain_push.origin_cell_size.y + terrain_height_steps(q) * terrain_push.height_lod_camera_shadow.x,
         horizontal.y
     );
 }
