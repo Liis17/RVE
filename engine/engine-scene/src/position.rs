@@ -207,8 +207,8 @@ pub(crate) fn precision_warning(source: &str, objects: &[SceneObject]) -> Option
         source: source.to_owned(),
         object_id: object.id.clone(),
         message: format!(
-            "{reason}. Физика, скрипты и сеть работают с координатами f32: столкновения и \
-             перемещения из скриптов могут сместиться, а объекты сети — рассинхронизироваться"
+            "{reason}. Скрипты и сеть получают мировые координаты f32: записанные из них позиции \
+             могут сместиться, а объекты сети — рассинхронизироваться"
         ),
     };
     let precise = objects

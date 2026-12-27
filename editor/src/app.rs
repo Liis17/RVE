@@ -2319,7 +2319,8 @@ impl EditorApp {
             }
             Ok(session)
         })();
-        if let Some(warning) = navigation_warning {
+        let acoustic_warning = crate::acoustic_bake::outdated_warning(&self.state);
+        for warning in navigation_warning.into_iter().chain(acoustic_warning) {
             self.state.log.warn(warning);
         }
         if let Some(error) = save_warning {
@@ -2359,6 +2360,9 @@ impl EditorApp {
     /// библиотеку на этом пути не загружает: её грузит только Inspector.
     fn start_player_process(&mut self) {
         self.state.stop_pad_preset_test();
+        if let Some(warning) = crate::acoustic_bake::outdated_warning(&self.state) {
+            self.state.log.warn(warning);
+        }
         let Some(project) = &self.state.project else {
             return;
         };
@@ -3353,7 +3357,7 @@ fn spawn_play_process(
         .map(|scene| {
             let (path, virtual_path) = write_play_scene_snapshot(root, scene)?;
             temp_files.push(path.clone());
-            temp_files.extend(copy_play_navigation(root, scene, &path)?);
+            copy_play_sidecars(root, scene, &path, &mut temp_files)?;
             Ok::<_, String>(virtual_path)
         })
         .transpose()
@@ -3407,28 +3411,44 @@ fn write_play_scene_snapshot(
     Ok((path, virtual_path.as_str().to_owned()))
 }
 
-/// Копирует запечённую навигационную сетку сцены к её снимку: player ищет `.rvenav` рядом со
-/// сценой, которую открыл. Без файла player сам предупредит об отсутствии сетки.
-fn copy_play_navigation(
+/// Копирует к снимку сцены её навигационную сетку и запечённую акустику: player ищет их рядом со
+/// сценой, которую открыл, и сверяет с ней. Непригодные из-за несохранённых правок или
+/// отсутствующие файлы он заменяет предупреждением и акустикой реального времени. Созданные файлы
+/// попадают в `copies` сразу, чтобы ошибка следующего не оставила их в проекте.
+fn copy_play_sidecars(
     root: &Path,
     scene: &EditorScene,
     snapshot: &Path,
-) -> Result<Option<PathBuf>, String> {
-    let assets = root.join("Assets");
-    let (Some(_), Some(path)) = (scene.document().navigation, scene.path()) else {
-        return Ok(None);
+    copies: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let Some(path) = scene.path() else {
+        return Ok(());
     };
-    let (Some(source), Some(target)) = (
-        engine_nav_scene::sidecar_path(&assets.join(path.as_str())),
-        engine_nav_scene::sidecar_path(snapshot),
-    ) else {
-        return Ok(None);
-    };
-    if !source.is_file() {
-        return Ok(None);
+    let scene_file = root.join("Assets").join(path.as_str());
+    let has_probes = scene
+        .view()
+        .objects
+        .iter()
+        .any(|object| object.acoustic_probes.is_some());
+    type Sidecar = fn(&Path) -> Option<PathBuf>;
+    let sidecars: [(bool, Sidecar); 2] = [
+        (
+            scene.document().navigation.is_some(),
+            engine_nav_scene::sidecar_path,
+        ),
+        (has_probes, engine_audio::acoustic_bake_sidecar_path),
+    ];
+    for (_, sidecar) in sidecars.iter().filter(|(used, _)| *used) {
+        let (Some(source), Some(target)) = (sidecar(&scene_file), sidecar(snapshot)) else {
+            continue;
+        };
+        if source.is_file() {
+            copies.push(target.clone());
+            std::fs::copy(&source, &target)
+                .map_err(|error| format!("{}: {error}", source.display()))?;
+        }
     }
-    std::fs::copy(&source, &target).map_err(|error| format!("{}: {error}", source.display()))?;
-    Ok(Some(target))
+    Ok(())
 }
 
 /// Снимок несохранённого списка тяжёлых префабов для `--prefab-catalog`. Файл живёт в каталоге
@@ -6429,29 +6449,35 @@ return S
     }
 
     #[test]
-    fn process_play_copies_the_navigation_mesh_next_to_the_scene_snapshot() {
+    fn process_play_copies_the_baked_files_next_to_the_scene_snapshot() {
         let root = std::env::temp_dir().join(format!("rve-play-nav-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Assets/scenes")).unwrap();
         let mut scene = EditorScene::parse(
             VirtualPath::parse("scenes/open.rvescene").unwrap(),
-            "[navigation]\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+            "[navigation]\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"room\"\n[objects.acoustic_probes]\nhalf_extents = [1.0, 1.0, 1.0]\nspacing = 1.0\nheight = 1.0\n",
             crate::scene_edit::no_prefabs(),
         )
         .unwrap();
         let snapshot = root.join("Assets/rve-play-1-2.rvescene");
-        assert_eq!(copy_play_navigation(&root, &scene, &snapshot), Ok(None));
+        let copy = |scene: &EditorScene| {
+            let mut copies = Vec::new();
+            copy_play_sidecars(&root, scene, &snapshot, &mut copies).unwrap();
+            copies
+        };
+        assert!(copy(&scene).is_empty());
 
         std::fs::write(root.join("Assets/scenes/open.rvenav"), b"mesh").unwrap();
-        let copy = root.join("Assets/rve-play-1-2.rvenav");
-        assert_eq!(
-            copy_play_navigation(&root, &scene, &snapshot),
-            Ok(Some(copy.clone()))
-        );
-        assert_eq!(std::fs::read(&copy).unwrap(), b"mesh");
+        std::fs::write(root.join("Assets/scenes/open.rveacoustics"), b"reverb").unwrap();
+        let mesh = root.join("Assets/rve-play-1-2.rvenav");
+        let reverb = root.join("Assets/rve-play-1-2.rveacoustics");
+        assert_eq!(copy(&scene), [mesh.clone(), reverb.clone()]);
+        assert_eq!(std::fs::read(&mesh).unwrap(), b"mesh");
+        assert_eq!(std::fs::read(&reverb).unwrap(), b"reverb");
 
-        // Копия удаляется вместе со снимком, даже если процесс не запустился.
-        std::fs::remove_file(&copy).unwrap();
+        // Копии удаляются вместе со снимком, даже если процесс не запустился.
+        std::fs::remove_file(&mesh).unwrap();
+        std::fs::remove_file(&reverb).unwrap();
         let failed = spawn_play_process(
             &root,
             None,
@@ -6471,7 +6497,7 @@ return S
         assert_eq!(left, 0);
 
         scene.set_navigation(None, None).unwrap();
-        assert_eq!(copy_play_navigation(&root, &scene, &snapshot), Ok(None));
+        assert_eq!(copy(&scene), [reverb]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

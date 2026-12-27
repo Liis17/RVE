@@ -278,7 +278,7 @@ mod tests {
         fs::write(cached, &damaged).unwrap();
         prepare_project_for_build(root.path()).unwrap();
         assert_eq!(fs::read(cached).unwrap(), bytes);
-        assert_eq!(cached_files(root.path()), [cached.clone()]);
+        assert_eq!(cached_files(root.path()), std::slice::from_ref(cached));
 
         fs::write(&file, &bytes).unwrap();
         let moved = SCENE.replace("half_extents = [4.0", "half_extents = [6.0");

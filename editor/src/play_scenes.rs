@@ -1,6 +1,6 @@
 //! Временные сцены Play в отдельном процессе: имя файла и очистка остатков.
 //!
-//! Снимок сцены и копия её навигационной сетки лежат в `Assets`, пока работает `rve-player`.
+//! Снимок сцены, копии её навигационной сетки и запечённой акустики лежат в `Assets`, пока работает `rve-player`.
 //! Если редактор завершился аварийно, файлы остаются в проекте и удаляются при следующем
 //! открытии.
 
@@ -11,11 +11,12 @@ pub fn file_name(pid: u32, nanos: u128) -> String {
     format!("rve-play-{pid}-{nanos}.rvescene")
 }
 
-/// Процесс-владелец, если `name` — результат [`file_name`] или навигационная сетка рядом с ним.
+/// Процесс-владелец, если `name` — результат [`file_name`] или запечённый файл рядом с ним.
 fn owner(name: &str) -> Option<u32> {
     let stem = name
         .strip_suffix(".rvescene")
-        .or_else(|| name.strip_suffix(".rvenav"))?;
+        .or_else(|| name.strip_suffix(".rvenav"))
+        .or_else(|| name.strip_suffix(".rveacoustics"))?;
     let (pid, nanos) = stem.strip_prefix("rve-play-")?.split_once('-')?;
     let (pid, nanos) = (pid.parse().ok()?, nanos.parse().ok()?);
     (pid != 0 && file_name(pid, nanos).strip_suffix(".rvescene") == Some(stem)).then_some(pid)
@@ -139,12 +140,18 @@ mod tests {
         let assets = TempAssets::new();
         assets.write(&file_name(41, 1_700_000_000_000_000_000));
         assets.write("rve-play-41-1700000000000000000.rvenav");
+        assets.write("rve-play-41-1700000000000000000.rveacoustics");
         assets.write(&file_name(42, 5));
         assets.write("rve-play-42-5.rvenav");
+        assets.write("rve-play-42-5.rveacoustics");
         assert!(remove_stale_with(&assets.0, |pid| pid == 42).is_empty());
         assert_eq!(
             assets.names(),
-            ["rve-play-42-5.rvenav", "rve-play-42-5.rvescene"]
+            [
+                "rve-play-42-5.rveacoustics",
+                "rve-play-42-5.rvenav",
+                "rve-play-42-5.rvescene"
+            ]
         );
     }
 
@@ -162,6 +169,7 @@ mod tests {
             "rve-play-41-5-copy.rvescene",
             "rve-play-041-5.rvescene",
             "rve-play-041-5.rvenav",
+            "rve-play-041-5.rveacoustics",
             "rve-play-+41-5.rvescene",
             "rve-play-41-05.rvescene",
             "rve-play-99999999999-5.rvescene",
