@@ -155,6 +155,8 @@ pub(crate) struct Simulation {
     direct_epoch: ListenerEpoch,
     direct_jumps: Vec<(usize, u32)>,
     reverb_epoch: ListenerEpoch,
+    /// First state of the simulated scene whose reverb may still sound: moved geometry keeps it.
+    reverb_kept_since: u32,
     serial: u64,
     next_direct: Instant,
     next_reverb: Instant,
@@ -197,6 +199,7 @@ impl Simulation {
             direct_epoch: ListenerEpoch::default(),
             direct_jumps: Vec::new(),
             reverb_epoch: ListenerEpoch::default(),
+            reverb_kept_since: 0,
             serial: 0,
             next_direct: now,
             next_reverb: now,
@@ -460,9 +463,11 @@ impl Simulation {
         scene_changed |= batch_changed;
         if scene_changed {
             self.epoch.scene_state = self.epoch.scene_state.wrapping_add(1);
+            self.spatial.expire_reverb(self.epoch.scene_state);
         }
         // Moving geometry waits for the reverb period: a door would otherwise run it every step.
         if batch_changed || moved_origin {
+            self.reverb_kept_since = self.epoch.scene_state;
             self.next_reverb = now;
         }
 
@@ -519,9 +524,11 @@ impl Simulation {
                     device_generation,
                     epoch: self.epoch,
                 });
+            } else {
+                // The previous IR has no replacement and must not outlive its period.
+                self.reverb_kept_since = self.epoch.scene_state;
             }
-            // Also without a new IR: the previous one is for another scene.
-            self.spatial.accept_reverb(self.epoch.scene_state);
+            self.spatial.keep_reverb_since(self.reverb_kept_since);
         }
         self.next_direct.min(self.next_reverb)
     }

@@ -347,10 +347,14 @@ pub struct Spatial {
     listener_generation: AtomicU32,
     /// Растёт при замене мира.
     scene_generation: AtomicU32,
-    /// Состояния акустической сцены, для которых уже опубликованы прямые результаты и
-    /// реверберация. Пишет только `rve-acoustics`, сразу после самих результатов.
+    /// Состояние акустической сцены, для которого уже опубликованы прямые результаты. Все три
+    /// состояния пишет только `rve-acoustics`.
     direct_scene_state: AtomicU32,
+    /// Состояние, для которого callback берёт новую реверберацию; меняется вместе со сценой.
     reverb_scene_state: AtomicU32,
+    /// Самое раннее состояние, взятая реверберация которого ещё звучит. Движение геометрии его
+    /// не меняет.
+    reverb_kept_since: AtomicU32,
     /// Писатели (игровой поток, редактор, любые клоны хендла) выстраиваются в очередь здесь.
     /// Callback только читает и эту блокировку не берёт.
     writers: Mutex<()>,
@@ -371,6 +375,7 @@ impl Spatial {
             scene_generation: AtomicU32::new(0),
             direct_scene_state: AtomicU32::new(0),
             reverb_scene_state: AtomicU32::new(0),
+            reverb_kept_since: AtomicU32::new(0),
             writers: Mutex::new(()),
         }
     }
@@ -473,7 +478,7 @@ impl Spatial {
         self.epoch(&self.direct_scene_state)
     }
 
-    /// Эпоха, реверберацию которой callback принимает.
+    /// Эпоха, новую реверберацию которой callback принимает.
     pub(crate) fn reverb_epoch(&self) -> ListenerEpoch {
         self.epoch(&self.reverb_scene_state)
     }
@@ -493,10 +498,20 @@ impl Spatial {
             .store(scene_state, Ordering::Release);
     }
 
-    /// Как [`Self::accept_direct`], для реверберации.
-    pub(crate) fn accept_reverb(&self, scene_state: u32) {
+    /// Запрещает callback впервые брать реверберацию прежних состояний. Взятую не обрывает.
+    pub(crate) fn expire_reverb(&self, scene_state: u32) {
         self.reverb_scene_state
             .store(scene_state, Ordering::Release);
+    }
+
+    /// Обрывает и взятую реверберацию состояний до `scene_state`. Вызывается после публикации
+    /// новой, как [`Self::accept_direct`].
+    pub(crate) fn keep_reverb_since(&self, scene_state: u32) {
+        self.reverb_kept_since.store(scene_state, Ordering::Release);
+    }
+
+    pub(crate) fn reverb_kept_since(&self) -> u32 {
+        self.reverb_kept_since.load(Ordering::Acquire)
     }
 
     pub(crate) fn emitter_generation(&self, lane: usize) -> u32 {
@@ -1303,6 +1318,7 @@ impl Mixer {
         let device_generation = backend.device_generation();
         // Read before the results: a state accepted in between leaves the current ones in use.
         let epoch = self.spatial.direct_epoch();
+        let kept_since = self.spatial.reverb_kept_since();
         let reverb_epoch = self.spatial.reverb_epoch();
         for voice in self.voices.iter_mut().flatten() {
             if voice.distances.is_none() || voice.emitter_slot == NO_EMITTER {
@@ -1332,7 +1348,11 @@ impl Mixer {
             self.spatial.acknowledge_reverb(ir.serial);
         }
         // New sound does not excite the room of another place; the tail already in it fades out.
-        self.reverb_current = self.reverb_ir.is_some_and(|ir| ir.epoch == reverb_epoch);
+        // Moved geometry does not cut the IR in use: the next planned run replaces it.
+        self.reverb_current = self.reverb_ir.is_some_and(|ir| {
+            (ir.epoch.scene, ir.epoch.listener) == (reverb_epoch.scene, reverb_epoch.listener)
+                && ir.epoch.scene_state.wrapping_sub(kept_since) as i32 >= 0
+        });
     }
 
     /// Sends the block's reverb bus through the listener-centric IR into the master mix.
@@ -2215,4 +2235,4 @@ pub(crate) fn group_index(group: AudioGroup) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

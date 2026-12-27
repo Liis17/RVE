@@ -2500,6 +2500,19 @@ fn occlusion_lowers_a_voice_in_acoustic_voice_selection() {
 fn reverb_mixer(reverb_send: f32) -> (Mixer, Arc<std::sync::atomic::AtomicU64>) {
     let spatial = Arc::new(Spatial::new());
     spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    reverb_mixer_with(spatial, reverb_send)
+}
+
+/// Renders one callback block; the serial of the IR in use and whether new sound goes into it.
+pub(crate) fn render_reverb(mixer: &mut Mixer) -> (Option<u64>, bool) {
+    let _ = render_stereo(mixer, ACOUSTIC_BLOCK_FRAMES);
+    (mixer.reverb_ir.map(|ir| ir.serial), mixer.reverb_current)
+}
+
+pub(crate) fn reverb_mixer_with(
+    spatial: Arc<Spatial>,
+    reverb_send: f32,
+) -> (Mixer, Arc<std::sync::atomic::AtomicU64>) {
     spatial.set_emitter(0, [0.0, 0.0, -2.0]);
     let (backend, _, _, _) = TestAcousticBackend::new(RATE, 1);
     let serial = Arc::clone(&backend.reverb_serial);
@@ -2751,10 +2764,11 @@ fn a_jump_or_a_new_world_drops_results_of_the_previous_place() {
         ("world", |spatial| {
             spatial.replace_scene();
         }),
-        // The origin, geometry or probe batch changed: a delayed answer is for the previous one.
+        // The origin or probe batch changed: a delayed answer is for the previous one.
         ("simulated scene", |spatial| {
             spatial.accept_direct(1);
-            spatial.accept_reverb(1);
+            spatial.expire_reverb(1);
+            spatial.keep_reverb_since(1);
         }),
     ];
     for (name, jump) in jumps {

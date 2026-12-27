@@ -2,6 +2,7 @@ use super::*;
 use crate::acoustic_bake::BakedProbeBatch;
 use crate::acoustic_scene::AcousticPlacement;
 use crate::acoustic_scene::tests::{placed, shape};
+use crate::mixer::tests::{render_reverb, reverb_mixer_with};
 use engine_scene::{AcousticProbesComponent, AcousticShapeRole, ObjectHandle, VoiceId};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -968,9 +969,9 @@ fn every_change_of_the_simulated_scene_replaces_its_results() {
         assert_ne!(current, direct, "{name}: a late result is rejected");
         assert_eq!(fixture.spatial.direct(lane).unwrap().0, current, "{name}");
         if !at_once {
-            // The previous IR stays in use until the next period replaces it.
+            // The next period replaces the previous IR; until then nobody else may take it.
             assert_eq!(fixture.spatial.reverb().unwrap(), ir, "{name}");
-            assert_eq!(fixture.spatial.reverb_epoch(), ir.epoch, "{name}");
+            assert_ne!(fixture.spatial.reverb_epoch(), ir.epoch, "{name}");
             fixture.step();
         }
         let fresh = fixture.spatial.reverb().unwrap();
@@ -992,6 +993,59 @@ fn every_change_of_the_simulated_scene_replaces_its_results() {
     fixture.step();
     let last = fixture.spatial.reverb().unwrap();
     assert_ne!(last.epoch, fixture.spatial.reverb_epoch());
+}
+
+#[test]
+fn moved_geometry_keeps_the_accepted_reverb_but_not_an_unseen_older_answer() {
+    let mut fixture = fixture(1.0);
+    fixture.open();
+    let shapes = |x: f64| AcousticCommand::Shapes(vec![wall_at(position([0; 3], [x, 0.0, 0.0]))]);
+    let move_wall = |fixture: &mut Fixture, x: f64| {
+        fixture.simulation.apply(shapes(x));
+        fixture.now += Duration::from_millis(1);
+        fixture.simulation.step(fixture.now);
+    };
+    fixture.simulation.apply(shapes(3.0));
+    fixture.step();
+    let (mut mixer, _) = reverb_mixer_with(Arc::clone(&fixture.spatial), 1.0);
+    let serial = |fixture: &Fixture| fixture.spatial.reverb().unwrap().serial;
+
+    // The wall moves between the publication and the first callback after it.
+    let unseen = serial(&fixture);
+    move_wall(&mut fixture, 3.1);
+    assert_eq!(
+        serial(&fixture),
+        unseen,
+        "reflections wait for their period"
+    );
+    assert_eq!(render_reverb(&mut mixer), (None, false));
+    assert_eq!(fixture.spatial.reverb_acknowledged(), 0);
+    fixture.step();
+    let mut used = serial(&fixture);
+    assert_eq!(render_reverb(&mut mixer), (Some(used), true));
+    assert_eq!(fixture.spatial.reverb_acknowledged(), used);
+
+    // Seen before the move: it plays on, whatever number of answers is missed after it.
+    for step in 0..3 {
+        move_wall(&mut fixture, 3.2 + f64::from(step));
+        assert_eq!(render_reverb(&mut mixer), (Some(used), true));
+        fixture.step();
+        assert!(serial(&fixture) > used);
+        move_wall(&mut fixture, 3.3 + f64::from(step));
+        assert_eq!(render_reverb(&mut mixer), (Some(used), true));
+        assert_eq!(fixture.spatial.reverb_acknowledged(), used);
+    }
+    fixture.step();
+    used = serial(&fixture);
+    assert_eq!(render_reverb(&mut mixer), (Some(used), true));
+    assert_eq!(fixture.spatial.reverb_acknowledged(), used);
+
+    // A planned run without an answer ends it.
+    fixture.world.lock().unwrap().silent = true;
+    move_wall(&mut fixture, 7.0);
+    assert_eq!(render_reverb(&mut mixer), (Some(used), true));
+    fixture.step();
+    assert_eq!(render_reverb(&mut mixer), (Some(used), false));
 }
 
 #[test]
