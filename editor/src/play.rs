@@ -24,7 +24,7 @@ use engine_scene::document::mesh_collider_model;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
     AudioRequest, MIX_SNAPSHOT_EXTENSION, NetMode, ObjectHandle, PrefabTemplate, SceneDocument,
-    SoundEventCatalog, VoiceId, World, activity_audio_requests,
+    SoundEventCatalog, VoiceId, World, activity_audio_requests, precision_warnings,
 };
 use engine_scene_render::ParticleCommandQueue;
 use engine_script::{
@@ -409,6 +409,15 @@ impl PlayPrefabs {
                 },
             );
         }
+        let templates = prefabs
+            .templates
+            .iter()
+            .map(|(path, template)| (path.as_str(), template.as_ref()));
+        warnings.extend(
+            precision_warnings(document, templates, instanced)
+                .iter()
+                .map(ToString::to_string),
+        );
         (prefabs, warnings)
     }
 
@@ -1791,6 +1800,19 @@ impl PlaySession {
                 return;
             }
         };
+        if let Some(warning) = template.precision_warning() {
+            // У корня префаба пустой id.
+            let message = if warning.object_id.is_empty() {
+                warning.message.clone()
+            } else {
+                format!("объект {}: {}", warning.object_id, warning.message)
+            };
+            self.pending_events.push(ScriptEvent {
+                level: engine_script::ScriptEventLevel::Warn,
+                source: warning.source.clone(),
+                message,
+            });
+        }
         // Регистрация компилирует Lua шаблона: зависший top-level chunk прерывает watchdog.
         self.watchdog
             .set_deadline(Some(Instant::now() + self.time_limit));
@@ -4084,6 +4106,32 @@ id = "camera"
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
+    const FAR_BALL_PREFAB: &str = "[[objects]]\nid = \"ball\"\n[objects.transform]\nposition_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }\n";
+
+    #[test]
+    fn precise_positions_are_reported_once_when_play_starts() {
+        let camera = "[[assets]]\npath = \"/prefabs/far.rveprefab\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n";
+        let files = [("prefabs/far.rveprefab", FAR_BALL_PREFAB)];
+        let heavy = PrefabCatalogFile::default();
+        let mut read = files_reader(&files);
+        let (prefabs, warnings) = PlayPrefabs::load(&document(camera), &mut read, &[], &heavy);
+        assert!(prefabs.catalog.get("prefabs/far.rveprefab").is_some());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("/prefabs/far.rveprefab: "),
+            "{warnings:?}"
+        );
+
+        // Экземпляр того же префаба уже вошёл в предупреждение сцены.
+        let far = document(&format!(
+            "{camera}[[objects]]\nid = \"far\"\n[objects.transform]\nposition_parts = {{ sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }}\n"
+        ));
+        let instanced = [VirtualPath::parse("prefabs/far.rveprefab").unwrap()];
+        let (_, warnings) = PlayPrefabs::load(&far, &mut read, &instanced, &heavy);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("объект far"), "{warnings:?}");
+    }
+
     #[test]
     fn fast_prefab_animator_is_reported_once_as_unsupported_for_spawn() {
         // Регрессия: аниматор шаблона при спавне не работает; это видно в логе Play, а не молча.
@@ -4477,6 +4525,42 @@ return Hud
             "{events:?}"
         );
         session.stop();
+    }
+
+    #[test]
+    fn a_heavy_prefab_with_precise_positions_warns_once_when_it_loads() {
+        const FAR_BOLT_PREFAB: &str = "[[objects]]\nid = \"ball\"\n[[objects]]\nid = \"bolt\"\nparent = \"ball\"\n[objects.transform]\nposition_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }\n";
+        for (prefab, prefix) in [
+            (FAR_BALL_PREFAB, "используются"),
+            (FAR_BOLT_PREFAB, "объект bolt: используются"),
+        ] {
+            let assets = TempAssets::new(&[
+                ("spawner.lua", SPAWN_ONCE),
+                ("prefabs/ball.rveprefab", prefab),
+            ]);
+            let mut session = start_heavy(
+                HEAVY_SCENE,
+                &assets,
+                &heavy_catalog(&["/prefabs/ball.rveprefab"]),
+            );
+            let mut warnings = Vec::new();
+            session.step(0.1).unwrap();
+            finish_heavy_load(&mut session);
+            for _ in 0..3 {
+                session.step(0.1).unwrap();
+                warnings.extend(
+                    session
+                        .drain_events()
+                        .into_iter()
+                        .filter(|event| event.message.contains("position_parts")),
+                );
+            }
+            assert_eq!(session.host.prefab_status(BALL), Some(PrefabStatus::Loaded));
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].source, "/prefabs/ball.rveprefab");
+            assert!(warnings[0].message.starts_with(prefix), "{warnings:?}");
+            session.stop();
+        }
     }
 
     #[test]

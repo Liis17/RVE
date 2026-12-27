@@ -15,7 +15,7 @@ use engine_scene::{
     AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CharacterControllerComponent,
     ColliderComponent, HeavyScript, LiteScript, LodGroup, MeshRenderer, NetworkIdentityComponent,
     NetworkTransformComponent, ParticleEmitterComponent, PointLightComponent, RigidBodyComponent,
-    SceneObject, SpotLightComponent,
+    SceneObject, ScenePosition, SpotLightComponent,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -392,7 +392,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
 }
 
 fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::WorldObject) -> Value {
-    json!({
+    let mut value = json!({
         "id": object.id,
         "name": object.name,
         "parent": object.parent.and_then(|handle| world.object(handle)).map(|parent| parent.id.as_str()),
@@ -432,7 +432,16 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "trail_renderer": object.trail_renderer,
         "lite_scripts": object.lite_scripts,
         "heavy_scripts": object.heavy_scripts,
-    })
+    });
+    // `position` остаётся представлением f32, точные части добавляются рядом.
+    let precise = Some(object.exact_position).filter(|position| position.needs_parts());
+    if let Some((sector, offset)) = precise
+        .and_then(ScenePosition::exact)
+        .map(|position| position.parts())
+    {
+        value["transform"]["position_parts"] = json!({"sector": sector, "offset": offset});
+    }
+    value
 }
 
 fn get_component(arguments: &Value, state: &EditorState) -> Result<Value, String> {

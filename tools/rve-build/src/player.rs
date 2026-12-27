@@ -1774,6 +1774,7 @@ mod tests {
             _prepared_audio_temp: None,
             _terrain_far_temp: None,
             model_preparation_mode: crate::models::ModelPreparationMode::Direct,
+            precision_warnings: Vec::new(),
         }
     }
 

@@ -2373,7 +2373,7 @@ fn owned_by(replica: &Replica, local: Option<PeerId>) -> bool {
 }
 
 /// Применяет поля позы, отмеченные в маске, к локальной трансформации объекта.
-fn apply_pose(world: &mut World, handle: ObjectHandle, pose: Pose, mask: u8) {
+pub(crate) fn apply_pose(world: &mut World, handle: ObjectHandle, pose: Pose, mask: u8) {
     let Some(current) = world.local_transform(handle).copied() else {
         return;
     };

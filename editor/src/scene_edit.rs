@@ -11,7 +11,7 @@ use engine_scene::{
     LodGroup, MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin,
     ParamValue, ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
     ProceduralSkyComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
-    SceneTransform, SpotLightComponent,
+    SceneTransform, SceneWarning, SpotLightComponent,
 };
 use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -373,6 +373,10 @@ pub struct EditorScene {
     coalesce: Option<String>,
     /// Растёт при каждом изменении документа; потребители по нему обновляют производные данные.
     revision: u64,
+    /// Ревизия последней проверки точности позиций; `None` — ещё не проверялась.
+    precision_checked: Option<u64>,
+    /// Предупреждение о точности уже показано: оно выводится один раз на открытую сцену.
+    precision_warned: bool,
     /// Текст файла на диске на момент открытия, сохранения или последнего перечитывания;
     /// `None` — неизвестен (новая сцена или восстановление из автосохранения).
     disk_text: Option<String>,
@@ -488,6 +492,8 @@ impl EditorScene {
             redo: Vec::new(),
             coalesce: None,
             revision: 0,
+            precision_checked: None,
+            precision_warned: false,
             disk_text: None,
             terrains: EditorTerrains::default(),
             stroke: None,
@@ -1070,6 +1076,24 @@ impl EditorScene {
         self.revision
     }
 
+    /// Предупреждение о точности позиций, одно на открытую сцену: при открытии или после правки,
+    /// в которой впервые появились точные позиции. Вызывается каждый кадр, поэтому работает
+    /// только для новой ревизии, а после правок не пересчитывает мировые матрицы.
+    pub fn take_precision_warning(&mut self) -> Option<SceneWarning> {
+        if self.precision_warned || self.precision_checked == Some(self.revision) {
+            return None;
+        }
+        let opened = self.precision_checked.is_none();
+        self.precision_checked = Some(self.revision);
+        let mut objects = self.view().objects.iter();
+        if !opened && !objects.any(|object| object.transform.position.needs_parts()) {
+            return None;
+        }
+        let warning = self.view().precision_warning();
+        self.precision_warned = warning.is_some();
+        warning
+    }
+
     /// Активный объект выделения.
     pub fn selection(&self) -> Option<&str> {
         self.selection.last().map(String::as_str)
@@ -1462,11 +1486,11 @@ impl EditorScene {
                 NewObject::VolumetricFog => {
                     let fog = engine_scene::VolumetricFogComponent::default();
                     // Нижняя грань нового объёма лежит на уровне родителя.
-                    object.transform.position = [0.0, fog.size[1] * 0.5, 0.0];
+                    object.transform.position = [0.0, fog.size[1] * 0.5, 0.0].into();
                     object.volumetric_fog = Some(fog);
                 }
                 NewObject::Mesh(path, position) => {
-                    object.transform.position = *position;
+                    object.transform.position = (*position).into();
                     ensure_asset(document, path);
                     object.mesh_renderer = Some(MeshRenderer {
                         model: path.clone(),
@@ -1527,7 +1551,7 @@ impl EditorScene {
             is_static: true,
             ..SceneObject::default()
         };
-        object.transform.position = position;
+        object.transform.position = position.into();
         object.terrain = Some(TerrainComponent {
             terrain: path.clone(),
             casts_shadow: true,
@@ -3496,7 +3520,7 @@ fn unique_id(document: &SceneDocument, base: &str, reserved: &HashSet<String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_scene::LodLevel;
+    use engine_scene::{LodLevel, ScenePosition, WorldPosition};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scene() -> EditorScene {
@@ -3537,6 +3561,73 @@ mod tests {
     }
 
     #[test]
+    fn saving_switches_position_fields_and_keeps_the_rest_of_the_file() {
+        let dir =
+            std::env::temp_dir().join(format!("rve-editor-precise-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("far.rvescene");
+        let far = ScenePosition::from(WorldPosition::from_meters([600.1, 0.0, 0.0]).unwrap());
+        for (start, field) in [
+            (
+                "# старая сцена\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\n[[objects]]\nid = \"far\" # объект\n[objects.transform]\nposition = [600.1, 0.0, 0.0]\nrotation = [0.0, 45.0, 0.0] # угол\n",
+                "position = [600.1, 0.0, 0.0]\n",
+            ),
+            (
+                "# старая сцена\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\n[[objects]]\nid = \"far\" # объект\ntransform = { position = [600.1, 0.0, 0.0], rotation = [0.0, 45.0, 0.0], scale = [1.0, 1.0, 1.0] } # угол\n",
+                "position = [600.1, 0.0, 0.0]",
+            ),
+        ] {
+            let virtual_path = path("far.rvescene");
+            std::fs::write(&file, start).unwrap();
+            let mut scene = EditorScene::parse(virtual_path.clone(), start, no_prefabs()).unwrap();
+            scene.disk_text = Some(start.to_owned());
+            let original = scene.object("far").unwrap().transform;
+            assert!(!original.position.needs_parts());
+            scene.save(&file, virtual_path.clone()).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), start);
+
+            // Из position в position_parts.
+            let precise = SceneTransform {
+                position: far,
+                ..original
+            };
+            scene.set_transform("far", precise, None).unwrap();
+            for _ in 0..3 {
+                scene.save(&file, virtual_path.clone()).unwrap();
+                let text = std::fs::read_to_string(&file).unwrap();
+                assert!(text.contains("position_parts"), "{text}");
+                assert!(!text.contains(field), "{text}");
+                for kept in ["# старая сцена", "# объект", "rotation = [0.0, 45.0, 0.0]"]
+                {
+                    assert!(text.contains(kept), "{kept}: {text}");
+                }
+                scene = EditorScene::parse(virtual_path.clone(), &text, no_prefabs()).unwrap();
+                scene.disk_text = Some(text);
+                assert_eq!(scene.object("far").unwrap().transform, precise);
+            }
+
+            // И обратно; неудачная запись не трогает ни файл, ни правку.
+            scene.set_transform("far", original, None).unwrap();
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                scene
+                    .save(&dir.join("missing/far.rvescene"), virtual_path.clone())
+                    .is_err()
+            );
+            assert!(scene.is_dirty());
+            assert_eq!(scene.object("far").unwrap().transform, original);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+            scene.save(&file, virtual_path.clone()).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("position_parts"), "{text}");
+            assert!(text.contains("# старая сцена"), "{text}");
+            let reopened = EditorScene::parse(virtual_path, &text, no_prefabs()).unwrap();
+            assert_eq!(reopened.object("far").unwrap().transform, original);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ui_canvas_component_is_undoable_and_registers_its_document() {
         let mut scene = scene();
         let id = scene.create_object(&NewObject::Empty, None).unwrap();
@@ -3567,12 +3658,12 @@ mod tests {
     }
 
     fn position(scene: &EditorScene, id: &str) -> [f32; 3] {
-        scene.object(id).unwrap().transform.position
+        scene.object(id).unwrap().transform.position.to_array()
     }
 
     fn moved(x: f32) -> SceneTransform {
         SceneTransform {
-            position: [x, 0.0, 0.0],
+            position: [x, 0.0, 0.0].into(),
             ..SceneTransform::default()
         }
     }
@@ -6986,7 +7077,7 @@ mod tests {
         let mut scene = scene();
         let a = scene.create_object(&NewObject::Empty, None).unwrap();
         let invalid = SceneTransform {
-            position: [f32::NAN, 0.0, 0.0],
+            position: [f32::NAN, 0.0, 0.0].into(),
             ..SceneTransform::default()
         };
         let result = scene.set_transforms(

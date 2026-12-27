@@ -1313,3 +1313,58 @@ return Script
         "the sphere written while inactive replaces the box"
     );
 }
+
+/// Прежний API скриптов видит `f32`, но не затирает точные координаты неизменённых осей.
+#[test]
+fn script_writes_keep_precise_axes_they_do_not_change() {
+    const SCENE: &str = r#"
+[[assets]]
+path = "/far.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "far"
+[objects.transform]
+position_parts = { sector = [9766, 0, 0], offset = [-383.99, 1.0, 0.0] }
+[[objects.lite_scripts]]
+path = "/far.lua"
+"#;
+    let meters = |x: f64, y: f64| engine_scene::WorldPosition::from_meters([x, y, 0.0]);
+    let run = |body: &str| {
+        let script = format!(
+            "local Script = {{}}\nfunction Script:on_update()\n{body}\nend\nreturn Script\n"
+        );
+        let mut scene = Loop::new(SCENE, &[("far.lua", script.as_str())]);
+        scene.step();
+        let far = scene.handle("far");
+        (
+            scene.world.exact_local_position(far),
+            *scene.world.local_transform(far).unwrap(),
+        )
+    };
+    // Замена только Y и только поворота.
+    let (position, _) =
+        run("local p = self.transform.position\nself.transform.position = {x=p.x, y=-3, z=p.z}");
+    assert_eq!(position, meters(10_000_000.01, -3.0));
+    let (position, transform) = run("self.transform.rotation = {x=0, y=30, z=0}");
+    assert_eq!(position, meters(10_000_000.01, 1.0));
+    assert_eq!(transform.rotation_deg.y, 30.0);
+    // Вторая отложенная запись сравнивается с первой, а не с миром: дробь не возвращается.
+    let (position, _) = run(
+        "local far = rve.find('far')\nlocal t = far:get_transform()\nlocal p = t.position\nt.position = {x=5, y=p.y, z=p.z}\nassert(far:set_transform(t))\nt.position = p\nassert(far:set_transform(t))",
+    );
+    assert_eq!(position, meters(10_000_000.0, 1.0));
+    // Ошибка вызова отбрасывает отложенную позу целиком.
+    let (position, _) = run("self.transform.position = {x=5, y=6, z=7}\nerror('rollback')");
+    assert_eq!(position, meters(10_000_000.01, 1.0));
+    // Мировая запись прочитанного значения ничего не меняет, замена Y сохраняет X.
+    let (position, _) = run(
+        "local far = rve.find('far')\nassert(far:set_world_position(far:get_world_position()))",
+    );
+    assert_eq!(position, meters(10_000_000.01, 1.0));
+    let (position, _) = run(
+        "local far = rve.find('far')\nlocal p = far:get_world_position()\nassert(far:set_world_position({x=p.x, y=9, z=p.z}))",
+    );
+    assert_eq!(position, meters(10_000_000.01, 9.0));
+}

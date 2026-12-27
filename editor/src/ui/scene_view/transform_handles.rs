@@ -289,7 +289,7 @@ mod tests {
                 .unwrap();
                 let to = view.point(grab + u * 0.42 - v * 0.61).unwrap();
                 let poses = drag.update(ray(to), Some(0.5)).unwrap();
-                let delta = Vec3::from_array(poses[0].1.position);
+                let delta = Vec3::from_array(poses[0].1.position.to_array());
                 assert!(delta.distance((u - v) * 0.5) < 1e-4, "{delta:?}");
                 assert!(delta.dot(frame.axes[i]).abs() < 1e-4);
             }

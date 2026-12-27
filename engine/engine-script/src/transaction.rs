@@ -29,7 +29,7 @@ use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
     AnimationMatch, AnimationRequest, AudioRequest, AudioSourceComponent, CameraSettings,
     CharacterControllerComponent, ColliderComponent, ColliderShape, ComponentKind,
-    DirectionalLightComponent, JointComponent, LAYER_COUNT, LocalTransform, LodMode,
+    DirectionalLightComponent, JointComponent, LAYER_COUNT, LocalPose, LocalTransform, LodMode,
     MAX_MESSAGE_DEPTH, MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS,
     MAX_SPLINE_POINTS, NetMode, NetRequest, NetTarget, ObjectEdit, ObjectHandle, ParamValue,
     PeerId, PointLightComponent, PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent,
@@ -359,7 +359,8 @@ pub(crate) struct ScriptTransaction {
     pub(crate) self_object: Option<ObjectHandle>,
     writable: bool,
     source: String,
-    pending_transforms: HashMap<ObjectHandle, LocalTransform>,
+    /// Отложенные позы. Неизменённая ось сохраняет точную позицию предыдущей записи этого вызова.
+    pending_transforms: HashMap<ObjectHandle, LocalPose>,
     pending_camera_settings: HashMap<ObjectHandle, CameraSettings>,
     pending_post_process: HashMap<ObjectHandle, PostProcessSettings>,
     /// Состояние экранных шейдеров камер по (объект, слот); применяется на commit.
@@ -2830,9 +2831,9 @@ impl ScriptTransaction {
     /// Записывает заявки вызова в мир в порядке коммита: трансформы, камеры, активная камера,
     /// правки мира. Заявки не очищаются; очистку делает коммит после успешной записи.
     fn apply_world_writes(&self, world: &mut World) -> Result<(), String> {
-        for (handle, transform) in &self.pending_transforms {
+        for (handle, pose) in &self.pending_transforms {
             world
-                .set_local_transform(*handle, *transform)
+                .set_local_pose(*handle, *pose)
                 .map_err(|error| error.to_string())?;
         }
         for (handle, settings) in &self.pending_camera_settings {
@@ -3523,11 +3524,16 @@ impl ScriptTransaction {
     }
 
     pub(crate) fn local_transform(&self, handle: ObjectHandle) -> Option<ScriptTransform> {
+        self.pending_pose(handle)
+            .map(|pose| script_transform(pose.transform()))
+    }
+
+    /// Поза с учётом уже отложенных записей этого вызова.
+    fn pending_pose(&self, handle: ObjectHandle) -> Option<LocalPose> {
         self.pending_transforms
             .get(&handle)
             .copied()
-            .or_else(|| self.world()?.local_transform(handle).copied())
-            .map(script_transform)
+            .or_else(|| self.world()?.local_pose(handle))
     }
 
     pub(crate) fn set_local_transform(
@@ -3539,8 +3545,11 @@ impl ScriptTransaction {
         if !self.writable || self.world().and_then(|world| world.is_static(handle)) != Some(false) {
             return false;
         }
+        let Some(pose) = self.pending_pose(handle) else {
+            return false;
+        };
         self.pending_transforms
-            .insert(handle, local_transform(transform));
+            .insert(handle, pose.with_transform(local_transform(transform)));
         true
     }
 
@@ -3839,7 +3848,8 @@ impl ScriptTransaction {
         rumble: &mut Vec<GamepadRequest>,
         particle_commands: &mut Vec<ParticleCommand>,
     ) -> Result<Vec<ActionMutation>, String> {
-        let transforms_are_finite = self.pending_transforms.values().all(|transform| {
+        let transforms_are_finite = self.pending_transforms.values().all(|pose| {
+            let transform = pose.transform();
             transform
                 .position
                 .to_array()

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use engine_scene::{
     CharacterControllerComponent, ColliderComponent, ColliderShape,
-    CombineMode as SceneCombineMode, LocalTransform, ObjectHandle, PhysicsMaterialSettings,
-    RigidBodyComponent, RigidBodyKind, World, WorldObject,
+    CombineMode as SceneCombineMode, LocalPose, LocalTransform, ObjectHandle,
+    PhysicsMaterialSettings, RigidBodyComponent, RigidBodyKind, World, WorldObject,
 };
 use glam::{EulerRot, Mat3, Quat, Vec3};
 
@@ -335,8 +335,8 @@ pub struct PhysicsSceneSync {
     interpolation: HashMap<BodyHandle, (Pose, Pose)>,
     /// Положение изображения на отрезках, `0..=1`.
     interpolation_alpha: f32,
-    /// Локальные трансформации физики, временно заменённые `apply_render_poses`.
-    render_restore: Vec<(ObjectHandle, LocalTransform)>,
+    /// Локальные позы физики с точными позициями, временно заменённые `apply_render_poses`.
+    render_restore: Vec<(ObjectHandle, LocalPose)>,
 }
 
 impl PhysicsSceneSync {
@@ -788,7 +788,16 @@ impl PhysicsSceneSync {
 
     /// Ставит dynamic-телам интерполированные позы для построения кадра. Позы физики возвращает
     /// `restore_physics_poses`; между вызовами `World` не должен читать ни скрипт, ни синхронизация.
+    /// При ошибке уже поставленные позы возвращаются здесь же.
     pub fn apply_render_poses(&mut self, world: &mut World) -> Result<(), PhysicsSceneSyncError> {
+        let result = self.replace_render_poses(world);
+        if result.is_err() {
+            self.restore_physics_poses(world);
+        }
+        result
+    }
+
+    fn replace_render_poses(&mut self, world: &mut World) -> Result<(), PhysicsSceneSyncError> {
         let alpha = self.interpolation_alpha;
         for (&body, &(previous, current)) in &self.interpolation {
             let Some(&index) = self.binding_indices.get(&body) else {
@@ -804,7 +813,10 @@ impl PhysicsSceneSync {
             if object.parent.is_some() {
                 continue;
             }
-            let physics = object.transform;
+            let scale = object.transform.scale;
+            let physics = world
+                .local_pose(binding.object)
+                .ok_or(PhysicsSceneSyncError::MissingObject(binding.object))?;
             let pose = Pose {
                 position: previous.position.lerp(current.position, alpha),
                 rotation: previous.rotation.slerp(current.rotation, alpha).normalize(),
@@ -813,7 +825,7 @@ impl PhysicsSceneSync {
             let render = LocalTransform {
                 position: pose.position,
                 rotation_deg: Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI),
-                scale: physics.scale,
+                scale,
             };
             world
                 .set_local_transform(binding.object, render)
@@ -823,12 +835,12 @@ impl PhysicsSceneSync {
         Ok(())
     }
 
-    /// Возвращает локальные трансформации, заменённые `apply_render_poses`, и пересчитывает
-    /// мировые матрицы: `World` снова совпадает с физикой бит в бит.
+    /// Возвращает локальные позы, заменённые `apply_render_poses`, и пересчитывает мировые
+    /// матрицы: `World` снова совпадает с физикой бит в бит, включая точные позиции.
     pub fn restore_physics_poses(&mut self, world: &mut World) {
-        for (object, transform) in self.render_restore.drain(..).rev() {
+        for (object, pose) in self.render_restore.drain(..).rev() {
             // Объект жив: между заменой и возвратом мир не меняется.
-            let _ = world.set_local_transform(object, transform);
+            let _ = world.set_local_pose(object, pose);
         }
         world.recalculate_world_matrices();
     }
@@ -2546,6 +2558,63 @@ mod tests {
         assert_eq!(scene.world_matrix(object).unwrap(), physics_matrix);
         assert_eq!(scene.world_matrix(child).unwrap(), physics_child);
         assert!(sync.sync_world_commands(&mut scene).unwrap().is_empty());
+    }
+
+    /// Точная поза физики возвращается из кадра без потерь, даже если `f32` на время кадра
+    /// изменился только по одной оси или не изменился вовсе.
+    #[test]
+    fn render_poses_restore_precise_positions() {
+        let far = engine_scene::WorldPosition::from_meters([10_000_003.01, 600.1, -0.3]).unwrap();
+        let (mut scene, mut sync, body, object, _, _) = interpolated_box_scene();
+        let child = scene.handle("child").unwrap();
+        scene.set_exact_local_position(object, far).unwrap();
+        scene.recalculate_world_matrices();
+        let shown = scene.world_position(object).unwrap();
+        let physics = scene.local_pose(object).unwrap();
+        let child_position = scene.exact_world_position(child).unwrap();
+        let current = Pose::new(shown, Quat::IDENTITY).unwrap();
+        for previous in [
+            Vec3::new(shown.x, shown.y + 2.0, shown.z),
+            Vec3::new(shown.x - 8.0, shown.y, shown.z),
+            shown + Vec3::splat(16.0),
+        ] {
+            let previous = Pose::new(previous, Quat::from_rotation_y(0.5)).unwrap();
+            for alpha in [0.0, 0.25, 0.5, 1.0, 1.0] {
+                sync.record_interpolation(&[(body, current)], &[previous], 1, alpha);
+                sync.apply_render_poses(&mut scene).unwrap();
+                scene.recalculate_world_matrices();
+                if alpha == 0.0 {
+                    assert_eq!(scene.world_position(object).unwrap(), previous.position);
+                    assert_ne!(scene.local_pose(object), Some(physics));
+                }
+                sync.restore_physics_poses(&mut scene);
+                assert_eq!(scene.local_pose(object), Some(physics));
+                assert_eq!(scene.exact_world_position(object), Some(far));
+                assert_eq!(scene.exact_world_position(child), Some(child_position));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_render_replacement_returns_poses_already_set() {
+        let (mut scene, mut sync, body, object, previous, current) = interpolated_box_scene();
+        let physics = scene.local_pose(object).unwrap();
+        // Порядок отрезков в HashMap не задан: набор тел перебирает разные порядки.
+        for lost in 1_000..1_032 {
+            let lost = BodyHandle(lost);
+            sync.bindings.push(super::PhysicsSceneBinding {
+                object: scene.reserve_object(),
+                body: lost,
+                ..sync.bindings[0]
+            });
+            sync.binding_indices.insert(lost, sync.bindings.len() - 1);
+            sync.interpolation.clear();
+            sync.interpolation.insert(body, (previous, current));
+            sync.interpolation.insert(lost, (previous, current));
+            assert!(sync.apply_render_poses(&mut scene).is_err());
+            assert_eq!(scene.local_pose(object), Some(physics));
+            assert!(sync.render_restore.is_empty());
+        }
     }
 
     #[test]

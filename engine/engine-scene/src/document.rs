@@ -21,6 +21,7 @@ use crate::particles::{
     ParticleEmitterComponent, validate_particle_emitter, validate_particle_mesh,
 };
 use crate::physics_material::PhysicsMaterialSettings;
+use crate::position::{PositionParts, ScenePosition, position_from_fields, position_to_fields};
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
 use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
 use crate::ribbon::{SplineMeshComponent, TrailRendererComponent, validate_object_ribbons};
@@ -161,6 +162,14 @@ impl SceneDocument {
         self.kind = DocumentKind::Prefab;
         self.source_label = source_label.into();
         self
+    }
+
+    /// Предупреждение о позициях, которые подсистемы `f32` передают с потерей: объект с
+    /// `position_parts` или мировая позиция, расходящаяся с матрицей `f32` больше чем на
+    /// [`crate::PRECISION_TOLERANCE_M`]. Документ с экземплярами сначала раскрывают через
+    /// [`crate::prefab::expand`]. Не больше одного предупреждения с примером объекта.
+    pub fn precision_warning(&self) -> Option<crate::SceneWarning> {
+        crate::position::precision_warning(&self.source_label, &self.objects)
     }
 
     /// Метка источника, переданная в [`SceneDocument::parse`].
@@ -1111,21 +1120,101 @@ fn is_default_jump_height(value: &f32) -> bool {
 }
 
 /// Локальная трансформация документа; углы вращения хранятся в градусах.
+///
+/// Позиция записывается полем `position` или, если `f32` её не передаёт, взаимно исключающим
+/// полем `position_parts = { sector, offset }`; см. [`ScenePosition`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "TransformFields", into = "TransformFields")]
 pub struct SceneTransform {
-    #[serde(default = "zero3")]
-    pub position: [f32; 3],
-    #[serde(default = "zero3")]
+    pub position: ScenePosition,
     pub rotation: [f32; 3],
-    #[serde(default = "one3")]
     pub scale: [f32; 3],
+}
+
+/// Отсутствующее поле даёт `None` через `default`, а явный `null` из JSON — ошибку.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Поля трансформации в файле, общие для [`SceneTransform`] и
+/// [`crate::prefab::TransformOverride`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TransformFields {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    position: Option<[f32; 3]>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    position_parts: Option<PositionParts>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) rotation: Option<[f32; 3]>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) scale: Option<[f32; 3]>,
+}
+
+impl TransformFields {
+    pub(crate) fn new(
+        position: Option<ScenePosition>,
+        rotation: Option<[f32; 3]>,
+        scale: Option<[f32; 3]>,
+    ) -> Self {
+        let (position, position_parts) = position.map_or((None, None), position_to_fields);
+        Self {
+            position,
+            position_parts,
+            rotation,
+            scale,
+        }
+    }
+
+    pub(crate) fn position(&self) -> Result<Option<ScenePosition>, String> {
+        position_from_fields(self.position, self.position_parts)
+    }
+}
+
+impl TryFrom<TransformFields> for SceneTransform {
+    type Error = String;
+
+    fn try_from(fields: TransformFields) -> Result<Self, String> {
+        Ok(Self {
+            position: fields.position()?.unwrap_or_default(),
+            rotation: fields.rotation.unwrap_or_else(zero3),
+            scale: fields.scale.unwrap_or_else(one3),
+        })
+    }
+}
+
+impl From<SceneTransform> for TransformFields {
+    fn from(value: SceneTransform) -> Self {
+        Self::new(
+            Some(value.position),
+            Some(value.rotation),
+            Some(value.scale),
+        )
+    }
 }
 
 impl Default for SceneTransform {
     fn default() -> Self {
         Self {
-            position: zero3(),
+            position: ScenePosition::ZERO,
             rotation: zero3(),
             scale: one3(),
         }
@@ -1717,7 +1806,7 @@ pub struct HeavyScript {
 
 fn validate_transform(source: &str, object: &SceneObject) -> Result<(), SceneError> {
     for (name, values) in [
-        ("position", object.transform.position),
+        ("position", object.transform.position.to_array()),
         ("rotation", object.transform.rotation),
         ("scale", object.transform.scale),
     ] {

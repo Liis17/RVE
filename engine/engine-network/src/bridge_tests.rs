@@ -14,7 +14,9 @@ use engine_scene::{
 };
 use glam::Vec3;
 
-use crate::bridge::{BridgeConfig, NetLink, NetworkBridge, RETRY_REASON, SpawnedRoot, WorldSink};
+use crate::bridge::{
+    BridgeConfig, NetLink, NetworkBridge, RETRY_REASON, SpawnedRoot, WorldSink, apply_pose,
+};
 use crate::replication::{self, MASK_POSITION, Message, Pose, PoseCodec, StateItem, child_net_id};
 use crate::{Channel, NetError, NetworkEvent};
 
@@ -2187,5 +2189,43 @@ fn filtered_resync_snapshot_carries_only_visible_objects_and_returns_them_later(
     assert!(
         mirror(session.client(1), near_net).is_some(),
         "вернувшийся объект появился"
+    );
+}
+
+/// Маски сети меняют только свои поля; точная позиция переживает поворот, масштаб и запись
+/// неизменённых осей.
+#[test]
+fn applied_pose_keeps_precise_axes_that_did_not_change() {
+    let mut world = scene_world();
+    let object = world.objects()[0].handle;
+    let far = engine_scene::WorldPosition::from_meters([10_000_000.01, 600.1, -0.3]).unwrap();
+    world.set_exact_local_position(object, far).unwrap();
+    let shown = position_of(&world, object);
+    let pose = |position: Vec3| Pose {
+        position,
+        scale: Vec3::splat(2.0),
+        ..Pose::from_local(world.local_transform(object).unwrap())
+    };
+    let elsewhere = pose(Vec3::splat(7.0));
+    let same = pose(shown);
+    let fallen = pose(shown.with_y(-4.0));
+
+    apply_pose(
+        &mut world,
+        object,
+        elsewhere,
+        replication::MASK_ROTATION | replication::MASK_SCALE,
+    );
+    assert_eq!(world.exact_local_position(object), Some(far));
+    assert_eq!(
+        world.local_transform(object).unwrap().scale,
+        Vec3::splat(2.0)
+    );
+    apply_pose(&mut world, object, same, MASK_POSITION);
+    assert_eq!(world.exact_local_position(object), Some(far));
+    apply_pose(&mut world, object, fallen, MASK_POSITION);
+    assert_eq!(
+        world.exact_local_position(object),
+        engine_scene::WorldPosition::from_meters([10_000_000.01, -4.0, f64::from(-0.3_f32)])
     );
 }

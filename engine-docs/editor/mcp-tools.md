@@ -644,6 +644,8 @@ Replace an object's transform. Requires `edit_scene`.
 
 Returns `id`. **Possible failure** — Malformed vector.
 
+`position` holds 32-bit floats. When an object has an [exact position](../scenes/scene-files.md#precise-positions), axes equal to the value you read keep their exact part and changed axes are replaced. Send `position_parts` with `sector` and `offset` instead of `position` to set exact coordinates. `set_component` with `kind: "transform"` follows the same rules, and the field you send replaces the other one. `get_component` returns the field stored in the scene. With `source: "play"`, `get_object` always returns `position` and adds `position_parts` when the exact position differs from it.
+
 ```json
 {"id":22,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","transform":{"position":[1,2,3],"rotation":[0,0,0],"scale":[1,1,1]}},"name":"set_transform"}}
 ```
