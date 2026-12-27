@@ -261,7 +261,7 @@ fn lua_and_rust_drive_the_same_trail_and_ribbon() {
     let lua_points = points(&lua_world, "groove");
     assert_eq!(lua_points, points(&rust_world, "groove"));
     assert_eq!(lua_points[0].normal, glam::Vec3::Y);
-    assert_eq!(lua_points[6].edges[0].x, 3.5);
+    assert_eq!(lua_points[6].edges[0].to_meters()[0], 3.5);
 }
 
 #[test]

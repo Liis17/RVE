@@ -67,7 +67,7 @@ fn documented_groove_follows_uneven_ground_and_breaks_over_a_gap() {
     let points = scene.world.object(groove).unwrap().trail.points();
     assert!(points.len() > 40, "{}", points.len());
     for point in points {
-        let [x, y, _] = point.edges[0].to_array();
+        let [x, y, _] = point.edges[0].to_meters().map(|meters| meters as f32);
         assert!(!(1.02..1.98).contains(&x), "точка над разрывом: {x}");
         if (0.02..0.98).contains(&x) {
             assert!((y - 0.1).abs() < 1e-3, "точка на ступени: {x} {y}");
@@ -79,7 +79,7 @@ fn documented_groove_follows_uneven_ground_and_breaks_over_a_gap() {
     let sections = |far: bool| {
         points
             .iter()
-            .filter(|point| (point.edges[0].x > 1.5) == far)
+            .filter(|point| (point.edges[0].to_meters()[0] > 1.5) == far)
             .map(|point| point.section)
             .collect::<std::collections::BTreeSet<_>>()
     };
