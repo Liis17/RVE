@@ -2,17 +2,21 @@
 
 mod heightfield;
 mod navmesh;
-mod navmesh_format;
 mod query;
+mod tiles;
 
 use glam::{Vec2, Vec3};
 
 pub use heightfield::{CompactHeightfield, Heightfield, MAX_GRID_CELLS, MAX_SPANS};
 pub use navmesh::{MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavMesh, NavPolygon, NavPortal};
-pub use navmesh_format::{NAV_FORMAT_VERSION, NavFormatError};
 pub use query::{
     MAX_PATH_POINTS, MAX_SEARCH_NODES, NavGraph, NearestPoint, PathError, PathResult, PathStatus,
     RaycastResult,
+};
+pub use tiles::{
+    NAV_FORMAT_VERSION, NavBakeSummary, NavFile, NavFormatError, NavHeader, NavMap, NavMapOptions,
+    NavMapStats, NavPath, NavQueryError, NavRead, NavReadError, NavReader, TILE_CELLS,
+    TileGeometry, TileSource, bake_tiles, triangle_tiles, verify_nav_file,
 };
 
 /// Версия крейта, заданная в `Cargo.toml`.
@@ -170,6 +174,12 @@ pub enum BakeError {
     SpanBudgetExceeded,
     PolygonBudgetExceeded,
     DetailTriangleBudgetExceeded,
+    /// Плитка не помещается в пределы одной части файла.
+    TileTooComplex,
+    /// Индекс плиток больше допустимого.
+    IndexTooLarge,
+    /// Файл сетки не записан.
+    Write(std::io::ErrorKind),
     /// Вызывающий код отменил запекание.
     Cancelled,
 }
@@ -201,6 +211,12 @@ impl std::fmt::Display for BakeError {
                 "navigation mesh needs more than {MAX_DETAIL_TRIANGLES} detail triangles; \
                  increase cell_size"
             ),
+            Self::TileTooComplex => formatter
+                .write_str("one navigation tile is too tall or too fragmented; increase cell_size"),
+            Self::IndexTooLarge => formatter.write_str(
+                "the scene needs too many navigation tiles; increase cell_size or limit layers",
+            ),
+            Self::Write(kind) => write!(formatter, "cannot write the navigation mesh: {kind}"),
             Self::Cancelled => formatter.write_str("navigation bake was cancelled"),
         }
     }
@@ -557,8 +573,8 @@ mod tests {
     fn repeated_bakes_are_byte_identical() {
         let floor = rectangle(0.0, 10.0, 0.0, 10.0, 0.0);
         let walls = maze_walls();
-        let bytes = || bake_input(&floor, &walls, config()).to_bytes().unwrap();
-        assert_eq!(bytes(), bytes());
+        let mesh = || bake_input(&floor, &walls, config());
+        assert_eq!(mesh(), mesh());
     }
 
     #[test]

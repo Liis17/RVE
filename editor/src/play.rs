@@ -751,7 +751,7 @@ pub struct PlayScene {
     model_geometry: Vec<ModelGeometry>,
     animation_models: std::collections::HashMap<String, Result<Arc<Model>, String>>,
     animation_clips: std::collections::HashMap<String, Result<Arc<Vec<ModelAnimation>>, String>>,
-    navigation: Option<Arc<engine_nav::NavGraph>>,
+    navigation: Option<Arc<engine_nav::NavMap>>,
 }
 
 impl PlayScene {
@@ -814,11 +814,11 @@ impl PlayScene {
     /// Читает навигационную сетку рядом со сценой; `Err` — предупреждение, сцена остаётся без неё.
     pub fn load_navigation(
         &mut self,
-        assets_root: &std::path::Path,
+        resources: &engine_resources::ResourceHandle,
         terrains: &crate::terrain_edit::EditorTerrains,
     ) -> Result<(), String> {
         self.navigation = crate::nav_bake::load_for_play(
-            assets_root,
+            resources,
             Some(&self.path),
             &self.world,
             &self.model_geometry,
@@ -1578,7 +1578,7 @@ impl PlaySession {
     }
 
     /// Навигационная сетка стартовой сцены; вызывается до первого шага.
-    pub fn set_navigation(&mut self, navigation: Option<Arc<engine_nav::NavGraph>>) {
+    pub fn set_navigation(&mut self, navigation: Option<Arc<engine_nav::NavMap>>) {
         self.host.set_navigation(navigation);
     }
 
@@ -4868,12 +4868,9 @@ return Script
                     models: &[],
                     terrain: &|_| None,
                 };
-                let mesh = engine_nav_scene::bake(inputs, &|| false).unwrap();
-                std::fs::write(
-                    files.root.join(name).with_extension("rvenav"),
-                    mesh.to_bytes().unwrap(),
-                )
-                .unwrap();
+                let path = files.root.join(name).with_extension("rvenav");
+                let mut file = std::fs::File::create(path).unwrap();
+                engine_nav_scene::bake(inputs, &mut file, &|| false).unwrap();
             }
             let mut scene = PlayScene::prepare(
                 name,
@@ -4883,7 +4880,7 @@ return Script
                 &assets,
             )
             .unwrap();
-            let loaded = scene.load_navigation(&files.root, &Default::default());
+            let loaded = scene.load_navigation(&files.resources.handle(), &Default::default());
             assert_eq!(loaded.is_ok(), baked, "{name}: {loaded:?}");
             scene
         };

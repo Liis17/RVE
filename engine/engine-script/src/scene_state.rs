@@ -5,7 +5,7 @@
 //! только после конца кадра. Текущая сцена меняется лишь при успешной замене.
 
 use engine_files::VirtualPath;
-use engine_nav::NavGraph;
+use engine_nav::NavMap;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub(crate) struct SceneState {
     pub(crate) quit_requested: bool,
     pub(crate) terrains: std::collections::HashMap<String, crate::TerrainSnapshot>,
     /// Навигационная сетка текущей сцены.
-    pub(crate) navigation: Option<Arc<NavGraph>>,
+    pub(crate) navigation: Option<Arc<NavMap>>,
 }
 
 pub(crate) type SharedSceneState = Rc<RefCell<SceneState>>;

@@ -3372,6 +3372,17 @@ fn is_empty_material(material: &MaterialOverride) -> bool {
 }
 
 pub fn write_atomic(file: &Path, contents: &[u8]) -> Result<(), String> {
+    write_atomic_with(file, |output| {
+        std::io::Write::write_all(output, contents)
+            .map_err(|error| format!("{}: {error}", file.display()))
+    })
+}
+
+/// Пишет файл частями рядом с `file` и заменяет его только после успеха `write`.
+pub fn write_atomic_with<T>(
+    file: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<T, String>,
+) -> Result<T, String> {
     let describe = |error: std::io::Error| format!("{}: {error}", file.display());
     let name = file
         .file_name()
@@ -3379,12 +3390,17 @@ pub fn write_atomic(file: &Path, contents: &[u8]) -> Result<(), String> {
     let mut temporary_name = name.to_owned();
     temporary_name.push(".tmp");
     let temporary = file.with_file_name(temporary_name);
-    fs::write(&temporary, contents)
-        .and_then(|()| fs::rename(&temporary, file))
-        .map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            describe(error)
-        })
+    let result = fs::File::create(&temporary)
+        .map_err(describe)
+        .and_then(|mut output| write(&mut output))
+        .and_then(|value| {
+            fs::rename(&temporary, file).map_err(describe)?;
+            Ok(value)
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn find_object_mut<'a>(

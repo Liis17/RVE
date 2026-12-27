@@ -1,0 +1,1147 @@
+//! Запекание плиток по одной и стыковка соседних граней.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::io::{Seek, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use glam::{DVec2, DVec3, Vec2};
+
+use super::format::NavWriter;
+use super::search::{Side, polyline_length};
+use super::{
+    ARRIVED, COST_SCALE, ComponentInfo, ENTRY_CELLS, Edge, EntryInfo, Link, NavIndex, NavTile,
+    Poly, Portal, SIDE, TILE_CELLS, TileComponent, TileInfo, triangle_len,
+};
+use crate::heightfield::{CompactSpanRecord, Heightfield, SlopedTriangle};
+use crate::{BakeError, MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavConfig, Triangle};
+
+/// Наибольшее число плиток файла; память индекса ограничена отдельно.
+const MAX_TILES: usize = 1 << 19;
+/// Наибольшая память индекса.
+pub(super) const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Наибольшее число записей «полигон — вход» в плитке.
+pub(super) const MAX_TILE_HOPS: usize = 8 * 1024 * 1024;
+/// Поверхности, разделённые по высоте сильнее, получают собственное основание.
+const LAYER_GAP: f64 = 1000.0;
+/// Наибольшая высота одной группы: дальше `f32` теряет миллиметры.
+const MAX_LAYER_HEIGHT: f64 = 16_384.0;
+/// Расстояние за краем плитки, на котором большие треугольники обрезаются в `f64`.
+const CLIP_DISTANCE: f64 = 1024.0;
+/// Запас сравнения высот: равные ступени не должны зависеть от основания плитки.
+const HEIGHT_EPSILON: f64 = 1.0e-4;
+const EMPTY: u32 = u32::MAX;
+
+/// Геометрия рядом с одной плиткой в мировых координатах.
+#[derive(Clone, Debug, Default)]
+pub struct TileGeometry {
+    /// Поверхности без объёма: треугольные сетки и рельеф.
+    pub surfaces: Vec<[DVec3; 3]>,
+    /// Выпуклые тела, каждое — своя замкнутая поверхность.
+    pub solids: Vec<Vec<[DVec3; 3]>>,
+}
+
+/// Геометрия мира, из которой плитки берут только своё окружение.
+pub trait TileSource: Sync {
+    /// Номера `[x, z]` плиток, которых касается геометрия.
+    fn tiles(&self) -> Vec<[i64; 2]>;
+
+    /// Добавляет геометрию, касающуюся прямоугольника `min..max` плоскости XZ. Лишние
+    /// треугольники не мешают.
+    fn collect(&self, min: DVec2, max: DVec2, output: &mut TileGeometry);
+}
+
+/// Итог запекания.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NavBakeSummary {
+    pub tiles: usize,
+    pub polygons: usize,
+    pub file_len: u64,
+}
+
+struct BorderCell {
+    cell: u16,
+    entry: u32,
+    floor: f64,
+    ceiling: f64,
+}
+
+struct BakedTile {
+    base_y: f64,
+    tile: NavTile,
+    detail: Vec<f32>,
+    borders: [Vec<BorderCell>; 4],
+    entries: Vec<EntryInfo>,
+    costs: Vec<u16>,
+    min_y: f32,
+    max_y: f32,
+}
+
+/// Запекает занятые плитки `source` и записывает файл в `output`. Память ограничена пачкой
+/// плиток, гранями предыдущего ряда и индексом. `cancelled` опрашивается во время работы.
+pub fn bake_tiles(
+    source: &dyn TileSource,
+    config: NavConfig,
+    input_hash: [u8; 32],
+    output: &mut (impl Write + Seek),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<NavBakeSummary, BakeError> {
+    config.validate()?;
+    let mut tiles = source.tiles();
+    tiles.sort_unstable_by_key(|&[x, z]| (z, x));
+    tiles.dedup();
+    if tiles.is_empty() {
+        return Err(BakeError::EmptyGeometry);
+    }
+    if tiles.len() > MAX_TILES {
+        return Err(BakeError::IndexTooLarge);
+    }
+    let mut writer = NavWriter::new(output, config, input_hash)?;
+    let mut stitcher = Stitcher::new(config);
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
+    for batch in tiles.chunks(threads * 4) {
+        for (&[x, z], layers) in batch
+            .iter()
+            .zip(bake_batch(source, batch, config, threads, cancelled))
+        {
+            for baked in layers? {
+                let sections = writer.tile(&baked.tile, &baked.detail)?;
+                stitcher.add(x, z, sections, baked)?;
+            }
+        }
+    }
+    let index = stitcher.finish()?;
+    let polygons = index.tiles.iter().map(|tile| tile.polys as usize).sum();
+    Ok(NavBakeSummary {
+        tiles: index.tiles.len(),
+        polygons,
+        file_len: writer.finish(&index)?,
+    })
+}
+
+fn bake_batch(
+    source: &dyn TileSource,
+    batch: &[[i64; 2]],
+    config: NavConfig,
+    threads: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<Result<Vec<BakedTile>, BakeError>> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&tile) = batch.get(index) else {
+                return done;
+            };
+            done.push((index, bake_column(source, tile, config, cancelled)));
+        }
+    };
+    let mut results: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..threads.min(batch.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        let mut results = work();
+        for worker in workers {
+            results.extend(worker.join().expect("navigation bake thread panicked"));
+        }
+        results
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Клетки запаса вокруг ядра: эрозия, отбор уступов и препятствия соседей не должны зависеть от
+/// края окна.
+fn margin(config: NavConfig) -> i64 {
+    (f64::from(config.agent_radius) / f64::from(config.cell_size)).ceil() as i64 + 3
+}
+
+/// Запекает все слои высоты одной плитки снизу вверх.
+fn bake_column(
+    source: &dyn TileSource,
+    [x, z]: [i64; 2],
+    config: NavConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<BakedTile>, BakeError> {
+    if cancelled() {
+        return Err(BakeError::Cancelled);
+    }
+    let cell = f64::from(config.cell_size);
+    let margin = margin(config);
+    let corner = DVec2::new((x * TILE_CELLS) as f64, (z * TILE_CELLS) as f64) * cell;
+    let min = corner - DVec2::splat((margin + 1) as f64 * cell);
+    let max = corner + DVec2::splat((TILE_CELLS + margin + 1) as f64 * cell);
+    let mut geometry = TileGeometry::default();
+    source.collect(min, max, &mut geometry);
+    let finite = |triangle: &[DVec3; 3]| triangle.iter().all(|point| point.is_finite());
+    if !geometry.surfaces.iter().all(finite) || !geometry.solids.iter().flatten().all(finite) {
+        return Err(BakeError::InvalidGeometry);
+    }
+    let origin = DVec3::new(corner.x, 0.0, corner.y);
+    let mut result = Vec::new();
+    for (base_y, layer) in split_layers(geometry, f64::from(config.agent_height))? {
+        if let Some(tile) = bake_layer(
+            &layer,
+            origin + DVec3::Y * base_y,
+            margin as usize,
+            config,
+            cancelled,
+        )? {
+            result.push(tile);
+        }
+    }
+    Ok(result)
+}
+
+/// Делит геометрию на группы с пустым промежутком больше [`LAYER_GAP`]. Основание группы — целое
+/// число метров.
+fn split_layers(
+    geometry: TileGeometry,
+    agent_height: f64,
+) -> Result<Vec<(f64, TileGeometry)>, BakeError> {
+    let range = |triangles: &[[DVec3; 3]]| {
+        triangles
+            .iter()
+            .flatten()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), point| {
+                (low.min(point.y), high.max(point.y))
+            })
+    };
+    let mut ranges: Vec<(f64, f64)> = geometry
+        .surfaces
+        .iter()
+        .map(|triangle| range(std::slice::from_ref(triangle)))
+        .chain(geometry.solids.iter().map(|solid| range(solid)))
+        .filter(|(low, _)| low.is_finite())
+        .collect();
+    ranges.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut groups: Vec<(f64, f64)> = Vec::new();
+    for (low, high) in ranges {
+        match groups.last_mut() {
+            Some(group) if low <= group.1 + LAYER_GAP + agent_height => {
+                group.1 = group.1.max(high);
+            }
+            _ => groups.push((low, high)),
+        }
+    }
+    if groups
+        .iter()
+        .any(|(low, high)| high - low > MAX_LAYER_HEIGHT)
+    {
+        return Err(BakeError::TileTooComplex);
+    }
+    let mut layers: Vec<_> = groups
+        .iter()
+        .map(|(low, _)| (low.floor(), TileGeometry::default()))
+        .collect();
+    let group_of = |low: f64| groups.partition_point(|group| group.0 <= low) - 1;
+    for triangle in geometry.surfaces {
+        let (low, _) = range(&[triangle]);
+        layers[group_of(low)].1.surfaces.push(triangle);
+    }
+    for solid in geometry
+        .solids
+        .into_iter()
+        .filter(|solid| !solid.is_empty())
+    {
+        let (low, _) = range(&solid);
+        layers[group_of(low)].1.solids.push(solid);
+    }
+    Ok(layers)
+}
+
+/// Переводит мировой треугольник в координаты плитки. Уклон определяется до обрезки, поэтому
+/// узкие обрезки не меняют проходимость.
+fn localize(
+    triangle: &[DVec3; 3],
+    origin: DVec3,
+    size: f64,
+    config: NavConfig,
+    output: &mut Vec<SlopedTriangle>,
+) {
+    let local = triangle.map(|point| point - origin);
+    let as_triangle = |points: [DVec3; 3]| {
+        let [a, b, c] = points.map(|point| point.as_vec3());
+        Triangle::new(a, b, c)
+    };
+    let normal = (local[1] - local[0])
+        .cross(local[2] - local[0])
+        .normalize_or_zero();
+    let walkable = normal.y.abs() as f32 >= config.max_slope.to_radians().cos();
+    let outside = |point: &DVec3| {
+        [point.x, point.z]
+            .iter()
+            .any(|value| *value < -CLIP_DISTANCE || *value > size + CLIP_DISTANCE)
+    };
+    if !local.iter().any(outside) {
+        output.push(SlopedTriangle {
+            triangle: as_triangle(local),
+            walkable,
+        });
+        return;
+    }
+    // Запас шире окна растеризации, поэтому линии обрезки не попадают в её клетки.
+    let low = -(margin(config) as f64 + 2.0) * f64::from(config.cell_size);
+    let points = clip(&local, 0, low, size - low);
+    let points = clip(&points, 2, low, size - low);
+    for index in 2..points.len() {
+        output.push(SlopedTriangle {
+            triangle: as_triangle([points[0], points[index - 1], points[index]]),
+            walkable,
+        });
+    }
+}
+
+/// Часть выпуклого многоугольника между плоскостями `min` и `max` оси.
+pub(crate) fn clip(points: &[DVec3], axis: usize, min: f64, max: f64) -> Vec<DVec3> {
+    let mut result = points.to_vec();
+    for (sign, limit) in [(1.0, min), (-1.0, -max)] {
+        let side = |point: DVec3| point[axis] * sign - limit;
+        let source = std::mem::take(&mut result);
+        for (index, &current) in source.iter().enumerate() {
+            let next = source[(index + 1) % source.len()];
+            let (a, b) = (side(current), side(next));
+            if a >= 0.0 {
+                result.push(current);
+            }
+            if (a >= 0.0) != (b >= 0.0) {
+                result.push(current.lerp(next, a / (a - b)));
+            }
+        }
+    }
+    result
+}
+
+struct Node {
+    cell: [u16; 2],
+    floor: f32,
+    ceiling: f32,
+    /// Соседи по граням `-x`, `+x`, `-z`, `+z`.
+    neighbors: [Vec<u32>; 4],
+}
+
+fn bake_layer(
+    geometry: &TileGeometry,
+    origin: DVec3,
+    margin: usize,
+    config: NavConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<BakedTile>, BakeError> {
+    let size = TILE_CELLS as f64 * f64::from(config.cell_size);
+    let mut surfaces = Vec::with_capacity(geometry.surfaces.len());
+    for triangle in &geometry.surfaces {
+        localize(triangle, origin, size, config, &mut surfaces);
+    }
+    let solids: Vec<Vec<SlopedTriangle>> = geometry
+        .solids
+        .iter()
+        .map(|solid| {
+            let mut local = Vec::with_capacity(solid.len());
+            for triangle in solid {
+                localize(triangle, origin, size, config, &mut local);
+            }
+            local
+        })
+        .collect();
+    let corner = Vec2::splat(-(margin as f32) * config.cell_size);
+    let side = SIDE as usize + 2 * margin;
+    let field = Heightfield::rasterize_window(&surfaces, &solids, corner, side, config, cancelled)?;
+    let records = field.compact(&[], config)?.records();
+    if cancelled() {
+        return Err(BakeError::Cancelled);
+    }
+    if records.len() * 2 > MAX_DETAIL_TRIANGLES {
+        return Err(BakeError::DetailTriangleBudgetExceeded);
+    }
+    let nodes = drop_small_islands(core_nodes(&records, margin, config), config);
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    build_tile(&nodes, origin.y, config).map(Some)
+}
+
+/// Два соседних пола связаны, если ступень проходима и агент помещается в общий просвет.
+fn passable(floors: [f64; 2], ceilings: [f64; 2], config: NavConfig) -> bool {
+    let clearance = ceilings[0].min(ceilings[1]) - floors[0].max(floors[1]);
+    (floors[0] - floors[1]).abs() <= f64::from(config.max_climb) + HEIGHT_EPSILON
+        && clearance + f64::from(config.cell_height) * 0.51 + HEIGHT_EPSILON
+            >= f64::from(config.agent_height)
+}
+
+fn core_nodes(records: &[CompactSpanRecord], margin: usize, config: NavConfig) -> Vec<Node> {
+    let core = margin..margin + SIDE as usize;
+    let mut nodes: Vec<Node> = records
+        .iter()
+        .filter(|record| core.contains(&record.cell_x) && core.contains(&record.cell_z))
+        .map(|record| Node {
+            cell: [
+                (record.cell_x - margin) as u16,
+                (record.cell_z - margin) as u16,
+            ],
+            floor: record.floor,
+            ceiling: record.ceiling,
+            neighbors: Default::default(),
+        })
+        .collect();
+    let rows = cell_starts(&nodes);
+    for index in 0..nodes.len() {
+        let [x, z] = nodes[index].cell;
+        for (side, next) in [(1, [x + 1, z]), (3, [x, z + 1])] {
+            if next[0] == SIDE || next[1] == SIDE {
+                continue;
+            }
+            let key = usize::from(next[1]) * usize::from(SIDE) + usize::from(next[0]);
+            for other in rows[key]..rows[key + 1] {
+                let (a, b) = (&nodes[index], &nodes[other as usize]);
+                if passable(
+                    [a.floor.into(), b.floor.into()],
+                    [a.ceiling.into(), b.ceiling.into()],
+                    config,
+                ) {
+                    nodes[index].neighbors[side].push(other);
+                    nodes[other as usize].neighbors[side - 1].push(index as u32);
+                }
+            }
+        }
+    }
+    nodes
+}
+
+/// Начала клеток в списке узлов, упорядоченном по строкам.
+fn cell_starts(nodes: &[Node]) -> Vec<u32> {
+    let mut rows = vec![0_u32; usize::from(SIDE) * usize::from(SIDE) + 1];
+    for node in nodes {
+        rows[usize::from(node.cell[1]) * usize::from(SIDE) + usize::from(node.cell[0]) + 1] += 1;
+    }
+    for index in 1..rows.len() {
+        rows[index] += rows[index - 1];
+    }
+    rows
+}
+
+/// Убирает связные куски меньше `region_min_size`. Кусок у грани плитки может продолжаться у
+/// соседа и остаётся.
+fn drop_small_islands(nodes: Vec<Node>, config: NavConfig) -> Vec<Node> {
+    let mut state = vec![0_u8; nodes.len()];
+    let mut queue = VecDeque::new();
+    for start in 0..nodes.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        queue.push_back(start as u32);
+        let mut island = Vec::new();
+        let mut on_border = false;
+        while let Some(index) = queue.pop_front() {
+            let node = &nodes[index as usize];
+            on_border |= node.cell.iter().any(|&cell| cell == 0 || cell + 1 == SIDE);
+            island.push(index);
+            for &next in node.neighbors.iter().flatten() {
+                if state[next as usize] == 0 {
+                    state[next as usize] = 1;
+                    queue.push_back(next);
+                }
+            }
+        }
+        if !on_border && island.len() < config.region_min_size as usize {
+            for index in island {
+                state[index as usize] = 2;
+            }
+        }
+    }
+    let mut remap = vec![EMPTY; nodes.len()];
+    let mut count = 0;
+    for (index, state) in state.iter().enumerate() {
+        if *state == 1 {
+            remap[index] = count;
+            count += 1;
+        }
+    }
+    nodes
+        .into_iter()
+        .zip(state)
+        .filter(|(_, state)| *state == 1)
+        .map(|(mut node, _)| {
+            for next in node.neighbors.iter_mut().flatten() {
+                *next = remap[*next as usize];
+            }
+            node
+        })
+        .collect()
+}
+
+/// Покрывает узлы прямоугольниками: сосед справа и сверху берётся только по связям узлов, поэтому
+/// прямоугольник не переходит на другой этаж.
+fn cover(nodes: &[Node], config: NavConfig) -> Result<(Vec<Vec<u32>>, Vec<u32>), BakeError> {
+    let step = 2.0 * config.cell_height + HEIGHT_EPSILON as f32;
+    let max_side = (config.edge_max_len / config.cell_size + 1.0e-3)
+        .floor()
+        .clamp(1.0, f32::from(SIDE)) as usize;
+    let mut owner = vec![EMPTY; nodes.len()];
+    let mut rectangles: Vec<Vec<u32>> = Vec::new();
+    let near = |from: u32, side: usize| {
+        let node = &nodes[from as usize];
+        node.neighbors[side]
+            .iter()
+            .copied()
+            .map(|next| ((nodes[next as usize].floor - node.floor).abs(), next))
+            .filter(|(distance, _)| *distance <= step)
+            .min_by(|left, right| left.0.total_cmp(&right.0))
+            .map(|(_, next)| next)
+    };
+    for start in 0..nodes.len() as u32 {
+        if owner[start as usize] != EMPTY {
+            continue;
+        }
+        let free = |node: &u32| owner[*node as usize] == EMPTY;
+        let mut row = vec![start];
+        while row.len() < max_side
+            && let Some(next) = near(row[row.len() - 1], 1).filter(free)
+        {
+            row.push(next);
+        }
+        let width = row.len();
+        let mut cells = row.clone();
+        while cells.len() / width < max_side {
+            let above: Option<Vec<u32>> =
+                row.iter().map(|&node| near(node, 3).filter(free)).collect();
+            let Some(above) = above.filter(|above| {
+                above
+                    .windows(2)
+                    .all(|pair| near(pair[0], 1) == Some(pair[1]))
+            }) else {
+                break;
+            };
+            cells.extend_from_slice(&above);
+            row = above;
+        }
+        for &node in &cells {
+            owner[node as usize] = rectangles.len() as u32;
+        }
+        cells.push(width as u32);
+        rectangles.push(cells);
+        if rectangles.len() > MAX_NAV_POLYGONS {
+            return Err(BakeError::PolygonBudgetExceeded);
+        }
+    }
+    Ok((rectangles, owner))
+}
+
+struct Rectangle {
+    min: [u16; 2],
+    width: usize,
+    floors: Vec<f32>,
+}
+
+impl Rectangle {
+    fn depth(&self) -> usize {
+        self.floors.len() / self.width
+    }
+
+    /// Высота угла — среднее клеток прямоугольника, касающихся угла.
+    fn corner(&self, x: usize, z: usize) -> f32 {
+        let mut sum = 0.0;
+        let mut count = 0;
+        for row in z.saturating_sub(1)..=z.min(self.depth() - 1) {
+            for column in x.saturating_sub(1)..=x.min(self.width - 1) {
+                sum += self.floors[row * self.width + column];
+                count += 1;
+            }
+        }
+        sum / count as f32
+    }
+
+    fn poly(&self) -> Poly {
+        let (width, depth) = (self.width, self.depth());
+        Poly {
+            min: self.min,
+            max: [self.min[0] + width as u16, self.min[1] + depth as u16],
+            y: [
+                self.corner(0, 0),
+                self.corner(width, 0),
+                self.corner(width, depth),
+                self.corner(0, depth),
+            ],
+        }
+    }
+}
+
+fn build_tile(nodes: &[Node], base_y: f64, config: NavConfig) -> Result<BakedTile, BakeError> {
+    let (rectangles, mut owner) = cover(nodes, config)?;
+    // Полигоны одной компоненты идут подряд.
+    let component = polygon_components(nodes, &owner, rectangles.len());
+    let mut order: Vec<u32> = (0..rectangles.len() as u32).collect();
+    order.sort_by_key(|&poly| component[poly as usize]);
+    let mut rank = vec![0_u32; order.len()];
+    for (index, &poly) in order.iter().enumerate() {
+        rank[poly as usize] = index as u32;
+    }
+    for poly in &mut owner {
+        *poly = rank[*poly as usize];
+    }
+    let mut tile = NavTile::default();
+    let mut detail = Vec::new();
+    for &index in &order {
+        let (width, cells) = rectangles[index as usize]
+            .split_last()
+            .expect("a rectangle stores its width last");
+        let rectangle = Rectangle {
+            min: nodes[cells[0] as usize].cell,
+            width: *width as usize,
+            floors: cells
+                .iter()
+                .map(|&node| nodes[node as usize].floor)
+                .collect(),
+        };
+        let id = component[index as usize];
+        if tile.components.len() == id as usize {
+            tile.components.push(TileComponent {
+                first_poly: tile.polys.len() as u32,
+                polys: 0,
+                first_entry: 0,
+                entries: 0,
+                first_hop: 0,
+            });
+        }
+        tile.components[id as usize].polys += 1;
+        tile.polys.push(rectangle.poly());
+        for z in 0..=rectangle.depth() {
+            for x in 0..=rectangle.width {
+                detail.push(rectangle.corner(x, z));
+            }
+        }
+    }
+    tile.portals = portals(nodes, &owner);
+    if !tile.index_links() {
+        return Err(BakeError::PolygonBudgetExceeded);
+    }
+
+    let (entries, borders) = entries(nodes, &owner, &mut tile, base_y);
+    let mut costs = Vec::new();
+    connect_entries(&mut tile, &entries, config, &mut costs)?;
+    let heights = tile.polys.iter().flat_map(|poly| poly.y);
+    Ok(BakedTile {
+        base_y,
+        min_y: heights.clone().fold(f32::INFINITY, f32::min),
+        max_y: heights.fold(f32::NEG_INFINITY, f32::max),
+        tile,
+        detail,
+        borders,
+        entries,
+        costs,
+    })
+}
+
+/// Номера компонент по возрастанию первого полигона.
+fn polygon_components(nodes: &[Node], owner: &[u32], count: usize) -> Vec<u32> {
+    let mut sets = DisjointSets::new(count);
+    for (index, node) in nodes.iter().enumerate() {
+        for &next in node.neighbors[1].iter().chain(&node.neighbors[3]) {
+            sets.union(owner[index], owner[next as usize]);
+        }
+    }
+    sets.labels()
+}
+
+fn portals(nodes: &[Node], owner: &[u32]) -> Vec<Portal> {
+    let mut cells = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        for (axis, side) in [(0_usize, 1), (1, 3)] {
+            for &next in &node.neighbors[side] {
+                let (a, b) = (owner[index], owner[next as usize]);
+                if a != b {
+                    let start = node.cell[1 - axis];
+                    cells.push(Portal {
+                        a,
+                        b,
+                        axis: axis as u8,
+                        line: node.cell[axis] + 1,
+                        start,
+                        end: start + 1,
+                    });
+                }
+            }
+        }
+    }
+    cells.sort_unstable();
+    let mut portals: Vec<Portal> = Vec::new();
+    for cell in cells {
+        match portals.last_mut() {
+            Some(last)
+                if (last.a, last.b, last.axis, last.line)
+                    == (cell.a, cell.b, cell.axis, cell.line)
+                    && last.end >= cell.start =>
+            {
+                last.end = cell.end;
+            }
+            _ => portals.push(cell),
+        }
+    }
+    portals
+}
+
+/// Делит граничные клетки на входы и заполняет их участки в плитке. Соседние клетки одного входа
+/// связаны, поэтому вдоль входа можно пройти, не выходя из плитки.
+fn entries(
+    nodes: &[Node],
+    owner: &[u32],
+    tile: &mut NavTile,
+    base_y: f64,
+) -> (Vec<EntryInfo>, [Vec<BorderCell>; 4]) {
+    struct Run {
+        component: u32,
+        side: u8,
+        cells: Vec<u32>,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for side in 0..4_u8 {
+        let axis = usize::from(side / 2);
+        let line = if side % 2 == 0 { 0 } else { SIDE - 1 };
+        let mut border: Vec<u32> = (0..nodes.len() as u32)
+            .filter(|&node| nodes[node as usize].cell[axis] == line)
+            .collect();
+        border.sort_by_key(|&node| nodes[node as usize].cell[1 - axis]);
+        let mut run_of = HashMap::<u32, usize>::new();
+        for node in border {
+            let cell = nodes[node as usize].cell[1 - axis];
+            let previous = nodes[node as usize].neighbors[if axis == 0 { 2 } else { 0 }]
+                .iter()
+                .find_map(|previous| {
+                    let run = *run_of.get(previous)?;
+                    (runs[run].cells.last() == Some(previous)).then_some(run)
+                })
+                .filter(|_| !cell.is_multiple_of(ENTRY_CELLS));
+            let run = previous.unwrap_or_else(|| {
+                runs.push(Run {
+                    component: tile.component_of(owner[node as usize]),
+                    side,
+                    cells: Vec::new(),
+                });
+                runs.len() - 1
+            });
+            runs[run].cells.push(node);
+            run_of.insert(node, run);
+        }
+    }
+    runs.sort_by_key(|run| run.component);
+    let mut borders: [Vec<BorderCell>; 4] = Default::default();
+    let mut entries = Vec::with_capacity(runs.len());
+    for (index, run) in runs.iter().enumerate() {
+        let along = |node: u32| nodes[node as usize].cell[usize::from(1 - run.side / 2)];
+        let start = along(run.cells[0]);
+        for &node in &run.cells {
+            let cell = along(node);
+            let poly = owner[node as usize];
+            match tile.edges.last_mut() {
+                Some(edge) if edge.entry == index as u32 && edge.poly == poly => {
+                    edge.end = cell + 1;
+                }
+                _ => tile.edges.push(Edge {
+                    entry: index as u32,
+                    poly,
+                    start: cell,
+                    end: cell + 1,
+                }),
+            }
+            borders[usize::from(run.side)].push(BorderCell {
+                cell,
+                entry: index as u32,
+                floor: base_y + f64::from(nodes[node as usize].floor),
+                ceiling: base_y + f64::from(nodes[node as usize].ceiling),
+            });
+        }
+        entries.push(EntryInfo {
+            component: run.component,
+            side: run.side,
+            start,
+            end: start + run.cells.len() as u16,
+            y: nodes[run.cells[run.cells.len() / 2] as usize].floor,
+        });
+        tile.components[run.component as usize].entries += 1;
+    }
+    let mut first = 0;
+    for component in &mut tile.components {
+        component.first_entry = first;
+        first += component.entries;
+    }
+    for border in &mut borders {
+        border.sort_by_key(|cell| (cell.cell, cell.entry));
+    }
+    (entries, borders)
+}
+
+/// Середина входа на границе плитки, в клетках.
+pub(super) fn entry_point(entry: &EntryInfo) -> DVec2 {
+    let middle = f64::from(entry.start + entry.end) * 0.5;
+    let line = if entry.side % 2 == 0 {
+        0.0
+    } else {
+        f64::from(SIDE)
+    };
+    if entry.side < 2 {
+        DVec2::new(line, middle)
+    } else {
+        DVec2::new(middle, line)
+    }
+}
+
+/// Строит деревья переходов ко входам и длины путей между входами компоненты.
+fn connect_entries(
+    tile: &mut NavTile,
+    entries: &[EntryInfo],
+    config: NavConfig,
+    costs: &mut Vec<u16>,
+) -> Result<(), BakeError> {
+    let mut hops = 0;
+    for component in &mut tile.components {
+        component.first_hop = hops as u32;
+        hops += component.entries as usize * component.polys as usize;
+        if hops > MAX_TILE_HOPS {
+            return Err(BakeError::TileTooComplex);
+        }
+    }
+    tile.hops = vec![ARRIVED; hops];
+    let height = 1.0 / f64::from(config.cell_size);
+    for component in tile.components.clone() {
+        let range = component.first_entry..component.first_entry + component.entries;
+        for entry in range.clone() {
+            let info = &entries[entry as usize];
+            let tree = entry_tree(tile, component, entry, entry_point(info), height);
+            let start = component.first_hop as usize
+                + (entry - component.first_entry) as usize * component.polys as usize;
+            tile.hops[start..start + tree.len()].copy_from_slice(&tree);
+        }
+        for low in range.clone() {
+            for high in low + 1..range.end {
+                let length = entry_distance(tile, entries, low, high, height);
+                costs.push((length * COST_SCALE).ceil().min(f64::from(u16::MAX)) as u16);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn center(poly: &Poly, height: f64) -> DVec3 {
+    let middle = (poly.low() + poly.high()) * 0.5;
+    DVec3::new(middle.x, poly.height(middle) * height, middle.y)
+}
+
+/// Кратчайшие переходы от каждого полигона компоненты к входу.
+fn entry_tree(
+    tile: &NavTile,
+    component: TileComponent,
+    entry: u32,
+    target: DVec2,
+    height: f64,
+) -> Vec<u16> {
+    let mut best = vec![f64::INFINITY; component.polys as usize];
+    let mut hop = vec![ARRIVED; component.polys as usize];
+    let mut open = BinaryHeap::new();
+    for edge in tile.entry_edges(entry) {
+        let poly = &tile.polys[edge.poly as usize];
+        let point = target.clamp(poly.low(), poly.high());
+        let cost = point.distance(target);
+        let index = (edge.poly - component.first_poly) as usize;
+        if cost < best[index] {
+            best[index] = cost;
+            open.push(Reverse((cost.to_bits(), edge.poly)));
+        }
+    }
+    while let Some(Reverse((cost, poly))) = open.pop() {
+        let cost = f64::from_bits(cost);
+        if cost > best[(poly - component.first_poly) as usize] {
+            continue;
+        }
+        for &link in tile.links(poly) {
+            let portal = &tile.portals[link as usize];
+            let next = if portal.a == poly { portal.b } else { portal.a };
+            let next_poly = &tile.polys[next as usize];
+            let middle = Side::of(portal, true).middle();
+            let gate = DVec3::new(middle.x, next_poly.height(middle) * height, middle.y);
+            let candidate = cost
+                + center(&tile.polys[poly as usize], height).distance(gate)
+                + gate.distance(center(next_poly, height));
+            let index = (next - component.first_poly) as usize;
+            if candidate < best[index] {
+                best[index] = candidate;
+                hop[index] =
+                    tile.links(next)
+                        .iter()
+                        .position(|&other| other == link)
+                        .expect("a portal is listed for both polygons") as u16;
+                open.push(Reverse((candidate.to_bits(), next)));
+            }
+        }
+    }
+    hop
+}
+
+fn entry_distance(tile: &NavTile, entries: &[EntryInfo], from: u32, to: u32, height: f64) -> f64 {
+    let ends = [from, to].map(|entry| entry_point(&entries[entry as usize]));
+    let edges = tile.entry_edges(from);
+    let middle = (entries[from as usize].start + entries[from as usize].end) / 2;
+    let poly = edges[edges.partition_point(|edge| edge.end <= middle)].poly;
+    let heights = [from, to].map(|entry| f64::from(entries[entry as usize].y));
+    tile_length(tile, poly, to, ends, heights, height)
+}
+
+/// Длина пути внутри плитки от точки полигона до середины входа, в клетках.
+pub(super) fn tile_length(
+    tile: &NavTile,
+    mut poly: u32,
+    entry: u32,
+    ends: [DVec2; 2],
+    heights: [f64; 2],
+    height: f64,
+) -> f64 {
+    let mut sides = Vec::new();
+    while let Some(portal) = tile.hop(poly, entry) {
+        sides.push(Side::of(portal, portal.a == poly));
+        poly = if portal.a == poly { portal.b } else { portal.a };
+    }
+    let rise = (heights[1] - heights[0]) * height;
+    polyline_length(ends[0], ends[1], &sides).hypot(rise)
+}
+
+struct DisjointSets(Vec<u32>);
+
+impl DisjointSets {
+    fn new(count: usize) -> Self {
+        Self((0..count as u32).collect())
+    }
+
+    fn root(&mut self, mut index: u32) -> u32 {
+        while self.0[index as usize] != index {
+            self.0[index as usize] = self.0[self.0[index as usize] as usize];
+            index = self.0[index as usize];
+        }
+        index
+    }
+
+    /// Корнем остаётся меньший номер.
+    fn union(&mut self, a: u32, b: u32) {
+        let (a, b) = (self.root(a), self.root(b));
+        self.0[a.max(b) as usize] = a.min(b);
+    }
+
+    fn labels(&mut self) -> Vec<u32> {
+        let mut labels = vec![EMPTY; self.0.len()];
+        let mut count = 0;
+        for index in 0..self.0.len() as u32 {
+            let root = self.root(index);
+            if root == index {
+                labels[index as usize] = count;
+                count += 1;
+            } else {
+                labels[index as usize] = labels[root as usize];
+            }
+        }
+        labels
+    }
+}
+
+type Row = BTreeMap<i64, Vec<(u32, [Vec<BorderCell>; 4])>>;
+
+/// Собирает индекс и связывает грани; хранит границы только двух последних рядов.
+struct Stitcher {
+    config: NavConfig,
+    index: NavIndex,
+    row: i64,
+    previous: Row,
+    current: Row,
+}
+
+impl Stitcher {
+    fn new(config: NavConfig) -> Self {
+        Self {
+            config,
+            index: NavIndex::default(),
+            row: i64::MIN,
+            previous: Row::new(),
+            current: Row::new(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        x: i64,
+        z: i64,
+        sections: [super::Section; 2],
+        baked: BakedTile,
+    ) -> Result<(), BakeError> {
+        if z != self.row {
+            let finished = std::mem::take(&mut self.current);
+            self.previous = if self.row.checked_add(1) == Some(z) {
+                finished
+            } else {
+                Row::new()
+            };
+            self.row = z;
+        }
+        let first_entry = self.index.entries.len() as u32;
+        let first_component = self.index.components.len() as u32;
+        let tile = self.index.tiles.len() as u32;
+        self.index.tiles.push(TileInfo {
+            x,
+            z,
+            base_y: baked.base_y,
+            min_y: baked.min_y,
+            max_y: baked.max_y,
+            nav: sections[0],
+            detail: sections[1],
+            polys: baked.tile.polys.len() as u32,
+            first_component,
+            components: baked.tile.components.len() as u32,
+            first_entry,
+        });
+        let mut first_cost = self.index.costs.len();
+        for component in &baked.tile.components {
+            let polys =
+                &baked.tile.polys[component.first_poly as usize..][..component.polys as usize];
+            let mut min = [SIDE; 2];
+            let mut max = [0; 2];
+            for poly in polys {
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(poly.min[axis]);
+                    max[axis] = max[axis].max(poly.max[axis]);
+                }
+            }
+            self.index.components.push(ComponentInfo {
+                tile,
+                island: 0,
+                min,
+                max,
+                first_entry: first_entry + component.first_entry,
+                entries: component.entries,
+                first_cost: first_cost as u32,
+            });
+            first_cost += triangle_len(component.entries);
+        }
+        self.index.costs.extend_from_slice(&baked.costs);
+        self.index
+            .entries
+            .extend(baked.entries.iter().map(|entry| EntryInfo {
+                component: entry.component + first_component,
+                ..*entry
+            }));
+        let links = &mut self.index.links;
+        for (first, borders) in self.current.get(&(x - 1)).into_iter().flatten() {
+            stitch(
+                links,
+                [*first, first_entry],
+                &borders[1],
+                &baked.borders[0],
+                self.config,
+            );
+        }
+        for (first, borders) in self.previous.get(&x).into_iter().flatten() {
+            stitch(
+                links,
+                [*first, first_entry],
+                &borders[3],
+                &baked.borders[2],
+                self.config,
+            );
+        }
+        self.current
+            .entry(x)
+            .or_default()
+            .push((first_entry, baked.borders));
+        if self.index.memory() > MAX_INDEX_BYTES {
+            return Err(BakeError::IndexTooLarge);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<NavIndex, BakeError> {
+        if self.index.tiles.is_empty() {
+            return Err(BakeError::EmptyGeometry);
+        }
+        let mut sets = DisjointSets::new(self.index.components.len());
+        for link in &self.index.links {
+            let component = |entry: u32| self.index.entries[entry as usize].component;
+            sets.union(component(link.a), component(link.b));
+        }
+        for (component, island) in self.index.components.iter_mut().zip(sets.labels()) {
+            component.island = island;
+        }
+        Ok(self.index)
+    }
+}
+
+/// Связывает клетки по обе стороны грани `low | high` и собирает их в отрезки.
+fn stitch(
+    links: &mut Vec<Link>,
+    first: [u32; 2],
+    low: &[BorderCell],
+    high: &[BorderCell],
+    config: NavConfig,
+) {
+    let mut cells = Vec::new();
+    let mut from = 0;
+    for a in low {
+        while high.get(from).is_some_and(|b| b.cell < a.cell) {
+            from += 1;
+        }
+        for b in high[from..].iter().take_while(|b| b.cell == a.cell) {
+            if passable([a.floor, b.floor], [a.ceiling, b.ceiling], config) {
+                cells.push(Link {
+                    a: first[0] + a.entry,
+                    b: first[1] + b.entry,
+                    start: a.cell,
+                    end: a.cell + 1,
+                });
+            }
+        }
+    }
+    cells.sort_unstable();
+    let begin = links.len();
+    for cell in cells {
+        match links[begin..].last_mut() {
+            Some(last) if (last.a, last.b, last.end) == (cell.a, cell.b, cell.start) => {
+                last.end = cell.end;
+            }
+            _ => links.push(cell),
+        }
+    }
+}
+
+/// Плитки, которых касается проекция треугольника; `None`, если их больше `limit`.
+pub fn triangle_tiles(
+    triangle: &[DVec3; 3],
+    config: NavConfig,
+    limit: usize,
+) -> Option<Vec<[i64; 2]>> {
+    let size = TILE_CELLS as f64 * f64::from(config.cell_size);
+    let slack = f64::from(config.cell_size) * 1.0e-3;
+    let range = |points: &[DVec3], axis: usize| {
+        let values = points.iter().map(|point| point[axis]);
+        let low = values.clone().fold(f64::INFINITY, f64::min) - slack;
+        let high = values.fold(f64::NEG_INFINITY, f64::max) + slack;
+        ((low / size).floor(), (high / size).floor())
+    };
+    let (first, last) = range(triangle, 2);
+    let mut tiles = Vec::new();
+    // Неконечные границы тоже не помещаются.
+    if (last - first).is_nan() || last - first >= limit as f64 {
+        return None;
+    }
+    for z in first as i64..=last as i64 {
+        let row = clip(
+            triangle,
+            2,
+            z as f64 * size - slack,
+            (z + 1) as f64 * size + slack,
+        );
+        if row.is_empty() {
+            continue;
+        }
+        let (start, end) = range(&row, 0);
+        if (end - start).is_nan() || end - start >= (limit - tiles.len()) as f64 {
+            return None;
+        }
+        tiles.extend((start as i64..=end as i64).map(|x| [x, z]));
+    }
+    Some(tiles)
+}

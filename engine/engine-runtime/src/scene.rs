@@ -8,7 +8,7 @@ use engine_animation::PaletteRemap;
 use engine_assets::lit::{LitMap, LitTexture, SLOTS};
 use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
-use engine_nav::NavGraph;
+use engine_nav::NavMap;
 use engine_physics::{
     ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsSceneDesc, PhysicsSceneSync, ShapeCache,
     StepDriver,
@@ -377,7 +377,7 @@ pub(crate) struct PreparedScene {
     pub render_assets: PreparedRenderAssets,
     pub physics_shapes: ShapeCache,
     /// Навигационная сетка; `None`, если сцена её не использует или файл непригоден.
-    pub navigation: Option<Arc<NavGraph>>,
+    pub navigation: Option<Arc<NavMap>>,
     pub prefabs: PreparedPrefabs,
     /// Документы `.rveui` сцены и быстрых префабов с их ассетами.
     pub ui: PreparedUi,
@@ -1010,22 +1010,19 @@ fn prepare_scene_with_loaders_interruptible(
     })
 }
 
-/// Читает `.rvenav` рядом со сценой. Непригодная сетка не мешает загрузке: в лог идёт
+/// Открывает `.rvenav` рядом со сценой: малую сетку читает целиком, плитки большой подгружаются по
+/// запросам. Непригодная сетка не мешает загрузке: в лог идёт
 /// предупреждение, а запросы пути возвращают ошибку. Хеш входов сверяется только с исходными
 /// файлами проекта; в релизной сборке его гарантирует `rve-build`.
 fn load_navigation(
     resources: &ResourceHandle,
     scene_path: &str,
     prepared: &PreparedScene,
-) -> Option<Arc<NavGraph>> {
+) -> Option<Arc<NavMap>> {
     prepared.world.navigation()?;
     let sidecar = engine_nav_scene::sidecar_path(Path::new(scene_path))?;
     let sidecar = sidecar.to_string_lossy();
-    let load = || -> Result<NavGraph, String> {
-        let bytes = resources
-            .read_all(&sidecar)
-            .and_then(|request| request.wait())
-            .map_err(|error| error.to_string())?;
+    let load = || -> Result<NavMap, String> {
         let expected = if *resources.source_mode() == SourceMode::Registry {
             None
         } else {
@@ -1051,10 +1048,11 @@ fn load_navigation(
             .map_err(|error| error.to_string())?;
             Some(hash)
         };
-        engine_nav_scene::load(&bytes, expected).map_err(|error| error.to_string())
+        engine_nav_scene::open_resource(resources, &sidecar, expected)
+            .map_err(|error| error.to_string())
     };
     match load() {
-        Ok(graph) => Some(Arc::new(graph)),
+        Ok(map) => Some(Arc::new(map)),
         Err(error) => {
             log::warn!(
                 "[navigation] {sidecar}: {error}; bake the scene in the editor to use path queries"

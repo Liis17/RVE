@@ -179,7 +179,7 @@ fn prepare_play_scene(
         |label| project.read_text(label),
         &project.assets,
     )?;
-    if let Err(warning) = scene.load_navigation(project.assets_dir.root(), editor_scene.terrains())
+    if let Err(warning) = scene.load_navigation(&project.resource_handle(), editor_scene.terrains())
     {
         warnings.push(warning);
     }
@@ -2269,7 +2269,7 @@ impl EditorApp {
             let model_geometry =
                 PlaySession::load_model_geometry(&world, &prefabs, &project.assets)?;
             let navigation = crate::nav_bake::load_for_play(
-                project.assets_dir.root(),
+                &project.resource_handle(),
                 scene_path.as_ref().map(VirtualPath::as_str),
                 &world,
                 &model_geometry,

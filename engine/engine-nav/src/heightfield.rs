@@ -42,6 +42,8 @@ pub struct Heightfield {
 #[derive(Clone, Copy, Debug)]
 struct CompactSpan {
     floor: f32,
+    /// Низ следующего препятствия; бесконечность, если сверху ничего нет.
+    ceiling: f32,
 }
 
 /// Компактные проходимые spans после фильтров, статических исключений и эрозии.
@@ -59,6 +61,23 @@ pub(crate) struct CompactSpanRecord {
     pub cell_x: usize,
     pub cell_z: usize,
     pub floor: f32,
+    pub ceiling: f32,
+}
+
+/// Треугольник и признак, что уклон его поверхности проходим.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlopedTriangle {
+    pub triangle: Triangle,
+    pub walkable: bool,
+}
+
+impl SlopedTriangle {
+    pub fn new(triangle: Triangle, config: NavConfig) -> Self {
+        Self {
+            triangle,
+            walkable: triangle.normal().y.abs() >= config.max_slope.to_radians().cos(),
+        }
+    }
 }
 
 impl Heightfield {
@@ -105,9 +124,48 @@ impl Heightfield {
             depth,
             cell_size: config.cell_size,
         };
+        let mark = |triangle: &Triangle| SlopedTriangle::new(*triangle, config);
+        let solids: Vec<Vec<SlopedTriangle>> = input
+            .solids
+            .iter()
+            .map(|solid| solid.iter().map(mark).collect())
+            .collect();
+        let surfaces: Vec<SlopedTriangle> = input.triangles.iter().map(mark).collect();
+        Self::rasterize_grid(&surfaces, &solids, grid, max, config, cancelled)
+    }
+
+    /// Растеризует геометрию в квадрат `side × side` клеток с углом `min`; части геометрии вне
+    /// квадрата не учитываются. Высоты отсчитываются от того же начала, что и геометрия.
+    pub(crate) fn rasterize_window(
+        surfaces: &[SlopedTriangle],
+        solids: &[Vec<SlopedTriangle>],
+        min: Vec2,
+        side: usize,
+        config: NavConfig,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, BakeError> {
+        let grid = RasterGrid {
+            min: Vec3::new(min.x, 0.0, min.y),
+            width: side,
+            depth: side,
+            cell_size: config.cell_size,
+        };
+        let size = side as f32 * config.cell_size;
+        let max = grid.min + Vec3::new(size, 0.0, size);
+        Self::rasterize_grid(surfaces, solids, grid, max, config, cancelled)
+    }
+
+    fn rasterize_grid(
+        surfaces: &[SlopedTriangle],
+        solids: &[Vec<SlopedTriangle>],
+        grid: RasterGrid,
+        max: Vec3,
+        config: NavConfig,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, BakeError> {
         let mut candidate_count = 0usize;
-        for triangle in all_triangles() {
-            let (x0, x1, z0, z1) = grid.triangle_range(*triangle);
+        for sloped in surfaces.iter().chain(solids.iter().flatten()) {
+            let (x0, x1, z0, z1) = grid.triangle_range(sloped.triangle);
             let cells = (x1 - x0 + 1)
                 .checked_mul(z1 - z0 + 1)
                 .ok_or(BakeError::SpanBudgetExceeded)?;
@@ -120,13 +178,11 @@ impl Heightfield {
         }
 
         let mut cells: HashMap<usize, Vec<RasterSpan>> = HashMap::new();
-        let walkable_threshold = config.max_slope.to_radians().cos();
-        let is_walkable = |triangle: &Triangle| triangle.normal().y.abs() >= walkable_threshold;
-        for triangle in input.triangles {
+        for SlopedTriangle { triangle, walkable } in surfaces {
             if cancelled() {
                 return Err(BakeError::Cancelled);
             }
-            if is_walkable(triangle) {
+            if *walkable {
                 grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
                     let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5) else {
                         return;
@@ -149,13 +205,12 @@ impl Heightfield {
                 });
             }
         }
-        for solid in input.solids {
+        for solid in solids {
             if cancelled() {
                 return Err(BakeError::Cancelled);
             }
             let mut columns = HashMap::<usize, (f32, f32)>::new();
-            for triangle in solid {
-                let walkable = is_walkable(triangle);
+            for SlopedTriangle { triangle, walkable } in solid {
                 grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
                     let Some((low, high)) = clipped_height_range(*triangle, cell_min, cell_max)
                     else {
@@ -164,7 +219,7 @@ impl Heightfield {
                     let column = columns.entry(key).or_insert((low, high));
                     column.0 = column.0.min(low);
                     column.1 = column.1.max(high);
-                    if walkable
+                    if *walkable
                         && let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5)
                     {
                         cells.entry(key).or_default().push(RasterSpan {
@@ -187,9 +242,9 @@ impl Heightfield {
             merge_spans(spans, config.cell_height * 0.51, config.max_climb);
         }
         Ok(Self {
-            bounds: Bounds { min, max },
-            width,
-            depth,
+            bounds: Bounds { min: grid.min, max },
+            width: grid.width,
+            depth: grid.depth,
             cell_size: config.cell_size,
             cell_height: config.cell_height,
             cells,
@@ -241,7 +296,10 @@ impl Heightfield {
                 }) {
                     continue;
                 }
-                compact.push(CompactSpan { floor: span.floor });
+                compact.push(CompactSpan {
+                    floor: span.floor,
+                    ceiling: span.floor + clearance,
+                });
             }
             if !compact.is_empty() {
                 compact.sort_by(|left, right| left.floor.total_cmp(&right.floor));
@@ -317,6 +375,7 @@ impl CompactHeightfield {
                     cell_x: key % self.width,
                     cell_z: key / self.width,
                     floor: span.floor,
+                    ceiling: span.ceiling,
                 })
             })
             .collect()

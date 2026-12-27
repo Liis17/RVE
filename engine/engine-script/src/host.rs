@@ -1256,8 +1256,8 @@ impl ScriptHost {
     /// Задаёт навигационную сетку текущей сцены для `rve.nav` и `ctx.navigation()`; `None` убирает
     /// прежнюю. Вызывающий код меняет её сразу после создания хоста и после успешного
     /// [`Self::replace_scene`]: старые `on_destroy` видят прежнюю сетку, новые `on_start` — новую.
-    pub fn set_navigation(&mut self, graph: Option<Arc<engine_nav::NavGraph>>) {
-        self.scene_state.borrow_mut().navigation = graph;
+    pub fn set_navigation(&mut self, map: Option<Arc<engine_nav::NavMap>>) {
+        self.scene_state.borrow_mut().navigation = map;
     }
 
     /// Имя текущей сцены: путь, с которым она загружена или на который заменена.

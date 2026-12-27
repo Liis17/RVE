@@ -1262,7 +1262,9 @@ dependencies = [
 name = "engine-nav"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "glam",
+ "log",
 ]
 
 [[package]]
@@ -1270,8 +1272,11 @@ name = "engine-nav-scene"
 version = "0.2.0"
 dependencies = [
  "blake3",
+ "engine-files",
  "engine-nav",
+ "engine-pak",
  "engine-physics",
+ "engine-resources",
  "engine-scene",
  "engine-terrain",
  "glam",
@@ -4257,6 +4262,7 @@ dependencies = [
  "engine-audio",
  "engine-files",
  "engine-gui",
+ "engine-nav",
  "engine-nav-scene",
  "engine-pak",
  "engine-physics",

@@ -163,14 +163,6 @@ impl NavMesh {
         })
     }
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, crate::NavFormatError> {
-        crate::navmesh_format::encode(self)
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::NavFormatError> {
-        crate::navmesh_format::decode(bytes)
-    }
-
     pub fn detail_triangle_count(&self) -> usize {
         self.polygons
             .iter()

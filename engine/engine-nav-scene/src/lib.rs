@@ -1,26 +1,30 @@
 //! Навигационная сетка сцены: сбор статических коллайдеров, хеш входов и запекание `.rvenav`.
 
+mod geometry;
+mod resources;
 mod shapes;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use engine_nav::{
-    BakeError, BakeInput, MAX_SPANS, NAV_FORMAT_VERSION, NavConfig, NavFormatError, NavGraph,
-    NavMesh, Triangle, bake_navmesh_cancellable,
+    BakeError, NAV_FORMAT_VERSION, NavBakeSummary, NavConfig, NavFile, NavFormatError, NavGraph,
+    NavHeader, NavMap, NavMapOptions, NavReader, bake_tiles, verify_nav_file,
 };
-use engine_physics::{
-    HeightField, Hull, ModelGeometry, PhysicsSceneError, Pose, object_world_transform,
-    primitive_collider_shape,
-};
+use engine_physics::{ModelGeometry, PhysicsSceneError};
 use engine_scene::{
     ColliderComponent, ColliderShape, RigidBodyKind, SceneNavigation, World, WorldObject,
 };
-use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, TerrainFar};
-use glam::{Mat3, Quat, Vec3};
+use engine_terrain::{ChunkCoord, Terrain, TerrainFar};
+use glam::DVec3;
+
+use geometry::SceneGeometry;
+pub use resources::open_resource;
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -29,7 +33,7 @@ pub const NAV_EXTENSION: &str = "rvenav";
 
 /// Версия алгоритма запекания. Повышается при любом изменении, от которого сетка по тем же входам
 /// получается другой: прежние файлы становятся устаревшими.
-const ALGORITHM_VERSION: u32 = 2;
+const ALGORITHM_VERSION: u32 = 3;
 
 /// Входы запекания: мир сцены и геометрия, на которую ссылаются его коллайдеры.
 #[derive(Clone, Copy)]
@@ -102,7 +106,7 @@ pub fn collider_terrains(world: &World) -> BTreeSet<String> {
         .collect()
 }
 
-/// Хеш всего, от чего зависит сетка: настройки, локальные трансформации иерархии, поля
+/// Хеш всего, от чего зависит сетка: настройки, точные локальные трансформации иерархии, поля
 /// коллайдеров, геометрия моделей и высоты тирейна. Мировые матрицы не входят: их последние биты
 /// могут различаться между платформами.
 pub fn input_hash(inputs: NavInputs<'_>) -> Result<[u8; 32], NavSceneError> {
@@ -141,7 +145,16 @@ pub fn input_hash_with_far<'a>(
         while let Some(node) = current {
             let transform = &node.transform;
             hasher.update(b"n");
-            hash_floats(&mut hasher, &transform.position.to_array());
+            if let Some(position) = world.exact_local_position(node.handle) {
+                let (sector, offset) = position.parts();
+                hasher.update(b"e");
+                for sector in sector {
+                    hasher.update(&sector.to_le_bytes());
+                }
+                hash_floats(&mut hasher, &offset);
+            } else {
+                hash_floats(&mut hasher, &transform.position.to_array());
+            }
             hash_floats(&mut hasher, &transform.rotation_deg.to_array());
             hash_floats(&mut hasher, &transform.scale.to_array());
             current = node.parent.and_then(|parent| world.object(parent));
@@ -196,25 +209,15 @@ pub fn input_hash_with_far<'a>(
     Ok(*hasher.finalize().as_bytes())
 }
 
-/// Запекает навигационную сетку сцены и записывает в неё хеш входов. `cancelled` опрашивается во
+/// Запекает навигационную сетку сцены в файл `.rvenav` с хешем входов. `cancelled` опрашивается во
 /// время работы; отмена возвращает [`BakeError::Cancelled`].
-pub fn bake(inputs: NavInputs<'_>, cancelled: &dyn Fn() -> bool) -> Result<NavMesh, NavSceneError> {
-    let world = inputs.world;
-    let settings = world.navigation().ok_or(NavSceneError::Disabled)?;
+pub fn bake(
+    inputs: NavInputs<'_>,
+    output: &mut (impl Write + Seek),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<NavBakeSummary, NavSceneError> {
+    let settings = inputs.world.navigation().ok_or(NavSceneError::Disabled)?;
     let hash = input_hash(inputs)?;
-    let models = model_index(inputs.models);
-    let mut triangles = Vec::new();
-    let mut solids = Vec::new();
-    for object in sources(world, settings) {
-        if cancelled() {
-            return Err(NavSceneError::Bake(BakeError::Cancelled));
-        }
-        collect_object(inputs, &models, object, &mut triangles, &mut solids)?;
-        // Каждый треугольник занимает хотя бы одну клетку: такой ввод заведомо превысит бюджет.
-        if triangles.len() > MAX_SPANS {
-            return Err(NavSceneError::Bake(BakeError::SpanBudgetExceeded));
-        }
-    }
     let config = NavConfig {
         cell_size: settings.cell_size,
         cell_height: settings.cell_height,
@@ -224,24 +227,47 @@ pub fn bake(inputs: NavInputs<'_>, cancelled: &dyn Fn() -> bool) -> Result<NavMe
         max_slope: settings.max_slope,
         ..NavConfig::default()
     };
-    let input = BakeInput {
-        triangles: &triangles,
-        solids: &solids,
-        exclusions: &[],
-    };
-    let mut mesh =
-        bake_navmesh_cancellable(input, config, cancelled).map_err(NavSceneError::Bake)?;
-    mesh.input_hash = hash;
-    Ok(mesh)
+    let geometry = SceneGeometry::collect(inputs, settings, config, cancelled)?;
+    bake_tiles(&geometry, config, hash, output, cancelled).map_err(NavSceneError::Bake)
 }
 
-/// Разбирает файл `.rvenav`. С `expected_hash` файл, запечённый по другим входам, отклоняется.
+/// Разбирает небольшой файл `.rvenav` в целую сетку с нулём координат в нуле мира. С
+/// `expected_hash` файл, запечённый по другим входам, отклоняется.
 pub fn load(bytes: &[u8], expected_hash: Option<[u8; 32]>) -> Result<NavGraph, NavSceneError> {
-    let mesh = NavMesh::from_bytes(bytes).map_err(NavSceneError::Format)?;
-    if expected_hash.is_some_and(|expected| expected != mesh.input_hash) {
+    let mut input = Cursor::new(bytes);
+    let file = NavFile::read(&mut input).map_err(NavSceneError::Format)?;
+    check_hash(&file.header, expected_hash)?;
+    file.read_mesh(&mut input, DVec3::ZERO)
+        .map(NavGraph::new)
+        .map_err(NavSceneError::Format)
+}
+
+/// Открывает `.rvenav` для запросов: читает индекс и, если сетка мала, её плитки. С
+/// `expected_hash` файл, запечённый по другим входам, отклоняется.
+pub fn open(
+    reader: Arc<dyn NavReader>,
+    expected_hash: Option<[u8; 32]>,
+) -> Result<NavMap, NavSceneError> {
+    let header = NavHeader::read(&*reader).map_err(NavSceneError::Format)?;
+    check_hash(&header, expected_hash)?;
+    NavMap::open(reader, header, NavMapOptions::default()).map_err(NavSceneError::Format)
+}
+
+/// Проверяет файл целиком, не загружая его в память. `Ok(false)` — файл цел, но запечён по другим
+/// входам.
+pub fn verify(
+    input: &mut (impl Read + Seek),
+    expected_hash: [u8; 32],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, NavFormatError> {
+    verify_nav_file(input, Some(expected_hash), cancelled)
+}
+
+fn check_hash(header: &NavHeader, expected: Option<[u8; 32]>) -> Result<(), NavSceneError> {
+    if expected.is_some_and(|expected| expected != header.input_hash) {
         return Err(NavSceneError::Stale);
     }
-    Ok(NavGraph::new(mesh))
+    Ok(())
 }
 
 /// Объекты, поверхность которых входит в сетку: активные, на слое из маски, неподвижные, с
@@ -275,121 +301,6 @@ fn is_stationary(world: &World, object: &WorldObject) -> bool {
         current = node.parent.and_then(|parent| world.object(parent));
     }
     true
-}
-
-fn collect_object(
-    inputs: NavInputs<'_>,
-    models: &HashMap<&str, &ModelGeometry>,
-    object: &WorldObject,
-    triangles: &mut Vec<Triangle>,
-    solids: &mut Vec<Vec<Triangle>>,
-) -> Result<(), NavSceneError> {
-    let fail = |error: PhysicsSceneError| collider_error(object, error);
-    let transform = object_world_transform(inputs.world, object.handle).map_err(fail)?;
-    if let Some(component) = &object.terrain {
-        let terrain = find_terrain(inputs, object, component.terrain.as_str())?;
-        let desc = terrain.desc();
-        for (coord, chunk) in terrain.chunks() {
-            if triangles.len() > MAX_SPANS {
-                break;
-            }
-            let field = HeightField::from_chunk(chunk, desc).map_err(|error| fail(error.into()))?;
-            let chunk_size = CHUNK_CELLS as f64 * desc.cell_size;
-            let offset = transform.pose.position.to_vec3()
-                + Vec3::new(
-                    (f64::from(coord.x) * chunk_size) as f32,
-                    (f64::from(chunk.base()) * desc.height_step) as f32,
-                    (f64::from(coord.z) * chunk_size) as f32,
-                );
-            triangles.extend(
-                field
-                    .triangles()
-                    .map(|[a, b, c]| Triangle::new(a + offset, b + offset, c + offset)),
-            );
-        }
-        return Ok(());
-    }
-    let Some(collider) = &object.collider else {
-        return Ok(());
-    };
-    let scale = transform.scale;
-    let place = Placement::new(
-        transform.pose.to_pose(),
-        Vec3::from_array(collider.offset) * scale,
-    );
-    match collider.shape {
-        ColliderShape::Box | ColliderShape::Sphere | ColliderShape::Capsule => {
-            let shape = primitive_collider_shape(collider.clone(), scale)
-                .map_err(|error| fail(error.into()))?;
-            solids.push(place.all(shapes::primitive(&shape)));
-        }
-        ColliderShape::ConvexMesh => {
-            let model = find_model(models, object)?;
-            let points = model
-                .meshes
-                .iter()
-                .flat_map(|mesh| mesh.positions.iter().map(|&position| position * scale))
-                .collect::<Vec<_>>();
-            let hull = Hull::from_points(&points).map_err(|error| fail(error.into()))?;
-            let vertices = hull.vertices();
-            solids.push(
-                place.all(
-                    hull.triangles()
-                        .iter()
-                        .map(|triangle| triangle.map(|index| vertices[index as usize])),
-                ),
-            );
-        }
-        ColliderShape::TriangleMesh => {
-            let model = find_model(models, object)?;
-            for mesh in &model.meshes {
-                let (indices, rest) = mesh.indices.as_chunks::<3>();
-                let vertex = |index: u32| mesh.positions.get(index as usize).copied();
-                for &[a, b, c] in indices {
-                    let (Some(a), Some(b), Some(c)) = (vertex(a), vertex(b), vertex(c)) else {
-                        return Err(invalid_model(object, model));
-                    };
-                    triangles.push(place.triangle([a * scale, b * scale, c * scale]));
-                }
-                if !rest.is_empty() {
-                    return Err(invalid_model(object, model));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Перевод точек коллайдера в мир так же, как это делает физика: поворот и сдвиг тела поверх
-/// размеров, в которые уже запечён масштаб.
-#[derive(Clone, Copy)]
-struct Placement {
-    rotation: Mat3,
-    position: Vec3,
-    offset: Vec3,
-}
-
-impl Placement {
-    fn new(pose: Pose, offset: Vec3) -> Self {
-        let Pose { position, rotation } = pose;
-        Self {
-            rotation: Mat3::from_quat(Quat::normalize(rotation)),
-            position,
-            offset,
-        }
-    }
-
-    fn triangle(self, points: [Vec3; 3]) -> Triangle {
-        let [a, b, c] = points.map(|point| self.position + self.rotation * (point + self.offset));
-        Triangle::new(a, b, c)
-    }
-
-    fn all(self, triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Vec<Triangle> {
-        triangles
-            .into_iter()
-            .map(|points| self.triangle(points))
-            .collect()
-    }
 }
 
 fn uses_model(collider: &ColliderComponent) -> bool {
@@ -446,7 +357,8 @@ fn invalid_model(object: &WorldObject, model: &ModelGeometry) -> NavSceneError {
 
 fn hash_floats(hasher: &mut blake3::Hasher, values: &[f32]) {
     for value in values {
-        hasher.update(&value.to_le_bytes());
+        // Ноль любого знака — одно и то же положение.
+        hasher.update(&(value + 0.0).to_le_bytes());
     }
 }
 
