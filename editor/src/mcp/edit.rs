@@ -176,7 +176,9 @@ fn select_objects(arguments: &Value, state: &mut EditorState) -> Result<Value, S
 
 fn create_object(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
     let kind_name = required_string(arguments, "kind")?;
-    let position = optional_position(arguments, "position")?.unwrap_or([0.0; 3]);
+    let position = optional_position(arguments, "position")?
+        .unwrap_or([0.0; 3])
+        .into();
     let kind = match kind_name {
         "empty" => NewObject::Empty,
         "camera" => NewObject::Camera,

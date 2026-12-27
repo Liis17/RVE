@@ -1363,7 +1363,7 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
                         .and_then(|stem| stem.rsplit('/').next())
                         .unwrap_or(name)
                         .to_owned();
-                    let position = state.camera.target.to_array();
+                    let position = crate::viewport::placement::scene_position(state.camera.target);
                     match state.edit_scene(|scene| {
                         scene.create_terrain_from_asset(
                             virtual_path,

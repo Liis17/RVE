@@ -46,6 +46,7 @@ fn camera(center: Vec3, radius: f32) -> Result<Camera, RenderError> {
 
 fn draw(mesh: MeshId, material: MaterialId) -> DrawCommand {
     DrawCommand {
+        position: None,
         layer: 0,
         mesh,
         material: Some(material),
@@ -171,6 +172,7 @@ impl ThumbnailRenderer {
         Some((
             self.viewport?,
             Frame {
+                origin: engine_scene::ViewOrigin::Absolute,
                 scene_time: 0.0,
                 wind: Default::default(),
                 clear_color: [0.035, 0.035, 0.035, 1.0],
@@ -192,6 +194,7 @@ impl ThumbnailRenderer {
                 },
                 shadow_cascades: &[],
                 lights: &[],
+                light_positions: &[],
                 local_light_shadows: &[],
                 draws: &active.draws,
                 joint_palettes: &[],
@@ -205,6 +208,7 @@ impl ThumbnailRenderer {
                 fog_volumes: &[],
                 decals: &[],
                 reflection_probes: &[],
+                probe_draws: None,
                 particle_step: 0.0,
                 ribbons: Default::default(),
             },

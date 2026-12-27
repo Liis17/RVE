@@ -138,7 +138,7 @@ fn two_mesh_slots_for_the_same_asset_have_independent_texture_pickers() {
     let id = h
         .scene_mut()
         .create_object(
-            &NewObject::Mesh(VirtualPath::parse("model.fbx").unwrap(), [0.0; 3]),
+            &NewObject::Mesh(VirtualPath::parse("model.fbx").unwrap(), [0.0; 3].into()),
             None,
         )
         .unwrap();

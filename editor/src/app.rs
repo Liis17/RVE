@@ -19,10 +19,10 @@ use crate::state::{Action, EditorState, RecoveryCopy, RecoveryPrompt, UnsavedPro
 use crate::ui;
 use crate::ui::game_view;
 use crate::ui::preferences::Preferences;
-use crate::ui::scene_view::bounding_sphere;
+use crate::ui::scene_view::object_sphere;
 use crate::viewport::camera::View;
 use crate::viewport::render::thumbnail::ThumbnailRenderer;
-use crate::viewport::render::{SceneRenderer, render_local_lights};
+use crate::viewport::render::{Panel, SceneRenderer, ViewScene};
 use egui_dock::DockState;
 use engine_console::{
     CommandCatalog, ConsoleBuffer, ConsoleLevel, ConsoleLine, install_logger, parse_command_line,
@@ -1013,7 +1013,7 @@ impl EditorApp {
         self.state.previews.clear();
         self.state.clear_lite_schemas();
         self.state.models.clear();
-        self.state.scene_pick_lod.clear();
+        self.state.shown_scene = None;
         self.state.pick_cache.clear();
         self.state.screen_shader_errors.clear();
         if let Some(texture) = self.state.material_preview_texture.take() {
@@ -2937,7 +2937,13 @@ impl EditorApp {
             state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
         });
         if let Some(pick) = self.state.pending_pick.take() {
-            pick.apply(&mut self.state, Some((&gpu.scene, &gpu.renderer)));
+            // GPU ещё хранит глубину последнего отправленного кадра Scene, к которому относится щелчок.
+            let mut depth = |uv| {
+                gpu.renderer
+                    .viewport_depth(gpu.scene.viewport, uv)
+                    .map_err(|error| error.to_string())
+            };
+            pick.apply(&mut self.state, Some(&mut depth));
         }
         // После интерфейса: правка этого кадра сразу уходит в сборку, а скрытое окно не собирает.
         if self.state.tree_preview.view.visible
@@ -3539,6 +3545,7 @@ fn render_scene_frame(
         && preview_size.is_none()
         && tree_preview.is_none()
     {
+        scene.finish_motion_frame([false; 3], false);
         return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
     }
     let scene_material_drag = if state.is_playing() || scene_size.is_none() {
@@ -3566,9 +3573,9 @@ fn render_scene_frame(
         .cloned();
     let game_camera_id = state.game_camera.clone();
     // Сетка нужна только панели Scene вне Play-режима.
-    let grid_camera_distance = scene_size
+    let grid = scene_size
         .filter(|_| !playing && state.scene_view.show_grid)
-        .map(|_| state.camera.distance);
+        .map(|_| (state.camera.eye_point(), state.camera.distance));
     let pending_frame = state.pending_frame.take();
     // Модель ещё разбирается в фоне: наведение камеры ждёт её готовности.
     let mut still_loading = None;
@@ -3638,8 +3645,8 @@ fn render_scene_frame(
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
-            .camera_of(game_camera_handle)
-            .unwrap_or(scene_frame.camera);
+            .world_camera_of(game_camera_handle)
+            .unwrap_or(scene_frame.world_camera);
         let game_settings = parts
             .world
             .camera_settings(game_camera_handle)
@@ -3664,10 +3671,7 @@ fn render_scene_frame(
                 }
                 return None;
             };
-            Some(bounding_sphere(
-                parts.world.world_matrix(object.handle)?,
-                model.bounds()?,
-            ))
+            object_sphere(parts.world, object.handle, model.bounds()?)
         });
         // Экранные шейдеры берёт камера, которую показывает Game-вид, а не активная камера сцены.
         let game_screen_shaders = parts
@@ -3732,17 +3736,14 @@ fn render_scene_frame(
             if Some(instance.path.as_str()) != path {
                 continue;
             }
-            let origin = glam::Vec3::from_array(instance.origin);
-            state.terrain_preview_segments.extend(
-                preview
-                    .outline(desc)
-                    .into_iter()
-                    .map(|segment| segment.map(|p| p + origin)),
-            );
+            state.terrain_preview_segments.push((
+                instance.position,
+                preview.outline(desc).into_iter().collect(),
+            ));
         }
     }
     // Scene и в Play смотрит камерой редактора: игровую камеру показывает только Game.
-    let scene_camera = state.camera.camera();
+    let scene_camera = state.camera.world_camera();
     let scene_settings = CameraSettings::default();
     let scene_post = state.scene_post.clone();
 
@@ -3773,11 +3774,6 @@ fn render_scene_frame(
         .iter()
         .map(engine_scene_render::reflection_probe)
         .collect();
-    let fog_volumes = scene_frame
-        .fog_volumes
-        .iter()
-        .filter_map(|instance| engine_scene_render::fog_volume(instance, fog_quality))
-        .collect::<Vec<_>>();
     let Some(parts) = state.frame_parts() else {
         // Retain particle commands when this frame has no world to consume them.
         if let Some(play) = state.play.as_mut() {
@@ -3808,7 +3804,22 @@ fn render_scene_frame(
     if let Some(camera) = &capture_camera {
         scene.sync_color_lut(renderer, parts.project, &camera.post, parts.log);
     }
-    let (local_lights, local_light_shadows) = render_local_lights(&scene_frame.local_lights);
+    // Каждый вид получает сцену в координатах около собственного глаза.
+    let scene_world = ViewScene::new(&scene_frame, scene_camera, fog_quality);
+    let game_world = ViewScene::new(&scene_frame, game_camera, fog_quality);
+    let capture_world = capture_camera
+        .as_ref()
+        .map(|camera| ViewScene::new(&scene_frame, camera.camera, fog_quality));
+    let bake_probes = [
+        (scene_size, scene.viewport),
+        (game_size, scene.game_viewport),
+    ]
+    .into_iter()
+    .zip(parts.probes.requested)
+    .any(|((size, viewport), requested)| {
+        size.is_some()
+            && (requested || renderer.probe_bake_pending(Some(viewport), &reflection_probes))
+    }) || capture_world.is_some() && !reflection_probes.is_empty();
     scene.begin_motion_frame(game_camera_handle, playing);
     scene.build_draws(
         renderer,
@@ -3824,19 +3835,34 @@ fn render_scene_frame(
         &terrain_frames,
         scene_time,
         particle_dt,
-        scene_camera,
-        game_camera,
-        grid_camera_distance,
+        &scene_world,
+        &game_world,
+        capture_world.as_ref(),
+        grid,
         parts.animation,
-        capture_camera.as_ref().map(|camera| camera.camera),
+        bake_probes,
     )?;
-    let scene_pick_lod = scene.scene_pick_lods(parts.world);
+    let shown_scene = scene_size.map(|size| scene.shown_scene(parts.world, &scene_world, size));
     scene.sync_environment(renderer, scene_frame.environment.as_ref(), parts.log)?;
     let scene_shadow_cascades = scene_size.map_or_else(Vec::new, |[width, height]| {
-        SceneRenderer::shadow_cascades(scene_camera, width, height, &scene_frame.light, has_light)
+        SceneRenderer::shadow_cascades(
+            scene_world.camera,
+            scene_world.origin(),
+            width,
+            height,
+            &scene_frame.light,
+            has_light,
+        )
     });
     let game_shadow_cascades = game_size.map_or_else(Vec::new, |[width, height]| {
-        SceneRenderer::shadow_cascades(game_camera, width, height, &scene_frame.light, has_light)
+        SceneRenderer::shadow_cascades(
+            game_world.camera,
+            game_world.origin(),
+            width,
+            height,
+            &scene_frame.light,
+            has_light,
+        )
     });
     // Viewport захвата создаётся лениво; тикет запрашивается до отрисовки, чтобы копия попала в этот кадр.
     let capture_setup = match (&capture_frame, &capture_camera) {
@@ -3851,9 +3877,10 @@ fn render_scene_frame(
         }
         _ => None,
     };
-    let capture_shadow_cascades = match (&capture_frame, &capture_camera) {
-        (Some(frame), Some(camera)) => SceneRenderer::shadow_cascades(
-            camera.camera,
+    let capture_shadow_cascades = match (&capture_frame, &capture_world) {
+        (Some(frame), Some(view)) => SceneRenderer::shadow_cascades(
+            view.camera,
+            view.origin(),
             frame.size[0],
             frame.size[1],
             &scene_frame.light,
@@ -3891,23 +3918,19 @@ fn render_scene_frame(
     let joint_palettes = scene.joint_palette_refs(parts.animation);
     let mut scene_view = scene_size.map(|[width, height]| {
         scene.frame(
-            scene_camera,
+            Panel::Scene,
+            &scene_world,
             width,
             height,
             scene_settings,
             &scene_post,
             &[],
-            &scene_frame.light,
-            &local_lights,
-            &local_light_shadows,
             has_light,
-            scene_frame.environment.as_ref(),
             &scene_shadow_cascades,
             &joint_palettes,
             true,
             scene_debug_view,
             &scene_terrain_frames,
-            &fog_volumes,
             &reflection_probes,
             scene_time,
             parts.world.wind(),
@@ -3922,23 +3945,19 @@ fn render_scene_frame(
     }
     let mut game_view = game_size.map(|[width, height]| {
         scene.frame(
-            game_camera,
+            Panel::Game,
+            &game_world,
             width,
             height,
             game_settings,
             &game_post,
             &game_screen_shaders,
-            &scene_frame.light,
-            &local_lights,
-            &local_light_shadows,
             has_light,
-            scene_frame.environment.as_ref(),
             &game_shadow_cascades,
             &joint_palettes,
             false,
             game_debug_view,
             &terrain_frames,
-            &fog_volumes,
             &reflection_probes,
             scene_time,
             parts.world.wind(),
@@ -3948,8 +3967,13 @@ fn render_scene_frame(
         frame.ui = game_ui;
     }
     // Кадр захвата: отдельный список без сетки, частицы не симулируются повторно.
-    let capture_view = match (&capture_frame, &capture_camera, capture_setup) {
-        (Some(frame), Some(camera), Some((viewport, requested))) => {
+    let capture_view = match (
+        &capture_frame,
+        &capture_camera,
+        &capture_world,
+        capture_setup,
+    ) {
+        (Some(frame), Some(camera), Some(world), Some((viewport, requested))) => {
             let [width, height] = frame.size;
             let debug_view = if camera.scene_like {
                 scene_debug_view
@@ -3957,28 +3981,23 @@ fn render_scene_frame(
                 game_debug_view
             };
             let mut view = scene.frame(
-                camera.camera,
+                Panel::Capture,
+                world,
                 width,
                 height,
                 camera.settings,
                 &camera.post,
                 &capture_screen_shaders,
-                &scene_frame.light,
-                &local_lights,
-                &local_light_shadows,
                 has_light,
-                scene_frame.environment.as_ref(),
                 &capture_shadow_cascades,
                 &joint_palettes,
                 camera.scene_like,
                 debug_view,
                 &terrain_frames,
-                &fog_volumes,
                 &reflection_probes,
                 scene_time,
                 parts.world.wind(),
             );
-            view.draws = scene.capture_draws();
             view.particle_step = 0.0;
             view.reset_history |= frame.reset_history;
             Some((viewport, requested, view))
@@ -3986,6 +4005,7 @@ fn render_scene_frame(
         _ => None,
     };
     let preview_view = preview_draw.as_ref().map(|preview| Frame {
+        origin: engine_scene::ViewOrigin::Absolute,
         scene_time: preview_time,
         wind: Default::default(),
         clear_color: [0.035, 0.04, 0.05, 1.0],
@@ -4001,6 +4021,7 @@ fn render_scene_frame(
         shadow_cascades: &[],
         light: DirectionalLight::default(),
         lights: &[],
+        light_positions: &[],
         local_light_shadows: &[],
         draws: std::slice::from_ref(&preview.draw),
         joint_palettes: &[],
@@ -4014,6 +4035,7 @@ fn render_scene_frame(
         fog_volumes: &[],
         decals: &[],
         reflection_probes: &[],
+        probe_draws: None,
         particle_step: 0.0,
         ribbons: Default::default(),
     });
@@ -4103,7 +4125,9 @@ fn render_scene_frame(
                         || (frame.wind.strength > 0.0 && renderer.draws_have_trees(frame.draws))
                         || frame.fog_volumes.iter().any(FogVolume::is_animated))
             });
-    let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);
+    let result = renderer.render_frame_with_ui_outcome(&scenes, &primitives, window_clear);
+    let submitted = matches!(result, Ok(outcome) if outcome.submitted);
+    let result = result.map(|outcome| outcome.status);
     if !reflection_probes.is_empty() {
         for (i, view) in probe_views.into_iter().enumerate() {
             if drawn.contains(&view) || state.probes.status[i].generation > 0 {
@@ -4111,10 +4135,14 @@ fn render_scene_frame(
             }
         }
     }
-    state.scene_pick_lod = scene_pick_lod;
-    if result.is_ok() {
-        scene.commit_motion_history();
+    // Щелчок относится к последней отправленной картинке Scene, пока её не сменит следующая.
+    if submitted && let Some(shown) = shown_scene {
+        state.shown_scene = Some(shown);
     }
+    scene.finish_motion_frame(
+        [scene_size.is_some(), game_size.is_some(), capture_drawn],
+        submitted,
+    );
     let presented = matches!(result, Ok(FrameStatus::Presented));
     capture::offscreen_rendered(
         state.mcp_capture.as_mut(),
@@ -4519,15 +4547,15 @@ impl WindowHandler for EditorApp {
                 .is_open(entry.slot())
                 .then(|| (object.id.clone(), entry.terrain().desc().cell_size))
         });
-        let camera = self.state.camera.eye();
+        let (origin, camera) = self.state.camera.view();
         if let Some((id, cell)) = selected
             && let Some(world) = self.state.world_mut()
             && let Some(object) = world.object_by_id(&id)
-            && let Some(matrix) = world.world_matrix(object.handle)
+            && let Some(matrix) = world.view_matrix(object.handle, origin)
         {
             self.state
                 .terrain_generate
-                .default_tile(camera, matrix, cell);
+                .default_tile(camera.position, matrix, cell);
         }
         let assets_root = self.assets_root().unwrap_or_default();
         let playing = self.state.is_playing();

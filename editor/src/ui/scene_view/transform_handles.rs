@@ -235,7 +235,7 @@ mod tests {
     use super::*;
     use crate::viewport::camera::EditorCamera;
     use crate::viewport::gizmo::{DragTarget, GizmoDrag};
-    use engine_scene::SceneTransform;
+    use engine_scene::{SceneTransform, ViewOrigin};
     use glam::Quat;
 
     fn view(yaw: f32, pitch: f32) -> View {
@@ -262,7 +262,7 @@ mod tests {
             start,
             parent_world: Mat4::IDENTITY,
             parent_rotation: Quat::IDENTITY,
-            world_position: Vec3::ZERO,
+            view_position: Vec3::ZERO,
         }]
     }
     #[test]
@@ -282,6 +282,7 @@ mod tests {
                     GizmoTool::Move,
                     handle,
                     ray(at),
+                    ViewOrigin::Absolute,
                     frame,
                     Vec3::X,
                     targets(SceneTransform::default()),
@@ -349,6 +350,7 @@ mod tests {
                         GizmoTool::Rotate,
                         part.handle,
                         ray(pts[j]),
+                        ViewOrigin::Absolute,
                         frame,
                         Vec3::X,
                         targets(SceneTransform::default()),
@@ -396,6 +398,7 @@ mod tests {
             GizmoTool::Rotate,
             GizmoHandle::Axis(0),
             ray(at),
+            ViewOrigin::Absolute,
             frame,
             Vec3::X,
             targets(SceneTransform::default()),

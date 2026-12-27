@@ -1,8 +1,8 @@
 //! Математика гизмо Move/Rotate/Scale: от положения курсора к локальной трансформации.
 
-use super::camera::Ray;
-use engine_scene::{ScenePosition, SceneTransform};
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use super::camera::{Ray, rebase};
+use engine_scene::{ScenePosition, SceneTransform, ViewOrigin};
+use glam::{DMat3, DVec3, EulerRot, Mat4, Quat, Vec3};
 
 const MIN_SCALE: f32 = 0.001;
 
@@ -131,8 +131,9 @@ pub struct DragTarget {
     pub start: SceneTransform,
     pub parent_world: Mat4,
     pub parent_rotation: Quat,
-    /// Мировое положение объекта; вокруг центра гизмо поворачиваются положения группы.
-    pub world_position: Vec3,
+    /// Положение объекта в координатах вида жеста; вокруг центра гизмо поворачиваются
+    /// положения группы.
+    pub view_position: Vec3,
 }
 
 /// Ручка плоскости задаётся номером её нормали (0 → YZ, 1 → ZX, 2 → XY).
@@ -197,21 +198,25 @@ enum Motion {
 
 /// Все значения отсчитываются от нажатия, а не от предыдущего кадра. Групповое
 /// перемещение и поворот работают в мире, масштаб у каждого объекта остаётся локальным.
+/// Координаты жеста принадлежат виду, в котором он начат: если камера перешла в другой
+/// сектор, луч переводится в него, см. [`GizmoDrag::ray_from`].
 #[derive(Clone, Debug)]
 pub struct GizmoDrag {
     pub tool: GizmoTool,
     pub handle: GizmoHandle,
     pub frame: GizmoFrame,
+    origin: ViewOrigin,
     motion: Motion,
     targets: Vec<DragTarget>,
 }
 
 impl GizmoDrag {
-    /// Используется луч Scene. Диагональ экрана задаёт жест центральной ручки Scale.
+    /// Используется луч Scene в координатах вида `origin`. Диагональ экрана задаёт жест центральной ручки Scale.
     pub fn begin(
         tool: GizmoTool,
         handle: GizmoHandle,
         ray: Ray,
+        origin: ViewOrigin,
         frame: GizmoFrame,
         screen_diagonal: Vec3,
         targets: Vec<DragTarget>,
@@ -255,8 +260,25 @@ impl GizmoDrag {
             tool,
             handle,
             frame,
+            origin,
             motion,
             targets,
+        })
+    }
+
+    /// Луч текущего вида в координатах жеста; `None`, если перенос не представим точно.
+    pub fn ray_from(&self, ray: Ray, origin: ViewOrigin) -> Option<Ray> {
+        Some(Ray {
+            origin: rebase(ray.origin, origin, self.origin)?,
+            ..ray
+        })
+    }
+
+    /// Начальный гизмо в координатах вида `origin`.
+    pub fn frame_in(&self, origin: ViewOrigin) -> Option<GizmoFrame> {
+        Some(GizmoFrame {
+            origin: rebase(self.frame.origin, self.origin, origin)?,
+            ..self.frame
         })
     }
 
@@ -326,19 +348,18 @@ impl GizmoDrag {
         factors
     }
 
+    /// `None` — луч не задаёт новой позы: остаётся последняя верная.
     pub fn update(&self, ray: Ray, step: Option<f32>) -> Option<Vec<(String, SceneTransform)>> {
-        let apply = |change: &dyn Fn(&DragTarget) -> SceneTransform| {
+        let apply = |change: &dyn Fn(&DragTarget) -> Option<SceneTransform>| {
             self.targets
                 .iter()
-                .map(|target| (target.id.clone(), change(target)))
+                .map(|target| Some((target.id.clone(), change(target)?)))
                 .collect()
         };
         match self.tool {
             GizmoTool::Move => {
                 let delta = self.move_delta(ray, step)?;
-                Some(apply(&|target| {
-                    translate(target.start, target.parent_world, delta)
-                }))
+                apply(&|target| translate(target.start, target.parent_world, delta))
             }
             GizmoTool::Rotate => {
                 let (axis, angle) = match self.motion {
@@ -357,23 +378,25 @@ impl GizmoDrag {
                     _ => return None,
                 };
                 let rotation = Quat::from_axis_angle(axis, snap(angle, step));
-                Some(apply(&|target| {
+                apply(&|target| {
                     let rotated =
                         rotate_with_parent(target.start, target.parent_rotation, rotation);
-                    let offset = target.world_position - self.frame.origin;
+                    let offset = target.view_position - self.frame.origin;
                     translate(rotated, target.parent_world, rotation * offset - offset)
-                }))
+                })
             }
             GizmoTool::Scale => {
                 let factor = self.scale_factor(ray, step)?;
                 match self.handle {
                     GizmoHandle::Axis(i) => {
-                        Some(apply(&|t| scale_snapped(t.start, i, factor, step)))
+                        apply(&|t| Some(scale_snapped(t.start, i, factor, step)))
                     }
-                    GizmoHandle::Uniform => Some(apply(&|t| SceneTransform {
-                        scale: t.start.scale.map(|v| v * factor),
-                        ..t.start
-                    })),
+                    GizmoHandle::Uniform => apply(&|t| {
+                        Some(SceneTransform {
+                            scale: t.start.scale.map(|v| v * factor),
+                            ..t.start
+                        })
+                    }),
                     _ => None,
                 }
             }
@@ -401,19 +424,56 @@ fn scale_snapped(
     result
 }
 
-/// Переносит объект на смещение, заданное в мировом пространстве. Обычная позиция складывается
-/// в `f32`, точная сохраняет части и сдвигается на то же приблизительное смещение гизмо.
-pub fn translate(start: SceneTransform, parent_world: Mat4, world_delta: Vec3) -> SceneTransform {
-    let local_delta = parent_world.inverse().transform_vector3(world_delta);
-    let single = Vec3::from_array(start.position.to_array()) + local_delta;
-    let precise = start
+/// Переносит объект на смещение, заданное в мировом пространстве. Как и Inspector, складывает
+/// позицию точно: если `f32` не передаёт результат без потерь, он хранится по частям. Оси без
+/// сдвига сохраняют прежнее значение. `None` — смещение не переводится в систему родителя.
+pub fn translate(
+    start: SceneTransform,
+    parent_world: Mat4,
+    world_delta: Vec3,
+) -> Option<SceneTransform> {
+    if world_delta == Vec3::ZERO {
+        return Some(start);
+    }
+    let axes = [
+        parent_world.x_axis,
+        parent_world.y_axis,
+        parent_world.z_axis,
+    ];
+    let inverse =
+        DMat3::from_cols_array_2d(&axes.map(|axis| axis.truncate().as_dvec3().to_array()))
+            .inverse();
+    let delta = local_delta(inverse, world_delta.as_dvec3());
+    if !delta.is_finite() {
+        return None;
+    }
+    let position = start
         .position
         .exact()
-        .filter(|_| start.position.needs_parts());
-    let position = precise
-        .and_then(|position| position.translated(local_delta.to_array().map(f64::from)))
-        .map_or_else(|| single.into(), ScenePosition::from);
-    SceneTransform { position, ..start }
+        .and_then(|position| position.translated(delta.to_array()))
+        .map_or_else(
+            || (Vec3::from_array(start.position.to_array()) + delta.as_vec3()).into(),
+            ScenePosition::from,
+        );
+    Some(SceneTransform { position, ..start })
+}
+
+/// Смещение в осях родителя. Составляющая меньше погрешности осей `f32` — след их округления, а
+/// не движение: без обнуления она меняла бы нетронутую ось точной позиции.
+fn local_delta(inverse: DMat3, world: DVec3) -> DVec3 {
+    let noise = DMat3::from_cols(
+        inverse.x_axis.abs(),
+        inverse.y_axis.abs(),
+        inverse.z_axis.abs(),
+    ) * DVec3::splat(world.abs().max_element() * 4.0 * f64::from(f32::EPSILON));
+    let local = inverse * world;
+    DVec3::from_array(std::array::from_fn(|axis| {
+        if local[axis].abs() <= noise[axis] {
+            0.0
+        } else {
+            local[axis]
+        }
+    }))
 }
 
 /// Поворачивает объект на мировое вращение, сохраняя его локальные положение и масштаб.
@@ -560,7 +620,7 @@ mod tests {
             ..SceneTransform::default()
         };
         let before = world_matrix(start, parent).w_axis.truncate();
-        let moved = translate(start, parent, Vec3::new(0.0, 0.0, 4.0));
+        let moved = translate(start, parent, Vec3::new(0.0, 0.0, 4.0)).unwrap();
         let after = world_matrix(moved, parent).w_axis.truncate();
         assert_near(after - before, Vec3::new(0.0, 0.0, 4.0));
     }
@@ -613,7 +673,7 @@ mod tests {
             start,
             parent_world: Mat4::IDENTITY,
             parent_rotation: Quat::IDENTITY,
-            world_position: Vec3::from_array(start.position.to_array()),
+            view_position: Vec3::from_array(start.position.to_array()),
         }
     }
 
@@ -643,6 +703,7 @@ mod tests {
             tool,
             GizmoHandle::Axis(i),
             ray,
+            ViewOrigin::Absolute,
             GizmoFrame {
                 origin,
                 axes,
@@ -691,30 +752,125 @@ mod tests {
         assert!((result.rotation[2] - 90.0).abs() < 1e-2);
     }
 
-    #[test]
-    fn precise_positions_move_by_the_gizmo_delta_and_survive_rotation_and_scale() {
-        let exact = |x: f64| -> ScenePosition {
-            engine_scene::WorldPosition::from_meters([x, 600.1, 0.0])
-                .unwrap()
-                .into()
-        };
-        let start = SceneTransform {
-            position: exact(10_000_000.01),
+    fn exact(x: f64, y: f64) -> ScenePosition {
+        engine_scene::WorldPosition::from_meters([x, y, 0.0])
+            .unwrap()
+            .into()
+    }
+
+    fn placed(position: ScenePosition) -> SceneTransform {
+        SceneTransform {
+            position,
             ..SceneTransform::default()
+        }
+    }
+
+    /// Позиция после записи сцены в файл и чтения обратно.
+    fn reloaded(position: ScenePosition) -> ScenePosition {
+        let text = "[[objects]]\nid='camera'\n[objects.camera]\n";
+        let mut document = engine_scene::SceneDocument::parse("gizmo.rvescene", text).unwrap();
+        document.objects[0].transform.position = position;
+        let text = document.to_toml().unwrap();
+        assert_eq!(text.contains("position_parts"), position.needs_parts());
+        let document = engine_scene::SceneDocument::parse("gizmo.rvescene", &text).unwrap();
+        document.objects[0].transform.position
+    }
+
+    #[test]
+    fn moves_are_stored_like_in_the_inspector_without_rounding_to_f32() {
+        let moved = |start: ScenePosition, delta: f32| {
+            translate(placed(start), Mat4::IDENTITY, Vec3::X * delta)
+                .unwrap()
+                .position
         };
-        let moved = translate(start, Mat4::IDENTITY, Vec3::X * 0.25);
-        assert_eq!(moved.position, exact(10_000_000.26));
-        assert_eq!(translate(start, Mat4::IDENTITY, Vec3::ZERO), start);
+        let near = moved([600.1, 0.0, 0.0].into(), 0.1);
+        assert!(near.needs_parts());
+        assert_eq!(near, exact(f64::from(600.1_f32) + f64::from(0.1_f32), 0.0));
+        let far = moved([10_000_000.0, 0.0, 0.0].into(), 0.01);
+        assert!(far.needs_parts());
+        assert_eq!(far, exact(10_000_000.01, 0.0));
+        let plain = moved([600.25, 0.0, 0.0].into(), 0.25);
+        assert_eq!(plain, [600.5, 0.0, 0.0]);
+        for position in [near, far, plain] {
+            assert_eq!(reloaded(position), position);
+        }
+    }
+
+    #[test]
+    fn precise_positions_survive_moves_rotation_scale_and_zero_shift() {
+        let start = placed(exact(10_000_000.01, 600.1));
+        let moved = translate(start, Mat4::IDENTITY, Vec3::X * 0.25).unwrap();
+        assert_eq!(moved.position, exact(10_000_000.26, 600.1));
+        assert_eq!(
+            translate(start, Mat4::IDENTITY, Vec3::ZERO),
+            Some(start),
+            "нулевой сдвиг"
+        );
         let rotated = rotate(start, Mat4::IDENTITY, Quat::from_rotation_y(1.0));
         assert_eq!(rotated.position, start.position);
         assert_eq!(scale(start, 0, 2.0).position, start.position);
-        // Обычный объект остаётся в f32: перетаскивание не создаёт position_parts.
-        let plain = SceneTransform {
-            position: [600.1, 0.0, 0.0].into(),
+    }
+
+    #[test]
+    fn moves_along_a_rotated_parent_axis_keep_the_other_axes_exact() {
+        let rotation = Quat::from_euler(EulerRot::YXZ, 0.53, -0.49, 0.33);
+        let parent = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 0.5, 3.0),
+            rotation,
+            Vec3::new(10_000_000.0, 0.0, 0.0),
+        );
+        let start = SceneTransform {
+            position: [600.1, 700.3, -900.7].into(),
             ..SceneTransform::default()
         };
-        let moved = translate(plain, Mat4::IDENTITY, Vec3::X * 0.1);
-        assert_eq!(moved.position, [600.1_f32 + 0.1, 0.0, 0.0]);
+        let before = start.position.exact().unwrap().parts();
+        for axis in 0..3 {
+            let direction = rotation * [Vec3::X, Vec3::Y, Vec3::Z][axis];
+            let moved = translate(start, parent, direction * 0.01).unwrap();
+            let after = moved.position.exact().unwrap().parts();
+            for other in (0..3).filter(|other| *other != axis) {
+                assert_eq!(after.0[other], before.0[other]);
+                assert_eq!(after.1[other], before.1[other]);
+            }
+            assert_ne!(after.1[axis], before.1[axis]);
+        }
+        // Нулевой масштаб родителя не переводит смещение в локальное: прежняя поза остаётся.
+        assert_eq!(translate(start, Mat4::ZERO, Vec3::X), None);
+    }
+
+    #[test]
+    fn a_drag_continues_in_its_own_view_after_the_camera_changes_sector() {
+        let point = |x: f64| engine_scene::WorldPoint::default().translated([x, 0.0, 0.0]);
+        let origin = |x: f64| ViewOrigin::around(point(x).exact().unwrap());
+        let (left, right) = (origin(511.0), origin(513.0));
+        let ray = |view: ViewOrigin, x: f64| Ray {
+            origin: Vec3::from_array(point(x).in_view(view).unwrap()) + Vec3::Z * 10.0,
+            direction: Vec3::NEG_Z,
+        };
+        let start = placed(exact(511.99, 0.0));
+        let frame = GizmoFrame {
+            origin: Vec3::X * 511.99,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z],
+            length: 1.0,
+        };
+        let drag = GizmoDrag::begin(
+            GizmoTool::Move,
+            GizmoHandle::Axis(0),
+            ray(left, 512.5),
+            left,
+            frame,
+            Vec3::X,
+            vec![target("a", start)],
+        )
+        .unwrap();
+        for view in [left, right] {
+            let ray = drag.ray_from(ray(view, 512.52), view).unwrap();
+            let moved = drag.update(ray, None).single();
+            let x = moved.position.exact().unwrap().to_meters()[0];
+            assert!((x - 512.01).abs() < 1e-4, "{x}");
+        }
+        let shown = drag.frame_in(right).unwrap();
+        assert!((shown.origin.x - (511.99 - 1024.0)).abs() < 1e-4);
     }
 
     #[test]
@@ -901,6 +1057,7 @@ mod tests {
             GizmoTool::Scale,
             GizmoHandle::Uniform,
             ray_at(0.0),
+            ViewOrigin::Absolute,
             frame,
             Vec3::X,
             vec![target("a", a), target("b", b)],

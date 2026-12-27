@@ -8548,7 +8548,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();
@@ -8588,7 +8591,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();
@@ -8654,7 +8660,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();
