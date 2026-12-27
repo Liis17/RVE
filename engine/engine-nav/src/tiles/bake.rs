@@ -11,7 +11,7 @@ use super::format::NavWriter;
 use super::search::{Side, polyline_length};
 use super::{
     ARRIVED, COST_SCALE, ComponentInfo, ENTRY_CELLS, Edge, EntryInfo, Link, NavIndex, NavTile,
-    Poly, Portal, SIDE, TILE_CELLS, TileComponent, TileInfo, triangle_len,
+    Poly, Portal, SIDE, TILE_CELLS, TileComponent, TileInfo, in_world, triangle_len,
 };
 use crate::heightfield::{CompactSpanRecord, Heightfield, SlopedTriangle};
 use crate::{BakeError, MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavConfig, Triangle};
@@ -92,6 +92,9 @@ pub fn bake_tiles(
     tiles.dedup();
     if tiles.is_empty() {
         return Err(BakeError::EmptyGeometry);
+    }
+    if !tiles.iter().copied().all(in_world) {
+        return Err(BakeError::InvalidGeometry);
     }
     if tiles.len() > MAX_TILES {
         return Err(BakeError::IndexTooLarge);
@@ -1175,12 +1178,13 @@ fn stitch(
     }
 }
 
-/// Плитки, которых касается проекция треугольника; `None`, если их больше `limit`.
+/// Плитки, которых касается проекция треугольника. [`BakeError::IndexTooLarge`], если их больше
+/// `limit`, [`BakeError::InvalidGeometry`], если вершины не конечны или слишком далеки.
 pub fn triangle_tiles(
     triangle: &[DVec3; 3],
     config: NavConfig,
     limit: usize,
-) -> Option<Vec<[i64; 2]>> {
+) -> Result<Vec<[i64; 2]>, BakeError> {
     let size = TILE_CELLS as f64 * f64::from(config.cell_size);
     let slack = f64::from(config.cell_size) * 1.0e-3;
     let range = |points: &[DVec3], axis: usize| {
@@ -1190,10 +1194,16 @@ pub fn triangle_tiles(
         ((low / size).floor(), (high / size).floor())
     };
     let (first, last) = range(triangle, 2);
+    let (left, right) = range(triangle, 0);
+    if !triangle.iter().all(|point| point.is_finite())
+        || !in_world([left as i64, first as i64])
+        || !in_world([right as i64, last as i64])
+    {
+        return Err(BakeError::InvalidGeometry);
+    }
     let mut tiles = Vec::new();
-    // Неконечные границы тоже не помещаются.
-    if (last - first).is_nan() || last - first >= limit as f64 {
-        return None;
+    if last - first >= limit as f64 {
+        return Err(BakeError::IndexTooLarge);
     }
     for z in first as i64..=last as i64 {
         let row = clip(
@@ -1206,10 +1216,10 @@ pub fn triangle_tiles(
             continue;
         }
         let (start, end) = range(&row, 0);
-        if (end - start).is_nan() || end - start >= (limit - tiles.len()) as f64 {
-            return None;
+        if end - start >= (limit - tiles.len()) as f64 {
+            return Err(BakeError::IndexTooLarge);
         }
         tiles.extend((start as i64..=end as i64).map(|x| [x, z]));
     }
-    Some(tiles)
+    Ok(tiles)
 }

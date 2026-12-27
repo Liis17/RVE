@@ -148,6 +148,8 @@ impl TileCache {
 struct Queued {
     key: Key,
     search: SearchFuture,
+    /// Плитка, без которой фоновый поток не может продолжить поиск.
+    missing: Option<u32>,
 }
 
 #[derive(Default)]
@@ -158,7 +160,12 @@ struct State {
     /// Плитки в очереди чтения.
     loading: HashSet<u32>,
     failed: HashSet<u32>,
+    /// Ожидающие своей очереди и отложенные до чтения плитки.
     queue: VecDeque<Queued>,
+    /// Отложенный поиск, который фоновый поток взял из очереди на один шаг; место за ним остаётся.
+    borrowed: usize,
+    /// Плитка, которой не хватило последнему поиску фонового потока.
+    missing: Option<u32>,
     /// Запросы без ответа, включая начатые на вызывающих потоках: повторно ли их спрашивали и время последнего вызова.
     requests: HashMap<Key, (bool, u64)>,
     results: HashMap<Key, (Answer, u64)>,
@@ -198,16 +205,23 @@ impl Shared {
         if state.loading.insert(tile) {
             state.wanted.push(tile);
         }
+        if self.on_worker() {
+            state.missing = Some(tile);
+        }
         Poll::Pending
     }
 
     /// Готово на фоновом потоке, а у сетки целиком в памяти — на любом.
     pub fn poll_background(&self) -> Poll<()> {
-        if self.direct || self.worker.get() == Some(&std::thread::current().id()) {
+        if self.direct || self.on_worker() {
             Poll::Ready(())
         } else {
             Poll::Pending
         }
+    }
+
+    fn on_worker(&self) -> bool {
+        self.worker.get() == Some(&std::thread::current().id())
     }
 
     /// Останавливает поиски. Поиск в очереди сам владеет `Shared`, поэтому очередь освобождается
@@ -348,7 +362,11 @@ impl NavMap {
                 break;
             }
         }
-        let dropped = self.shared.lock().enqueue(Queued { key, search });
+        let dropped = self.shared.lock().enqueue(Queued {
+            key,
+            search,
+            missing: None,
+        });
         drop(dropped);
         worker.thread().unpark();
         Err(NavQueryError::Unavailable)
@@ -400,7 +418,7 @@ impl State {
             return Some(request);
         }
         let mut dropped = None;
-        if self.queue.len() == MAX_QUEUED {
+        if self.queue.len() + self.borrowed == MAX_QUEUED {
             // Дольше всех не спрашивали: вероятно, ответ уже не нужен.
             let oldest = (0..self.queue.len())
                 .min_by_key(|&index| self.requests[&self.queue[index].key].1)
@@ -414,11 +432,19 @@ impl State {
         dropped
     }
 
-    /// Сначала запросы, которые спрашивали повторно: их ответ точно ждут.
+    /// Есть ли в очереди поиск, который можно продолжить без чтения.
+    fn has_ready(&self) -> bool {
+        self.queue.iter().any(|request| request.missing.is_none())
+    }
+
+    /// Поиск, который не ждёт чтения. Сначала запросы, которые спрашивали повторно: их ответ
+    /// точно ждут.
     fn dequeue(&mut self) -> Option<Queued> {
+        let ready = |index: &usize| self.queue[*index].missing.is_none();
         let next = (0..self.queue.len())
+            .filter(ready)
             .find(|&index| self.requests[&self.queue[index].key].0)
-            .unwrap_or(0);
+            .or_else(|| (0..self.queue.len()).find(ready))?;
         self.queue.remove(next)
     }
 
@@ -501,10 +527,16 @@ impl Worker {
                         attempt: 1,
                         not_before: now,
                     }));
-                while self.active.len() < MAX_ACTIVE
+                // Поиск, который ждёт чтения, уступает место готовому и сам остаётся в очереди.
+                while let Some(slot) = self.free_slot()
                     && let Some(request) = state.dequeue()
                 {
-                    self.active.push(request);
+                    match self.active.get_mut(slot) {
+                        Some(waiting) => {
+                            state.queue.push_back(std::mem::replace(waiting, request));
+                        }
+                        None => self.active.push(request),
+                    }
                 }
             }
             self.start_reads();
@@ -515,7 +547,7 @@ impl Worker {
             }
             {
                 let state = self.shared.lock();
-                let idle = self.active.len() < MAX_ACTIVE && !state.queue.is_empty();
+                let idle = self.free_slot().is_some() && state.has_ready();
                 if idle || state.stopped || !state.wanted.is_empty() {
                     continue;
                 }
@@ -532,6 +564,16 @@ impl Worker {
                 None => std::thread::park(),
             }
         }
+    }
+
+    /// Свободное место или место поиска, который ждёт чтения.
+    fn free_slot(&self) -> Option<usize> {
+        if self.active.len() < MAX_ACTIVE {
+            return Some(self.active.len());
+        }
+        self.active
+            .iter()
+            .position(|request| request.missing.is_some())
     }
 
     fn start_reads(&mut self) {
@@ -585,6 +627,7 @@ impl Worker {
                     drop(state);
                     // Ожидающий поиск получает плитку раньше, чем её вытеснит следующая.
                     self.poll_searches(context);
+                    self.poll_waiting(tile, context);
                 }
                 Err(_) if attempt < MAX_ATTEMPTS => {
                     self.retry(tile, attempt + 1, RETRY_DELAY * attempt);
@@ -602,6 +645,7 @@ impl Worker {
                     state.failed.insert(tile);
                     drop(state);
                     self.poll_searches(context);
+                    self.poll_waiting(tile, context);
                 }
             }
         }
@@ -618,16 +662,45 @@ impl Worker {
     fn poll_searches(&mut self, context: &mut Context<'_>) {
         let shared = &self.shared;
         self.active
-            .retain_mut(|request| match request.search.as_mut().poll(context) {
-                Poll::Pending => true,
-                Poll::Ready(answer) => {
-                    shared
-                        .lock()
-                        .finish(request.key, answer.map_err(Into::into));
-                    false
-                }
-            });
+            .retain_mut(|request| !poll_search(shared, request, context));
     }
+
+    /// Делает по шагу поисков из очереди, которые ждали `tile`.
+    fn poll_waiting(&mut self, tile: u32, context: &mut Context<'_>) {
+        loop {
+            let mut request = {
+                let mut state = self.shared.lock();
+                let waits = |request: &Queued| request.missing == Some(tile);
+                let Some(index) = state.queue.iter().position(waits) else {
+                    return;
+                };
+                state.borrowed = 1;
+                state.queue.remove(index).expect("the index was just found")
+            };
+            let done = poll_search(&self.shared, &mut request, context);
+            let mut state = self.shared.lock();
+            state.borrowed = 0;
+            if !done && !state.stopped {
+                state.queue.push_back(request);
+            } else {
+                // Поиск освобождается без блокировки.
+                drop(state);
+            }
+        }
+    }
+}
+
+/// Продолжает поиск на фоновом потоке; `true`, если ответ готов.
+fn poll_search(shared: &Shared, request: &mut Queued, context: &mut Context<'_>) -> bool {
+    shared.lock().missing = None;
+    let Poll::Ready(answer) = request.search.as_mut().poll(context) else {
+        request.missing = shared.lock().missing;
+        return false;
+    };
+    shared
+        .lock()
+        .finish(request.key, answer.map_err(Into::into));
+    true
 }
 
 fn load_tile(index: &NavIndex, tile: u32, bytes: &[u8]) -> Result<NavTile, NavFormatError> {

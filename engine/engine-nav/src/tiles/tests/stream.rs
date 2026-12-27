@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::task::{Poll, Waker};
 
@@ -17,6 +17,10 @@ struct Controlled {
 #[derive(Default)]
 struct Control {
     open: bool,
+    /// Плитки, чтение которых стоит и при открытом источнике.
+    held: HashSet<u64>,
+    /// Опросы стоящих чтений.
+    held_polls: usize,
     wakers: Vec<Waker>,
     reads: HashMap<u64, usize>,
     /// Сколько ближайших чтений плитки завершатся указанной ошибкой.
@@ -44,9 +48,14 @@ impl Controlled {
     fn release(&self) {
         let mut state = self.state.lock().unwrap();
         state.open = true;
+        state.held.clear();
         for waker in state.wakers.drain(..) {
             waker.wake();
         }
+    }
+
+    fn hold(&self, tile: usize) {
+        self.state.lock().unwrap().held.insert(self.tiles[tile]);
     }
 
     fn fail(&self, tile: usize, count: usize, error: Option<NavReadError>) {
@@ -69,7 +78,8 @@ impl NavReader for Reader {
         let is_tile = source.tiles.contains(&range.start);
         Box::pin(std::future::poll_fn(move |context| {
             let mut state = source.state.lock().unwrap();
-            if is_tile && !state.open {
+            if is_tile && (!state.open || state.held.contains(&range.start)) {
+                state.held_polls += 1;
                 state.wakers.push(context.waker().clone());
                 return Poll::Pending;
             }
@@ -214,6 +224,104 @@ fn abandoned_requests_do_not_starve_a_repeated_one() {
     }
     source.release();
     ask(&map, FROM, -TO + TO * 1.5).unwrap();
+}
+
+#[test]
+fn searches_waiting_for_one_tile_do_not_block_the_others() {
+    let last = |source: &Controlled| source.tiles.len() - 1;
+    let near = |step: usize| FROM + DVec3::X * (1.0 + step as f64 * 0.1);
+    // Чтение стоит бессрочно или источник всё время занят.
+    for busy in [false, true] {
+        let source = Controlled::new(strip(), true);
+        if busy {
+            source.fail(0, usize::MAX, Some(NavReadError::Busy));
+        } else {
+            source.hold(0);
+        }
+        let map = open_controlled(&source, STREAM);
+        // Втрое больше запросов к первой плитке, чем поисков ведётся одновременно.
+        // Повторный вызов ставит их впереди: последний запрос не обгонит их до начала работы.
+        for step in (0..12).flat_map(|step| [step, step]) {
+            let answer = map.find_path(FROM, near(step));
+            assert_eq!(answer, Err(NavQueryError::Unavailable));
+        }
+        // Последней плитки ещё нет в памяти: ответ может дать только фоновый поток.
+        let to = TO - DVec3::X * 8.0;
+        assert_eq!(map.find_path(TO, to), Err(NavQueryError::Unavailable));
+        assert_eq!(ask(&map, TO, to).unwrap().status, PathStatus::Found);
+        assert_eq!(source.reads(last(&source)), 1);
+        assert_eq!(map.stats().pending, 12);
+        if busy {
+            source.fail(0, 0, None);
+        } else {
+            assert_eq!(source.reads(0), 0);
+            // Поток спит, пока ждать больше нечего.
+            std::thread::sleep(Duration::from_millis(20));
+            let polls = source.state.lock().unwrap().held_polls;
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(source.state.lock().unwrap().held_polls, polls);
+            source.release();
+        }
+        for step in 0..12 {
+            let path = ask(&map, FROM, near(step)).unwrap();
+            assert_eq!(path.status, PathStatus::Found);
+        }
+        assert_eq!(map.stats().pending, 0);
+    }
+}
+
+#[test]
+fn a_dropped_map_releases_searches_moved_aside() {
+    let source = Controlled::new(strip(), true);
+    source.hold(0);
+    let map = open_controlled(&source, STREAM);
+    for step in (0..12).flat_map(|step| [step, step]) {
+        let to = FROM + DVec3::X * (1.0 + f64::from(step) * 0.1);
+        assert_eq!(map.find_path(FROM, to), Err(NavQueryError::Unavailable));
+    }
+    ask(&map, TO, TO - DVec3::X * 8.0).unwrap();
+    let shared = Arc::downgrade(map.shared());
+    drop(map);
+    assert!(shared.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&source), 1);
+}
+
+#[test]
+fn searches_moved_aside_keep_their_progress_with_a_small_cache() {
+    let bytes = strip();
+    let run = |cache_bytes| {
+        let source = Controlled::new(bytes.clone(), false);
+        let map = open_controlled(
+            &source,
+            NavMapOptions {
+                cache_bytes,
+                preload: false,
+            },
+        );
+        let ends = |step: usize| {
+            let shift = DVec3::X * step as f64;
+            if step.is_multiple_of(2) {
+                (FROM + shift, TO)
+            } else {
+                (TO - shift, FROM)
+            }
+        };
+        for step in 0..24 {
+            let (from, to) = ends(step);
+            assert_eq!(map.find_path(from, to), Err(NavQueryError::Unavailable));
+        }
+        source.release();
+        let paths: Vec<_> = (0..24)
+            .map(|step| ask(&map, ends(step).0, ends(step).1).unwrap())
+            .collect();
+        (paths, map.stats())
+    };
+    let (paths, all) = run(64 << 20);
+    let limit = all.cached_bytes / 2;
+    let (small_paths, small) = run(limit);
+    assert_eq!(small_paths, paths);
+    assert_eq!(small.expansions, all.expansions);
+    assert!(small.peak_cached_bytes <= limit, "{small:?}");
 }
 
 #[test]

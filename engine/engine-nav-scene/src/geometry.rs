@@ -163,32 +163,30 @@ impl<'a> SceneGeometry<'a> {
         for block in 0..self.items[item].blocks() {
             let limit = MAX_BLOCKS - self.blocks.len();
             let mut tiles: Vec<[i64; 2]> = Vec::new();
-            let mut fits = true;
-            let mut finite = true;
+            let mut result = Ok(());
             self.items[item].outline(block, &mut |triangle| {
-                finite &= triangle.iter().all(|point| point.is_finite());
-                if !fits || !finite {
+                if result.is_err() {
                     return;
                 }
                 match triangle_tiles(&triangle, config, limit) {
-                    Some(touched) => {
+                    Ok(touched) => {
                         for tile in touched {
                             // Соседние треугольники чаще всего лежат в той же плитке.
                             if tiles.last() != Some(&tile) {
                                 tiles.push(tile);
                             }
                         }
-                        fits = tiles.len() <= MAX_BLOCKS;
+                        if tiles.len() > MAX_BLOCKS {
+                            result = Err(BakeError::IndexTooLarge);
+                        }
                     }
-                    None => fits = false,
+                    Err(error) => result = Err(error),
                 }
             });
-            if !finite {
-                return Err(BakeError::InvalidGeometry);
-            }
+            result?;
             tiles.sort_unstable();
             tiles.dedup();
-            if !fits || tiles.len() > limit {
+            if tiles.len() > limit {
                 return Err(BakeError::IndexTooLarge);
             }
             self.blocks.extend(tiles.into_iter().map(|tile| Block {

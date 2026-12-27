@@ -573,7 +573,10 @@ fn limits_are_reported() {
         DVec3::new(3.0e7, 0.0, 0.0),
         DVec3::new(0.0, 0.0, 10.0),
     ];
-    assert_eq!(triangle_tiles(&wide, config, 1000), None);
+    assert_eq!(
+        triangle_tiles(&wide, config, 1000),
+        Err(BakeError::IndexTooLarge)
+    );
     assert!(NavFile::read(&mut Cursor::new(bytes)).is_ok());
     let cancelled = Source {
         scene: &scene,
@@ -668,6 +671,66 @@ fn heights_follow_a_ridge_inside_one_tile() {
                 assert!((end.x - outside.x).abs() < 1.0e-6, "{name}: {end}");
                 check(end);
             }
+        }
+    }
+}
+
+#[test]
+fn tiles_outside_the_file_range_are_not_baked() {
+    // Первый номер, который отвергает и чтение файла.
+    let end = 1_i64 << 44;
+    let config = config();
+    let row = |axis: usize, at: f64| {
+        let mut points = [
+            DVec3::new(1.0, 0.0, 1.0),
+            DVec3::new(9.0, 0.0, 1.0),
+            DVec3::new(1.0, 0.0, 9.0),
+        ];
+        points.iter_mut().for_each(|point| point[axis] = at);
+        points
+    };
+    let edge = end as f64 * tile_size();
+    for axis in [0, 2] {
+        for sign in [-1.0, 1.0] {
+            for at in [f64::from(f32::MAX), f64::MAX, edge * 1.001, f64::NAN] {
+                assert_eq!(
+                    triangle_tiles(&row(axis, at * sign), config, 1000),
+                    Err(BakeError::InvalidGeometry),
+                    "{axis} {at} {sign}"
+                );
+            }
+            let inside = triangle_tiles(&row(axis, edge * 0.999 * sign), config, 1000).unwrap();
+            assert!(!inside.is_empty());
+        }
+    }
+
+    struct Far([i64; 2]);
+    impl TileSource for Far {
+        fn tiles(&self) -> Vec<[i64; 2]> {
+            vec![[0, 0], self.0]
+        }
+        fn collect(&self, min: DVec2, max: DVec2, output: &mut TileGeometry) {
+            let [low, high] = [min, max].map(|at| DVec3::new(at.x, 0.0, at.y));
+            output.surfaces.push([low, high, high.with_x(low.x)]);
+            output.surfaces.push([low, high.with_z(low.z), high]);
+        }
+    }
+    let bake = |tile| {
+        let mut output = Cursor::new(Vec::new());
+        bake_tiles(&Far(tile), config, [0; 32], &mut output, &|| false)?;
+        Ok(output.into_inner())
+    };
+    for far in [i64::MIN, i64::MIN + 1, -end, end, i64::MAX - 1, i64::MAX] {
+        for tile in [[far, 0], [0, far]] {
+            assert_eq!(bake(tile), Err(BakeError::InvalidGeometry), "{tile:?}");
+        }
+    }
+    // Крайние допустимые плитки запекаются, и файл с ними читается.
+    for near in [1 - end, end - 1] {
+        for tile in [[near, 0], [0, near]] {
+            let bytes = bake(tile).unwrap();
+            let file = NavFile::read(&mut Cursor::new(&bytes)).unwrap();
+            assert_eq!(file.index.tiles.len(), 2, "{tile:?}");
         }
     }
 }

@@ -20,6 +20,11 @@ use glam::DVec2;
 /// Сторона ядра плитки в клетках.
 pub const TILE_CELLS: i64 = 256;
 const SIDE: u16 = TILE_CELLS as u16;
+
+/// Допустим ли номер плитки: умноженный на её размер, он точно помещается в `f64`.
+fn in_world(tile: [i64; 2]) -> bool {
+    tile.iter().all(|value| value.unsigned_abs() < 1 << 44)
+}
 /// Наибольшая длина входа в клетках: длинная граница делится по сетке такого шага.
 const ENTRY_CELLS: u16 = 64;
 

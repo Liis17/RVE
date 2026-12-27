@@ -11,7 +11,7 @@ use super::bake::{MAX_INDEX_BYTES, MAX_TILE_HOPS};
 use super::search::Side;
 use super::{
     ARRIVED, ComponentInfo, ENTRY_CELLS, Edge, EntryInfo, Link, NavIndex, NavTile, Poly, Portal,
-    SIDE, Section, TILE_CELLS, TileComponent, TileInfo, triangle_len,
+    SIDE, Section, TILE_CELLS, TileComponent, TileInfo, in_world, triangle_len,
 };
 use crate::{
     BakeError, MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavConfig, NavMesh, NavPolygon, NavPortal,
@@ -794,10 +794,8 @@ fn decode_index(bytes: &[u8], end: u64) -> Result<NavIndex, NavFormatError> {
         let ordered = index.tiles.last().is_none_or(|last| {
             (last.z, last.x) < (z, x) || (last.z, last.x) == (z, x) && last.base_y < base_y
         });
-        // Номер плитки, умноженный на её размер, должен точно помещаться в `f64`.
-        let in_world = [x, z].iter().all(|value| value.unsigned_abs() < 1 << 44);
         if !ordered
-            || !in_world
+            || !in_world([x, z])
             || !base_y.is_finite()
             || !min_y.is_finite()
             || !max_y.is_finite()

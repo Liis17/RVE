@@ -189,9 +189,8 @@ impl std::fmt::Display for BakeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidConfig => formatter.write_str("navigation parameters are out of range"),
-            Self::InvalidGeometry => {
-                formatter.write_str("navigation geometry contains non-finite coordinates")
-            }
+            Self::InvalidGeometry => formatter
+                .write_str("navigation geometry contains non-finite or too distant coordinates"),
             Self::InvalidVolume => formatter.write_str("navigation exclusion volume is invalid"),
             Self::EmptyGeometry => {
                 formatter.write_str("there is no static surface the agent can walk on")
