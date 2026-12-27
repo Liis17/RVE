@@ -320,6 +320,19 @@ impl From<PhysicsSceneError> for PhysicsSceneSyncError {
     }
 }
 
+/// Шагов между попытками создать тело, в котором отказано.
+const RETURN_RETRY_STEPS: u32 = 60;
+
+/// Объект без тела, который ждёт возврата в мир.
+#[derive(Clone, Debug)]
+struct Suspended {
+    /// Позиция, на которой остался объект: тело вернётся, когда её изменят извне. `None` — объект
+    /// вне мира или уже перемещён.
+    stayed: Option<ExactPosition>,
+    /// Последняя причина отказа и число шагов до новой попытки.
+    refused: Option<(PhysicsSceneSyncError, u32)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PhysicsSceneSync {
     bindings: Vec<PhysicsSceneBinding>,
@@ -356,9 +369,8 @@ pub struct PhysicsSceneSync {
     interpolation_alpha: f32,
     /// Локальные позы физики с точными позициями, временно заменённые `apply_render_poses`.
     render_restore: Vec<(ObjectHandle, LocalPose)>,
-    /// Объекты без тела из-за позиции вне мира. `Some` — поза, на которой остался объект: тело
-    /// вернётся, когда её изменят извне. `None` — сама поза вне мира.
-    suspended: HashMap<ObjectHandle, Option<ExactPose>>,
+    /// Объекты без тела из-за позиции вне мира.
+    suspended: HashMap<ObjectHandle, Suspended>,
     /// Удаления тел приостановленных объектов, которые ещё не забрал `sync_joints`.
     suspension_changes: Vec<BodyChange>,
 }
@@ -426,17 +438,21 @@ impl PhysicsSceneSync {
     }
 
     /// Запоминает объект без тела до возврата в мир и предупреждает об этом один раз.
-    fn await_return(&mut self, object: ObjectHandle, pose: Option<ExactPose>) {
-        if self.suspended.insert(object, pose).is_none() {
+    fn await_return(&mut self, object: ObjectHandle, stayed: Option<ExactPosition>) {
+        let waiting = Suspended {
+            stayed,
+            refused: None,
+        };
+        if self.suspended.insert(object, waiting).is_none() {
             self.warnings
                 .push(PhysicsSceneError::OutsideWorld(object).into());
         }
     }
 
-    fn suspend(&mut self, object: ObjectHandle, pose: Option<ExactPose>) {
+    fn suspend(&mut self, object: ObjectHandle, stayed: Option<ExactPosition>) {
         let changes = self.remove_objects(&[object]);
         self.suspension_changes.extend(changes);
-        self.await_return(object, pose);
+        self.await_return(object, stayed);
     }
 
     /// Обрабатывает тела, покинувшие мир (`StepResult::lost`): объект остаётся на последней
@@ -457,34 +473,79 @@ impl PhysicsSceneSync {
                     .map_err(|_| PhysicsSceneSyncError::MissingObject(object))?;
             }
             let pose = world_pose(world, object)?;
-            self.suspend(object, Some(pose));
+            self.suspend(object, Some(pose.position));
         }
         Ok(())
     }
 
-    /// Забирает приостановленные объекты, чью позу вернули в мир извне: им нужно вставить тела
-    /// через [`Self::insert_objects`]. Собственная запись последней допустимой позы не считается
-    /// возвратом.
-    pub fn take_returned_objects(&mut self, world: &mut World) -> Vec<ObjectHandle> {
+    /// Возвращает тела приостановленным объектам, чью позицию вернули в мир извне. Собственная
+    /// запись последней допустимой позы и поворот на месте возвратом не считаются. Объект, чьё тело
+    /// создать нельзя, не мешает остальным: он ждёт дальше, а причина один раз попадает в
+    /// [`Self::take_warnings`].
+    pub fn insert_returned_objects(
+        &mut self,
+        world: &mut World,
+        geometry: &[ModelGeometry],
+        cache: &mut ShapeCache,
+    ) -> Vec<BodyChange> {
+        let returned = self.returned_objects(world);
+        if returned.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(changes) = self.insert_objects(world, &returned, geometry, cache) {
+            return changes;
+        }
+        let mut changes = Vec::new();
+        for object in returned {
+            match self.insert_objects(world, &[object], geometry, cache) {
+                Ok(inserted) => changes.extend(inserted),
+                Err(error) => self.refuse_return(object, error),
+            }
+        }
+        changes
+    }
+
+    fn refuse_return(&mut self, object: ObjectHandle, error: PhysicsSceneSyncError) {
+        let Some(waiting) = self.suspended.get_mut(&object) else {
+            return;
+        };
+        let known = waiting
+            .refused
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == error);
+        waiting.refused = Some((error.clone(), RETURN_RETRY_STEPS));
+        if !known {
+            self.warnings.push(error);
+        }
+    }
+
+    fn returned_objects(&mut self, world: &mut World) -> Vec<ObjectHandle> {
         if self.suspended.is_empty() {
             return Vec::new();
         }
         world.recalculate_world_matrices();
         let mut returned = Vec::new();
-        self.suspended.retain(|&object, stayed| {
+        self.suspended.retain(|&object, waiting| {
             if !world.is_alive(object) {
                 return false;
             }
             let Ok(current) = world_pose(world, object) else {
                 // Прежняя поза больше не действует: возвратом станет любая допустимая.
-                *stayed = None;
+                waiting.stayed = None;
                 return true;
             };
-            let back = stayed.is_none_or(|stayed| pose_changed(stayed, current));
-            if back {
-                returned.push(object);
+            let moved = waiting.stayed.is_none_or(|stayed| {
+                current.position.local(stayed).length_squared() > POSE_POSITION_EPSILON_SQUARED
+            });
+            if !moved {
+                return true;
             }
-            !back
+            waiting.stayed = None;
+            match &mut waiting.refused {
+                Some((_, wait)) if *wait > 0 => *wait -= 1,
+                _ => returned.push(object),
+            }
+            true
         });
         // Порядок вставки задаёт номера тел.
         returned.sort_unstable_by_key(|object| (object.index(), object.generation()));
@@ -534,7 +595,7 @@ impl PhysicsSceneSync {
     /// Создаёт тела для объектов мира по хендлам, например после `World::spawn`. Объекты без
     /// коллайдера, character controller и terrain пропускаются, как и объекты, неактивные в иерархии. Все проверки выполняются до изменения
     /// привязок: при ошибке состояние не меняется. Объект вне мира пропускается с предупреждением и
-    /// ждёт возврата, см. [`Self::take_returned_objects`].
+    /// ждёт возврата, см. [`Self::insert_returned_objects`].
     /// Terrain objects that exceed the chunk-body limit are skipped as a whole;
     /// retrieve their errors through `take_warnings`. Other objects are inserted.
     pub fn insert_objects(

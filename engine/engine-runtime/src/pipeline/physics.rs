@@ -76,14 +76,8 @@ pub(crate) struct SpawnPhysics {
 impl SpawnPhysics {
     /// Возвращает тела объектам, которые выходили за границы мира и возвращены в него извне.
     pub(crate) fn insert_returned(&mut self, sync: &mut PhysicsSceneSync, world: &mut World) {
-        let returned = sync.take_returned_objects(world);
-        if returned.is_empty() {
-            return;
-        }
-        match sync.insert_objects(world, &returned, &self.geometry, &mut self.shapes) {
-            Ok(inserted) => self.changes.extend(inserted),
-            Err(error) => log::warn!("[physics] тела возвращённых объектов не созданы: {error}"),
-        }
+        let inserted = sync.insert_returned_objects(world, &self.geometry, &mut self.shapes);
+        self.changes.extend(inserted);
     }
 
     /// Stages bodies for a replacement scene. The caller uses cloned bindings,

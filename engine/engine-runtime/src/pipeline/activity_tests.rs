@@ -63,3 +63,42 @@ fn destroying_an_inactive_object_removes_no_body_and_is_not_double_removed() {
     assert!(spawn.changes.is_empty());
     assert_eq!(sync.object_for_body(body), Some(ball));
 }
+
+#[test]
+fn a_returned_body_is_created_next_to_an_object_that_cannot_have_one() {
+    let ball = |id: &str| {
+        format!(
+            "[[objects]]\nid='{id}'\n[objects.transform]\nposition=[1e30,0,0]\n[objects.collider]\n"
+        )
+    };
+    let source = format!(
+        "[[objects]]\nid='camera'\n[objects.camera]\n{}{}",
+        ball("broken"),
+        ball("good")
+    );
+    let document = SceneDocument::parse("returned.rvescene", &source).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let mut sync = PhysicsSceneSync::new(&world, Vec::new()).unwrap();
+    let mut spawn = SpawnPhysics::default();
+    let handles = ["broken", "good"].map(|id| world.handle(id).unwrap());
+    let inserted = spawn.insert_scene_bodies(&mut sync, &world, &handles);
+    assert!(inserted.is_ok() && sync.bindings().is_empty());
+
+    for handle in handles {
+        let mut transform = world.object(handle).unwrap().transform;
+        transform.position = Vec3::ZERO;
+        if handle == handles[0] {
+            transform.scale = Vec3::ZERO;
+        }
+        world.set_local_transform(handle, transform).unwrap();
+    }
+    for _ in 0..3 {
+        spawn.insert_returned(&mut sync, &mut world);
+    }
+    assert!(matches!(
+        spawn.changes.as_slice(),
+        [BodyChange::Insert { .. }]
+    ));
+    assert_eq!(sync.bindings()[0].object, handles[1]);
+    assert_eq!(sync.take_warnings().len(), 1);
+}

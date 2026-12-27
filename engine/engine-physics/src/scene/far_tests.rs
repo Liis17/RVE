@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{PhysicsEvent, StepResult};
-use engine_scene::{SceneDocument, WorldPosition};
+use engine_scene::{LocalTransform, SceneDocument, WorldPosition};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -38,11 +38,9 @@ impl Game {
 
     /// Кадр в том же порядке, что у runtime: возврат тел, команды, соединения, шаг, позы, рендер.
     fn frame(&mut self) -> StepResult {
-        let returned = self.sync.take_returned_objects(&mut self.world);
         let mut changes = self
             .sync
-            .insert_objects(&self.world, &returned, &[], &mut self.cache)
-            .unwrap();
+            .insert_returned_objects(&mut self.world, &[], &mut self.cache);
         let commands = self.sync.sync_world_commands(&mut self.world).unwrap();
         changes.extend(self.sync.sync_joints(&self.world, false));
         let result = self
@@ -206,7 +204,85 @@ fn a_leaving_body_waits_at_the_last_pose_until_an_external_return() {
     let removed = game.sync.remove_objects(&[object]);
     assert!(removed.is_empty());
     game.world.despawn_many(&[object]).unwrap();
-    assert!(game.sync.take_returned_objects(&mut game.world).is_empty());
+    let returned = game
+        .sync
+        .insert_returned_objects(&mut game.world, &[], &mut game.cache);
+    assert!(returned.is_empty());
+}
+
+#[test]
+fn turning_a_waiting_object_in_place_does_not_return_its_body() {
+    let mut game = edge_game("");
+    game.frame();
+    let push = PhysicsCommand::SetVelocity {
+        body: game.body("body").unwrap(),
+        velocity: Vec3::X * 2000.0,
+    };
+    game.driver.advance_step(0.0, [push]).unwrap();
+    game.frame();
+    assert_eq!(game.body("body"), None);
+    let object = game.handle("body");
+    for turn in 1..4 {
+        let rotation = Vec3::Y * (turn * 50) as f32;
+        game.world.set_world_rotation(object, rotation).unwrap();
+        game.frame();
+        assert_eq!(game.body("body"), None);
+    }
+    let back = WorldPosition::from_parts([i32::MAX, 0, 0], [500.0, 0.0, 0.0]).unwrap();
+    game.world.set_exact_world_position(object, back).unwrap();
+    game.frame();
+    let pose = game.driver.world().body_pose(game.body("body").unwrap());
+    let expected = Quat::from_rotation_y(150.0_f32.to_radians());
+    assert!(pose.unwrap().rotation.dot(expected).abs() > 0.9999);
+}
+
+#[test]
+fn an_object_whose_body_is_refused_does_not_hold_back_the_others() {
+    let ball = |id: &str, x: f32| {
+        format!(
+            "[[objects]]\nid='{id}'\n[objects.transform]\nposition=[1e30,{x},0]\n\
+             [objects.collider]\nshape='sphere'\nradius=0.5\n[objects.rigid_body]\nkind='dynamic'\n"
+        )
+    };
+    let world = world_from(&format!(
+        "{}[[objects]]\nid='root'\n{}{}",
+        ball("a", 0.0),
+        ball("broken", 5.0),
+        ball("z", 10.0)
+    ));
+    let mut game = Game::new(world, Vec3::ZERO);
+    let _ = game.sync.take_warnings();
+    // Тело с нулевым масштабом создать нельзя.
+    let broken = game.handle("broken");
+    let scale = |world: &mut World, scale: Vec3| {
+        let transform = LocalTransform {
+            scale,
+            ..world.object(broken).unwrap().transform
+        };
+        world.set_local_transform(broken, transform).unwrap();
+    };
+    scale(&mut game.world, Vec3::ZERO);
+    for (index, id) in ["a", "broken", "z"].into_iter().enumerate() {
+        let position = Vec3::Y * (5.0 * index as f32);
+        let object = game.handle(id);
+        game.world.set_world_position(object, position).unwrap();
+    }
+    game.frame();
+    assert!(game.body("a").is_some() && game.body("z").is_some());
+    assert_eq!(game.body("broken"), None);
+    let refused = PhysicsSceneSyncError::Scene(PhysicsSceneError::InvalidObjectTransform(broken));
+    assert_eq!(game.sync.take_warnings(), [refused]);
+    for _ in 0..200 {
+        game.frame();
+    }
+    assert_eq!(game.sync.take_warnings(), []);
+
+    scale(&mut game.world, Vec3::ONE);
+    for _ in 0..=RETURN_RETRY_STEPS {
+        game.frame();
+    }
+    assert!(game.body("broken").is_some());
+    assert_eq!(game.sync.take_warnings(), []);
 }
 
 #[test]

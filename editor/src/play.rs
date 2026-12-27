@@ -2064,19 +2064,10 @@ impl PlayPhysics {
 
     /// Возвращает тела объектам, которые выходили за границы мира и возвращены в него извне.
     fn insert_returned(&mut self, world: &mut World) {
-        let returned = self.sync.take_returned_objects(world);
-        if returned.is_empty() {
-            return;
-        }
-        match self
+        let inserted = self
             .sync
-            .insert_objects(world, &returned, &self.geometry, &mut self.shapes)
-        {
-            Ok(inserted) => self.changes.extend(inserted),
-            Err(error) => self.warnings.push(format!(
-                "физика: тела возвращённых объектов не созданы: {error}"
-            )),
-        }
+            .insert_returned_objects(world, &self.geometry, &mut self.shapes);
+        self.changes.extend(inserted);
     }
 
     fn receive(&mut self, world: &mut World, host: &mut ScriptHost) -> Result<(), String> {
@@ -2401,6 +2392,61 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .unwrap()
             .unwrap();
         assert!((hit.point.to_meters().y - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_returned_body_is_created_next_to_an_object_that_cannot_have_one() {
+        let ball = |id: &str| {
+            format!(
+                "[[objects]]\nid='{id}'\n[objects.transform]\nposition=[1e30,0,0]\n[objects.collider]\n"
+            )
+        };
+        let document = document(&format!(
+            "[[objects]]\nid='camera'\n[objects.camera]\n{}{}",
+            ball("broken"),
+            ball("good")
+        ));
+        let world = World::from_document(&document).unwrap();
+        let mut session = PlaySession::start_with_world_and_physics(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(String::new()),
+            PlayPrefabs::default(),
+            Vec::new(),
+            &PhysicsSettings::default(),
+            AudioConfig {
+                output: false,
+                mono_output: false,
+                ..AudioConfig::default()
+            },
+            AnimationBridge::default(),
+        )
+        .unwrap();
+        let handles = ["broken", "good"].map(|id| session.world.handle(id).unwrap());
+        for handle in handles {
+            let mut transform = session.world.object(handle).unwrap().transform;
+            transform.position = glam::Vec3::ZERO;
+            if handle == handles[0] {
+                transform.scale = glam::Vec3::ZERO;
+            }
+            session
+                .world
+                .set_local_transform(handle, transform)
+                .unwrap();
+        }
+        let physics = session.physics.as_mut().unwrap();
+        let _ = physics.sync.take_warnings();
+        for _ in 0..3 {
+            physics.insert_returned(&mut session.world);
+        }
+        assert!(matches!(
+            physics.changes.as_slice(),
+            [BodyChange::Insert { .. }]
+        ));
+        assert_eq!(physics.sync.bindings()[0].object, handles[1]);
+        assert_eq!(physics.sync.take_warnings().len(), 1);
     }
 
     #[test]
