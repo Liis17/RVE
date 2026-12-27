@@ -61,6 +61,7 @@ fn sample_messages() -> Vec<Message> {
             epoch: 12,
         },
         Message::States {
+            generation: 1,
             tick: 99,
             items: vec![
                 StateItem {
@@ -224,12 +225,13 @@ fn one_state(x: f32) -> StateItem {
 #[test]
 fn state_carries_only_the_masked_fields() {
     let message = Message::States {
+        generation: 1,
         tick: 1,
         items: vec![one_state(5.0)],
     };
     let bytes = encode(&message, codec()).unwrap();
-    // версия, тип, тик, id, номер появления, маска и три координаты по 3 байта
-    assert_eq!(bytes.len(), 2 + 4 + 4 + 4 + 1 + 9);
+    // версия, тип, тик, поколение, id, номер появления, маска и три координаты по 3 байта
+    assert_eq!(bytes.len(), 2 + 4 + 8 + 4 + 4 + 1 + 9);
     let Message::States { items, .. } = decode(&bytes, codec()).unwrap() else {
         panic!("ожидался пакет состояний");
     };
@@ -248,13 +250,14 @@ fn position_and_rotation_state_is_smaller_than_the_v2_layout() {
     };
     let bytes = encode(
         &Message::States {
+            generation: 1,
             tick: 1,
             items: vec![item],
         },
         codec(),
     )
     .unwrap();
-    let element = bytes.len() - (2 + 4);
+    let element = bytes.len() - (2 + 4 + 8);
     // id 4 + epoch 4 + маска 1 + позиция 9 + поворот 6. Версия 2 писала 4 + 1 + 24 = 29 байт.
     assert_eq!(element, 24);
     assert!(element < 29);
@@ -274,6 +277,11 @@ fn state_batches_cover_every_item_and_fit_one_frame() {
             pose: pose(index as f32),
         })
         .collect();
+    // 14 байт заголовка и 54 записи по 18 байт. 55-я уже не помещается.
+    assert_eq!(
+        state_batches(&[one_state(0.); 55], codec()),
+        [0..54, 54..55]
+    );
     let batches = state_batches(&items, codec());
     assert!(batches.len() > 1, "300 состояний не помещаются в один кадр");
     let mut next = 0;
@@ -282,6 +290,7 @@ fn state_batches_cover_every_item_and_fit_one_frame() {
         next = range.end;
         let bytes = encode(
             &Message::States {
+                generation: 1,
                 tick: 7,
                 items: items[range.clone()].to_vec(),
             },
@@ -297,13 +306,17 @@ fn state_batches_cover_every_item_and_fit_one_frame() {
 fn empty_state_batch_is_rejected() {
     let bytes = encode(
         &Message::States {
+            generation: 1,
             tick: 1,
             items: vec![one_state(0.0)],
         },
         codec(),
     )
     .unwrap();
-    assert!(decode(&bytes[..6], codec()).is_err(), "пакет без элементов");
+    assert!(
+        decode(&bytes[..14], codec()).is_err(),
+        "пакет без элементов"
+    );
 }
 
 #[test]
@@ -328,6 +341,7 @@ fn truncated_messages_are_rejected() {
 fn truncated_single_state_batch_is_rejected() {
     let bytes = encode(
         &Message::States {
+            generation: 1,
             tick: 1,
             items: vec![one_state(2.0)],
         },
@@ -352,9 +366,10 @@ fn malformed_headers_and_bodies_are_errors() {
         "лишние байты"
     );
     // Маска с неизвестным битом (бит 6) в элементе состояния. Смещение маски: версия, тип, тик,
-    // id и номер появления — 2 + 4 + 4 + 4 = 14.
+    // поколение, id и номер появления — 2 + 4 + 8 + 4 + 4 = 22.
     let mut state = encode(
         &Message::States {
+            generation: 1,
             tick: 1,
             items: vec![StateItem {
                 object: NetId::spawned(4).unwrap(),
@@ -366,7 +381,7 @@ fn malformed_headers_and_bodies_are_errors() {
         codec(),
     )
     .unwrap();
-    state[14] = 0x40;
+    state[22] = 0x40;
     assert!(decode(&state, codec()).is_err());
     // Количество элементов больше, чем байт в сообщении.
     let scene_deleted = [VERSION, TAG_SCENE_DELETED, 0xFF, 0xFF, 0xFF, 0xFF];
@@ -380,6 +395,7 @@ fn non_finite_pose_values_are_rejected_both_ways() {
     assert!(
         encode(
             &Message::States {
+                generation: 1,
                 tick: 1,
                 items: vec![StateItem {
                     pose: bad,
@@ -396,6 +412,7 @@ fn non_finite_pose_values_are_rejected_both_ways() {
     assert!(
         encode(
             &Message::States {
+                generation: 1,
                 tick: 1,
                 items: vec![StateItem {
                     pose: bad,
@@ -417,6 +434,7 @@ fn non_finite_pose_values_are_rejected_both_ways() {
     assert!(
         encode(
             &Message::States {
+                generation: 1,
                 tick: 1,
                 items: vec![item]
             },
@@ -435,6 +453,7 @@ fn non_finite_pose_values_are_rejected_both_ways() {
     assert!(
         encode(
             &Message::States {
+                generation: 1,
                 tick: 1,
                 items: vec![item]
             },
@@ -446,6 +465,7 @@ fn non_finite_pose_values_are_rejected_both_ways() {
     // Сырой флаг позиции с нечисловым значением на проводе отклоняется при разборе.
     let mut bytes = vec![VERSION, TAG_STATES];
     bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&1u64.to_be_bytes());
     bytes.extend_from_slice(&4u32.to_be_bytes());
     bytes.extend_from_slice(&0u32.to_be_bytes());
     bytes.push(MASK_POSITION | MASK_RAW_POSITION);
@@ -459,6 +479,7 @@ fn non_finite_pose_values_are_rejected_both_ways() {
 fn raw_flag_without_position_is_rejected() {
     let mut bytes = vec![VERSION, TAG_STATES];
     bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&1u64.to_be_bytes());
     bytes.extend_from_slice(&4u32.to_be_bytes());
     bytes.extend_from_slice(&0u32.to_be_bytes());
     bytes.push(MASK_RAW_POSITION | MASK_ROTATION);
@@ -607,6 +628,7 @@ fn epochs_and_identity_fields_survive_the_wire() {
         pose: pose(1.0),
     };
     let Message::States { items, .. } = quantized(&Message::States {
+        generation: 1,
         tick: 1,
         items: vec![state],
     }) else {
@@ -697,6 +719,7 @@ fn position_error_stays_within_half_a_step() {
         };
         let bytes = encode(
             &Message::States {
+                generation: 1,
                 tick: 1,
                 items: vec![item],
             },
@@ -739,6 +762,7 @@ fn out_of_range_position_is_sent_raw_and_exactly() {
     };
     let bytes = encode(
         &Message::States {
+            generation: 1,
             tick: 1,
             items: vec![item],
         },
@@ -746,7 +770,7 @@ fn out_of_range_position_is_sent_raw_and_exactly() {
     )
     .unwrap();
     // Сырой формат: 12 байт позиции вместо 9, флаг в маске.
-    assert_eq!(bytes.len(), 2 + 4 + 4 + 4 + 1 + 12);
+    assert_eq!(bytes.len(), 2 + 4 + 8 + 4 + 4 + 1 + 12);
     let Message::States { items, .. } = decode(&bytes, codec).unwrap() else {
         panic!("ожидался пакет");
     };
@@ -1025,13 +1049,14 @@ fn far_spawn_and_state_batches_fit_transport() {
         for range in &ranges {
             let bytes = encode(
                 &Message::States {
+                    generation: 1,
                     tick: 1,
                     items: items[range.clone()].to_vec(),
                 },
                 codec,
             )
             .unwrap();
-            assert_eq!(bytes.len(), 6 + range.len() * (8 + 1 + expected + 6 + 12));
+            assert_eq!(bytes.len(), 14 + range.len() * (8 + 1 + expected + 6 + 12));
             assert!(bytes.len() <= 1000);
         }
         eprintln!(

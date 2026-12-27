@@ -165,6 +165,7 @@ struct Replica {
     /// Последняя отправленная поза и время отправки (без фильтра значимости).
     last_sent: Option<(Pose, Instant)>,
     samples: VecDeque<Sample>,
+    states: StateGenerations,
     /// Корень поддерева: сам объект для корня, корень-предок для ребёнка.
     root: NetId,
     /// Номер появления корня, которому принадлежит объект. 0 — без значимости.
@@ -189,6 +190,7 @@ impl Replica {
             sync: world.network_transform(handle).copied(),
             last_sent: None,
             samples: VecDeque::new(),
+            states: StateGenerations::default(),
             root,
             epoch,
         })
@@ -209,6 +211,32 @@ struct PartialState {
     pose: Pose,
     seq: u64,
     epoch: u32,
+    states: StateGenerations,
+}
+
+/// Последний снимок на сервере перед отправкой каждого поля State.
+/// Канал State упорядочен, но может обогнать надёжный канал со снимком.
+#[derive(Clone, Copy, Debug, Default)]
+struct StateGenerations([u64; 3]);
+
+impl StateGenerations {
+    fn record(&mut self, mask: u8, generation: u64) {
+        for (index, last) in self.0.iter_mut().enumerate() {
+            if mask & (1 << index) != 0 {
+                *last = generation;
+            }
+        }
+    }
+
+    fn newer_fields(&self, generation: u64) -> u8 {
+        let mut mask = 0;
+        for (index, last) in self.0.iter().enumerate() {
+            if *last >= generation {
+                mask |= 1 << index;
+            }
+        }
+        mask
+    }
 }
 
 /// Объектный RPC, адресат которого ещё не создан. `size` — размер сообщения на проводе.
@@ -289,7 +317,10 @@ pub struct NetworkBridge<L: NetLink> {
     retry: BTreeMap<PeerId, Backlog>,
     /// Когда участнику в последний раз отправлен снимок по его запросу.
     resynced_at: HashMap<PeerId, Instant>,
+    /// Сервер — последний сформированный снимок, клиент — последний подтверждённый.
     snapshot_generation: u64,
+    /// Номер начатой попытки сохраняется после ошибки, чтобы отклонять повторы.
+    attempted_generation: u64,
     incoming: Option<IncomingSnapshot>,
     resync_pending: bool,
     resync_after: Option<Instant>,
@@ -355,6 +386,7 @@ impl<L: NetLink> NetworkBridge<L> {
             retry: BTreeMap::new(),
             resynced_at: HashMap::new(),
             snapshot_generation: 0,
+            attempted_generation: 0,
             incoming: None,
             resync_pending: false,
             resync_after: None,
@@ -705,13 +737,24 @@ impl<L: NetLink> NetworkBridge<L> {
                         self.on_despawn(net, world, sink);
                     }
                 }
-                Message::SetOwner { object, owner } => self.on_set_owner(object, owner, sink),
+                Message::SetOwner { object, owner } => {
+                    self.on_set_owner(object, owner, world, sink)
+                }
                 Message::Leave { root, epoch } => self.on_leave(root, epoch, world, sink),
-                Message::States { tick, items } => {
+                Message::States {
+                    tick,
+                    generation,
+                    items,
+                } => {
+                    if generation < self.snapshot_generation
+                        || (self.incoming.is_some() && generation < self.attempted_generation)
+                    {
+                        return;
+                    }
                     self.clock.observe(tick, now);
                     self.clock.last_tick = tick;
                     for item in items {
-                        self.on_state(item.object, item.epoch, tick, item.mask, item.pose, world);
+                        self.on_state(item, tick, generation, world);
                     }
                 }
                 Message::Rpc {
@@ -729,11 +772,17 @@ impl<L: NetLink> NetworkBridge<L> {
                     Some(net) => self.on_object_rpc(net, epoch, name, value, size, world, out),
                 },
                 Message::Snapshot(generation, index, items) => {
-                    if generation < self.snapshot_generation {
+                    if generation <= self.snapshot_generation {
                         return;
                     }
-                    if generation > self.snapshot_generation {
-                        self.snapshot_generation = generation;
+                    // Надёжный канал упорядочен. Новая первая часть заменяет
+                    // незавершённую попытку, даже если её номер был повреждён.
+                    if generation != self.attempted_generation {
+                        self.attempted_generation = generation;
+                        if index != 0 {
+                            self.invalidate_snapshot();
+                            return;
+                        }
                         let unseen = self
                             .replicas
                             .iter()
@@ -749,6 +798,7 @@ impl<L: NetLink> NetworkBridge<L> {
                         });
                     }
                     let Some(snapshot) = self.incoming.as_mut() else {
+                        self.invalidate_snapshot();
                         return;
                     };
                     if index != snapshot.next || index == u32::MAX {
@@ -761,23 +811,27 @@ impl<L: NetLink> NetworkBridge<L> {
                         if self.incoming.is_none() {
                             break;
                         }
-                        self.on_snapshot_item(item, world, sink);
+                        self.on_snapshot_item(item, generation, world, sink);
                     }
                 }
                 Message::SnapshotEnd(generation, count) => {
-                    if generation < self.snapshot_generation {
+                    if generation <= self.snapshot_generation {
                         return;
                     }
-                    if generation > self.snapshot_generation {
-                        self.snapshot_generation = generation;
+                    let Some(snapshot) = self.incoming.as_ref() else {
+                        self.invalidate_snapshot();
+                        return;
+                    };
+                    if generation != self.attempted_generation {
+                        // Чужой конец не подтверждает и не завершает текущую попытку.
+                        return;
+                    }
+                    if snapshot.next != count {
                         self.invalidate_snapshot();
                     } else if let Some(snapshot) = self.incoming.take() {
-                        if snapshot.next == count {
-                            self.resync_pending = false;
-                            self.finish_snapshot(snapshot, world, sink);
-                        } else {
-                            self.invalidate_snapshot();
-                        }
+                        self.snapshot_generation = generation;
+                        self.resync_pending = false;
+                        self.finish_snapshot(snapshot, world, sink);
                     }
                 }
                 Message::ResyncRequest => self.fault(peer, 1, now),
@@ -807,15 +861,13 @@ impl<L: NetLink> NetworkBridge<L> {
         apply_pose(world, replica.handle, pose, mask);
     }
 
-    fn on_state(
-        &mut self,
-        object: NetId,
-        epoch: u32,
-        tick: u32,
-        mask: u8,
-        pose: Pose,
-        world: &mut World,
-    ) {
+    fn on_state(&mut self, item: StateItem, tick: u32, generation: u64, world: &mut World) {
+        let StateItem {
+            object,
+            epoch,
+            mask,
+            pose,
+        } = item;
         if let Some(replica) = self.replicas.get_mut(&object) {
             // Состояние другого появления: прошлое уже снято, будущее придёт вместе со своим Spawn.
             if replica.epoch != epoch || owned_by(replica, self.local_peer) {
@@ -839,19 +891,20 @@ impl<L: NetLink> NetworkBridge<L> {
                 time: self.clock.tick_secs(tick),
                 pose: base.merged(pose, mask),
             };
+            replica.states.record(mask, generation);
             push_sample(&mut replica.samples, sample, sync.snap_distance);
         } else if self
             .waiting_owner(object)
             .is_none_or(|(known, _)| known == epoch)
         {
-            self.buffer(object, epoch, mask, pose);
+            self.buffer(object, epoch, mask, pose, generation);
         }
     }
 
     /// Сохраняет последнее состояние для объекта, которого ещё нет в мире. Состояния снятых
     /// появлений не буферизуются; более новое появление заменяет прошлое. При переполнении уходит
     /// состояние, буферизованное раньше всех.
-    fn buffer(&mut self, object: NetId, epoch: u32, mask: u8, pose: Pose) {
+    fn buffer(&mut self, object: NetId, epoch: u32, mask: u8, pose: Pose, generation: u64) {
         if self.removed.get(&object).is_some_and(|last| *last >= epoch) {
             return;
         }
@@ -861,14 +914,16 @@ impl<L: NetLink> NetworkBridge<L> {
             }
             if entry.epoch < epoch {
                 entry.epoch = epoch;
-                entry.mask = mask;
-                entry.pose = pose;
-                return;
+                entry.mask = 0;
+                entry.states = StateGenerations::default();
             }
+            entry.states.record(mask, generation);
             entry.pose = entry.pose.merged(pose, mask);
             entry.mask |= mask;
             return;
         }
+        let mut states = StateGenerations::default();
+        states.record(mask, generation);
         self.buffer_seq += 1;
         self.buffered.insert(
             object,
@@ -876,6 +931,7 @@ impl<L: NetLink> NetworkBridge<L> {
                 mask,
                 pose,
                 seq: self.buffer_seq,
+                states,
                 epoch,
             },
         );
@@ -924,16 +980,12 @@ impl<L: NetLink> NetworkBridge<L> {
         if let Some(old) = self.known_epoch(body.root) {
             self.remove_temporarily(body.root, old, world, sink);
         }
-        match self.try_spawn(body, world, sink) {
-            Ok(()) => self.refusals = 0,
-            Err(reason) => {
-                self.refusals += 1;
-                warn!("клиент не создал сетевой объект: {reason}");
-                if self.refusals >= 2 {
-                    let _ = self.link.disconnect(SERVER_PEER_ID, SPAWN_REASON);
-                } else {
-                    self.invalidate_snapshot();
-                }
+        if let Err(reason) = self.try_spawn(body, world, sink) {
+            self.refusals += 1;
+            warn!("клиент не создал сетевой объект: {reason}");
+            self.invalidate_snapshot();
+            if self.refusals >= 2 {
+                let _ = self.link.disconnect(SERVER_PEER_ID, SPAWN_REASON);
             }
         }
     }
@@ -961,6 +1013,12 @@ impl<L: NetLink> NetworkBridge<L> {
                     }
                     return Ok(());
                 }
+                // Потерянного родителя и его потомков восстановит новый снимок.
+                // Загрузчик не вызывался, счётчик его отказов не меняем.
+                None if self.resync_pending => {
+                    self.invalidate_snapshot();
+                    return Ok(());
+                }
                 None => return Err("родитель не найден".to_owned()),
             },
             None => None,
@@ -974,6 +1032,7 @@ impl<L: NetLink> NetworkBridge<L> {
             name: None,
         };
         let handle = sink.spawn(world, &body.prefab, options)?;
+        self.refusals = 0;
         if world.is_alive(handle) {
             self.register_spawn(handle, body, world, sink);
         } else {
@@ -1097,6 +1156,9 @@ impl<L: NetLink> NetworkBridge<L> {
             if let Some(partial) = self.buffered.remove(&net)
                 && partial.epoch == epoch
             {
+                if let Some(replica) = self.replicas.get_mut(&net) {
+                    replica.states = partial.states;
+                }
                 self.teleport(net, partial.pose, partial.mask, world);
             }
         }
@@ -1181,9 +1243,7 @@ impl<L: NetLink> NetworkBridge<L> {
                 continue;
             };
             if self.replicas.contains_key(&parent) {
-                if let Err(reason) = self.try_spawn(body, world, sink) {
-                    warn!("отложенный сетевой объект не создан: {reason}");
-                }
+                self.on_spawn_message(body, world, sink);
             } else if self.awaits(parent) {
                 self.deferred.push(body);
             } else {
@@ -1223,16 +1283,38 @@ impl<L: NetLink> NetworkBridge<L> {
         }
     }
 
-    fn on_set_owner<S: WorldSink>(&mut self, object: NetId, owner: Option<PeerId>, sink: &mut S) {
+    fn on_set_owner<S: WorldSink>(
+        &mut self,
+        object: NetId,
+        owner: Option<PeerId>,
+        world: &mut World,
+        sink: &mut S,
+    ) {
         if let Some(replica) = self.replicas.get_mut(&object) {
+            let was_local = owned_by(replica, self.local_peer);
             replica.owner = owner;
+            // Не отправлять серверу отстающую интерполированную позу при передаче владения.
+            if !was_local
+                && owned_by(replica, self.local_peer)
+                && let Some(sync) = replica.sync
+                && let Some(latest) = replica.samples.back()
+            {
+                apply_pose(world, replica.handle, latest.pose, sync_mask(&sync));
+                replica.samples.clear();
+            }
             sink.set_object_net(replica.handle, object, owner);
         } else if let Some((_, waiting)) = self.waiting_owner(object) {
             *waiting = owner;
         }
     }
 
-    fn on_snapshot_item<S: WorldSink>(&mut self, item: SnapItem, world: &mut World, sink: &mut S) {
+    fn on_snapshot_item<S: WorldSink>(
+        &mut self,
+        item: SnapItem,
+        generation: u64,
+        world: &mut World,
+        sink: &mut S,
+    ) {
         match item {
             SnapItem::Spawn(body) => {
                 if let Some(snapshot) = self.incoming.as_mut() {
@@ -1254,12 +1336,20 @@ impl<L: NetLink> NetworkBridge<L> {
                     if replica.epoch != epoch {
                         return;
                     }
+                    let was_local = owned_by(replica, self.local_peer);
                     if replica.owner != owner {
                         replica.owner = owner;
                         sink.set_object_net(replica.handle, object, owner);
                     }
-                    if !owned_by(replica, self.local_peer) {
+                    if !was_local || !owned_by(replica, self.local_peer) {
                         let mask = replica.sync.map_or(0, |sync| mask & sync_mask(&sync));
+                        let newer = replica.states.newer_fields(generation);
+                        // При регистрации буфер уже применён к миру. Во время
+                        // интерполяции последняя дельта ещё может быть в samples.
+                        let (pose, mask) = match replica.samples.back() {
+                            Some(last) => (pose.merged(last.pose, newer), mask | newer),
+                            None => (pose, mask & !newer),
+                        };
                         self.teleport(object, pose, mask, world);
                     }
                 } else {
@@ -1269,7 +1359,13 @@ impl<L: NetLink> NetworkBridge<L> {
                         }
                         *waiting = owner;
                     }
-                    self.buffer(object, epoch, mask, pose);
+                    let newer = self
+                        .buffered
+                        .get(&object)
+                        .filter(|entry| entry.epoch == epoch)
+                        .map_or(0, |entry| entry.states.newer_fields(generation));
+                    // Сам снимок не является дельтой и не повышает её поколение.
+                    self.buffer(object, epoch, mask & !newer, pose, 0);
                 }
             }
             SnapItem::Deleted(object) => {
@@ -2153,6 +2249,7 @@ impl<L: NetLink> NetworkBridge<L> {
         for range in state_batches(due, self.codec) {
             let message = Message::States {
                 tick,
+                generation: self.snapshot_generation,
                 items: due[range.clone()].to_vec(),
             };
             let bytes = match replication::encode(&message, self.codec) {

@@ -48,7 +48,9 @@ The position mask uses bits 3 and 4 for one encoding across all three local axes
 
 The sender tries the integer forms in order. It divides metres by the negotiated `f32` step in double precision and rounds halfway values away from zero. Integer encoding contributes at most half a step per axis before storage rounding. Around ±10,000 km allow another 0.00002 m per axis. Sector parts preserve the stored position. They trigger a delta after any axis moves more than half a step from the last position accepted by the outgoing queue for that peer. Smaller changes accumulate. Movement below the resolution of the stored offset can be lost.
 
-State packets carry at most 1,000 payload bytes, with up to 27, 25 or 19 complete poses for 9, 12 or 24 position bytes. Interpolation, snap distance and interest tests use relative differences before conversion to single precision.
+Each state packet fits in 1,000 bytes including a 14-byte header. The version and tag take one byte each, followed by the server tick (u32) and snapshot generation (u64). A packet holds up to 27, 25 or 19 complete poses for 9, 12 or 24 position bytes. Interpolation, snap distance and interest tests use relative differences before conversion to single precision.
+
+Server updates identify the latest snapshot generation issued before transmission. An update tagged with generation G follows snapshot G. The client tracks this order separately for position, rotation and scale, including during prefab loading. A delayed snapshot can correct an older position while preserving a newer rotation. This ordering works when ticks coincide or wrap. A new owner starts from the latest received state.
 
 Rotation interpolation takes the short path. The client keeps up to 32 samples per object. Periodic keyframes refresh state approximately once per second.
 
@@ -56,9 +58,9 @@ Rotation interpolation takes the short path. The client keeps up to 32 samples p
 
 Each attempt has a new generation. Chunks use up to 60 KiB each, including an 18-byte header with version, tag, generation, zero-based index and payload length. The final message carries the generation and chunk count. Even an empty snapshot includes one chunk.
 
-The client applies valid chunks in order as they arrive. It waits for a matching end and a complete sequence before applying scene deletions or removing objects absent from the snapshot. A gap, duplicate chunk or decoding error invalidates the attempt. A new generation starts a fresh sequence. Previously applied poses and spawns can remain visible until the next successful snapshot.
+The client applies valid chunks in order as they arrive. It waits for a matching end and a complete sequence before applying scene deletions or removing objects absent from the snapshot. A gap, duplicate chunk or decoding error invalidates the attempt. Only a complete sequence advances the confirmed generation. A damaged generation number in a partial reply or a stray end message cannot block the next valid snapshot. Previously applied poses and spawns can remain visible until the next successful snapshot.
 
-If a snapshot or a spawn cannot be sent, the server retries the snapshot for the affected peer. New spawns for that peer wait for the snapshot to enter the reliable queue so that parents arrive first. The client combines recovery requests and retries at intervals of at least five seconds until a complete reply arrives. The server counts more frequent requests as protocol errors.
+If a snapshot or a spawn cannot be sent, the server retries the snapshot for the affected peer. New spawns for that peer wait for the snapshot to enter the reliable queue so that parents arrive first. While waiting for recovery, the client skips spawns with missing parents. A failed creation, including a deferred spawn, requests recovery. Two consecutive creation failures disconnect the client. The client combines recovery requests and retries at intervals of at least five seconds until a complete reply arrives. The server counts more frequent requests as protocol errors.
 
 ### Spawns and interest
 

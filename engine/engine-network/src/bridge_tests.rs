@@ -421,6 +421,7 @@ fn set_position(world: &mut World, handle: ObjectHandle, position: Vec3) {
 
 fn state_message(object: NetId, x: f32) -> Message {
     Message::States {
+        generation: 1,
         tick: 0,
         items: vec![StateItem {
             object,
@@ -1379,6 +1380,7 @@ impl Session {
 
 fn state_message_at(object: NetId, epoch: u32, x: f32) -> Message {
     Message::States {
+        generation: 1,
         tick: 0,
         items: vec![StateItem {
             object,
@@ -2587,6 +2589,9 @@ fn snapshot_attempts_never_mix_or_commit_deletions_after_a_gap() {
         Message::Snapshot(2, 0, vec![]),
         Message::Snapshot(2, 1, vec![deleted.clone()]),
         Message::SnapshotEnd(2, 2),
+        // После повтора и разрыва нельзя начать то же поколение заново.
+        Message::Snapshot(2, 0, vec![deleted.clone()]),
+        Message::SnapshotEnd(2, 1),
         Message::Snapshot(3, 0, vec![]),
         Message::Snapshot(3, 2, vec![deleted.clone()]),
         Message::SnapshotEnd(3, 3),
@@ -2815,5 +2820,260 @@ fn snapshot_updates_waiting_roots_and_children_only_in_their_epoch() {
                 .iter()
                 .all(|d| d.abs() <= 0.00502)
         );
+    }
+}
+
+#[test]
+fn unconfirmed_generation_cannot_block_the_next_snapshot() {
+    for corrupt in [
+        Message::SnapshotEnd(u64::MAX, 1),
+        Message::Snapshot(u64::MAX, 0, vec![]),
+    ] {
+        let mut s = Session::new();
+        s.connect();
+        s.step_n(2, STEP);
+        let root = s.spawn_on_server(CRATE);
+        let net = s.net_of(root);
+        s.step(STEP);
+        for msg in [
+            corrupt,
+            Message::Snapshot(2, 0, vec![]),
+            Message::SnapshotEnd(u64::MAX, 1),
+        ] {
+            s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+        }
+        s.step(STEP);
+        assert!(mirror(s.client(1), net).is_some());
+        s.inject_from(
+            Side::Server,
+            NetTarget::Peer(1),
+            &Message::SnapshotEnd(2, 1),
+            Channel::Reliable,
+        );
+        s.step(STEP);
+        assert!(mirror(s.client(1), net).is_none());
+    }
+}
+
+#[test]
+fn missing_parent_during_resync_does_not_count_as_spawn_refusal() {
+    let mut s = Session::new();
+    let parent = s.spawn_on_server(CRATE);
+    s.step(STEP);
+    s.connect();
+    s.step(STEP);
+    {
+        let mut hub = s.hub.borrow_mut();
+        hub.stall_resync = true;
+        let part = hub
+            .outbox
+            .iter_mut()
+            .find(|row| {
+                matches!(
+                    replication::decode(&row.3, codec()),
+                    Ok(Message::Snapshot(..))
+                )
+            })
+            .unwrap();
+        part.3.pop();
+    }
+    let a = nested(&mut s, parent, CRATE);
+    let b = nested(&mut s, parent, CRATE);
+    s.step(STEP);
+    assert!(s.hub.borrow().disconnects.is_empty());
+    s.hub.borrow_mut().stall_resync = false;
+    s.step_n(4, STEP);
+    for h in [parent, a, b] {
+        assert!(mirror(s.client(1), s.net_of(h)).is_some());
+    }
+}
+
+#[test]
+fn deferred_spawn_refusal_retries_and_counts_a_second_real_failure() {
+    for failures in [1, 2] {
+        let mut s = Session::new();
+        let parent = s.spawn_on_server(HEAVY);
+        let child = nested(&mut s, parent, CRATE);
+        s.step(STEP);
+        s.connect_with(&[HEAVY]);
+        s.step_n(3, STEP);
+        let c = s.client_mut(1);
+        c.sink.finish_loading(&mut c.world);
+        c.sink.refuse = failures;
+        s.step_n(5, STEP);
+        assert_eq!(s.hub.borrow().disconnects.len(), (failures - 1) as usize);
+        assert_eq!(
+            mirror(s.client(1), s.net_of(child)).is_some(),
+            failures == 1
+        );
+    }
+}
+
+#[test]
+fn delayed_snapshot_preserves_newer_child_state_on_owner_handoff() {
+    for (slow, deferred, state_first) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let mut s = Session::new();
+        let text = CRATE_TEXT.replace(
+            "[objects.network_identity]",
+            "[objects.network_identity]\nauthority='owner'",
+        );
+        for path in [HEAVY, CRATE] {
+            s.server
+                .sink
+                .templates
+                .insert(path.to_owned(), load_template(path, &text));
+        }
+        let parent = s.spawn_on_server(HEAVY);
+        let root = if deferred {
+            nested(&mut s, parent, CRATE)
+        } else {
+            parent
+        };
+        let child = lid(&s, root);
+        let net = s.net_of(child);
+        s.server
+            .world
+            .set_exact_local_position(child, far(0.))
+            .unwrap();
+        s.step(STEP);
+        s.connect_with(if slow { &[HEAVY] } else { &[] });
+        for path in [HEAVY, CRATE] {
+            s.client_mut(1)
+                .sink
+                .templates
+                .insert(path.to_owned(), load_template(path, &text));
+        }
+        s.step(STEP);
+        let snapshot: Vec<_> = std::mem::take(&mut s.hub.borrow_mut().outbox)
+            .into_iter()
+            .filter(|row| row.2 == Channel::Reliable)
+            .collect();
+        s.server
+            .world
+            .set_exact_local_position(child, far(0.01))
+            .unwrap();
+        if state_first {
+            s.step_n(12, STEP);
+            assert!(s.client(1).bridge.is_buffered(net));
+            s.hub.borrow_mut().outbox.extend(snapshot);
+        } else {
+            // Снимок, дельта и смена владельца пришли до первого шага интерполяции.
+            s.step(Duration::from_millis(120));
+            s.hub.borrow_mut().outbox.splice(..0, snapshot);
+        }
+        s.own(child, 1);
+        s.step(STEP);
+        let c = s.client_mut(1);
+        c.sink.finish_loading(&mut c.world);
+        s.step_n(4, STEP);
+        let c = s.client(1);
+        let h = mirror(c, net).unwrap();
+        assert_eq!(c.sink.nets[&h].1, Some(1));
+        for (node, handle) in [(c, h), (&s.server, child)] {
+            assert!(
+                node.world
+                    .exact_local_position(handle)
+                    .unwrap()
+                    .relative_to(far(0.01))
+                    .iter()
+                    .all(|d| d.abs() <= 0.00502),
+                "slow={slow}, deferred={deferred}"
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_orders_partial_fields_independently_of_equal_and_wrapped_ticks() {
+    use replication::{MASK_ROTATION, SnapItem};
+    for (before, after) in [(7, 7), (u32::MAX, 0)] {
+        let mut s = Session::new();
+        let parent = s.spawn_on_server(HEAVY);
+        let deferred = nested(&mut s, parent, CRATE);
+        let ready = s.spawn_on_server(CRATE);
+        s.step(STEP);
+        s.connect_with(&[HEAVY]);
+        s.step_n(3, STEP);
+        let roots = [parent, deferred, ready];
+        let objects = roots.map(|h| s.net_of(lid(&s, h)));
+        let state = |generation, tick, mask, x| Message::States {
+            generation,
+            tick,
+            items: objects
+                .map(|object| StateItem {
+                    object,
+                    epoch: 0,
+                    mask,
+                    pose: Pose {
+                        position: far(x).into(),
+                        rotation: glam::Quat::from_rotation_y(0.5),
+                        ..Pose::default()
+                    },
+                })
+                .to_vec(),
+        };
+        let snapshot = |generation, x| {
+            let items = roots
+                .into_iter()
+                .chain(roots.map(|h| lid(&s, h)))
+                .map(|h| SnapItem::Object {
+                    object: s.net_of(h),
+                    epoch: 0,
+                    owner: None,
+                    mask: MASK_POSITION | MASK_ROTATION,
+                    pose: Pose {
+                        position: far(x).into(),
+                        ..Pose::default()
+                    },
+                })
+                .collect();
+            Message::Snapshot(generation, 0, items)
+        };
+        let repair = snapshot(2, 0.02);
+        let next = snapshot(3, 0.03);
+        for (msg, channel) in [
+            (state(1, before, MASK_POSITION, 0.01), Channel::State),
+            (state(2, after, MASK_ROTATION, 0.), Channel::State),
+            (repair, Channel::Reliable),
+            (Message::SnapshotEnd(2, 1), Channel::Reliable),
+        ] {
+            s.inject_from(Side::Server, NetTarget::Peer(1), &msg, channel);
+        }
+        s.step(STEP);
+        let c = s.client_mut(1);
+        c.sink.finish_loading(&mut c.world);
+        s.step(STEP);
+        let check = |c: &Node, x, angle: f32| {
+            for net in objects {
+                let h = mirror(c, net).unwrap();
+                let local = c.world.local_transform(h).unwrap();
+                assert!((local.rotation_deg.y - angle).abs() < 0.01);
+                assert!(
+                    c.world
+                        .exact_local_position(h)
+                        .unwrap()
+                        .relative_to(far(x))
+                        .iter()
+                        .all(|d| d.abs() <= 0.00502)
+                );
+            }
+        };
+        check(s.client(1), 0.02, 0.5f32.to_degrees());
+        for msg in [next, Message::SnapshotEnd(3, 1)] {
+            s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+        }
+        s.inject_from(
+            Side::Server,
+            NetTarget::Peer(1),
+            &state(2, after, MASK_POSITION, 0.04),
+            Channel::State,
+        );
+        s.step(STEP);
+        check(s.client(1), 0.03, 0.);
     }
 }

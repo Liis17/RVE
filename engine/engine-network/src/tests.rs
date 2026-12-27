@@ -1150,6 +1150,7 @@ fn v4_fragmented_snapshot_and_owner_updates_survive_memory_network_faults() {
     assert_eq!(total, items.len());
     for tick in 1..=30 {
         let message = Message::States {
+            generation: 17,
             tick,
             items: vec![StateItem {
                 object: NetId::scene(1).unwrap(),

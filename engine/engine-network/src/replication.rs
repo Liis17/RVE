@@ -331,6 +331,8 @@ pub enum Message {
     /// Состояния поз одним пакетом; `tick` — серверная метка времени общая для всех элементов.
     States {
         tick: u32,
+        /// Последнее поколение снимка к моменту отправки. Тик нужен только для интерполяции.
+        generation: u64,
         items: Vec<StateItem>,
     },
     /// RPC. `object` задаёт адресата-объект, `None` — сообщение без объекта. `epoch` нужен только
@@ -408,9 +410,14 @@ pub fn encode(message: &Message, codec: PoseCodec) -> Result<Vec<u8>, NetError> 
             put_u32(&mut out, root.get());
             put_u32(&mut out, *epoch);
         }
-        Message::States { tick, items } => {
+        Message::States {
+            tick,
+            generation,
+            items,
+        } => {
             out.push(TAG_STATES);
             put_u32(&mut out, *tick);
+            out.extend(generation.to_be_bytes());
             for item in items {
                 write_state_item(&mut out, item, codec)?;
             }
@@ -449,7 +456,7 @@ pub fn encode(message: &Message, codec: PoseCodec) -> Result<Vec<u8>, NetError> 
 /// Делит состояния на непрерывные группы, каждая из которых кодируется в одно сообщение
 /// не больше [`STATE_BATCH_BYTES`]. Одно состояние больше сообщения не бывает.
 pub fn state_batches(items: &[StateItem], codec: PoseCodec) -> Vec<Range<usize>> {
-    const HEADER: usize = 2 + 4;
+    const HEADER: usize = 2 + 4 + 8;
     let mut batches = Vec::new();
     let mut start = 0;
     let mut size = HEADER;
@@ -534,6 +541,7 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
         },
         TAG_STATES => {
             let tick = take_u32(&mut reader)?;
+            let generation = reader.u64().ok_or_else(truncated)?;
             let mut items = Vec::new();
             while reader.remaining() > 0 {
                 items.push(read_state_item(&mut reader, codec)?);
@@ -542,7 +550,11 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
             if items.is_empty() {
                 return Err(invalid("пустой пакет состояний"));
             }
-            Message::States { tick, items }
+            Message::States {
+                tick,
+                generation,
+                items,
+            }
         }
         TAG_RPC => {
             let object = read_opt_peer(&mut reader)?.map(NetId::from_raw);
