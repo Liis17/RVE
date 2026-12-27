@@ -308,3 +308,109 @@ fn search_and_point_limits_are_errors() {
         assert!(ask(&map, from, DVec3::new(100.0, 0.0, 5.0)).is_ok());
     }
 }
+
+#[test]
+fn a_dropped_map_releases_searches_that_never_finished() {
+    let source = Controlled::new(strip(), false);
+    let map = open_controlled(&source, STREAM);
+    // Больше, чем выполняется одновременно: часть поисков остаётся в очереди.
+    for step in 0..40 {
+        let to = TO - DVec3::X * f64::from(step);
+        assert_eq!(map.find_path(FROM, to), Err(NavQueryError::Unavailable));
+    }
+    assert_eq!(map.stats().pending, 40);
+    let shared = Arc::downgrade(map.shared());
+    drop(map);
+    assert!(shared.upgrade().is_none());
+    // Читатель и его данные тоже освобождены.
+    assert_eq!(Arc::strong_count(&source), 1);
+}
+
+#[test]
+fn identical_requests_from_many_threads_run_once() {
+    const THREADS: usize = 8;
+    let source = Controlled::new(strip(), false);
+    let map = open_controlled(&source, STREAM);
+    let barrier = std::sync::Barrier::new(THREADS);
+    // Ключей больше очереди: старые записи вытесняются одновременно с новыми.
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                for step in 0..400 {
+                    barrier.wait();
+                    let to = TO - DVec3::X * f64::from(step) * 0.1;
+                    assert_eq!(map.find_path(FROM, to), Err(NavQueryError::Unavailable));
+                }
+            });
+        }
+    });
+    let pending = map.stats().pending;
+    assert!(pending <= 64 + 4, "{pending}");
+    source.release();
+    let started = Instant::now();
+    while map.stats().pending > 0 {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Один и тот же ключ со всех потоков ищется один раз.
+    let single = {
+        let map = open_controlled(&source, STREAM);
+        ask(&map, FROM, TO).unwrap();
+        map.stats().expansions
+    };
+    for _ in 0..20 {
+        let map = open_controlled(&source, STREAM);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    ask(&map, FROM, TO).unwrap();
+                });
+            }
+        });
+        assert_eq!(map.stats().expansions, single);
+        assert_eq!(map.stats().pending, 0);
+    }
+}
+
+#[test]
+fn the_nearest_point_of_a_streamed_mesh_is_found_in_the_background() {
+    let source = Controlled::new(strip(), true);
+    let map = open_controlled(&source, STREAM);
+    ask(&map, FROM, TO).unwrap();
+    // Плитки уже в кеше: обычный короткий путь отвечает сразу, а перебор всех компонент — нет.
+    let near = map.find_path(FROM, FROM + DVec3::X * 3.0).unwrap();
+    assert_eq!(near.status, PathStatus::Found);
+    let outside = FROM - DVec3::Z * 30.0;
+    assert_eq!(
+        map.find_path(FROM, outside),
+        Err(NavQueryError::Unavailable)
+    );
+    assert_eq!(
+        ask(&map, FROM, outside).unwrap().status,
+        PathStatus::Partial
+    );
+}
+
+#[test]
+fn a_visible_goal_costs_one_shared_budget() {
+    // Полигон в одну клетку: прямой коридор длиной 70 000 полигонов проходит 274 плитки.
+    let config = NavConfig {
+        edge_max_len: 0.2,
+        ..config()
+    };
+    let bytes = Scene::default()
+        .floor([0.0, 14_000.0], [2.0, 2.6], 0.0)
+        .bake(config)
+        .unwrap();
+    let map = open_controlled(&Controlled::new(bytes, true), STREAM);
+    let from = DVec3::new(1.0, 0.0, 2.3);
+    assert_eq!(
+        ask(&map, from, from.with_x(13_990.0)),
+        Err(NavQueryError::Path(PathError::SearchLimit))
+    );
+    assert_eq!(map.stats().expansions, 65_536);
+    let path = ask(&map, from, from.with_x(12_000.0)).unwrap();
+    assert_eq!(path.points.len(), 2);
+}

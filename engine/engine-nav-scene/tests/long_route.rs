@@ -22,7 +22,7 @@ use engine_resources::{
     ResourceConfig, ResourceErrorKind, ResourceHandle, ResourceSystem, SourceMode,
 };
 use engine_scene::{SceneDocument, World};
-use glam::{DVec2, DVec3};
+use glam::{DVec2, DVec3, Vec3Swizzles};
 
 /// Считает занятую память процесса, чтобы проверка видела пик запекания и поиска.
 struct Counting;
@@ -86,6 +86,8 @@ const HALF_ROAD: f64 = 2.8;
 struct Roads {
     sector: i32,
     objects: String,
+    /// Осевые линии проходимых дорог без тупиков.
+    lines: Vec<[DVec2; 2]>,
     length: f64,
     count: usize,
 }
@@ -100,6 +102,7 @@ impl Roads {
                  position_parts={{sector=[{sector},0,{}],offset=[0,0,0]}}\n",
                 -sector
             ),
+            lines: Vec::new(),
             length: 0.0,
             count: 0,
         }
@@ -127,6 +130,7 @@ impl Roads {
             let delta = b - a;
             let length = delta.length();
             self.length += length;
+            self.lines.push([a, b]);
             let angle = (-delta.y).atan2(delta.x).to_degrees();
             let parts = (length / 500.0).ceil();
             for part in 0..parts as usize {
@@ -135,6 +139,14 @@ impl Roads {
                 self.slab(center, half, angle);
             }
         }
+    }
+
+    /// Повороты непрерывной дороги; разорванный прямой участок поворотов не имеет.
+    fn turns(&self) -> impl Iterator<Item = DVec2> {
+        self.lines
+            .windows(2)
+            .filter(|pair| pair[0][1] == pair[1][0])
+            .map(|pair| pair[0][1])
     }
 
     fn world(&self) -> World {
@@ -230,6 +242,36 @@ fn ask(map: &NavMap, from: DVec3, to: DVec3) -> (NavPath, Duration, Duration) {
         assert!(started.elapsed() < Duration::from_secs(300), "no answer");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Расстояние в плоскости от точки до ближайшей из линий.
+fn distance_to(point: DVec2, lines: impl IntoIterator<Item = [DVec2; 2]>) -> f64 {
+    lines
+        .into_iter()
+        .map(|[a, b]| {
+            let along = (point - a).dot(b - a) / (b - a).length_squared();
+            point.distance(a.lerp(b, along.clamp(0.0, 1.0)))
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Наибольшее отклонение точек пути через каждые `step` метров от линий.
+fn deviation(path: &[DVec3], step: f64, lines: &[[DVec2; 2]]) -> f64 {
+    path.windows(2)
+        .flat_map(|pair| {
+            let (a, b) = (pair[0].xz(), pair[1].xz());
+            let count = (a.distance(b) / step).ceil() as usize;
+            (0..=count).map(move |index| a.lerp(b, index as f64 / count as f64))
+        })
+        .map(|point| distance_to(point, lines.iter().copied()))
+        .fold(0.0, f64::max)
+}
+
+fn lines(points: &[DVec3]) -> Vec<[DVec2; 2]> {
+    points
+        .windows(2)
+        .map(|pair| [pair[0].xz(), pair[1].xz()])
+        .collect()
 }
 
 fn length(points: &[DVec3]) -> f64 {
@@ -354,10 +396,11 @@ fn long_route(sector: i32, plaza: bool) {
     let (repeated, warm, _) = ask(&map, from, to);
     assert_eq!(repeated, path);
     let (back, back_time, _) = ask(&map, to, from);
+    let back_expansions = map.stats().expansions - stats.expansions;
     let total = length(&path.points);
     eprintln!(
         "  {:.1} m, {} points, cold {cold:?} (longest call {longest:?}), repeated {warm:?}, \
-         back {back_time:?}, peak {} MiB\n  {stats:?}\n  {read:?}",
+         back {back_time:?} and {back_expansions} expansions, peak {} MiB\n  {stats:?}\n  {read:?}",
         total,
         path.points.len(),
         search_peak >> 20
@@ -368,21 +411,41 @@ fn long_route(sector: i32, plaza: bool) {
     assert!(path.points[0].distance(from) < 1.0e-6);
     assert!(path.points[path.points.len() - 1].distance(to) < 1.0e-6);
     assert!(stats.peak_cached_bytes <= 64 << 20);
+    // Весь путь идёт по полотну, и каждый поворот дороги обойдён рядом с ним.
+    let local: Vec<_> = path.points.iter().map(|point| *point - from).collect();
+    let off_road = deviation(&local, 5.0, &roads.lines);
+    let route = lines(&local);
+    let missed = roads
+        .turns()
+        .map(|turn| distance_to(turn, route.iter().copied()))
+        .fold(0.0, f64::max);
+    eprintln!("  off the centre line {off_road:.3} m, off the turns {missed:.3} m");
+    // У самого острого поворота, 135°, внутренний угол полотна дальше всего от оси.
+    let corner = HALF_ROAD / std::f64::consts::FRAC_PI_8.sin();
+    assert!(off_road <= HALF_ROAD * 2.0_f64.sqrt() && missed <= corner);
     drop(map);
 
     // Кеш на две-три плитки: путь длиннее кеша во много раз и остаётся тем же.
     let reader: Arc<dyn NavReader> = Arc::new(Ranges(system.handle()));
     let header = NavHeader::read(&*reader).unwrap();
-    let tile = stats.cached_bytes / stats.cached_tiles;
-    let options = NavMapOptions {
-        cache_bytes: tile * 3,
-        preload: false,
+    // Плитки разного размера, поэтому предел в байтах подбирается по их наибольшему числу в кеше.
+    let mut cache_bytes = stats.cached_bytes / stats.cached_tiles * 2;
+    let (map, small, time, longest, small_peak) = loop {
+        let options = NavMapOptions {
+            cache_bytes,
+            preload: false,
+        };
+        let map = NavMap::open(reader.clone(), header, options).unwrap();
+        let ((small, time, longest), small_peak) = peak(|| ask(&map, from, to));
+        if map.stats().peak_cached_tiles <= 3 {
+            break (map, small, time, longest, small_peak);
+        }
+        cache_bytes = cache_bytes * 3 / 4;
     };
-    let map = NavMap::open(reader, header, options).unwrap();
-    let ((small, time, longest), small_peak) = peak(|| ask(&map, from, to));
     let small_stats = map.stats();
+    assert!((2..=3).contains(&small_stats.peak_cached_tiles));
     eprintln!(
-        "  small cache: {time:?} (longest call {longest:?}), peak {} KiB\n  {small_stats:?}",
+        "  small cache of {cache_bytes} bytes: {time:?} (longest call {longest:?}), peak {} KiB\n  {small_stats:?}",
         small_peak >> 10
     );
     assert_eq!(small, path);
@@ -415,8 +478,38 @@ fn long_route(sector: i32, plaza: bool) {
         assert_eq!(path.status, PathStatus::Found);
         let points: Vec<_> = whole.points.iter().map(|point| point.as_dvec3()).collect();
         let (whole, streamed) = (length(&points), length(&path.points));
-        eprintln!("  detour {whole:.3} m whole, {streamed:.3} m streamed");
+        eprintln!(
+            "  detour {whole:.3} m whole ({} points), {streamed:.3} m streamed ({} points)",
+            points.len(),
+            path.points.len()
+        );
         assert!(streamed <= whole + 0.5 && streamed >= whole * 0.99);
+        // Натянутая нить касается четырёх внутренних углов полотна объезда.
+        let mut taut = vec![DVec2::new(from.x, 0.0)];
+        let foot = if from.x.abs() > 500.0 { 502.5 } else { 497.5 };
+        for [x, z] in [[foot, 2.5], [497.5, 297.5], [-497.5, 297.5], [-foot, 2.5]] {
+            taut.push(DVec2::new(x, z));
+        }
+        taut.push(DVec2::new(to.x, 0.0));
+        if from.x < to.x {
+            taut[1..5].reverse();
+        }
+        let taut: Vec<_> = taut.windows(2).map(|pair| [pair[0], pair[1]]).collect();
+        let streamed: Vec<_> = path.points.iter().map(|point| *point - origin).collect();
+        for (name, points) in [("whole", &points), ("streamed", &streamed)] {
+            let route = lines(points);
+            let away = deviation(points, 0.5, &taut);
+            let missed = taut[1..]
+                .iter()
+                .map(|line| distance_to(line[0], route.iter().copied()))
+                .fold(0.0, f64::max);
+            eprintln!("    {name}: {away:.3} m off the taut line, corners missed by {missed:.3} m");
+            assert!(
+                name == "whole" || away.max(missed) < 0.5,
+                "{:?}",
+                path.points
+            );
+        }
     }
 }
 

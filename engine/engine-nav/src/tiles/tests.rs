@@ -596,3 +596,101 @@ fn limits_are_reported() {
     let tower = Scene::default().block([0.0, 0.0, 0.0], [5.0, 20_000.0, 5.0]);
     assert_eq!(tower.bake(config).unwrap_err(), BakeError::TileTooComplex);
 }
+
+#[test]
+fn heights_follow_a_ridge_inside_one_tile() {
+    // Двускатный подъём: соседние клетки отличаются меньше чем на две ячейки высоты, а прямая
+    // между краями прошла бы на 2.2 м ниже конька.
+    let config = NavConfig {
+        cell_height: 0.1,
+        max_climb: 0.3,
+        ..config()
+    };
+    let ground = |x: f64| (2.2 - (x - 15.0).abs() * 0.44).max(0.0);
+    let mut scene = Scene::default()
+        .floor([5.0, 10.0], [5.0, 15.0], 0.0)
+        .floor([20.0, 25.0], [5.0, 15.0], 0.0)
+        // Второй этаж над коньком.
+        .floor([12.0, 18.0], [5.0, 15.0], 4.1);
+    for x in [10.0, 15.0] {
+        let at = |x: f64, z: f64| DVec3::new(x, ground(x), z);
+        scene.quad([at(x, 5.0), at(x + 5.0, 5.0), at(x + 5.0, 15.0), at(x, 15.0)]);
+    }
+    let tiles = (10_000_000.0 / tile_size()).round() * tile_size();
+    for x in [0.0, tiles, -tiles] {
+        let origin = DVec3::new(x, 0.0, x);
+        let maps = Maps::new(&scene.clone().moved(origin), config, origin);
+        let mesh = maps.reference.mesh();
+        // Подробная геометрия полной сетки — независимое от полигонов описание высот.
+        let detail = |at: DVec3| {
+            mesh.polygons
+                .iter()
+                .flat_map(|polygon| &polygon.detail_triangles)
+                .map(|triangle| triangle.map(|vertex| mesh.vertices[vertex as usize]))
+                .filter_map(|[a, b, c]| {
+                    let point = (at - origin).as_vec3();
+                    let area = |p: Vec3, q: Vec3, r: Vec3| {
+                        (q.x - p.x) * (r.z - p.z) - (q.z - p.z) * (r.x - p.x)
+                    };
+                    let whole = area(a, b, c);
+                    let weights = [area(b, c, point), area(c, a, point), area(a, b, point)]
+                        .map(|part| part / whole);
+                    weights
+                        .iter()
+                        .all(|weight| *weight >= -1.0e-3)
+                        .then(|| a.y * weights[0] + b.y * weights[1] + c.y * weights[2])
+                })
+                .map(f64::from)
+                .min_by(|a, b| (a - at.y).abs().total_cmp(&(b - at.y).abs()))
+                .unwrap()
+        };
+        let check = |point: DVec3| {
+            let gap = point.y - ground(point.x - origin.x);
+            assert!(gap.abs() < 0.21, "{point} is {gap} off the ground");
+            let gap = point.y - detail(point);
+            assert!(gap.abs() < 0.16, "{point} is {gap} off the detail mesh");
+        };
+        for step in 0..=18 {
+            let at = 6.0 + f64::from(step);
+            // Ноги чуть выше пола: ошибочная высота выбрала бы второй этаж.
+            let from = origin + DVec3::new(at, ground(at) + 0.15, 6.1);
+            let to = origin + DVec3::new(30.0 - at, ground(at) + 0.15, 13.9);
+            for (name, map) in &maps.maps {
+                let path = ask(map, from, to).unwrap();
+                assert_eq!(path.status, PathStatus::Found, "{name} {at}");
+                path.points.iter().copied().for_each(check);
+            }
+            let outside = origin + DVec3::new(at, ground(at), 17.0);
+            for (name, map) in &maps.maps {
+                let path = ask(map, from, outside).unwrap();
+                assert_eq!(path.status, PathStatus::Partial, "{name} {at}");
+                let end = path.points[path.points.len() - 1];
+                assert!((end.x - outside.x).abs() < 1.0e-6, "{name}: {end}");
+                check(end);
+            }
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_points_are_invalid() {
+    let scene = Scene::default().floor([-20.0, 20.0], [-20.0, 20.0], 0.0);
+    let maps = Maps::new(&scene, config(), DVec3::ZERO);
+    let huge = f64::from(f32::MAX);
+    for (name, map) in &maps.maps {
+        for axis in [DVec3::X, DVec3::Y, DVec3::Z, DVec3::ONE, DVec3::NAN] {
+            for point in [axis * huge, axis * -huge, axis * f64::MAX] {
+                for (from, to) in [(point, DVec3::ZERO), (DVec3::ZERO, point), (point, point)] {
+                    assert_eq!(
+                        ask(map, from, to),
+                        Err(NavQueryError::Path(PathError::InvalidPoint)),
+                        "{name}: {from} -> {to}"
+                    );
+                }
+            }
+        }
+        // Обычная далёкая цель остаётся частичным путём.
+        let far = ask(map, DVec3::ZERO, DVec3::new(1.0e7, 0.0, 0.0)).unwrap();
+        assert_eq!(far.status, PathStatus::Partial, "{name}");
+    }
+}

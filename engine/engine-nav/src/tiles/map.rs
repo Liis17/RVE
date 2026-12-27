@@ -5,9 +5,9 @@ use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{JoinHandle, Thread};
+use std::thread::{JoinHandle, Thread, ThreadId};
 use std::time::{Duration, Instant};
 
 use glam::DVec3;
@@ -74,6 +74,7 @@ pub struct NavMapStats {
     pub cached_bytes: usize,
     pub peak_cached_bytes: usize,
     pub cached_tiles: usize,
+    pub peak_cached_tiles: usize,
     pub reads: u64,
     pub read_bytes: u64,
     /// Раскрытия всех запросов.
@@ -110,6 +111,7 @@ struct TileCache {
     clock: u64,
     bytes: usize,
     peak: usize,
+    peak_tiles: usize,
 }
 
 impl TileCache {
@@ -139,6 +141,7 @@ impl TileCache {
         self.tiles.insert(tile, (data, self.clock));
         self.bytes += bytes;
         self.peak = self.peak.max(self.bytes);
+        self.peak_tiles = self.peak_tiles.max(self.tiles.len());
     }
 }
 
@@ -156,12 +159,13 @@ struct State {
     loading: HashSet<u32>,
     failed: HashSet<u32>,
     queue: VecDeque<Queued>,
-    /// Запросы без ответа: повторно ли их спрашивали и время последнего вызова.
+    /// Запросы без ответа, включая начатые на вызывающих потоках: повторно ли их спрашивали и время последнего вызова.
     requests: HashMap<Key, (bool, u64)>,
     results: HashMap<Key, (Answer, u64)>,
     clock: u64,
     reads: u64,
     read_bytes: u64,
+    /// Фоновый поток завершён или завершается: новых ответов не будет.
     stopped: bool,
 }
 
@@ -174,6 +178,8 @@ pub(super) struct Shared {
     preloaded: Vec<Arc<NavTile>>,
     cache_bytes: usize,
     expansions: AtomicU64,
+    /// Фоновый поток большой сетки.
+    worker: OnceLock<ThreadId>,
     state: Mutex<State>,
 }
 
@@ -193,6 +199,27 @@ impl Shared {
             state.wanted.push(tile);
         }
         Poll::Pending
+    }
+
+    /// Готово на фоновом потоке, а у сетки целиком в памяти — на любом.
+    pub fn poll_background(&self) -> Poll<()> {
+        if self.direct || self.worker.get() == Some(&std::thread::current().id()) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// Останавливает поиски. Поиск в очереди сам владеет `Shared`, поэтому очередь освобождается
+    /// явно, а сами поиски — после снятия блокировки.
+    fn stop(&self) {
+        let queue = {
+            let mut state = self.lock();
+            state.stopped = true;
+            state.requests.clear();
+            std::mem::take(&mut state.queue)
+        };
+        drop(queue);
     }
 
     pub fn count_expansion(&self) {
@@ -252,6 +279,7 @@ impl NavMap {
             preloaded,
             cache_bytes: options.cache_bytes,
             expansions: AtomicU64::new(0),
+            worker: OnceLock::new(),
             state: Mutex::default(),
         });
         let worker = (!shared.direct).then(|| {
@@ -301,6 +329,11 @@ impl NavMap {
                 *request = (true, clock);
                 return Err(NavQueryError::Unavailable);
             }
+            if state.stopped {
+                return Err(NavQueryError::Unavailable);
+            }
+            // Запись появляется до поиска: тот же запрос с другого потока его не повторит.
+            state.requests.insert(key, (false, clock));
         }
         let mut search = self.search(from, to);
         let flag = Arc::new(WakeFlag::default());
@@ -315,7 +348,8 @@ impl NavMap {
                 break;
             }
         }
-        self.shared.lock().enqueue(Queued { key, search });
+        let dropped = self.shared.lock().enqueue(Queued { key, search });
+        drop(dropped);
         worker.thread().unpark();
         Err(NavQueryError::Unavailable)
     }
@@ -329,6 +363,7 @@ impl NavMap {
             cached_bytes: loaded + state.cache.bytes,
             peak_cached_bytes: loaded + state.cache.peak,
             cached_tiles: preloaded.len() + state.cache.tiles.len(),
+            peak_cached_tiles: preloaded.len() + state.cache.peak_tiles,
             reads: state.reads,
             read_bytes: state.read_bytes,
             expansions: self.shared.expansions.load(Ordering::Relaxed),
@@ -349,7 +384,7 @@ impl NavMap {
 impl Drop for NavMap {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            self.shared.lock().stopped = true;
+            self.shared.stop();
             worker.thread().unpark();
             // Поток не ждёт данных внутри шага, поэтому завершается сразу.
             let _ = worker.join();
@@ -358,18 +393,25 @@ impl Drop for NavMap {
 }
 
 impl State {
-    fn enqueue(&mut self, request: Queued) {
+    /// Ставит зарегистрированный запрос в очередь; возвращает поиск, который больше не нужен.
+    fn enqueue(&mut self, request: Queued) -> Option<Queued> {
+        if self.stopped {
+            self.requests.remove(&request.key);
+            return Some(request);
+        }
+        let mut dropped = None;
         if self.queue.len() == MAX_QUEUED {
             // Дольше всех не спрашивали: вероятно, ответ уже не нужен.
             let oldest = (0..self.queue.len())
                 .min_by_key(|&index| self.requests[&self.queue[index].key].1)
                 .expect("the queue is full");
-            if let Some(dropped) = self.queue.remove(oldest) {
+            dropped = self.queue.remove(oldest);
+            if let Some(dropped) = &dropped {
                 self.requests.remove(&dropped.key);
             }
         }
-        self.requests.insert(request.key, (false, self.clock));
         self.queue.push_back(request);
+        dropped
     }
 
     /// Сначала запросы, которые спрашивали повторно: их ответ точно ждут.
@@ -382,6 +424,9 @@ impl State {
 
     fn finish(&mut self, key: Key, answer: Answer) {
         self.requests.remove(&key);
+        if self.stopped {
+            return;
+        }
         if self.results.len() == MAX_RESULTS
             && let Some(oldest) = self
                 .results
@@ -417,6 +462,13 @@ struct Worker {
     waiting: Vec<Waiting>,
 }
 
+impl Drop for Worker {
+    /// Действует и при аварийном выходе потока: запросы не должны ждать ответа, которого не будет.
+    fn drop(&mut self) {
+        self.shared.stop();
+    }
+}
+
 impl Worker {
     fn new(shared: Arc<Shared>, reader: Arc<dyn NavReader>) -> Self {
         Self {
@@ -435,6 +487,7 @@ impl Worker {
         });
         let waker = Waker::from(flag.clone());
         let mut context = Context::from_waker(&waker);
+        let _ = self.shared.worker.set(std::thread::current().id());
         loop {
             {
                 let mut state = self.shared.lock();

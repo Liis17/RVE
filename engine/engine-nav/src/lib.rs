@@ -2,6 +2,7 @@
 
 mod heightfield;
 mod navmesh;
+mod navmesh_format;
 mod query;
 mod tiles;
 

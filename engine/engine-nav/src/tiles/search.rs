@@ -25,8 +25,18 @@ const MAX_GATES: usize = 1 << 19;
 const STEPS_PER_TURN: usize = 256;
 /// Проходов спрямления и подтяжки углов.
 const SMOOTH_PASSES: usize = 8;
-/// Делений отрезка при поиске самого длинного среза угла.
-const CUT_STEPS: usize = 12;
+/// Делений отрезка после удвоений при поиске самого длинного среза угла.
+const CUT_STEPS: usize = 5;
+/// Переходов в срезе угла, начиная с которых он не растёт и не уточняется: оставшийся слабый излом
+/// дешевле спрямить следующим проходом, чем проходить длинный срез заново.
+const MAX_CHORD: usize = 256;
+const MAX_REFINED_CHORD: usize = 32;
+/// Полигонов, которые проверяются с дальнего конца прямой до прохода всей прямой.
+const NEAR_END: usize = 32;
+/// Расстояние от угла в клетках для дешёвой проверки, держит ли его препятствие.
+const LOCAL_CUT: f64 = 16.0;
+/// Координаты в клетках дальше этого не представимы в `f64` с точностью до клетки.
+const MAX_CELLS: f64 = (1_u64 << 52) as f64;
 /// Расстояние от угла в клетках, на котором проверяется, держит ли его препятствие.
 const CORNER_PROBE: f64 = 0.25;
 
@@ -168,6 +178,31 @@ impl Chain {
     }
 }
 
+/// Маршрут: углы и переходы между соседними углами. Переходы хранятся, чтобы сглаживание не
+/// проходило прямые участки заново.
+struct Route {
+    corners: Vec<Spot>,
+    legs: Vec<Vec<Gate>>,
+}
+
+impl Route {
+    fn length(&self) -> f64 {
+        self.corners
+            .windows(2)
+            .map(|pair| pair[0].at.distance(pair[1].at))
+            .sum()
+    }
+
+    /// Добавляет участок, который начинается в последнем углу.
+    fn push(&mut self, leg: Vec<Gate>, corner: Spot) {
+        self.legs.push(leg);
+        self.corners.push(corner);
+    }
+}
+
+/// Пары точек, между которыми прямого прохода нет, и доля отрезка до препятствия.
+type Blocked = HashMap<([u64; 2], [u64; 2], Node, Node), f64>;
+
 pub(super) struct Search {
     shared: Arc<Shared>,
     anchor: [i64; 2],
@@ -189,7 +224,8 @@ impl Search {
     }
 
     pub async fn find_path(mut self, from: DVec3, to: DVec3) -> Found<NavPath> {
-        if !from.is_finite() || !to.is_finite() {
+        let supported = |point: DVec3| (point / self.cell).abs().cmplt(DVec3::splat(MAX_CELLS));
+        if !supported(from).all() || !supported(to).all() {
             return Err(SearchError::Path(PathError::InvalidPoint));
         }
         let corner = |value: f64| (value / self.cell / TILE_CELLS as f64).floor() as i64;
@@ -345,6 +381,8 @@ impl Search {
 
     /// Точка острова, ближайшая к цели в плоскости; из равных — ближайшая по высоте.
     async fn nearest(&mut self, island: u32, to: DVec3) -> Found<Spot> {
+        // Очередь охватывает все компоненты острова: у большой сетки её строит фоновый поток.
+        std::future::poll_fn(|_| self.shared.poll_background()).await;
         let target = self.to_cells(to);
         let mut open: BinaryHeap<Reverse<(u64, u32)>> = self
             .index()
@@ -397,106 +435,176 @@ impl Search {
         } else {
             self.entry_route(start, goal).await?
         };
-        let mut corners = pull(start, goal, &gates);
+        let mut route = pull(start, goal, &gates);
         drop(gates);
+        let mut blocked = Blocked::new();
         for _ in 0..SMOOTH_PASSES {
-            corners = self.shorten(corners).await?;
-            if !self.tighten(&mut corners).await? {
+            route = self.shorten(route, &mut blocked).await?;
+            if !self.tighten(&mut route).await? {
                 break;
             }
         }
-        Ok(corners)
+        Ok(route.corners)
     }
 
     /// Срезает углы, которых не держит препятствие: воронка по полигонам самого длинного среза
     /// переносит угол к настоящему краю. Возвращает `true`, если путь изменился.
-    async fn tighten(&mut self, corners: &mut Vec<Spot>) -> Found<bool> {
-        let mut result = vec![corners[0]];
+    async fn tighten(&mut self, route: &mut Route) -> Found<bool> {
+        let mut result = Route {
+            corners: vec![route.corners[0]],
+            legs: Vec::with_capacity(route.legs.len()),
+        };
         let mut changed = false;
-        for index in 1..corners.len() - 1 {
-            let (from, corner, to) = (result[result.len() - 1], corners[index], corners[index + 1]);
-            let (Some(first), Some(second)) = (
-                self.trace(corner, from).await?,
-                self.trace(corner, to).await?,
-            ) else {
-                result.push(corner);
-                continue;
-            };
-            let cut = |ratio: f64| {
-                (
-                    along(corner, from, &first, ratio),
-                    along(corner, to, &second, ratio),
-                )
-            };
-            let reach = corner.at.distance(from.at).min(corner.at.distance(to.at));
-            let mut clear = (CORNER_PROBE / reach).min(0.5);
-            let (a, b) = cut(clear);
-            let Some(mut chord) = self.trace(a, b).await? else {
-                result.push(corner);
-                continue;
-            };
-            let mut blocked = 1.0;
-            for _ in 0..CUT_STEPS {
-                let ratio = (clear + blocked) * 0.5;
-                let (a, b) = cut(ratio);
-                match self.trace(a, b).await? {
-                    Some(gates) => (clear, chord) = (ratio, gates),
-                    None => blocked = ratio,
+        let mut legs = std::mem::take(&mut route.legs).into_iter();
+        let mut approach = legs.next().unwrap_or_default();
+        for (index, leave) in legs.enumerate() {
+            let from = result.corners[result.corners.len() - 1];
+            let (corner, to) = (route.corners[index + 1], route.corners[index + 2]);
+            match self.cut(from, corner, to, &approach, &leave).await? {
+                Some(mut pulled) => {
+                    approach = pulled.legs.pop().unwrap_or_default();
+                    pulled.corners.pop();
+                    let inner = pulled.corners.into_iter().skip(1);
+                    for (leg, corner) in pulled.legs.into_iter().zip(inner) {
+                        result.push(leg, corner);
+                    }
+                    changed = true;
                 }
-            }
-            let (a, _) = cut(clear);
-            let mut chain = Chain::new(from.node);
-            let approach = self.trace(from, a).await?;
-            let leave = self.trace(cut(clear).1, to).await?;
-            let (Some(approach), Some(leave)) = (approach, leave) else {
-                result.push(corner);
-                continue;
-            };
-            for gate in approach.into_iter().chain(chord).chain(leave) {
-                chain.push(gate)?;
-            }
-            let pulled = pull(from, to, &chain.gates);
-            let old = from.at.distance(corner.at) + corner.at.distance(to.at);
-            let new: f64 = pulled
-                .windows(2)
-                .map(|pair| pair[0].at.distance(pair[1].at))
-                .sum();
-            if new < old - EPSILON {
-                result.extend_from_slice(&pulled[1..pulled.len() - 1]);
-                changed = true;
-            } else {
-                result.push(corner);
+                None => result.push(std::mem::replace(&mut approach, leave), corner),
             }
         }
-        result.push(corners[corners.len() - 1]);
-        *corners = result;
+        result.push(approach, route.corners[route.corners.len() - 1]);
+        *route = result;
         Ok(changed)
     }
 
-    /// Убирает углы, которые можно обойти по прямой. Шаг проверки удваивается, поэтому длинный
-    /// маршрут просматривается логарифмическое число раз.
-    async fn shorten(&mut self, corners: Vec<Spot>) -> Found<Vec<Spot>> {
-        let last = corners.len() - 1;
-        let mut result = vec![corners[0]];
-        let mut from = 0;
-        while from < last {
-            let mut clear = from + 1;
-            let mut blocked = last + 1;
-            let mut stride = 2;
-            while blocked - clear > 1 {
-                let next = if blocked > last {
-                    (from + stride).min(last)
-                } else {
-                    (clear + blocked) / 2
-                };
-                if self.trace(corners[from], corners[next]).await?.is_some() {
-                    clear = next;
-                } else {
-                    blocked = next;
-                }
-                stride *= 2;
+    /// Более короткий путь `from — to` в обход угла по полигонам его среза.
+    async fn cut(
+        &mut self,
+        from: Spot,
+        corner: Spot,
+        to: Spot,
+        approach: &[Gate],
+        leave: &[Gate],
+    ) -> Found<Option<Route>> {
+        let back = reversed(from.node, approach);
+        let sides = [corner.at.distance(from.at), corner.at.distance(to.at)];
+        // Концы среза на расстоянии `reach` от угла, не дальше концов отрезков.
+        let ends = |reach: f64| {
+            let [a, b] = sides.map(|side| (reach / side).min(1.0));
+            (along(corner, from, &back, a), along(corner, to, leave, b))
+        };
+        let longest = sides[0].max(sides[1]);
+        let mut clear = CORNER_PROBE.min(sides[0].min(sides[1]) * 0.5);
+        let ((a, _), (b, _)) = ends(clear);
+        let Some(mut chord) = self.trace(a, b).await? else {
+            return Ok(None);
+        };
+        // Удвоение до препятствия, затем деление: проверка не проходит участки дальше среза.
+        let mut blocked = None;
+        while clear < longest && blocked.is_none() && chord.len() < MAX_CHORD {
+            let reach = (clear * 2.0).min(longest);
+            let ((a, _), (b, _)) = ends(reach);
+            match self.trace(a, b).await? {
+                Some(gates) => (clear, chord) = (reach, gates),
+                None => blocked = Some(reach),
             }
-            result.push(corners[clear]);
+        }
+        for _ in 0..CUT_STEPS {
+            let Some(limit) = blocked.filter(|_| chord.len() < MAX_REFINED_CHORD) else {
+                break;
+            };
+            let reach = (clear + limit) * 0.5;
+            let ((a, _), (b, _)) = ends(reach);
+            match self.trace(a, b).await? {
+                Some(gates) => (clear, chord) = (reach, gates),
+                None => blocked = Some(reach),
+            }
+        }
+        let ((_, first), (_, second)) = ends(clear);
+        let mut chain = Chain::new(from.node);
+        let approach = &approach[..approach.len() - first];
+        for gate in approach.iter().chain(&chord).chain(&leave[second..]) {
+            chain.push(*gate)?;
+        }
+        let pulled = pull(from, to, &chain.gates);
+        let old = from.at.distance(corner.at) + corner.at.distance(to.at);
+        Ok((pulled.length() < old - EPSILON).then_some(pulled))
+    }
+
+    /// Держит ли препятствие угол между `from` и `to`: закрыты и короткий срез, и самый длинный равнобедренный.
+    /// Второй открыт, когда путь обходит небольшое препятствие с неудачной стороны.
+    async fn held(
+        &mut self,
+        [from, corner, to]: [Spot; 3],
+        approach: &[Gate],
+        leave: &[Gate],
+    ) -> Found<bool> {
+        let back = reversed(from.node, approach);
+        let sides = [corner.at.distance(from.at), corner.at.distance(to.at)];
+        let longest = sides[0].min(sides[1]);
+        for reach in [longest.min(LOCAL_CUT), longest] {
+            let (a, _) = along(corner, from, &back, reach / sides[0]);
+            let (b, _) = along(corner, to, leave, reach / sides[1]);
+            if self.trace(a, b).await?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Убирает углы, которые можно обойти по прямой. Сначала проверяется прямая до ближайшего угла,
+    /// который держит препятствие: дешёвые местные срезы заменяют повторные проходы длинных
+    /// отрезков. Если прямая закрыта, следующая цель — угол перед препятствием. `failed` хранит
+    /// отказы прошлых проходов.
+    async fn shorten(&mut self, mut route: Route, failed: &mut Blocked) -> Found<Route> {
+        let last = route.corners.len() - 1;
+        let mut result = Route {
+            corners: vec![route.corners[0]],
+            legs: Vec::with_capacity(last),
+        };
+        let mut from = 0;
+        let mut held = 0;
+        while from < last {
+            held = held.max(from + 1);
+            while held < last {
+                let spots = [held - 1, held, held + 1].map(|index| route.corners[index]);
+                let (approach, leave) = (&route.legs[held - 1], &route.legs[held]);
+                if self.held(spots, approach, leave).await? {
+                    break;
+                }
+                held += 1;
+            }
+            let mut clear = from + 1;
+            let mut leg = None;
+            let mut next = held;
+            while next > clear {
+                let (a, b) = (route.corners[from], route.corners[next]);
+                let bits = |spot: Spot| spot.at.to_array().map(f64::to_bits);
+                let key = (bits(a), bits(b), a.node, b.node);
+                let traced = match failed.get(&key) {
+                    Some(&reach) => Err(reach),
+                    // Чаще всего прямую закрывает край у самого `b`: это видно и с его стороны.
+                    None => match self.trace_reach(b, a, NEAR_END).await? {
+                        Err(reach) if reach < 1.0 => Err(1.0 - reach),
+                        _ => self.trace_reach(a, b, usize::MAX).await?,
+                    },
+                };
+                match traced {
+                    Ok(gates) => (clear, leg) = (next, Some(gates)),
+                    Err(reach) => {
+                        failed.insert(key, reach);
+                        // Последний угол не дальше места, где прямая упёрлась.
+                        let limit = a.at.distance(b.at) * reach;
+                        next = (clear..next)
+                            .rev()
+                            .find(|&index| a.at.distance(route.corners[index].at) <= limit)
+                            .unwrap_or(clear);
+                    }
+                }
+            }
+            let leg = leg.unwrap_or_else(|| std::mem::take(&mut route.legs[from]));
+            result.push(leg, route.corners[clear]);
             from = clear;
         }
         Ok(result)
@@ -504,6 +612,17 @@ impl Search {
 
     /// Переходы отрезка, если он проходит по связанным полигонам и заканчивается в полигоне `to`.
     async fn trace(&mut self, from: Spot, to: Spot) -> Found<Option<Vec<Gate>>> {
+        Ok(self.trace_reach(from, to, usize::MAX).await?.ok())
+    }
+
+    /// Как [`Self::trace`]; для закрытого отрезка — пройденная доля. После `limit` полигонов проход
+    /// останавливается и считается открытым: доля 1.
+    async fn trace_reach(
+        &mut self,
+        from: Spot,
+        to: Spot,
+        limit: usize,
+    ) -> Found<Result<Vec<Gate>, f64>> {
         let ray = Ray {
             origin: from.at,
             delta: to.at - from.at,
@@ -511,8 +630,15 @@ impl Search {
         let mut seen = HashMap::from([(from.node, None::<(Node, Gate)>)]);
         let mut open = vec![(0.0, from.node)];
         let mut gates = Vec::new();
+        let mut reach = 0.0_f64;
+        let mut visited = 0;
         while let Some((entered, node)) = open.pop() {
-            self.step().await;
+            if visited == limit {
+                return Ok(Err(1.0));
+            }
+            visited += 1;
+            self.expand().await?;
+            reach = reach.max(entered);
             let offset = self.offset(node.0);
             let poly = self.tile(node.0).await?.polys[node.1 as usize];
             let Some((_, leave)) = ray.inside(poly.low() + offset, poly.high() + offset) else {
@@ -527,7 +653,7 @@ impl Search {
                     current = previous;
                 }
                 route.reverse();
-                return Ok(Some(route));
+                return Ok(Ok(route));
             }
             gates.clear();
             self.neighbors(node, true, Some((ray, entered, leave)), &mut gates)
@@ -544,7 +670,7 @@ impl Search {
             next.sort_by(|left, right| left.0.total_cmp(&right.0));
             open.extend(next);
         }
-        Ok(None)
+        Ok(Err(reach))
     }
 
     /// Переходы из полигона; с `ray` — только те, которых касается его участок. `seams` включает
@@ -929,34 +1055,57 @@ impl Search {
     }
 }
 
-/// Точка отрезка `from — to` на доле `ratio` и её полигон по переходам отрезка.
-fn along(from: Spot, to: Spot, gates: &[Gate], ratio: f64) -> Spot {
+/// Точка отрезка `from — to` на доле `ratio` с её полигоном и числом пройденных переходов.
+fn along(from: Spot, to: Spot, gates: &[Gate], ratio: f64) -> (Spot, usize) {
     let ray = Ray {
         origin: from.at,
         delta: to.at - from.at,
     };
-    let node = gates
+    let passed = gates
         .iter()
         .take_while(|gate| {
             ray.crosses(gate, 0.0, 1.0)
                 .is_some_and(|crossed| crossed <= ratio)
         })
-        .last()
-        .map_or(from.node, |gate| gate.node);
-    Spot {
-        node,
+        .count();
+    let spot = Spot {
+        node: gates[..passed].last().map_or(from.node, |gate| gate.node),
         at: from.at + ray.delta * ratio,
-    }
+    };
+    (spot, passed)
 }
 
-/// Углы кратчайшего пути через проходы вместе с его концами.
-fn pull(start: Spot, end: Spot, gates: &[Gate]) -> Vec<Spot> {
-    let corners = funnel(start.at, end.at, gates.len(), |gate| gates[gate].side());
-    let inner = corners.into_iter().map(|(at, gate)| Spot {
-        node: gates[gate].node,
-        at,
-    });
-    std::iter::once(start).chain(inner).chain([end]).collect()
+/// Переходы `gates` из `start` в обратном порядке: от последнего полигона к `start`.
+fn reversed(start: Node, gates: &[Gate]) -> Vec<Gate> {
+    (0..gates.len())
+        .rev()
+        .map(|index| {
+            let previous = index
+                .checked_sub(1)
+                .map_or(start, |index| gates[index].node);
+            gates[index].reversed(previous)
+        })
+        .collect()
+}
+
+/// Кратчайший путь через проходы. Углы лежат на разных проходах, поэтому участки между ними —
+/// части `gates`.
+fn pull(start: Spot, end: Spot, gates: &[Gate]) -> Route {
+    let mut route = Route {
+        corners: vec![start],
+        legs: Vec::new(),
+    };
+    let mut passed = 0;
+    for (at, gate) in funnel(start.at, end.at, gates.len(), |gate| gates[gate].side()) {
+        let corner = Spot {
+            node: gates[gate].node,
+            at,
+        };
+        route.push(gates[passed..=gate].to_vec(), corner);
+        passed = gate + 1;
+    }
+    route.push(gates[passed..].to_vec(), end);
+    route
 }
 
 fn portal_gate(portal: &Portal, from: u32, tile: u32, offset: DVec2) -> Gate {

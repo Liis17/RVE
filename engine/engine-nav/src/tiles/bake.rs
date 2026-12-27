@@ -495,11 +495,17 @@ fn cover(nodes: &[Node], config: NavConfig) -> Result<(Vec<Vec<u32>>, Vec<u32>),
             continue;
         }
         let free = |node: &u32| owner[*node as usize] == EMPTY;
+        let floor = nodes[start as usize].floor;
+        let mut range = [floor; 2];
         let mut row = vec![start];
         while row.len() < max_side
             && let Some(next) = near(row[row.len() - 1], 1).filter(free)
         {
             row.push(next);
+            if !flat(nodes, &row, row.len(), 1, &mut range, config) {
+                row.pop();
+                break;
+            }
         }
         let width = row.len();
         let mut cells = row.clone();
@@ -513,7 +519,12 @@ fn cover(nodes: &[Node], config: NavConfig) -> Result<(Vec<Vec<u32>>, Vec<u32>),
             }) else {
                 break;
             };
+            let length = cells.len();
             cells.extend_from_slice(&above);
+            if !flat(nodes, &cells, width, width, &mut range, config) {
+                cells.truncate(length);
+                break;
+            }
             row = above;
         }
         for &node in &cells {
@@ -526,6 +537,61 @@ fn cover(nodes: &[Node], config: NavConfig) -> Result<(Vec<Vec<u32>>, Vec<u32>),
         }
     }
     Ok((rectangles, owner))
+}
+
+/// Полигон хранит только высоты углов, поэтому прямоугольник растёт, пока его поверхность между
+/// угловыми клетками отличается от каждой клетки не больше чем на `cell_height`. `range` — пределы
+/// высот без последних `added` клеток.
+fn flat(
+    nodes: &[Node],
+    cells: &[u32],
+    width: usize,
+    added: usize,
+    range: &mut [f32; 2],
+    config: NavConfig,
+) -> bool {
+    let floor = |index: usize| nodes[cells[index] as usize].floor;
+    for index in cells.len() - added..cells.len() {
+        *range = [range[0].min(floor(index)), range[1].max(floor(index))];
+    }
+    let limit = config.cell_height + HEIGHT_EPSILON as f32;
+    if range[1] - range[0] <= limit {
+        return true;
+    }
+    let surface = Surface::new(width, cells.len() / width, floor);
+    (0..cells.len()).all(|index| {
+        let height = surface.height((index % width) as f32, (index / width) as f32);
+        (height - floor(index)).abs() <= limit
+    })
+}
+
+/// Билинейная поверхность через середины угловых клеток прямоугольника.
+struct Surface {
+    corners: [f32; 4],
+    size: [f32; 2],
+}
+
+impl Surface {
+    fn new(width: usize, depth: usize, floor: impl Fn(usize) -> f32) -> Self {
+        let last = (depth - 1) * width;
+        Self {
+            corners: [
+                floor(0),
+                floor(width - 1),
+                floor(last + width - 1),
+                floor(last),
+            ],
+            size: [width, depth].map(|count| (count - 1).max(1) as f32),
+        }
+    }
+
+    /// Высота в точке; целые координаты — середины клеток.
+    fn height(&self, x: f32, z: f32) -> f32 {
+        let [a, b, c, d] = self.corners;
+        let (u, v) = (x / self.size[0], z / self.size[1]);
+        let (near, far) = (a + (b - a) * u, d + (c - d) * u);
+        near + (far - near) * v
+    }
 }
 
 struct Rectangle {
@@ -554,14 +620,16 @@ impl Rectangle {
 
     fn poly(&self) -> Poly {
         let (width, depth) = (self.width, self.depth());
+        let surface = Surface::new(width, depth, |index| self.floors[index]);
+        let corner = |x: usize, z: usize| surface.height(x as f32 - 0.5, z as f32 - 0.5);
         Poly {
             min: self.min,
             max: [self.min[0] + width as u16, self.min[1] + depth as u16],
             y: [
-                self.corner(0, 0),
-                self.corner(width, 0),
-                self.corner(width, depth),
-                self.corner(0, depth),
+                corner(0, 0),
+                corner(width, 0),
+                corner(width, depth),
+                corner(0, depth),
             ],
         }
     }

@@ -44,6 +44,8 @@ pub enum NavFormatError {
     InvalidConfig,
     InvalidIndex,
     InvalidTile,
+    InvalidPolygon,
+    InvalidPortal,
     /// Хеш диапазона не совпал с записанным.
     Corrupted,
     BudgetExceeded,
@@ -63,6 +65,8 @@ impl std::fmt::Display for NavFormatError {
             Self::InvalidConfig => ".rvenav has invalid bake parameters",
             Self::InvalidIndex => ".rvenav has an invalid tile index",
             Self::InvalidTile => ".rvenav has an invalid tile",
+            Self::InvalidPolygon => ".rvenav has an invalid polygon",
+            Self::InvalidPortal => ".rvenav has an invalid portal",
             Self::Corrupted => ".rvenav checksum does not match",
             Self::BudgetExceeded => ".rvenav exceeds the supported size",
             Self::Io(kind) => return write!(formatter, "cannot read .rvenav: {kind}"),

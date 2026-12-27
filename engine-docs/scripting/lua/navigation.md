@@ -31,6 +31,7 @@ Otherwise returns `nil` and a reason.
 | `"unavailable"` | The scene has no usable mesh, a large mesh has no answer yet, reading it failed, or the script is still being created. Query from `on_start` or later and repeat the call with the same points |
 | `"start_off_mesh"` | No surface under `from` within the baked agent height |
 | `"search_limit"` | The search made 65,536 steps without an answer |
+| `"invalid_point"` | A coordinate is finite but far outside any possible world |
 | `"path_too_long"` | The path needs more than 256 points |
 
 Missing or nonfinite coordinates, other argument types and calls outside a callback raise Lua errors.
