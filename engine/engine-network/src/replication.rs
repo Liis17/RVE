@@ -480,7 +480,7 @@ pub fn snapshot_chunks(items: &[SnapItem], codec: PoseCodec) -> Result<Vec<Vec<u
 }
 
 pub(crate) fn is_snapshot_chunk(bytes: &[u8]) -> bool {
-    bytes.get(1) == Some(&TAG_SNAPSHOT)
+    bytes.len() < 2 || bytes.get(1) == Some(&TAG_SNAPSHOT)
 }
 
 /// Разбирает сообщение. Любой мусор возвращает ошибку без паники и без выделения памяти
@@ -697,7 +697,10 @@ fn read_spawn(reader: &mut Reader<'_>, codec: PoseCodec) -> Result<SpawnBody, Ne
     let id = read_str(reader, MAX_ID_BYTES)?;
     let owner = read_opt_peer(reader)?;
     let parent = read_opt_peer(reader)?.map(NetId::from_raw);
-    let (_, pose) = read_pose(reader, codec)?;
+    let (mask, pose) = read_pose(reader, codec)?;
+    if mask != MASK_ALL {
+        return Err(invalid("неполная поза корня spawn"));
+    }
     let children_complete = match take_u8(reader)? {
         0 => false,
         1 => true,

@@ -1030,3 +1030,34 @@ fn far_spawn_and_state_batches_fit_transport() {
         );
     }
 }
+
+#[test]
+fn adaptive_width_boundaries_round_away_from_zero_and_interpolate_relatively() {
+    let threshold = 1.0f32 / 32768.;
+    for (step, x, tag) in [
+        (1., 8388607., 0),
+        (1., 8388608., POSITION_I32),
+        (1., 2147483647., POSITION_I32),
+        (1., 2147483648., POSITION_PARTS),
+        (threshold, 512., POSITION_PARTS),
+        (threshold.next_up(), 512., POSITION_I32),
+        (1e-5, 512., POSITION_PARTS),
+    ] {
+        let codec = PoseCodec::new(step).unwrap();
+        for x in [x, -x] {
+            let mut bytes = vec![];
+            put_pose(&mut bytes, &precise(x), MASK_POSITION, codec).unwrap();
+            assert_eq!(bytes[0], MASK_POSITION | tag);
+        }
+    }
+    let codec = PoseCodec::new(1.).unwrap();
+    assert_eq!(
+        codec.position_key(precise(0.5).position),
+        PositionKey::Fixed24([1, -1, 1])
+    );
+    let a = precise(10_000_000.01);
+    let b = precise(10_000_000.03);
+    assert_eq!(a.lerp(b, 0.).position, a.position);
+    assert_eq!(a.lerp(b, 1.).position, b.position);
+    assert!((a.lerp(b, 0.5).position.to_meters()[0] - 10_000_000.02).abs() < 0.00004);
+}

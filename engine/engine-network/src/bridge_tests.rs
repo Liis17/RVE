@@ -2272,3 +2272,128 @@ fn centimeter_motion_survives_snapshot_owner_and_lost_state() {
     session.step_n(150, STEP);
     check(session.client(2), x - 0.01);
 }
+
+#[test]
+fn far_interest_uses_the_owned_child_and_exact_thresholds() {
+    let mut s = Session::with_radius(RADIUS);
+    s.connect();
+    let observer = s.spawn_on_server(CRATE);
+    let child = s
+        .server
+        .world
+        .handle(&format!(
+            "{}.lid",
+            s.server.world.object(observer).unwrap().id
+        ))
+        .unwrap();
+    let root = s.spawn_on_server(CRATE);
+    let net = s.net_of(root);
+    let point = |x| {
+        engine_scene::WorldPosition::from_meters([10_000_000.01 + x, -10_000_000.01, 10_000_000.01])
+            .unwrap()
+    };
+    s.server
+        .world
+        .set_exact_local_position(observer, point(-1.))
+        .unwrap();
+    s.server
+        .world
+        .set_exact_world_position(child, point(0.))
+        .unwrap();
+    s.own(child, 1);
+    for (distance, visible) in [
+        (12., false),
+        (10.01, false),
+        (10., true),
+        (11., true),
+        (11.01, false),
+    ] {
+        s.server
+            .world
+            .set_exact_local_position(root, point(distance))
+            .unwrap();
+        s.step_n(3, STEP);
+        assert_eq!(mirror(s.client(1), net).is_some(), visible, "{distance}");
+    }
+}
+
+#[test]
+fn bad_pose_cannot_block_neighbors_or_finish_a_partial_snapshot() {
+    let mut s = Session::new();
+    s.connect();
+    let bad = s.spawn_on_server(CRATE);
+    let good = s.spawn_on_server(CRATE);
+    let good_net = s.net_of(good);
+    let bad_net = s.net_of(bad);
+    s.step_n(4, STEP);
+    set_position(&mut s.server.world, bad, Vec3::splat(f32::NAN));
+    set_position(&mut s.server.world, good, Vec3::splat(2.0));
+    s.step_n(30, STEP);
+    let client = s.client(1);
+    assert!((position_of(&client.world, mirror(client, good_net).unwrap()).x - 2.).abs() < 0.001);
+    s.connect();
+    s.step_n(3, STEP);
+    assert!(mirror(s.client(2), good_net).is_none());
+    set_position(&mut s.server.world, bad, Vec3::splat(3.0));
+    s.step_n(130, STEP);
+    assert!(mirror(s.client(2), good_net).is_some());
+    assert!(mirror(s.client(2), bad_net).is_some());
+
+    let mut chunk = replication::encode(
+        &Message::Snapshot(vec![replication::SnapItem::Deleted(good_net)]),
+        codec(),
+    )
+    .unwrap();
+    chunk.push(255);
+    s.hub
+        .borrow_mut()
+        .outbox
+        .push((Side::Server, NetTarget::Peer(2), Channel::Reliable, chunk));
+    s.inject_from(
+        Side::Server,
+        NetTarget::Peer(2),
+        &Message::SnapshotEnd,
+        Channel::Reliable,
+    );
+    s.step(STEP);
+    assert!(mirror(s.client(2), good_net).is_some());
+    assert!(mirror(s.client(2), bad_net).is_some());
+}
+
+#[test]
+fn failed_initial_spawn_reaches_existing_peers_after_pose_repair() {
+    let mut s = Session::new();
+    s.connect();
+    s.step_n(2, STEP);
+    let handle = s
+        .server
+        .sink
+        .spawn(&mut s.server.world, CRATE, SpawnOptions::default())
+        .unwrap();
+    s.server.spawned.push(SpawnedRoot {
+        handle,
+        prefab: CRATE.to_owned(),
+    });
+    set_position(&mut s.server.world, handle, Vec3::splat(f32::NAN));
+    s.step_n(2, STEP);
+    let net = s.net_of(handle);
+    assert!(mirror(s.client(1), net).is_none());
+    let point =
+        engine_scene::WorldPosition::from_meters([10_000_000.01, -10_000_000.01, 0.01]).unwrap();
+    s.server
+        .world
+        .set_exact_local_position(handle, point)
+        .unwrap();
+    s.step_n(130, STEP);
+    let client = s.client(1);
+    let actual = client
+        .world
+        .exact_local_position(mirror(client, net).unwrap())
+        .unwrap();
+    assert!(
+        actual
+            .relative_to(point)
+            .into_iter()
+            .all(|d| d.abs() <= f64::from(POSITION_STEP) * 0.5 + 0.00002)
+    );
+}

@@ -284,7 +284,8 @@ pub struct NetworkBridge<L: NetLink> {
     /// Клиент: id, пришедшие в текущем снимке.
     snapshot_seen: Option<HashSet<NetId>>,
     snapshot_invalid: bool,
-    snapshot_retry: HashMap<PeerId, Instant>,
+    // None — повтор при следующем тике после отказа в отправке Spawn.
+    snapshot_retry: HashMap<PeerId, Option<Instant>>,
     invalid_poses: HashSet<NetId>,
 }
 
@@ -462,7 +463,8 @@ impl<L: NetLink> NetworkBridge<L> {
                     .snapshot_retry
                     .iter()
                     .filter_map(|(&peer, &at)| {
-                        (now >= at && self.peers.contains(&peer)).then_some(peer)
+                        (at.is_none_or(|due| now >= due) && self.peers.contains(&peer))
+                            .then_some(peer)
                     })
                     .collect();
                 for peer in retry {
@@ -521,7 +523,11 @@ impl<L: NetLink> NetworkBridge<L> {
             NetworkEvent::Disconnected { peer, reason } => {
                 self.on_disconnected(peer, reason, world, sink, out)
             }
-            NetworkEvent::Message { peer, bytes, .. } => {
+            NetworkEvent::Message {
+                peer,
+                bytes,
+                channel,
+            } => {
                 if self.mode == NetMode::Offline {
                     return;
                 }
@@ -529,7 +535,10 @@ impl<L: NetLink> NetworkBridge<L> {
                 match replication::decode(&bytes, self.codec) {
                     Ok(message) => self.on_message(peer, message, size, world, sink, now, out),
                     Err(err) => {
-                        if !self.is_server() && replication::is_snapshot_chunk(&bytes) {
+                        if !self.is_server()
+                            && channel.is_reliable()
+                            && replication::is_snapshot_chunk(&bytes)
+                        {
                             self.snapshot_invalid = true;
                         }
                         warn!("сообщение репликации участника {peer} отброшено: {err}");
@@ -1660,6 +1669,7 @@ impl<L: NetLink> NetworkBridge<L> {
         // Объект, его корень, признак корня.
         let mut despawned = Vec::new();
         for net in dead {
+            self.invalid_poses.remove(&net);
             let Some(replica) = self.replicas.remove(&net) else {
                 continue;
             };
@@ -1872,7 +1882,7 @@ impl<L: NetLink> NetworkBridge<L> {
         if let Err(err) = result {
             if self
                 .snapshot_retry
-                .insert(peer, now + KEYFRAME_INTERVAL)
+                .insert(peer, Some(now + KEYFRAME_INTERVAL))
                 .is_none()
             {
                 error!("снимок для участника {peer} отложен: {err}");
@@ -2274,9 +2284,18 @@ impl<L: NetLink> NetworkBridge<L> {
     }
 
     fn transmit(&mut self, target: NetTarget, channel: Channel, message: &Message) {
-        match replication::encode(message, self.codec) {
-            Ok(bytes) => self.send_bytes(target, channel, bytes),
-            Err(err) => error!("сообщение репликации не закодировано: {err}"),
+        if let Err(err) = replication::encode(message, self.codec)
+            .and_then(|bytes| self.try_send(target, channel, bytes))
+        {
+            error!("сообщение репликации не отправлено: {err}");
+            // Одни дельты не создадут пропущенный корень даже после исправления позы.
+            if matches!(message, Message::Spawn(_)) {
+                for &peer in &self.peers {
+                    if target == NetTarget::All || target == NetTarget::Peer(peer) {
+                        self.snapshot_retry.entry(peer).or_insert(None);
+                    }
+                }
+            }
         }
     }
 
