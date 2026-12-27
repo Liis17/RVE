@@ -11,14 +11,17 @@
 use crate::Lanes;
 use crate::acoustic::{DirectParams, ReverbIr};
 use crate::acoustic_bake::{
-    AcousticBakeInputs, AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBakeStateKey,
-    BakedAcoustics, select_baked_reverb_state,
+    AcousticBakeInputs, AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBatchId,
+    BakedAcoustics, probe_origins, select_baked_reverb_state,
 };
 use crate::acoustic_scene::{
-    AcousticGroupKey, AcousticGroupMode, AcousticModel, AcousticShapeInstance, MeshData, MeshKey,
+    AcousticGroupKey, AcousticGroupMode, AcousticModel, AcousticOrigin, AcousticShapeInstance,
+    MeshData, MeshKey, origin_position, origin_reaches,
 };
-use crate::mixer::{DirectTag, Listener, Spatial};
-use engine_scene::AcousticMaterialAsset;
+use crate::mixer::{
+    DirectTag, Listener, ListenerEpoch, Spatial, WorldListener, offset_from, world_origin,
+};
+use engine_scene::{AcousticMaterialAsset, WorldPosition};
 use flume::{Receiver, RecvTimeoutError};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,8 +37,15 @@ pub(crate) const REVERB_INTERVAL: Duration = Duration::from_millis(250);
 /// Closest lanes that get a direct-path source per run; matches the mixer's real-voice pool.
 pub(crate) const MAX_DIRECT_SOURCES: usize = crate::mixer::VOICE_SLOTS;
 
+/// Delay before a probe batch that Steam Audio refused is loaded again; doubles every time.
+const BATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_BATCH_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Load attempts for one batch before real-time reverb stays until the bake or device changes.
+const MAX_BATCH_ATTEMPTS: u32 = 5;
+
 /// Simulation backend owned by `rve-acoustics`. Implementations create, change and release
-/// their native objects only from these calls.
+/// their native objects only from these calls. Every position is relative to one local origin;
+/// when it moves, all meshes are replaced between two runs.
 pub(crate) trait AcousticSimulator: Send {
     fn device_generation(&self) -> u64;
     /// Creates a static mesh and adds it to the scene; visible after [`Self::commit`].
@@ -71,14 +81,18 @@ pub(crate) enum AcousticCommand {
         shapes: Vec<AcousticShapeInstance>,
         probes: Vec<AcousticBakeProbeVolume>,
     },
-    BakedData(Option<Vec<u8>>),
+    /// The scene's `.rveacoustics`; [`Self::WorldReplaced`] forgets it.
+    BakedData(Vec<u8>),
     GroupMode(AcousticGroupKey, AcousticGroupMode),
     /// A spatial voice started: wakes the thread so its direct path runs without waiting for
     /// the next period.
     SourceStarted,
+    /// The listener or a source jumped: wakes the thread for new results.
+    Moved,
     /// The world was replaced: its handles mean other objects, so every group mode is
-    /// forgotten, and materials are read again, so edited `.rveacoustic` files apply.
-    WorldReplaced,
+    /// forgotten, and materials are read again, so edited `.rveacoustic` files apply. Nothing is
+    /// simulated until the new world's geometry arrives. Carries the new scene generation.
+    WorldReplaced(u32),
     /// The output callback runs Steam Audio at this rate and device generation.
     Device {
         sample_rate: u32,
@@ -92,7 +106,22 @@ struct Active {
     simulator: Box<dyn AcousticSimulator>,
     meshes: HashMap<MeshKey, u64>,
     sources: Vec<(usize, u32)>,
-    baked_key: Option<AcousticBakeStateKey>,
+    /// Loaded probe batch and the bake it came from.
+    batch: Option<(u64, AcousticBatchId)>,
+}
+
+/// A spatial lane with a position.
+struct DirectSource {
+    lane: usize,
+    lane_generation: u32,
+    emitter_generation: u32,
+    position: WorldPosition,
+}
+
+/// Failed loads of one probe batch.
+struct BatchRetry {
+    attempts: u32,
+    at: Instant,
 }
 
 /// Simulation state; [`Self::step`] is one iteration of the `rve-acoustics` loop.
@@ -102,21 +131,30 @@ pub(crate) struct Simulation {
     materials: MaterialLoader,
     material_cache: HashMap<String, AcousticMaterialAsset>,
     probes: Vec<AcousticBakeProbeVolume>,
-    geometry_snapshot: Option<(Vec<AcousticShapeInstance>, Vec<AcousticBakeProbeVolume>)>,
-    geometry_unchanged: bool,
+    probe_origins: Vec<AcousticOrigin>,
+    /// The world was replaced and its geometry has not arrived yet.
+    awaiting_geometry: bool,
     geometry_ready: bool,
-    force_baked_refresh: bool,
-    bake_bytes: Option<Vec<u8>>,
+    /// Validated bake of the current scene; it is used only while its inputs match the geometry.
     baked: Option<BakedAcoustics>,
+    baked_current: bool,
+    /// Counts bakes, so a new file replaces a loaded batch with the same id.
+    bake_generation: u64,
     bake_warning_emitted: bool,
-    failed_baked_keys: std::collections::HashSet<AcousticBakeStateKey>,
+    batch_retries: HashMap<AcousticBatchId, BatchRetry>,
     active: Option<Active>,
     /// Simulators replaced by a device change, with the first serial their successor may
     /// publish: they are released once the callback acknowledges that serial.
     retiring: Vec<(Box<dyn AcousticSimulator>, u64)>,
     spatial: Arc<Spatial>,
     lanes: Arc<Mutex<Lanes>>,
-    listener: Listener,
+    listener: WorldListener,
+    /// Place of `listener` and the world of the current geometry.
+    epoch: ListenerEpoch,
+    /// Places of the last runs.
+    direct_epoch: ListenerEpoch,
+    direct_jumps: Vec<(usize, u32)>,
+    reverb_epoch: ListenerEpoch,
     serial: u64,
     next_direct: Instant,
     next_reverb: Instant,
@@ -138,19 +176,27 @@ impl Simulation {
             materials,
             material_cache: HashMap::new(),
             probes: Vec::new(),
-            geometry_snapshot: None,
-            geometry_unchanged: true,
+            probe_origins: Vec::new(),
+            awaiting_geometry: false,
             geometry_ready: false,
-            force_baked_refresh: false,
-            bake_bytes: None,
             baked: None,
+            baked_current: false,
+            bake_generation: 0,
             bake_warning_emitted: false,
-            failed_baked_keys: std::collections::HashSet::new(),
+            batch_retries: HashMap::new(),
             active: None,
             retiring: Vec::new(),
             spatial,
             lanes,
-            listener: ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            listener: WorldListener {
+                position: world_origin(),
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 0.0, -1.0],
+            },
+            epoch: ListenerEpoch::default(),
+            direct_epoch: ListenerEpoch::default(),
+            direct_jumps: Vec::new(),
+            reverb_epoch: ListenerEpoch::default(),
             serial: 0,
             next_direct: now,
             next_reverb: now,
@@ -166,22 +212,19 @@ impl Simulation {
             AcousticCommand::Geometry { shapes, probes } => {
                 self.replace_geometry(shapes, Some(probes));
             }
-            AcousticCommand::BakedData(bytes) => self.set_baked_data(bytes),
+            AcousticCommand::BakedData(bytes) => self.set_baked_data(Some(bytes)),
             AcousticCommand::GroupMode(key, mode) => self.model.set_group_mode(key, mode),
-            AcousticCommand::WorldReplaced => {
+            AcousticCommand::WorldReplaced(generation) => {
+                self.epoch.scene = generation;
                 self.model.clear_group_modes();
                 self.material_cache.clear();
                 self.probes.clear();
-                self.geometry_snapshot = None;
-                self.geometry_unchanged = true;
+                self.probe_origins.clear();
+                self.awaiting_geometry = true;
                 self.geometry_ready = false;
-                self.bake_bytes = None;
-                self.baked = None;
-                self.bake_warning_emitted = false;
-                self.failed_baked_keys.clear();
-                self.force_baked_refresh = true;
+                self.set_baked_data(None);
             }
-            AcousticCommand::SourceStarted => {}
+            AcousticCommand::SourceStarted | AcousticCommand::Moved => {}
             AcousticCommand::Device {
                 sample_rate,
                 generation,
@@ -195,19 +238,12 @@ impl Simulation {
         shapes: Vec<AcousticShapeInstance>,
         probes: Option<Vec<AcousticBakeProbeVolume>>,
     ) {
-        let probes = probes.unwrap_or_else(|| self.probes.clone());
-        if self
-            .geometry_snapshot
-            .as_ref()
-            .is_some_and(|(previous_shapes, previous_probes)| {
-                previous_shapes != &shapes || previous_probes != &probes
-            })
-        {
-            self.geometry_unchanged = false;
+        if let Some(probes) = probes {
+            self.probe_origins = probe_origins(&probes);
+            self.probes = probes;
         }
-        self.geometry_snapshot = Some((shapes.clone(), probes.clone()));
-        self.probes = probes;
         self.geometry_ready = true;
+        self.awaiting_geometry = false;
 
         let cache = &mut self.material_cache;
         let loader = &mut self.materials;
@@ -229,22 +265,27 @@ impl Simulation {
                 }
             }
         });
-        self.refresh_baked();
+        self.check_baked_inputs();
     }
 
     fn set_baked_data(&mut self, bytes: Option<Vec<u8>>) {
-        self.force_baked_refresh = true;
-        self.bake_bytes = bytes;
+        self.bake_generation += 1;
+        self.bake_warning_emitted = false;
+        self.batch_retries.clear();
         self.baked = None;
-        self.refresh_baked();
+        match bytes.map(|bytes| BakedAcoustics::parse(&bytes, None)) {
+            Some(Ok(baked)) => self.baked = Some(baked),
+            Some(Err(error)) => self.warn_bake_once(error),
+            None => {}
+        }
+        self.check_baked_inputs();
     }
 
-    fn refresh_baked(&mut self) {
-        self.baked = None;
-        if !self.geometry_ready {
-            return;
-        }
-        let Some(bytes) = self.bake_bytes.as_ref() else {
+    /// Compares the bake with the current geometry. A moved wall turns the bake off, and its
+    /// return to the baked place turns it on again.
+    fn check_baked_inputs(&mut self) {
+        self.baked_current = false;
+        let Some(baked) = self.baked.as_ref().filter(|_| self.geometry_ready) else {
             return;
         };
         let inputs = AcousticBakeInputs::from_resolved(
@@ -254,9 +295,9 @@ impl Simulation {
                 acoustic_group_margin: self.model.margin(),
             },
         );
-        match BakedAcoustics::decode(bytes, inputs.input_hash()) {
-            Ok(baked) => self.baked = Some(baked),
-            Err(error) => self.warn_bake_once(error),
+        self.baked_current = *baked.input_hash() == inputs.input_hash();
+        if !self.baked_current {
+            self.warn_bake_once(".rveacoustics inputs are stale".to_owned());
         }
     }
 
@@ -281,8 +322,9 @@ impl Simulation {
                     simulator,
                     meshes: HashMap::new(),
                     sources: Vec::new(),
-                    baked_key: None,
+                    batch: None,
                 });
+                self.batch_retries.clear();
                 // Every mesh is built again for the new simulator.
                 self.model.rebuild_all();
                 self.next_direct = Instant::now();
@@ -297,25 +339,36 @@ impl Simulation {
     pub fn step(&mut self, now: Instant) -> Instant {
         let acknowledged = self.spatial.reverb_acknowledged();
         self.retiring.retain(|(_, serial)| acknowledged < *serial);
+        // The generation is read before the position: a jump in between makes this step's results
+        // stale instead of passing an old position off as the new one.
+        let listener_generation = self.spatial.listener_epoch().listener;
         if let Some(listener) = self.spatial.listener() {
             self.listener = listener;
+            self.epoch.listener = listener_generation;
         }
-        self.model.set_listener(self.listener.0);
-        if self.active.is_none() {
-            // Without a simulator the plan is kept until one exists.
+        if self.active.is_none() || self.awaiting_geometry {
+            // The plan is kept until there is a simulator and the new world's geometry.
             return now + REVERB_INTERVAL;
         }
+        let volume_origin = self.volume_origin();
+        self.model.set_origin(self.choose_origin(volume_origin));
+        self.model.set_listener(self.listener.position);
+        let origin = origin_position(self.model.origin());
+        let listener = self.listener.at(origin);
         let plan = self.model.plan();
-        let batches = self.baked.as_ref().map_or(&[][..], |baked| baked.batches());
-        let baked_state = select_baked_reverb_state(
-            self.model.baked_state_key(),
-            self.probes
-                .iter()
-                .any(|probe| probe.contains(self.listener.0)),
-            self.geometry_unchanged,
-            batches,
-            &self.failed_baked_keys,
-        );
+        let batches = self
+            .baked
+            .as_ref()
+            .filter(|_| self.baked_current)
+            .map_or(&[][..], |baked| baked.batches());
+        let wanted_batch =
+            select_baked_reverb_state(self.model.baked_state_key(), volume_origin, batches)
+                .filter(|id| {
+                    self.batch_retries
+                        .get(id)
+                        .is_none_or(|retry| retry.attempts < MAX_BATCH_ATTEMPTS && now >= retry.at)
+                })
+                .map(|id| (self.bake_generation, id));
         let sources = self.direct_sources();
         let Some(active) = self.active.as_mut() else {
             // Without a simulator the plan is kept until one exists.
@@ -346,12 +399,12 @@ impl Simulation {
         // one-shot behind a wall is otherwise heard unoccluded until the next run.
         let sources_changed = sources
             .iter()
-            .map(|source| (source.0, source.1))
+            .map(|source| (source.lane, source.lane_generation))
             .ne(active.sources.iter().copied());
         if sources_changed {
             let owners = sources
                 .iter()
-                .map(|source| (source.0, source.1))
+                .map(|source| (source.lane, source.lane_generation))
                 .collect::<Vec<_>>();
             let lanes = owners.iter().map(|source| source.0).collect::<Vec<_>>();
             match active.simulator.set_sources(&lanes) {
@@ -360,22 +413,29 @@ impl Simulation {
             }
             changed = true;
         }
-        if active.baked_key != baked_state || self.force_baked_refresh {
-            let serialized_batch = baked_state.and_then(|key| {
-                self.baked
-                    .as_ref()
-                    .and_then(|baked| baked.batch(key))
-                    .map(|batch| batch.data.as_slice())
+        if active.batch != wanted_batch {
+            let data = wanted_batch.and_then(|(_, id)| {
+                let baked = self.baked.as_ref()?;
+                baked.batch(id).map(|batch| batch.data.as_slice())
             });
-            match active.simulator.set_baked_probe_batch(serialized_batch) {
+            match active.simulator.set_baked_probe_batch(data) {
                 Ok(()) => {
-                    active.baked_key = baked_state;
-                    self.force_baked_refresh = false;
+                    active.batch = wanted_batch;
+                    if let Some((_, id)) = wanted_batch {
+                        self.batch_retries.remove(&id);
+                    }
                 }
                 Err(error) => {
-                    active.baked_key = None;
-                    if let Some(key) = baked_state {
-                        self.failed_baked_keys.insert(key);
+                    active.batch = None;
+                    if let Some((_, id)) = wanted_batch {
+                        let retry = self.batch_retries.entry(id).or_insert(BatchRetry {
+                            attempts: 0,
+                            at: now,
+                        });
+                        retry.at = now
+                            + (BATCH_RETRY_DELAY * (1 << retry.attempts))
+                                .min(MAX_BATCH_RETRY_DELAY);
+                        retry.attempts += 1;
                     }
                     if !self.bake_warning_emitted {
                         self.bake_warning_emitted = true;
@@ -385,6 +445,7 @@ impl Simulation {
                     }
                 }
             }
+            self.next_reverb = now;
             changed = true;
         }
         if changed {
@@ -392,34 +453,47 @@ impl Simulation {
         }
 
         let device_generation = active.simulator.device_generation();
-        if now >= self.next_direct || sources_changed {
+        let jumps = sources
+            .iter()
+            .map(|source| (source.lane, source.emitter_generation))
+            .collect::<Vec<_>>();
+        if now >= self.next_direct
+            || sources_changed
+            || self.direct_epoch != self.epoch
+            || self.direct_jumps != jumps
+        {
             self.next_direct = now + DIRECT_INTERVAL;
+            self.direct_epoch = self.epoch;
+            self.direct_jumps = jumps;
             let positions = sources
                 .iter()
-                .filter(|source| active.sources.contains(&(source.0, source.1)))
-                .map(|source| (source.0, source.2))
+                .filter(|source| {
+                    active
+                        .sources
+                        .contains(&(source.lane, source.lane_generation))
+                })
+                .map(|source| (source.lane, offset_from(source.position, origin)))
                 .collect::<Vec<_>>();
             self.results.clear();
             active
                 .simulator
-                .run_direct(self.listener, &positions, &mut self.results);
+                .run_direct(listener, &positions, &mut self.results);
             for &(lane, params) in &self.results {
-                if let Some(&(_, lane_generation, _)) =
-                    sources.iter().find(|source| source.0 == lane)
-                {
+                if let Some(source) = sources.iter().find(|source| source.lane == lane) {
                     let tag = DirectTag {
-                        lane_generation,
+                        lane_generation: source.lane_generation,
+                        emitter_generation: source.emitter_generation,
+                        listener: self.epoch,
                         device_generation,
                     };
                     self.spatial.publish_direct(lane, tag, params);
                 }
             }
         }
-        if now >= self.next_reverb {
+        if now >= self.next_reverb || self.reverb_epoch != self.epoch {
             self.next_reverb = now + REVERB_INTERVAL;
-            if let Some((ir, num_channels, ir_size)) =
-                active.simulator.run_reflections(self.listener)
-            {
+            self.reverb_epoch = self.epoch;
+            if let Some((ir, num_channels, ir_size)) = active.simulator.run_reflections(listener) {
                 self.serial += 1;
                 self.spatial.publish_reverb(ReverbIr {
                     ir,
@@ -427,33 +501,70 @@ impl Simulation {
                     ir_size,
                     serial: self.serial,
                     device_generation,
+                    epoch: self.epoch,
                 });
             }
         }
         self.next_direct.min(self.next_reverb)
     }
 
-    /// Closest spatial lanes with a position: `(lane, lane generation, position)`.
-    /// Generation and position are read under the lane lock, so they belong to one owner.
-    fn direct_sources(&self) -> Vec<(usize, u32, [f32; 3])> {
+    /// Origin of the probe volume the listener is in. Overlapping volumes keep the current one.
+    fn volume_origin(&self) -> Option<AcousticOrigin> {
+        let mut origins = self
+            .probes
+            .iter()
+            .zip(&self.probe_origins)
+            .filter(|(probe, _)| probe.contains(self.listener.position))
+            .map(|(_, origin)| *origin)
+            .collect::<Vec<_>>();
+        if origins.contains(&self.model.origin()) {
+            return Some(self.model.origin());
+        }
+        origins.sort_unstable();
+        origins.first().copied()
+    }
+
+    /// Probe batches fix the origin inside their volume. Elsewhere it stays until the listener
+    /// leaves its reach, so walking along a sector border does not rebuild the scene.
+    fn choose_origin(&self, volume_origin: Option<AcousticOrigin>) -> AcousticOrigin {
+        let current = self.model.origin();
+        volume_origin.unwrap_or_else(|| {
+            if origin_reaches(current, self.listener.position) {
+                current
+            } else {
+                self.listener.position.parts().0
+            }
+        })
+    }
+
+    /// Closest spatial lanes with a position. Generations and position are read under the lane
+    /// lock, so they belong to one owner.
+    fn direct_sources(&self) -> Vec<DirectSource> {
         let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-        let listener = self.listener.0;
         let mut sources = lanes
             .spatial_lanes()
             .filter_map(|lane| {
-                let position = self.spatial.fresh_emitter(lane)?;
-                Some((lane, self.spatial.lane_generation(lane), position))
+                let emitter_generation = self.spatial.emitter_generation(lane);
+                Some(DirectSource {
+                    lane,
+                    lane_generation: self.spatial.lane_generation(lane),
+                    emitter_generation,
+                    position: self.spatial.fresh_emitter(lane)?,
+                })
             })
             .collect::<Vec<_>>();
         drop(lanes);
-        let distance = |position: [f32; 3]| {
-            (0..3)
-                .map(|axis| (position[axis] - listener[axis]).powi(2))
-                .sum::<f32>()
+        let distance = |source: &DirectSource| {
+            source
+                .position
+                .relative_to(self.listener.position)
+                .iter()
+                .map(|value| value * value)
+                .sum::<f64>()
         };
-        sources.sort_by(|a, b| distance(a.2).total_cmp(&distance(b.2)));
+        sources.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         sources.truncate(MAX_DIRECT_SOURCES);
-        sources.sort_by_key(|source| source.0);
+        sources.sort_by_key(|source| source.lane);
         sources
     }
 
