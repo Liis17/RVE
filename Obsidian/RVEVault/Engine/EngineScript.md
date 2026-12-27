@@ -61,7 +61,7 @@ Lua: `rve.input.gamepad_down/pressed/released(button[, pad])`, `gamepad_axis(axi
 
 ## Тирейн
 
-Через `rve.terrain.sample(terrain, x, z [, allow_approximate])` и `ctx.terrain().sample(terrain, x, z, allow_approximate)` скрипты читают поверхность конкретного объекта в мировых координатах. `is_loaded` проверяет доступность точной выборки независимо от GPU и коллизий. `TerrainSnapshot` разделяется по пути, смещение берётся из объекта. Отсутствие покрытия даёт `outside`, нехватка данных — `not_loaded`. Только явный `true` разрешает дальнюю сетку, точные данные приоритетны. Неверный объект и нечисловые или бесконечные координаты дают ошибку. См. [[Engine/EngineTerrain]] и [[Engine/EngineRuntime#Снимок тирейна для скриптов]].
+Через `rve.terrain.sample(terrain, x, z [, allow_approximate])` и `ctx.terrain().sample(terrain, x, z, allow_approximate)` скрипты читают поверхность конкретного объекта в мировых координатах. `is_loaded` проверяет доступность точной выборки независимо от GPU и коллизий. `TerrainSnapshot` разделяется по пути, смещение берётся из объекта. Отсутствие покрытия даёт `outside`, нехватка данных — `not_loaded`. Только явный `true` разрешает дальнюю сетку, точные данные приоритетны. Методы снимка с начальной точкой `[f32; 3]` сохранены, `is_loaded_exact` и `sample_exact` принимают `f64`. Неверный объект и нечисловые или бесконечные координаты дают ошибку. См. [[Engine/EngineTerrain]] и [[Engine/EngineRuntime#Снимок тирейна для скриптов]].
 
 ## Rust ABI
 
@@ -265,7 +265,7 @@ Lua (`lite/ribbon_api.rs`) и callbacks `spline_mesh_*`, `trail_*` (`abi_host/ri
 
 ## Навигация
 
-`ScriptHost::set_navigation` принимает `Option<Arc<NavMap>>` текущей сцены. Lua `rve.nav.find_path(from, to)` (`engine/engine-script/src/navigation.rs`) и callback `nav_find_path` в `abi_host.rs` вызывают один метод транзакции. Успех в Lua — таблица `{status, points}` со `status` `"complete"` или `"partial"`; иначе `nil` и причина `"unavailable"`, `"start_off_mesh"`, `"search_limit"` или `"path_too_long"`. Не конечные координаты и неверные типы — ошибка Lua. При создании экземпляра (`create`) сетка недоступна. `"unavailable"` означает и то, что ответ большой сетки ещё не готов: вызов не ждёт чтения, повтор с теми же точками забирает путь ([[Engine/EngineNav#`NavMap`]]).
+`ScriptHost::set_navigation_map` принимает `Option<Arc<NavMap>>` текущей сцены; `set_navigation` — целую сетку `NavGraph` в `f32`. Последний вызов заменяет прежнюю сетку. Lua `rve.nav.find_path(from, to)` (`engine/engine-script/src/navigation.rs`) и callback `nav_find_path` в `abi_host.rs` вызывают один метод транзакции. Успех в Lua — таблица `{status, points}` со `status` `"complete"` или `"partial"`; иначе `nil` и причина `"unavailable"`, `"start_off_mesh"`, `"search_limit"`, `"path_too_long"` или `"invalid_point"` (конечная координата далеко за любым миром). Не конечные координаты и неверные типы — ошибка Lua. При создании экземпляра (`create`) сетка недоступна. `"unavailable"` означает и то, что ответ большой сетки ещё не готов: вызов не ждёт чтения, повтор с теми же точками забирает путь ([[Engine/EngineNav#`NavMap`]]).
 
 Запросы физики, высоты тирейна и `move_character` внутри движка считаются от точной позы объекта с учётом отложенных изменений транзакции; `f32` остаётся на границе Lua и ABI.
 

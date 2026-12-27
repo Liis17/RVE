@@ -1,6 +1,8 @@
 //! Поиск пути для скриптов: один запрос и одни причины отказа для Lua и Rust.
 
-use engine_nav::{NavQueryError, PathError, PathResult};
+use std::sync::Arc;
+
+use engine_nav::{NavGraph, NavMap, NavQueryError, PathError, PathResult};
 use glam::Vec3;
 use rve_sdk::abi::{
     RVE_NAV_INVALID_POINT, RVE_NAV_PATH_TOO_LONG, RVE_NAV_SEARCH_LIMIT, RVE_NAV_START_OFF_MESH,
@@ -8,6 +10,15 @@ use rve_sdk::abi::{
 };
 
 use crate::transaction::ScriptTransaction;
+
+/// Сетка текущей сцены.
+#[derive(Clone, Debug)]
+pub(crate) enum Navigation {
+    /// Целиком в памяти, в метрах `f32`.
+    Graph(Arc<NavGraph>),
+    /// Плитки с точными координатами.
+    Map(Arc<NavMap>),
+}
 
 /// Почему запрос не вернул путь.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,11 +60,17 @@ impl ScriptTransaction {
         if !from.is_finite() || !to.is_finite() {
             return Err(NavFailure::Path(PathError::InvalidPoint));
         }
-        let map = self
+        let navigation = self
             .writable()
             .then(|| self.navigation())
             .flatten()
             .ok_or(NavFailure::Unavailable)?;
+        let map = match navigation {
+            Navigation::Graph(graph) => {
+                return graph.find_path(from, to).map_err(NavFailure::Path);
+            }
+            Navigation::Map(map) => map,
+        };
         match map.find_path(from.as_dvec3(), to.as_dvec3()) {
             Ok(path) => Ok(PathResult {
                 status: path.status,

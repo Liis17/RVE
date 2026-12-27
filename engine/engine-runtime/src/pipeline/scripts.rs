@@ -167,7 +167,7 @@ pub(crate) fn scripts_thread(
     };
     scripts.set_audio_spatializer(spatializer);
     scripts.set_fog_quality(fog_quality);
-    scripts.set_navigation(navigation);
+    scripts.set_navigation_map(navigation);
     if let Some(path) = save_path
         && let Err(error) = scripts.load_save_file(&path, &save_schema)
     {

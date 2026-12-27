@@ -1,7 +1,7 @@
 use super::*;
 use engine_nav::{
-    NavConfig, NavHeader, NavMap, NavMapOptions, NavRead, NavReader, TileGeometry, TileSource,
-    bake_tiles, triangle_tiles,
+    NavConfig, NavFile, NavGraph, NavHeader, NavMap, NavMapOptions, NavRead, NavReader,
+    TileGeometry, TileSource, bake_tiles, triangle_tiles,
 };
 use engine_scene::{SceneDocument, World};
 use glam::{DVec2, DVec3};
@@ -166,6 +166,14 @@ fn corner_file() -> Vec<u8> {
     file.into_inner()
 }
 
+/// Та же сетка целиком в метрах `f32`.
+fn corner_graph() -> Arc<NavGraph> {
+    let mut input = Cursor::new(corner_file());
+    let file = NavFile::read(&mut input).unwrap();
+    let mesh = file.read_mesh(&mut input, DVec3::ZERO).unwrap();
+    Arc::new(NavGraph::new(mesh))
+}
+
 /// Сетка целиком в памяти: запрос отвечает сразу.
 fn corner_map() -> Arc<NavMap> {
     let (gate, map) = streamed_map(NavMapOptions::default(), true);
@@ -222,7 +230,7 @@ fn lua_and_rust_queries_return_the_same_paths_and_failures() {
     );
     let run = |world: &mut World, graph: Option<Arc<NavMap>>, prefix: &str| {
         let mut host = ScriptHost::load(world, "nav", &sources(), Some(&library)).unwrap();
-        host.set_navigation(graph);
+        host.set_navigation_map(graph);
         host.start(world, ScriptTime::default());
         messages(&mut host, prefix)
     };
@@ -238,6 +246,16 @@ fn lua_and_rust_queries_return_the_same_paths_and_failures() {
     assert!(lua[2].starts_with("partial "), "{lua:?}");
     assert_eq!(lua[3], "failed start_off_mesh");
 
+    // Прежний способ с целой сеткой в памяти даёт те же ответы.
+    let graph = corner_graph();
+    for (prefix, expected) in [("lua ", &lua), ("rust ", &rust)] {
+        let mut world = world.clone();
+        let mut host = ScriptHost::load(&world, "nav", &sources(), Some(&library)).unwrap();
+        host.set_navigation(Some(graph.clone()));
+        host.start(&mut world, ScriptTime::default());
+        assert_eq!(&messages(&mut host, prefix), expected);
+    }
+
     let without_mesh = run(&mut world, None, "rust ");
     assert_eq!(without_mesh, ["failed unavailable"; 3]);
 }
@@ -246,7 +264,7 @@ fn lua_and_rust_queries_return_the_same_paths_and_failures() {
 fn scene_switch_shows_the_old_mesh_to_on_destroy_and_the_new_one_to_on_start() {
     let mut current = world("nav.lua", "");
     let mut host = ScriptHost::load(&current, "old", &sources(), None).unwrap();
-    host.set_navigation(Some(corner_map()));
+    host.set_navigation_map(Some(corner_map()));
     host.start(&mut current, ScriptTime::default());
     messages(&mut host, "");
 
@@ -276,7 +294,7 @@ fn scene_switch_shows_the_old_mesh_to_on_destroy_and_the_new_one_to_on_start() {
     assert_eq!(destroyed.len(), 1);
     assert!(destroyed[0].starts_with("complete "), "{destroyed:?}");
 
-    host.set_navigation(None);
+    host.set_navigation_map(None);
     host.update(&mut current, 1.0 / 60.0, ScriptTime::default());
     let started = messages(&mut host, "lua ");
     assert_eq!(started[0], "created failed unavailable");
@@ -321,7 +339,7 @@ fn scripts_keep_running_while_a_tile_is_read_and_share_one_search() {
     let sources = [("nav.lua".to_owned(), WALKER.to_owned())].into();
     let mut host = ScriptHost::load(&world, "nav", &sources, None).unwrap();
     let (gate, map) = streamed_map(STREAMED, false);
-    host.set_navigation(Some(map.clone()));
+    host.set_navigation_map(Some(map.clone()));
     host.start(&mut world, ScriptTime::default());
     // Чтение стоит, а кадры идут: оба скрипта каждый раз получают отказ без ожидания.
     for _ in 0..50 {
@@ -348,7 +366,7 @@ fn a_rejected_switch_keeps_the_pending_search_and_a_successful_one_drops_it() {
     let mut current = world("nav.lua", "");
     let mut host = ScriptHost::load(&current, "same", &sources, None).unwrap();
     let (gate, map) = streamed_map(STREAMED, false);
-    host.set_navigation(Some(map.clone()));
+    host.set_navigation_map(Some(map.clone()));
     host.start(&mut current, ScriptTime::default());
     host.update(&mut current, 1.0 / 60.0, ScriptTime::default());
     assert_eq!(messages(&mut host, "walk "), ["unavailable"]);
@@ -366,14 +384,14 @@ fn a_rejected_switch_keeps_the_pending_search_and_a_successful_one_drops_it() {
 
     // Та же сцена открывается заново: прежний поиск не успел и не отвечает новой загрузке.
     let (old_gate, old) = streamed_map(STREAMED, false);
-    host.set_navigation(Some(old.clone()));
+    host.set_navigation_map(Some(old.clone()));
     host.update(&mut current, 1.0 / 60.0, time);
     assert_eq!(messages(&mut host, "walk "), ["unavailable"]);
     host.replace_scene(&mut current, world("nav.lua", ""), &sources, "same", time)
         .unwrap();
     assert_eq!(messages(&mut host, "walk "), ["destroy unavailable"]);
     let (new_gate, new) = streamed_map(STREAMED, false);
-    host.set_navigation(Some(new.clone()));
+    host.set_navigation_map(Some(new.clone()));
     let released = Arc::downgrade(&old);
     drop(old);
     assert!(released.upgrade().is_none());

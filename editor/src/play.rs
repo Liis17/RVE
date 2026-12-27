@@ -1579,7 +1579,7 @@ impl PlaySession {
 
     /// Навигационная сетка стартовой сцены; вызывается до первого шага.
     pub fn set_navigation(&mut self, navigation: Option<Arc<engine_nav::NavMap>>) {
-        self.host.set_navigation(navigation);
+        self.host.set_navigation_map(navigation);
     }
 
     /// Запрос `rve.scene.load`, принятый последним кадром. Его выполняет редактор через
@@ -1682,7 +1682,7 @@ impl PlaySession {
             .host
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
         // Старые скрипты уже получили on_destroy с прежней сеткой, новые ещё не запускались.
-        self.host.set_navigation(navigation);
+        self.host.set_navigation_map(navigation);
         self.host.set_terrains(prefabs.script_terrains);
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);

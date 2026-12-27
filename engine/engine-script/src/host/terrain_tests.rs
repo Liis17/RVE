@@ -170,8 +170,8 @@ fn fractional_seam_uses_only_the_canonical_chunks_residency_and_hash() {
         let mut desc = TerrainDesc::new(vec![TerrainLayer::new(7, "grass", "grass.png")]);
         desc.chunks = vec![left, right];
         desc.cell_size = 0.3;
-        let origin = [100., 0., 0.];
-        let x = origin[0] + f64::from(index * 256) * desc.cell_size;
+        let origin = [100_f32, 0., 0.];
+        let x = f64::from(origin[0]) + f64::from(index * 256) * desc.cell_size;
         let t = Terrain::new(desc).unwrap();
         let far = far_grid(&t);
         let view = |loaded, stale| TerrainSnapshot::Streaming {

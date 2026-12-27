@@ -3407,7 +3407,7 @@ impl ScriptTransaction {
         })
     }
 
-    pub(crate) fn navigation(&self) -> Option<Arc<engine_nav::NavMap>> {
+    pub(crate) fn navigation(&self) -> Option<crate::navigation::Navigation> {
         self.scene_state.borrow().navigation.clone()
     }
 

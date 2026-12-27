@@ -36,6 +36,18 @@ pub struct SurfacePoint {
 impl SurfacePoint {
     /// `contains` must describe manifest coverage, including unloaded chunks.
     pub fn locate(
+        origin: [f32; 3],
+        x: f64,
+        z: f64,
+        size: f64,
+        step: f64,
+        contains: impl Fn(ChunkCoord) -> bool,
+    ) -> Option<Self> {
+        Self::locate_exact(origin.map(f64::from), x, z, size, step, contains)
+    }
+
+    /// [`Self::locate`] with an origin that `f32` cannot represent far from zero.
+    pub fn locate_exact(
         origin: [f64; 3],
         x: f64,
         z: f64,
