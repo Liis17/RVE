@@ -2741,7 +2741,7 @@ fn panning_and_attenuation_do_not_depend_on_the_distance_from_the_world_origin()
 #[test]
 fn a_jump_or_a_new_world_drops_results_of_the_previous_place() {
     type Jump = fn(&Spatial);
-    let jumps: [(&str, Jump); 3] = [
+    let jumps: [(&str, Jump); 4] = [
         ("listener", |spatial| {
             spatial.set_listener([500.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
         }),
@@ -2751,13 +2751,18 @@ fn a_jump_or_a_new_world_drops_results_of_the_previous_place() {
         ("world", |spatial| {
             spatial.replace_scene();
         }),
+        // The origin, geometry or probe batch changed: a delayed answer is for the previous one.
+        ("simulated scene", |spatial| {
+            spatial.accept_direct(1);
+            spatial.accept_reverb(1);
+        }),
     ];
     for (name, jump) in jumps {
         let (mut mixer, serial) = reverb_mixer(1.0);
         let place = |mixer: &Mixer| DirectTag {
             lane_generation: mixer.spatial.lane_generation(0),
             emitter_generation: mixer.spatial.emitter_generation(0),
-            listener: mixer.spatial.listener_epoch(),
+            listener: mixer.spatial.direct_epoch(),
             device_generation: 1,
         };
         let ir = |serial: u64, epoch: ListenerEpoch| ReverbIr {

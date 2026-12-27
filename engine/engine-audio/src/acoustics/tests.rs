@@ -44,6 +44,8 @@ struct SimWorld {
     batch: Option<Vec<u8>>,
     batch_loads: usize,
     batch_failures: usize,
+    /// Reflection runs return no IR.
+    silent: bool,
 }
 
 impl AcousticSimulator for TestSimulator {
@@ -136,7 +138,8 @@ impl AcousticSimulator for TestSimulator {
             .unwrap()
             .events
             .push(SimEvent::Reflections);
-        Some((0x1000 + self.generation as usize, 4, 48_000))
+        let silent = self.world.lock().unwrap().silent;
+        (!silent).then_some((0x1000 + self.generation as usize, 4, 48_000))
     }
 }
 
@@ -669,7 +672,7 @@ impl Fixture {
         DirectTag {
             lane_generation: self.spatial.lane_generation(lane),
             emitter_generation: self.spatial.emitter_generation(lane),
-            listener: self.spatial.listener_epoch(),
+            listener: self.spatial.direct_epoch(),
             device_generation: 1,
         }
     }
@@ -796,9 +799,11 @@ fn a_result_computed_before_a_jump_is_tagged_as_stale_and_replaced_at_once() {
     fixture
         .simulation
         .step(fixture.now + Duration::from_millis(1));
-    assert_eq!(fixture.spatial.direct(lane).unwrap().0, current);
+    let accepted = fixture.current_tag(lane);
+    assert_eq!(accepted.listener.listener, current.listener.listener);
+    assert_eq!(fixture.spatial.direct(lane).unwrap().0, accepted);
     let fresh = fixture.spatial.reverb().unwrap();
-    assert_eq!(fresh.epoch, current.listener);
+    assert_eq!(fresh.epoch, fixture.spatial.reverb_epoch());
     assert!(fresh.serial > late.serial);
     assert_eq!(
         fixture.world.lock().unwrap().sources,
@@ -878,6 +883,115 @@ fn a_bake_is_used_in_its_volume_only_while_the_geometry_matches() {
     fixture.listen(position(FAR, [480.0, 0.0, 0.0]));
     fixture.step();
     assert_eq!(batch(&fixture), None, "the listener left the volume");
+}
+
+#[test]
+fn every_change_of_the_simulated_scene_replaces_its_results() {
+    let mut fixture = fixture(1.0);
+    fixture.open();
+    let lane = fixture.source();
+    // The edge of the volume is at 10 m; the wall and the listener never jump.
+    let geometry = |x: f64| AcousticCommand::Geometry {
+        shapes: vec![wall_at(position([0; 3], [x, 0.0, 0.0]))],
+        probes: vec![probes_at(position([0; 3], [0.0; 3]))],
+    };
+    fixture.listen(position([0; 3], [9.5, 0.0, 0.0]));
+    fixture
+        .spatial
+        .set_emitter_at(lane, position([0; 3], [9.0, 0.0, 0.0]));
+    fixture.simulation.apply(geometry(3.0));
+    let bake = fixture.bake(1);
+    fixture.simulation.apply(AcousticCommand::BakedData(bake));
+    fixture.step();
+
+    type Change = Box<dyn Fn(&mut Fixture)>;
+    let changes: [(&str, bool, Change); 6] = [
+        (
+            "the listener walks a metre out of the volume",
+            true,
+            Box::new(|fixture| {
+                fixture.listen(position([0; 3], [10.5, 0.0, 0.0]));
+            }),
+        ),
+        (
+            "and returns",
+            true,
+            Box::new(|fixture| {
+                fixture.listen(position([0; 3], [9.5, 0.0, 0.0]));
+            }),
+        ),
+        (
+            "another file has the same key and origin",
+            true,
+            Box::new(|fixture| {
+                let bake = fixture.bake(2);
+                fixture.simulation.apply(AcousticCommand::BakedData(bake));
+            }),
+        ),
+        (
+            "the same file is refused",
+            true,
+            Box::new(|fixture| {
+                fixture.world.lock().unwrap().batch_failures = 1;
+                let bake = fixture.bake(2);
+                fixture.simulation.apply(AcousticCommand::BakedData(bake));
+            }),
+        ),
+        (
+            "the wall moves a centimetre",
+            false,
+            Box::new(move |fixture| {
+                fixture.simulation.apply(geometry(3.01));
+            }),
+        ),
+        (
+            "the listener walks into the reach of another origin",
+            true,
+            Box::new(|fixture| {
+                for step in 1..20 {
+                    fixture.listen(position([0; 3], [f64::from(step) * 60.0, 0.0, 0.0]));
+                }
+            }),
+        ),
+    ];
+    for (name, at_once, change) in changes {
+        let direct = fixture.current_tag(lane);
+        let ir = fixture.spatial.reverb().unwrap();
+        assert_eq!(fixture.spatial.direct(lane).unwrap().0, direct, "{name}");
+        assert_eq!(ir.epoch, fixture.spatial.reverb_epoch(), "{name}");
+
+        change(&mut fixture);
+        // Far inside both periods.
+        fixture.now += Duration::from_millis(1);
+        fixture.simulation.step(fixture.now);
+        let current = fixture.current_tag(lane);
+        assert_ne!(current, direct, "{name}: a late result is rejected");
+        assert_eq!(fixture.spatial.direct(lane).unwrap().0, current, "{name}");
+        if !at_once {
+            // The previous IR stays in use until the next period replaces it.
+            assert_eq!(fixture.spatial.reverb().unwrap(), ir, "{name}");
+            assert_eq!(fixture.spatial.reverb_epoch(), ir.epoch, "{name}");
+            fixture.step();
+        }
+        let fresh = fixture.spatial.reverb().unwrap();
+        assert!(fresh.serial > ir.serial, "{name}");
+        assert_eq!(fresh.epoch, fixture.spatial.reverb_epoch(), "{name}");
+        assert_ne!(fresh.epoch, ir.epoch, "{name}");
+    }
+
+    // Nothing changed: periodic runs keep the state, and so does another refusal.
+    let epoch = fixture.spatial.reverb_epoch();
+    fixture.step();
+    assert_eq!(fixture.spatial.reverb_epoch(), epoch);
+
+    // Without a new IR the one of the previous scene is not used any more.
+    fixture.world.lock().unwrap().silent = true;
+    fixture
+        .simulation
+        .apply(AcousticCommand::Shapes(Vec::new()));
+    fixture.step();
+    let last = fixture.spatial.reverb().unwrap();
+    assert_ne!(last.epoch, fixture.spatial.reverb_epoch());
 }
 
 #[test]

@@ -149,7 +149,7 @@ pub(crate) struct Simulation {
     spatial: Arc<Spatial>,
     lanes: Arc<Mutex<Lanes>>,
     listener: WorldListener,
-    /// Place of `listener` and the world of the current geometry.
+    /// Place of `listener`, the world of the current geometry and the state of the simulated scene.
     epoch: ListenerEpoch,
     /// Places of the last runs.
     direct_epoch: ListenerEpoch,
@@ -341,7 +341,7 @@ impl Simulation {
         self.retiring.retain(|(_, serial)| acknowledged < *serial);
         // The generation is read before the position: a jump in between makes this step's results
         // stale instead of passing an old position off as the new one.
-        let listener_generation = self.spatial.listener_epoch().listener;
+        let listener_generation = self.spatial.direct_epoch().listener;
         if let Some(listener) = self.spatial.listener() {
             self.listener = listener;
             self.epoch.listener = listener_generation;
@@ -351,7 +351,9 @@ impl Simulation {
             return now + REVERB_INTERVAL;
         }
         let volume_origin = self.volume_origin();
+        let previous_origin = self.model.origin();
         self.model.set_origin(self.choose_origin(volume_origin));
+        let moved_origin = self.model.origin() != previous_origin;
         self.model.set_listener(self.listener.position);
         let origin = origin_position(self.model.origin());
         let listener = self.listener.at(origin);
@@ -395,6 +397,8 @@ impl Simulation {
             }
         }
 
+        let mut scene_changed = changed || moved_origin;
+
         // A new source gets its direct path in this step instead of after the period: a
         // one-shot behind a wall is otherwise heard unoccluded until the next run.
         let sources_changed = sources
@@ -413,6 +417,7 @@ impl Simulation {
             }
             changed = true;
         }
+        let previous_batch = active.batch;
         if active.batch != wanted_batch {
             let data = wanted_batch.and_then(|(_, id)| {
                 let baked = self.baked.as_ref()?;
@@ -445,11 +450,20 @@ impl Simulation {
                     }
                 }
             }
-            self.next_reverb = now;
             changed = true;
         }
         if changed {
             active.simulator.commit();
+        }
+        // A refused batch that leaves real-time reverb in place changes nothing.
+        let batch_changed = active.batch != previous_batch;
+        scene_changed |= batch_changed;
+        if scene_changed {
+            self.epoch.scene_state = self.epoch.scene_state.wrapping_add(1);
+        }
+        // Moving geometry waits for the reverb period: a door would otherwise run it every step.
+        if batch_changed || moved_origin {
+            self.next_reverb = now;
         }
 
         let device_generation = active.simulator.device_generation();
@@ -489,8 +503,10 @@ impl Simulation {
                     self.spatial.publish_direct(lane, tag, params);
                 }
             }
+            self.spatial.accept_direct(self.epoch.scene_state);
         }
-        if now >= self.next_reverb || self.reverb_epoch != self.epoch {
+        let place = |epoch: ListenerEpoch| (epoch.scene, epoch.listener);
+        if now >= self.next_reverb || place(self.reverb_epoch) != place(self.epoch) {
             self.next_reverb = now + REVERB_INTERVAL;
             self.reverb_epoch = self.epoch;
             if let Some((ir, num_channels, ir_size)) = active.simulator.run_reflections(listener) {
@@ -504,6 +520,8 @@ impl Simulation {
                     epoch: self.epoch,
                 });
             }
+            // Also without a new IR: the previous one is for another scene.
+            self.spatial.accept_reverb(self.epoch.scene_state);
         }
         self.next_direct.min(self.next_reverb)
     }

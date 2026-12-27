@@ -460,7 +460,13 @@ impl BakedAcoustics {
                 bytes.extend_from_slice(&sector.to_le_bytes());
             }
             bytes.extend_from_slice(&(batch.data.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(blake3::hash(&batch.data).as_bytes());
+            let mut hash = batch_hasher(
+                batch.state_key.as_bytes(),
+                batch.origin,
+                batch.data.len() as u64,
+            );
+            hash.update(&batch.data);
+            bytes.extend_from_slice(hash.finalize().as_bytes());
             bytes.extend_from_slice(&batch.data);
         }
         if bytes.len() > MAX_FILE_BYTES {
@@ -512,7 +518,9 @@ impl BakedAcoustics {
                 .map_err(|_| ".rveacoustics batch is too large".to_owned())?;
             let digest: [u8; 32] = cursor.read(32)?.try_into().expect("fixed digest size");
             let data = cursor.read(data_len)?.to_vec();
-            if blake3::hash(&data).as_bytes() != &digest {
+            let mut hash = batch_hasher(state_key.as_bytes(), origin, data_len as u64);
+            hash.update(&data);
+            if hash.finalize().as_bytes() != &digest {
                 return Err(".rveacoustics contains a damaged probe batch".to_owned());
             }
             batches.push(BakedProbeBatch {
@@ -530,6 +538,18 @@ impl BakedAcoustics {
             batches,
         })
     }
+}
+
+/// Digest of a batch: its key, origin and length, then its data. A damaged key or origin would
+/// otherwise silently attach the data to another geometry state or place.
+fn batch_hasher(state_key: &[u8; 32], origin: [i32; 3], data_len: u64) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new();
+    hash.update(state_key);
+    for sector in origin {
+        hash.update(&sector.to_le_bytes());
+    }
+    hash_u64(&mut hash, data_len);
+    hash
 }
 
 fn validate_batches(batches: &[BakedProbeBatch]) -> Result<(), String> {
@@ -732,10 +752,13 @@ fn verify_baked_acoustics(
     let mut ids = HashSet::with_capacity(count);
     for _ in 0..count {
         let key: [u8; 32] = array(&mut reader)?;
-        let origin: [u8; 12] = array(&mut reader)?;
+        let mut origin = [0; 3];
+        for sector in &mut origin {
+            *sector = i32::from_le_bytes(array(&mut reader)?);
+        }
         let data_len = u64::from_le_bytes(array(&mut reader)?);
         let digest: [u8; 32] = array(&mut reader)?;
-        let mut hash = blake3::Hasher::new();
+        let mut hash = batch_hasher(&key, origin, data_len);
         let read = io::copy(&mut reader.by_ref().take(data_len), &mut hash)?;
         if data_len == 0
             || read != data_len
@@ -1341,8 +1364,7 @@ mod tests {
         let mut longer = valid.clone();
         longer.push(0);
         assert!(!check(&longer, [7; 32]));
-        // Every damaged byte except the free-form key and origin of the only batch.
-        for index in (0..52).chain(96..valid.len()) {
+        for index in 0..valid.len() {
             let mut damaged = valid.clone();
             damaged[index] ^= 0x80;
             assert!(!check(&damaged, [7; 32]), "{index}");
