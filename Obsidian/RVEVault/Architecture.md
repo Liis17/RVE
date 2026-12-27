@@ -71,7 +71,7 @@ RVE — workspace игрового движка на Rust. `engine-runtime` со
 
 ## Компоненты
 
-- [[Engine/EngineCore]] — `Time`, профилирование и `position::WorldPosition` без внешних зависимостей. [[Engine/EngineScene]] хранит в них точные локальные позиции сцен и префабов, [[Engine/EngineRender]] рисует каждый вид относительно точки около его камеры (`ViewOrigin`); физика, звук, скрипты и сеть работают с мировыми `f32`.
+- [[Engine/EngineCore]] — `Time`, профилирование и `position::WorldPosition` без внешних зависимостей. [[Engine/EngineScene]] хранит в них точные локальные позиции сцен и префабов, [[Engine/EngineRender]] рисует каждый вид относительно точки около его камеры (`ViewOrigin`). [[Engine/EnginePhysics]], [[Engine/EngineTerrain]], [[Engine/EngineNav]] и [[Engine/EngineAudio]] считают по точным позициям независимо от камеры; скрипты и сеть работают с мировыми `f32`.
 - [[Engine/EngineWindow]] — цикл окна на winit.
 - [[Engine/EnginePlatform]] — общий интерфейс и отдельные адаптеры Windows/macOS.
 - [[Engine/EngineRender]] — Vulkan renderer, независимый от конкретной оконной библиотеки.
@@ -84,7 +84,7 @@ RVE — workspace игрового движка на Rust. `engine-runtime` со
 - `rvepak` — CLI для сборки, просмотра и проверки наборов архивов через `engine-pak`.
 - [[Engine/EngineAssets]] — пути ресурсов и загрузка FBX/glTF/готовых моделей, PNG и Radiance HDR в память CPU, без зависимости от renderer.
 - [[Engine/EngineScene]] — форматы .rvescene, .rvemat, .rveshader, .camerasettings, .postprocess и .rvephysmat, их проверка и runtime-граф World с множеством камер, per-FBX-part material slots, трансформациями, светом, ресурсами и script-конфигурацией; математика сплайнов и следов; независимо от renderer и script runtime.
-- [[Engine/EngineNav]] — навигационная сетка: ядро `engine-nav` (heightfield, полигоны, формат `.rvenav`, запросы пути) не зависит от сцены, физики, runtime или renderer; `engine-nav-scene` собирает его вход из статических коллайдеров сцены, считает хеш входов и загружает готовую сетку.
+- [[Engine/EngineNav]] — навигационная сетка: ядро `engine-nav` (heightfield, полигоны, формат `.rvenav`, запросы пути) не зависит от сцены, физики, runtime или renderer; `engine-nav-scene` собирает его вход из статических коллайдеров сцены, считает хеш входов и открывает готовую сетку. Большая сетка читается плитками в потоке `rve-navigation`.
 - [[Engine/EngineTerrain]] — CPU-модель тирейна, формат `.rveterrain` v2, чанки `.rvetchunk` v1 и дальние данные `.rvetfar` v1; не зависит от сцены, renderer и физики, потребители — `engine-terrain-gen` (проверка правил генератора), `engine-physics` (heightfield), `engine-nav-scene`, sandbox, `engine-scene-render`, runtime, `rve-editor` и `rve-build`.
 - [[Engine/EngineTerrainGen]] — CPU-генератор рельефа, эрозия, импорт карты высот, правила слоёв/растительности и формат участка `.rvegeo`; зависит от `engine-terrain`, `engine-files`, serde, toml, png и zstd; потребители — `engine-geo-import` и rve-editor. Runtime и rve-build используют готовые чанки без генератора.
 - [[Engine/EngineGeoImport]] — импорт высот GeoTIFF и объектов OSM с диска в участок `.rvegeo`; зависит от `engine-terrain-gen`, `tiff`, `osmpbf` и `quick-xml`; единственный потребитель — rve-editor.

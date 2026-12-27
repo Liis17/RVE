@@ -265,7 +265,9 @@ Lua (`lite/ribbon_api.rs`) и callbacks `spline_mesh_*`, `trail_*` (`abi_host/ri
 
 ## Навигация
 
-`ScriptHost::set_navigation` принимает `Option<Arc<NavGraph>>` текущей сцены. Lua `rve.nav.find_path(from, to)` (`engine/engine-script/src/navigation.rs`) и callback `nav_find_path` в `abi_host.rs` вызывают один метод транзакции. Успех в Lua — таблица `{status, points}` со `status` `"complete"` или `"partial"`; иначе `nil` и причина `"unavailable"`, `"start_off_mesh"`, `"search_limit"` или `"path_too_long"`. Не конечные координаты и неверные типы — ошибка Lua. При создании экземпляра (`create`) сетка недоступна.
+`ScriptHost::set_navigation` принимает `Option<Arc<NavMap>>` текущей сцены. Lua `rve.nav.find_path(from, to)` (`engine/engine-script/src/navigation.rs`) и callback `nav_find_path` в `abi_host.rs` вызывают один метод транзакции. Успех в Lua — таблица `{status, points}` со `status` `"complete"` или `"partial"`; иначе `nil` и причина `"unavailable"`, `"start_off_mesh"`, `"search_limit"` или `"path_too_long"`. Не конечные координаты и неверные типы — ошибка Lua. При создании экземпляра (`create`) сетка недоступна. `"unavailable"` означает и то, что ответ большой сетки ещё не готов: вызов не ждёт чтения, повтор с теми же точками забирает путь ([[Engine/EngineNav#`NavMap`]]).
+
+Запросы физики, высоты тирейна и `move_character` внутри движка считаются от точной позы объекта с учётом отложенных изменений транзакции; `f32` остаётся на границе Lua и ABI.
 
 Граф меняет владелец host сразу после `replace_scene`: `on_destroy` прежней сцены видит прежнюю сетку, `on_start` новой — новую. Rust guest API описан в [[Engine/RveSdk#Навигация (ABI v36)]].
 
