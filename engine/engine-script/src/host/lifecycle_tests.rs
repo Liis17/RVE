@@ -582,7 +582,7 @@ function Gun:on_update(dt)
   if not fired then
     fired = true
     rve.log_info("state " .. rve.prefabs.state("prefabs/bullet.rveprefab"))
-    rve.spawn("prefabs/bullet.rveprefab", { id = "shot" })
+    rve.spawn("prefabs/bullet.rveprefab", { id = "shot", position64={x=10000000.01,y=-512.01,z=0.01}, parent=self.object })
   end
 end
 return Gun
@@ -611,7 +611,12 @@ return Gun
     .unwrap();
     assert_eq!(host.prefab_status(PREFAB), Some(PrefabStatus::Loaded));
     host.update(&mut world, 0.1, at(0.1, 2));
-    assert!(world.handle("shot").is_some());
+    let shot = world.handle("shot").unwrap();
+    assert_eq!(
+        world.exact_local_position(shot),
+        engine_scene::WorldPosition::from_meters([10_000_000.01, -512.01, 0.01])
+    );
+    assert_eq!(world.object(shot).unwrap().parent, world.handle("gun"));
     assert_eq!(host.drain_world_changes().spawned.len(), 1);
     host.update(&mut world, 0.1, at(0.2, 3));
     assert_eq!(infos(&mut host), ["start shot", "update shot"]);
@@ -1158,4 +1163,41 @@ fn demo_bullet_collision_spawns_a_hole_and_destroys_the_bullet() {
         .count();
     assert_eq!(holes, 1);
     assert!(world.handle("wall").is_some());
+}
+
+#[test]
+fn precise_spawn_and_pose_roll_back_on_late_parent_failure() {
+    let gun = r#"
+local Gun={}
+function Gun:on_update()
+ local p={x=10000000.01,y=0,z=0}
+ assert(not pcall(rve.spawn,"prefabs/bullet.rveprefab",{position=p,position64=p}))
+ local shot=rve.spawn("prefabs/bullet.rveprefab",{id="shot",position64=p})
+ assert(shot and shot:get_local_position64()==nil and not shot:set_world_position64(p))
+ local child=rve.find("child")
+ assert(self.object:set_local_position64(p))
+ local t=self.object:get_transform()
+ t.scale={x=0,y=1,z=1}
+ assert(self.object:set_transform(t))
+ assert(child:set_world_position64(p))
+ rve.log("staged")
+end
+return Gun
+"#;
+    let mut world = scene(&format!(
+        "{GUN_SCENE}\n[[objects]]\nid='child'\nparent='gun'\n"
+    ));
+    let mut host = fast_host(&world, gun, None);
+    host.update(&mut world, 0.1, at(0., 1));
+    let events = host.drain_events();
+    assert!(events.iter().any(|e| e.message == "staged"), "{events:?}");
+    assert!(
+        events.iter().any(|e| e.level == ScriptEventLevel::Error),
+        "{events:?}"
+    );
+    assert!(world.handle("shot").is_none());
+    assert!(host.drain_world_changes().spawned.is_empty());
+    let pose = world.local_pose(world.handle("gun").unwrap()).unwrap();
+    assert_eq!(pose.position(), engine_scene::ScenePosition::ZERO);
+    assert_eq!(pose.transform().scale, glam::Vec3::ONE);
 }

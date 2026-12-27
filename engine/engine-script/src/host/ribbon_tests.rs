@@ -355,3 +355,30 @@ fn one_call_queues_a_bounded_number_of_commands() {
     assert_eq!(messages(&mut world, &mut host), ["done"]);
     assert_eq!(points(&world, "groove").len(), 256);
 }
+
+#[test]
+fn precise_trail_and_pending_spline_use_the_committed_frame() {
+    let (mut world, mut host) = load_lua(
+        r#"
+ local road=rve.find("road")
+ local zero={x=0,y=0,z=0}
+ assert(road:set_world_position64(zero))
+ road:spline_set_point(2,{position={x=0.02,y=0,z=0}})
+ local p=road:spline_sample64(0.5).position
+ assert(math.abs(p.x-10000000.02)<0.00002)
+ assert(math.abs(road:spline_sample_distance64(0.01).position.x-p.x)<0.000001)
+ rve.find("groove"):trail_add_point64(p,{x=0,y=1,z=0})
+ road:spline_remove_point(2)
+ assert(math.abs(road:spline_sample64(0.5).position.x-10000000.01)<0.00002)
+ rve.log("ok")
+"#,
+    );
+    world
+        .set_exact_local_position(
+            world.handle("road").unwrap(),
+            engine_scene::WorldPosition::from_meters([10_000_000.01, 0., 0.]).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(messages(&mut world, &mut host), ["ok"]);
+    assert!((points(&world, "groove")[0].edges[0].to_meters()[0] - 10_000_000.02).abs() < 0.00004);
+}

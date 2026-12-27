@@ -1764,8 +1764,7 @@ impl World {
                         self.component_error(index, "trail_renderer.source должен быть points")
                     );
                 }
-                let point = WorldPoint::from_meters(position.to_array());
-                object.trail.push(settings, [point; 2], normal, now);
+                object.trail.push(settings, [position; 2], normal, now);
             }
             TrailCommand::Break => object.trail.break_section(),
             TrailCommand::Clear => object.trail = TrailState::default(),

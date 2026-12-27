@@ -9,7 +9,7 @@ use super::{
 use crate::lifecycle::ObjectState;
 use crate::physics::ColliderValues;
 use crate::transaction::{ScriptQueryFilter, ScriptTransaction};
-use engine_physics::{Pose, QueryHit, Ray, Shape};
+use engine_physics::{ExactPose, QueryHit, Shape};
 use engine_scene::{
     CharacterControllerComponent, ColliderShape, JointComponent, JointType, ObjectHandle,
     RigidBodyComponent, RigidBodyKind,
@@ -295,121 +295,160 @@ pub(super) fn add_query_functions(
     physics: &Table,
     active_call: ActiveCall,
 ) -> mlua::Result<()> {
-    let sphere = active_call.clone();
-    physics.set(
-        "overlap_sphere",
-        lua.create_function(
-            move |lua, (center, radius, options): (Table, f64, Option<Table>)| {
-                let shape = Shape::sphere(finite_f32(radius, "radius")?)
-                    .map_err(|error| LuaError::runtime(error.to_string()))?;
-                overlap_objects(lua, &sphere, &shape, center, options)
-            },
-        )?,
-    )?;
+    for precise in [false, true] {
+        let suffix = if precise { "64" } else { "" };
+        let sphere = active_call.clone();
+        physics.set(
+            format!("overlap_sphere{suffix}"),
+            lua.create_function(
+                move |lua, (center, radius, options): (Table, f64, Option<Table>)| {
+                    let shape = Shape::sphere(finite_f32(radius, "radius")?)
+                        .map_err(|error| LuaError::runtime(error.to_string()))?;
+                    overlap_objects(lua, &sphere, &shape, center, options, precise)
+                },
+            )?,
+        )?;
 
-    let box_active = active_call.clone();
-    physics.set(
-        "overlap_box",
-        lua.create_function(
-            move |lua, (center, size, options): (Table, Table, Option<Table>)| {
-                let shape = box_shape(&size)?;
-                overlap_objects(lua, &box_active, &shape, center, options)
-            },
-        )?,
-    )?;
+        let box_active = active_call.clone();
+        physics.set(
+            format!("overlap_box{suffix}"),
+            lua.create_function(
+                move |lua, (center, size, options): (Table, Table, Option<Table>)| {
+                    let shape = box_shape(&size)?;
+                    overlap_objects(lua, &box_active, &shape, center, options, precise)
+                },
+            )?,
+        )?;
 
-    let capsule_active = active_call.clone();
-    physics.set(
-        "overlap_capsule",
-        lua.create_function(
-            move |lua, (center, radius, height, options): (Table, f64, f64, Option<Table>)| {
-                let shape = capsule_shape(radius, height)?;
-                overlap_objects(lua, &capsule_active, &shape, center, options)
-            },
-        )?,
-    )?;
+        let capsule_active = active_call.clone();
+        physics.set(
+            format!("overlap_capsule{suffix}"),
+            lua.create_function(
+                move |lua, (center, radius, height, options): (Table, f64, f64, Option<Table>)| {
+                    let shape = capsule_shape(radius, height)?;
+                    overlap_objects(lua, &capsule_active, &shape, center, options, precise)
+                },
+            )?,
+        )?;
 
-    let sphere_cast = active_call.clone();
-    physics.set(
-        "sphere_cast",
-        lua.create_function(
-            move |lua, (center, radius, displacement, options): (Table, f64, Table, Option<Table>)| {
-                let shape = Shape::sphere(finite_f32(radius, "radius")?)
-                    .map_err(|error| LuaError::runtime(error.to_string()))?;
-                cast_hit(lua, &sphere_cast, &shape, center, displacement, options)
-            },
-        )?,
-    )?;
+        let sphere_cast = active_call.clone();
+        physics.set(
+            format!("sphere_cast{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (center, radius, displacement, options): (
+                    Table,
+                    f64,
+                    Table,
+                    Option<Table>,
+                )| {
+                    let shape = Shape::sphere(finite_f32(radius, "radius")?)
+                        .map_err(|error| LuaError::runtime(error.to_string()))?;
+                    cast_hit(
+                        lua,
+                        &sphere_cast,
+                        &shape,
+                        center,
+                        displacement,
+                        options,
+                        precise,
+                    )
+                },
+            )?,
+        )?;
 
-    let box_cast_active = active_call.clone();
-    physics.set(
-        "box_cast",
-        lua.create_function(
-            move |lua, (center, size, displacement, options): (Table, Table, Table, Option<Table>)| {
-                let shape = box_shape(&size)?;
-                cast_hit(lua, &box_cast_active, &shape, center, displacement, options)
-            },
-        )?,
-    )?;
+        let box_cast_active = active_call.clone();
+        physics.set(
+            format!("box_cast{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (center, size, displacement, options): (
+                    Table,
+                    Table,
+                    Table,
+                    Option<Table>,
+                )| {
+                    let shape = box_shape(&size)?;
+                    cast_hit(
+                        lua,
+                        &box_cast_active,
+                        &shape,
+                        center,
+                        displacement,
+                        options,
+                        precise,
+                    )
+                },
+            )?,
+        )?;
 
-    let capsule_cast = active_call.clone();
-    physics.set(
-        "capsule_cast",
-        lua.create_function(
-            move |lua,
-                  (center, radius, height, displacement, options): (
-                Table,
-                f64,
-                f64,
-                Table,
-                Option<Table>,
-            )| {
-                let shape = capsule_shape(radius, height)?;
-                cast_hit(lua, &capsule_cast, &shape, center, displacement, options)
-            },
-        )?,
-    )?;
+        let capsule_cast = active_call.clone();
+        physics.set(
+            format!("capsule_cast{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (center, radius, height, displacement, options): (
+                    Table,
+                    f64,
+                    f64,
+                    Table,
+                    Option<Table>,
+                )| {
+                    let shape = capsule_shape(radius, height)?;
+                    cast_hit(
+                        lua,
+                        &capsule_cast,
+                        &shape,
+                        center,
+                        displacement,
+                        options,
+                        precise,
+                    )
+                },
+            )?,
+        )?;
 
-    let raycast_all = active_call;
-    physics.set(
-        "raycast_all",
-        lua.create_function(
-            move |lua,
-                  (origin, direction, max_distance, options): (
-                Table,
-                Table,
-                f64,
-                Option<Table>,
-            )| {
-                let max_distance = finite_f32(max_distance, "max_distance")?;
-                if max_distance < 0.0 {
-                    return Err(LuaError::runtime(
-                        "raycast_all max_distance must be nonnegative",
-                    ));
-                }
-                let ray = Ray::new(
-                    Vec3::from_array(read_vector(&origin, "origin")?),
-                    Vec3::from_array(read_vector(&direction, "direction")?),
-                    max_distance,
-                )
-                .map_err(|error| LuaError::runtime(error.to_string()))?;
-                let options = query_options(options)?;
-                let hits = with_active_call(&raycast_all, |transaction| {
-                    let filter = resolve_filter(transaction, &options);
-                    transaction
-                        .raycast_all(ray, &filter)
-                        .map_err(LuaError::runtime)
-                })?;
-                let result = lua.create_table()?;
-                for hit in &hits {
-                    if let Some(table) = hit_table(lua, &raycast_all, hit)? {
-                        result.push(table)?;
+        let raycast_all = active_call.clone();
+        physics.set(
+            format!("raycast_all{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (origin, direction, max_distance, options): (
+                    Table,
+                    Table,
+                    f64,
+                    Option<Table>,
+                )| {
+                    let max_distance = finite_f32(max_distance, "max_distance")?;
+                    if max_distance < 0.0 {
+                        return Err(LuaError::runtime(
+                            "raycast_all max_distance must be nonnegative",
+                        ));
                     }
-                }
-                Ok(result)
-            },
-        )?,
-    )?;
+                    let ray = super::query_ray(
+                        super::query_origin(&origin, "origin", precise)?,
+                        Vec3::from_array(read_vector(&direction, "direction")?),
+                        max_distance,
+                    )
+                    .map_err(|error| LuaError::runtime(error.to_string()))?;
+                    let options = query_options(options)?;
+                    let hits = with_active_call(&raycast_all, |transaction| {
+                        let filter = resolve_filter(transaction, &options);
+                        transaction
+                            .raycast_all(ray, &filter)
+                            .map_err(LuaError::runtime)
+                    })?;
+                    let result = lua.create_table()?;
+                    for hit in &hits {
+                        if let Some(table) = hit_table(lua, &raycast_all, hit, precise)? {
+                            result.push(table)?;
+                        }
+                    }
+                    Ok(result)
+                },
+            )?,
+        )?;
+    }
     Ok(())
 }
 
@@ -419,8 +458,9 @@ fn overlap_objects(
     shape: &Shape,
     center: Table,
     options: Option<Table>,
+    precise: bool,
 ) -> mlua::Result<Table> {
-    let pose = center_pose(&center)?;
+    let pose = center_pose(&center, precise)?;
     let options = query_options(options)?;
     let handles = with_active_call(active_call, |transaction| {
         let filter = resolve_filter(transaction, &options);
@@ -438,8 +478,9 @@ fn cast_hit(
     center: Table,
     displacement: Table,
     options: Option<Table>,
+    precise: bool,
 ) -> mlua::Result<Option<Table>> {
-    let pose = center_pose(&center)?;
+    let pose = center_pose(&center, precise)?;
     let displacement = Vec3::from_array(read_vector(&displacement, "displacement")?);
     let skin = cast_skin(options.as_ref())?;
     let options = query_options(options)?;
@@ -450,7 +491,7 @@ fn cast_hit(
             .map_err(LuaError::runtime)
     })?;
     match hit {
-        Some(hit) => hit_table(lua, active_call, &hit),
+        Some(hit) => hit_table(lua, active_call, &hit, precise),
         None => Ok(None),
     }
 }
@@ -465,9 +506,9 @@ fn capsule_shape(radius: f64, height: f64) -> mlua::Result<Shape> {
         .map_err(|error| LuaError::runtime(error.to_string()))
 }
 
-fn center_pose(center: &Table) -> mlua::Result<Pose> {
-    Pose::new(
-        Vec3::from_array(read_vector(center, "center")?),
+fn center_pose(center: &Table, precise: bool) -> mlua::Result<ExactPose> {
+    ExactPose::new(
+        super::query_origin(center, "center", precise)?,
         Quat::IDENTITY,
     )
     .map_err(|error| LuaError::runtime(error.to_string()))
@@ -581,7 +622,12 @@ fn resolve_filter(transaction: &ScriptTransaction, options: &LuaQueryOptions) ->
     }
 }
 
-fn hit_table(lua: &Lua, active_call: &ActiveCall, hit: &QueryHit) -> mlua::Result<Option<Table>> {
+fn hit_table(
+    lua: &Lua,
+    active_call: &ActiveCall,
+    hit: &QueryHit,
+    precise: bool,
+) -> mlua::Result<Option<Table>> {
     let identity = with_active_call(active_call, |transaction| {
         let Some(handle) = transaction.physics_object(hit.body) else {
             return Ok(None);
@@ -598,7 +644,7 @@ fn hit_table(lua: &Lua, active_call: &ActiveCall, hit: &QueryHit) -> mlua::Resul
         "object",
         object_table(lua, handle, id, name, active_call.clone())?,
     )?;
-    result.set("point", vector_table(lua, hit.point.to_vec3().to_array())?)?;
+    result.set("point", super::hit_point(lua, hit.point, precise)?)?;
     result.set("normal", vector_table(lua, hit.normal.to_array())?)?;
     result.set("distance", f64::from(hit.distance))?;
     Ok(Some(result))

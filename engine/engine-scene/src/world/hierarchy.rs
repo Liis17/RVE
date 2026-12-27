@@ -285,6 +285,12 @@ impl World {
         self.fresh_exact_frame(self.dense(handle)?).position()
     }
 
+    /// Мировая позиция и линейная часть преобразования без переноса f32.
+    pub fn current_exact_frame(&self, handle: ObjectHandle) -> Option<(WorldPosition, DMat3)> {
+        let frame = self.fresh_exact_frame(self.dense(handle)?);
+        Some((frame.position()?, frame.basis))
+    }
+
     /// Явно задаёт точную локальную позицию, даже если её `f32` совпадает с текущим. Отказывает,
     /// если мировая позиция объекта после этого не вычислима; мир при отказе не меняется.
     pub fn set_exact_local_position(

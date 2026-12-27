@@ -138,8 +138,12 @@ impl NavReader for Reader {
 
 /// Г-образный пол: от старта (1, 1) до цели (9, 9) прямого пути нет.
 fn corner_file() -> Vec<u8> {
+    corner_file_at(DVec3::ZERO)
+}
+
+fn corner_file_at(offset: DVec3) -> Vec<u8> {
     let rectangle = |x0: f64, x1: f64, z0: f64, z1: f64| {
-        let corner = |x, z| DVec3::new(x, 0.0, z);
+        let corner = |x, z| offset + DVec3::new(x, 0.0, z);
         [
             [corner(x0, z0), corner(x1, z1), corner(x1, z0)],
             [corner(x0, z0), corner(x0, z1), corner(x1, z1)],
@@ -182,7 +186,10 @@ fn corner_map() -> Arc<NavMap> {
 }
 
 fn streamed_map(options: NavMapOptions, open: bool) -> (Arc<Gate>, Arc<NavMap>) {
-    let bytes = corner_file();
+    map_from_file(options, open, corner_file())
+}
+
+fn map_from_file(options: NavMapOptions, open: bool, bytes: Vec<u8>) -> (Arc<Gate>, Arc<NavMap>) {
     let header = NavHeader::parse(&bytes[..NavHeader::SIZE]).unwrap();
     let gate = Arc::new(Gate {
         index: header.index_range().start,
@@ -400,4 +407,80 @@ fn a_rejected_switch_keeps_the_pending_search_and_a_successful_one_drops_it() {
     assert_eq!(messages(&mut host, "walk "), ["unavailable"]);
     new_gate.open();
     walk_until(&mut host, &mut current, "complete");
+}
+
+struct FarNav;
+impl Script for FarNav {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        let from = [10_000_001.01, 0., -9_999_998.99];
+        let to = [10_000_009.01, 0., -9_999_990.99];
+        let result = ctx.navigation().find_path64(from, to);
+        match result {
+            Ok(path) => {
+                assert_eq!(path.status, NavPathStatus::Complete);
+                assert!(path.points.len() > 2);
+                for (a, b) in [(&path.points[0], from), (path.points.last().unwrap(), to)] {
+                    assert!(
+                        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.00004),
+                        "{a:?} {b:?}"
+                    );
+                }
+                ctx.log_info("nav64 rust");
+            }
+            Err(NavError::Unavailable) => ctx.log_info("nav64 unavailable"),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+#[test]
+fn far_nav64_keeps_all_world_points_and_never_promotes_a_float_graph() {
+    fn factory(_: &Params) -> Result<Box<dyn Script>, String> {
+        Ok(Box::new(FarNav))
+    }
+    let module = rve_sdk::script_module! {"FarNav"=>factory};
+    // SAFETY: the SDK module table lives for the entire test process.
+    let library = unsafe { crate::ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
+    let script = r#"
+local S={}
+function S:on_start()
+ local path,reason=rve.nav.find_path64({x=10000001.01,y=0,z=-9999998.99},{x=10000009.01,y=0,z=-9999990.99})
+ if not path then rve.log("nav64 "..reason) return end
+ assert(path.status=="complete" and #path.points>2)
+ assert(math.abs(path.points[1].x-10000001.01)<0.00004)
+ assert(math.abs(path.points[#path.points].z+9999990.99)<0.00004)
+ rve.log("nav64 lua")
+end
+return S
+"#;
+    for tiled in [false, true] {
+        let mut world = world(
+            "nav.lua",
+            "[[objects]]\nid='rust'\n[[objects.heavy_scripts]]\nname='FarNav'\n",
+        );
+        let mut host = ScriptHost::load(
+            &world,
+            "nav",
+            &BTreeMap::from([("nav.lua".to_owned(), script.to_owned())]),
+            Some(&library),
+        )
+        .unwrap();
+        if tiled {
+            let bytes = corner_file_at(DVec3::new(1e7, 0., -1e7));
+            host.set_navigation_map(Some(map_from_file(NavMapOptions::default(), true, bytes).1));
+        } else {
+            host.set_navigation(Some(corner_graph()));
+        }
+        host.start(&mut world, ScriptTime::default());
+        let mut events = messages(&mut host, "nav64 ");
+        events.sort();
+        assert_eq!(
+            events,
+            if tiled {
+                ["lua", "rust"]
+            } else {
+                ["unavailable"; 2]
+            }
+        );
+    }
 }

@@ -933,6 +933,21 @@ fn host(state: &mut HostState) -> RveHost {
         trail_set: None,
         trail_add_point: None,
         trail_command: None,
+        audio_set_voice_position64: None,
+        audio_play_clip64: None,
+        trail_add_point64: None,
+        spline_sample64: None,
+        physics_shape_cast64: None,
+        physics_raycast_all64: None,
+        physics_overlap64: None,
+        raycast64: None,
+        nav_find_path64: None,
+        contact_point64: None,
+        spawn64: None,
+        object_set_world_position64: None,
+        object_world_position64: None,
+        object_set_local_position64: None,
+        object_local_position64: None,
     }
 }
 
@@ -2026,6 +2041,7 @@ fn sdk_spawn_api_forwards_present_fields_and_returns_the_pending_object() {
     let mut context = Context::new(&host, &mut properties).unwrap();
     let camera = context.find("camera").unwrap();
     let options = crate::SpawnOptions::new()
+        .position64([10_000_000.01; 3])
         .position([1.0, 2.0, 3.0])
         .rotation_deg([0.0, 90.0, 0.0])
         .scale([2.0; 3])
@@ -2906,7 +2922,7 @@ fn param_descriptor_layout_is_c_compatible() {
         offset_of!(RveScriptDesc, collision),
         size_of::<RveScriptDescV4>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(RVE_SCRIPT_ABI_MIN_VERSION, 3);
     assert_eq!(crate::abi::RVE_INPUT_MAX_BINDINGS, 16);
     assert_eq!(
@@ -3181,7 +3197,7 @@ fn animation_callbacks_and_params_keep_the_v9_layout() {
         offset_of!(RveHost, animation_set_speed)
             + size_of::<Option<crate::abi::RveAnimationSetSpeedFn>>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3203,7 +3219,7 @@ fn screen_shader_callbacks_are_appended_in_v14() {
     );
     assert_eq!(size_of::<crate::abi::RveScreenShaderState>(), 68);
     assert_eq!(offset_of!(crate::abi::RveScreenShaderState, params), 4);
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3227,7 +3243,7 @@ fn network_callbacks_and_v13_descriptor_layout_remain_compatible() {
         size_of::<crate::abi::RveScriptDescV15>(),
         size_of::<crate::abi::RveScriptDescV13>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3263,7 +3279,7 @@ fn ui_callbacks_are_appended_in_abi_v16_and_lifecycle_callbacks_in_v17() {
         offset_of!(crate::abi::RveScriptDesc, on_enable)
             + size_of::<Option<crate::abi::RveStartFn>>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3320,7 +3336,7 @@ fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
 fn runtime_physics_callbacks_append_after_the_hierarchy_tail_in_v18() {
     use std::mem::{offset_of, size_of};
 
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(RVE_TRIGGER_STAY, 4);
     assert_eq!(
         offset_of!(RveHost, physics_get_collider),
@@ -3337,7 +3353,7 @@ fn runtime_physics_callbacks_append_after_the_hierarchy_tail_in_v18() {
 fn component_callbacks_follow_the_v18_physics_tail_in_abi_v19() {
     use std::mem::{offset_of, size_of};
 
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(
         offset_of!(RveHost, light_get),
         offset_of!(RveHost, physics_shape_cast)
@@ -3373,7 +3389,7 @@ fn runtime_physics_value_types_are_c_layout_in_v18() {
         RveColliderValue, RveControllerValue, RveQueryOptions, RveQueryShape, RveRigidBodyValue,
     };
     use std::mem::{offset_of, size_of};
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(size_of::<RveColliderValue>(), 40);
     assert_eq!(offset_of!(RveColliderValue, size), 8);
     assert_eq!(offset_of!(RveColliderValue, offset), 28);
@@ -4814,4 +4830,35 @@ fn ribbons_are_unavailable_on_hosts_without_the_callbacks() {
     );
     assert_eq!(object.break_trail(&mut ctx), Err(unavailable));
     assert_eq!(object.clear_trail(&mut ctx), Err(unavailable));
+}
+
+#[test]
+fn abi42_missing_callbacks_never_fall_back_to_rounded_points() {
+    let mut state = HostState::default();
+    let host = lifecycle_host(&mut state);
+    let mut properties = Params::new();
+    let mut ctx = Context::new(&host, &mut properties).unwrap();
+    let object = crate::Object { handle: 1 };
+    let p = [10_000_000.01; 3];
+    assert_eq!(object.local_position64(&ctx), None);
+    assert_eq!(object.world_position64(&ctx), None);
+    assert!(!object.set_world_position64(&mut ctx, p));
+    assert!(!object.set_local_position64(&mut ctx, p));
+    assert!(
+        ctx.spawn(
+            "prefabs/bolt.rveprefab",
+            &crate::SpawnOptions::new().position([1.; 3]).position64(p)
+        )
+        .is_none()
+    );
+    assert!(state.lifecycle_calls.is_empty());
+    assert_eq!(
+        ctx.physics().raycast64(p, [1., 0., 0.], 2.),
+        Err(crate::PhysicsError::Unavailable)
+    );
+    assert_eq!(ctx.physics().contact_point64(), None);
+    assert_eq!(
+        ctx.play_clip64("sample.wav", Default::default()),
+        Err(crate::AudioError::Unavailable)
+    );
 }
