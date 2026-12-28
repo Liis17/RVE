@@ -742,6 +742,16 @@ fn fill_height_pyramid(levels: &mut [Vec<TerrainHeightRange>; 6], first: usize) 
 }
 
 impl TerrainHeightPyramid {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.levels.iter().fold(0usize, |bytes, level| {
+            bytes.saturating_add(
+                level
+                    .capacity()
+                    .saturating_mul(size_of::<TerrainHeightRange>()),
+            )
+        })
+    }
+
     /// Row-major ranges of the 8x8 tiles of 32 cells, shared edges included.
     pub(crate) fn tile_ranges(&self) -> &[TerrainHeightRange] {
         &self.levels[2]
@@ -3029,6 +3039,18 @@ mod tests {
             ),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn terrain_height_pyramid_counts_spare_ranges_at_every_level() {
+        let mut pyramid = terrain_height_pyramid(&vec![0; HEIGHT_VERTEX_COUNT]).unwrap();
+        let mut expected = 0;
+        for level in &mut pyramid.levels {
+            level.reserve_exact(13);
+            expected += size_of_val(level.as_slice()) + size_of_val(level.spare_capacity_mut());
+        }
+        assert!(expected > 10_920);
+        assert_eq!(pyramid.memory_bytes(), expected);
     }
 
     #[test]

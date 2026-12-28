@@ -201,12 +201,13 @@ impl PreparedTerrainPage {
     }
     pub fn memory_bytes(&self) -> usize {
         size_of::<Self>()
-            + self.bytes.capacity()
-            + N * 4
-            + self
-                .full
-                .as_ref()
-                .map_or(0, PreparedTerrainChunk::memory_bytes)
+            .saturating_add(self.bytes.capacity())
+            .saturating_add(size_of_val(self.page.heights.as_ref()))
+            .saturating_add(
+                self.full
+                    .as_ref()
+                    .map_or(0, PreparedTerrainChunk::memory_bytes),
+            )
     }
 }
 
@@ -275,6 +276,29 @@ impl TerrainResource {
 }
 
 impl TerrainHierarchyBudget {
+    fn accepts_updates(self, updates: &Vec<PreparedTerrainPage>) -> bool {
+        let slots = self.slots as usize;
+        if updates.len() > slots.saturating_mul(2) {
+            return false;
+        }
+        // Live pages already count their inline storage, including the full chunk.
+        let spare =
+            (updates.capacity() - updates.len()).saturating_mul(size_of::<PreparedTerrainPage>());
+        let Some(available) = self
+            .scratch_bytes
+            .checked_sub(slots.saturating_mul(4096))
+            .and_then(|n| n.checked_sub(spare))
+        else {
+            return false;
+        };
+        updates
+            .iter()
+            .try_fold(available, |left, page| {
+                left.checked_sub(page.memory_bytes())
+            })
+            .is_some()
+    }
+
     fn fixed_scratch(self, full: usize) -> usize {
         // Retained records plus the grow-and-copy buffer, forest indices and
         // queues, two generations of view history, tile/indirect input lists.
@@ -577,17 +601,7 @@ impl Renderer {
         let r = self.terrain_resource(id)?;
         let h = r.hierarchy()?;
         let budget = h.config.budget;
-        if updates.len() > budget.slots as usize * 2
-            || !eye.into_iter().all(f64::is_finite)
-            || updates
-                .iter()
-                .try_fold(0usize, |total, p| total.checked_add(p.memory_bytes()))
-                .is_none_or(|n| {
-                    n > budget
-                        .scratch_bytes
-                        .saturating_sub(budget.slots as usize * 4096)
-                })
-        {
+        if !eye.into_iter().all(f64::is_finite) || !budget.accepts_updates(&updates) {
             return Err(invalid("hierarchy update exceeds input budget"));
         }
         let mut incoming = BTreeMap::new();

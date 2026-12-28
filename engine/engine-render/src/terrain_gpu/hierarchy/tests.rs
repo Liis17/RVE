@@ -105,6 +105,78 @@ fn instance_history_and_scatter_keys_survive_order_changes_and_distinguish_views
 }
 
 #[test]
+fn full_page_input_budget_counts_reserved_storage_before_publication() {
+    let mut format = TerrainChunkFormat::for_hierarchy(&TerrainDesc::default());
+    format.layer_tiling.push(1.);
+    let format = Arc::new(format);
+    let mut palette = [u8::MAX; TERRAIN_PALETTE_SLOTS];
+    palette[0] = 0;
+    let data = TerrainChunkData {
+        heights_q: &vec![0; 259 * 259],
+        palette,
+        weights: [&[255, 0, 0, 0].repeat(257 * 257), &vec![0; 257 * 257 * 4]],
+        foliage: &vec![[255, 0]; 256 * 256],
+    };
+    let mut full = PreparedTerrainChunk::new(&format, [0, 0], &data).unwrap();
+    full.staging.reserve_exact(37);
+    full.chunk.heights_q.reserve_exact(17);
+    full.chunk.leaf_sources.reserve_exact(11);
+    let heap = full.staging.len()
+        + full.staging.spare_capacity_mut().len()
+        + size_of_val(data.heights_q)
+        + size_of_val(full.chunk.heights_q.spare_capacity_mut())
+        + size_of_val(full.chunk.leaf_sources.spare_capacity_mut())
+        + full.chunk.height_ranges.memory_bytes();
+    assert_eq!(full.memory_bytes(), heap);
+
+    let mut rows = [0; 16];
+    rows[0] = 1;
+    let leaf = TerrainFarChunkData {
+        coord: [0, 0],
+        base: 0,
+        heights: &[0; N],
+        normals: &[[0; 2]; N],
+        palette,
+        weights: &[[255, 0, 0, 0, 0, 0, 0, 0]; N],
+    };
+    let page = PreparedTerrainPage::new(
+        &format,
+        TerrainPageData {
+            revision: &Arc::new(()),
+            key: key(0, 0),
+            rows,
+            range: [0; 2],
+            heights: &[0; N],
+            normals: leaf.normals,
+            rgba: &[[0; 4]; N],
+            leaf: Some(leaf),
+        },
+        Some(full),
+    )
+    .unwrap();
+
+    let mut budget = TerrainHierarchyBudget {
+        slots: 9,
+        reserve: 1,
+        patch_bytes: 1 << 16,
+        scratch_bytes: 9 * 4096 + size_of_val(&page) + page.bytes.capacity() + N * 4 + heap,
+        ..Default::default()
+    };
+    budget.check(5, 1 << 20, 0).unwrap();
+    let mut updates = vec![page];
+    assert!(budget.accepts_updates(&updates));
+    budget.scratch_bytes -= 1;
+    assert!(!budget.accepts_updates(&updates));
+    budget.scratch_bytes += 1;
+    updates.reserve_exact(3);
+    assert!(!budget.accepts_updates(&updates));
+    budget.scratch_bytes += size_of_val(updates.spare_capacity_mut());
+    assert!(budget.accepts_updates(&updates));
+    budget.scratch_bytes -= 1;
+    assert!(!budget.accepts_updates(&updates));
+}
+
+#[test]
 fn gpu_limits_preflight_rounded_tables_two_views_max_shadows_and_checkerboard() {
     let mut b = TerrainHierarchyBudget {
         slots: 32,

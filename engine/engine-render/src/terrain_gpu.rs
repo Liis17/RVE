@@ -412,9 +412,21 @@ impl PreparedTerrainChunk {
 
     /// Heap bytes held until publication.
     pub fn memory_bytes(&self) -> usize {
-        self.staging.len()
-            + size_of_val(self.chunk.heights_q.as_slice())
-            + size_of_val(self.chunk.leaf_sources.as_slice())
+        self.staging
+            .capacity()
+            .saturating_add(
+                self.chunk
+                    .heights_q
+                    .capacity()
+                    .saturating_mul(size_of::<i32>()),
+            )
+            .saturating_add(
+                self.chunk
+                    .leaf_sources
+                    .capacity()
+                    .saturating_mul(size_of::<terrain_foliage::Instance>()),
+            )
+            .saturating_add(self.chunk.height_ranges.memory_bytes())
     }
 
     /// The X and Z normal components the shader reads at a chunk vertex, or `None` outside it.
