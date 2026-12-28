@@ -58,6 +58,9 @@ pub struct TerrainCoverage<'a> {
 }
 
 impl<'a> TerrainCoverage<'a> {
+    pub fn description(&self) -> &TerrainDesc {
+        self.desc
+    }
     pub fn new(desc: &'a TerrainDesc) -> Result<Self, TerrainError> {
         desc.validate()?;
         let mut coords = desc.chunks.clone().into_boxed_slice();
@@ -330,7 +333,12 @@ impl FarRegionHeader<'_> {
         for layer in &self.desc.layers {
             layers[usize::from(layer.id)] = true;
         }
-        Ok(FarRegionIndex { entries, layers })
+        Ok(FarRegionIndex {
+            entries,
+            layers,
+            digest: self.digest,
+            steps: [self.desc.cell_size, self.desc.height_step],
+        })
     }
 }
 
@@ -346,6 +354,8 @@ pub struct FarRegionEntry {
 
 /// An owned, validated index. Only a shared view of its entries is exposed.
 pub struct FarRegionIndex {
+    pub(super) digest: [u8; 32],
+    pub(super) steps: [f64; 2],
     entries: Vec<FarRegionEntry>,
     layers: [bool; 256],
 }

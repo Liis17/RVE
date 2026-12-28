@@ -2,6 +2,7 @@
 //!
 //! This module has no Vulkan or engine-terrain dependency. The renderer's GPU path consumes
 //! these checked inputs; unit tests mirror the shader calculations below.
+pub(crate) mod hierarchy;
 
 use crate::resources::{upload_batch_capacity, upload_data_layout, upload_flush_required};
 use crate::{DEFAULT_UPLOAD_BATCH_CAPACITY, Frustum, LocalBounds, RenderError};
@@ -429,7 +430,7 @@ fn validate_chunk_coord(coord: [i32; 2]) -> Result<(), RenderError> {
     Ok(())
 }
 
-fn validate_palette(
+pub(crate) fn validate_palette(
     layer_count: usize,
     palette: &[u8; TERRAIN_PALETTE_SLOTS],
 ) -> Result<(), RenderError> {
@@ -449,7 +450,7 @@ fn validate_palette(
     Ok(())
 }
 
-fn validate_weights(
+pub(crate) fn validate_weights(
     palette: &[u8; TERRAIN_PALETTE_SLOTS],
     weights: impl Iterator<Item = u8>,
 ) -> Result<(), RenderError> {
@@ -479,17 +480,18 @@ fn invalid_terrain(message: impl Into<String>) -> RenderError {
 pub(crate) fn validate_chunk_group_parts(
     layer_count: usize,
     height_step: f32,
+    hierarchy: bool,
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
 ) -> Result<(), RenderError> {
-    let mut coordinates = Vec::with_capacity(chunks.len());
+    let mut coordinates = std::collections::BTreeSet::new();
     for (coord, chunk) in chunks {
-        if coordinates.contains(coord) {
+        if !coordinates.insert(*coord) {
             return Err(invalid_terrain(
                 "chunk group contains a duplicate coordinate",
             ));
         }
-        coordinates.push(*coord);
-        validate_chunk_parts(layer_count, height_step, *coord, chunk)?;
+
+        validate_chunk_parts(layer_count, height_step, hierarchy, *coord, chunk)?;
     }
     Ok(())
 }
@@ -497,6 +499,7 @@ pub(crate) fn validate_chunk_group_parts(
 fn validate_chunk_parts(
     layer_count: usize,
     height_step: f32,
+    hierarchy: bool,
     coord: [i32; 2],
     chunk: &TerrainChunkData<'_>,
 ) -> Result<(), RenderError> {
@@ -520,13 +523,7 @@ fn validate_chunk_parts(
         ));
     }
     validate_palette(layer_count, &chunk.palette)?;
-    let (min_q, max_q) = chunk
-        .heights_q
-        .iter()
-        .copied()
-        .fold((i32::MAX, i32::MIN), |(min, max), value| {
-            (min.min(value), max.max(value))
-        });
+    let [min_q, max_q] = chunk_height_span(chunk.heights_q, hierarchy);
     if i64::from(max_q) - i64::from(min_q) > u16::MAX as i64 {
         return Err(invalid_terrain("chunk height span exceeds 65535 quanta"));
     }
@@ -625,9 +622,27 @@ fn validate_chunk(
     coord: [i32; 2],
     chunk: &TerrainChunkData<'_>,
 ) -> Result<(), RenderError> {
-    validate_chunk_parts(desc.layers.len(), desc.height_step as f32, coord, chunk)
+    validate_chunk_parts(
+        desc.layers.len(),
+        desc.height_step as f32,
+        false,
+        coord,
+        chunk,
+    )
 }
 
+/// Hierarchy halos are i32 inputs to normal generation only. Legacy
+/// resources retain their original base and span over the entire border.
+pub(crate) fn chunk_height_span(q: &[i32], hierarchy: bool) -> [i32; 2] {
+    let border = usize::from(hierarchy);
+    let side = TERRAIN_BORDERED_VERTICES;
+    q[border * side..q.len() - border * side]
+        .chunks_exact(side)
+        .flat_map(|row| &row[border..side - border])
+        .fold([i32::MAX, i32::MIN], |[lo, hi], &v| [lo.min(v), hi.max(v)])
+}
+
+#[cfg(test)]
 /// Returns the minimum height quantum, used as the per-chunk base.
 pub(crate) fn chunk_base(heights_q: &[i32]) -> Option<i32> {
     heights_q.iter().copied().min()
@@ -727,6 +742,16 @@ fn fill_height_pyramid(levels: &mut [Vec<TerrainHeightRange>; 6], first: usize) 
 }
 
 impl TerrainHeightPyramid {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.levels.iter().fold(0usize, |bytes, level| {
+            bytes.saturating_add(
+                level
+                    .capacity()
+                    .saturating_mul(size_of::<TerrainHeightRange>()),
+            )
+        })
+    }
+
     /// Row-major ranges of the 8x8 tiles of 32 cells, shared edges included.
     pub(crate) fn tile_ranges(&self) -> &[TerrainHeightRange] {
         &self.levels[2]
@@ -2267,13 +2292,13 @@ struct ActiveTerrainSlot {
 
 /// CPU mirror of terrain chunk-slot publication and deferred reuse.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TerrainSlotPool {
+pub(crate) struct TerrainSlotPool<K = [i32; 2]> {
     free: Vec<u32>,
-    active: BTreeMap<[i32; 2], ActiveTerrainSlot>,
+    active: BTreeMap<K, ActiveTerrainSlot>,
     retired: Vec<RetiredTerrainSlot>,
 }
 
-impl TerrainSlotPool {
+impl<K: Copy + Ord> TerrainSlotPool<K> {
     pub fn new(capacity: u32) -> Self {
         Self {
             free: (0..capacity).rev().collect(),
@@ -2282,11 +2307,19 @@ impl TerrainSlotPool {
         }
     }
 
-    pub fn active_slot(&self, coord: [i32; 2]) -> Option<u32> {
+    pub fn active_keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.active.keys().copied()
+    }
+
+    pub fn active_slot(&self, coord: K) -> Option<u32> {
         self.active.get(&coord).map(|slot| slot.slot)
     }
 
-    #[cfg(test)]
+    pub fn extend_retirement(&mut self, from: usize, frame: u64) {
+        for slot in &mut self.retired[from..] {
+            slot.frame_serial = slot.frame_serial.max(frame);
+        }
+    }
     pub fn retired_count(&self) -> usize {
         self.retired.len()
     }
@@ -2318,7 +2351,7 @@ impl TerrainSlotPool {
     #[cfg(test)]
     pub fn set_group(
         &mut self,
-        coordinates: &[[i32; 2]],
+        coordinates: &[K],
         last_read_frame_serial: u64,
         upload_serial: u64,
         record_upload: impl FnOnce() -> Result<(), RenderError>,
@@ -2334,8 +2367,8 @@ impl TerrainSlotPool {
 
     pub fn set_remove_group(
         &mut self,
-        removals: &[[i32; 2]],
-        coordinates: &[[i32; 2]],
+        removals: &[K],
+        coordinates: &[K],
         last_read_frame_serial: u64,
         upload_serial: u64,
         record_upload: impl FnOnce(&[u32]) -> Result<(), RenderError>,
@@ -2386,7 +2419,7 @@ impl TerrainSlotPool {
 
     pub fn remove_group(
         &mut self,
-        coordinates: &[[i32; 2]],
+        coordinates: &[K],
         last_read_frame_serial: u64,
     ) -> Result<(), RenderError> {
         validate_unique_coordinates(coordinates)?;
@@ -2409,9 +2442,12 @@ impl TerrainSlotPool {
     }
 }
 
-pub(crate) fn validate_unique_coordinates(coordinates: &[[i32; 2]]) -> Result<(), RenderError> {
-    for (index, coordinate) in coordinates.iter().enumerate() {
-        if coordinates[..index].contains(coordinate) {
+pub(crate) fn validate_unique_coordinates<K: Copy + Ord>(
+    coordinates: &[K],
+) -> Result<(), RenderError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for &coordinate in coordinates {
+        if !seen.insert(coordinate) {
             return Err(invalid_terrain(
                 "chunk group contains a duplicate coordinate",
             ));
@@ -2855,6 +2891,7 @@ mod tests {
         assert_invalid_terrain(validate_chunk_group_parts(
             desc.layers.len(),
             desc.height_step as f32,
+            false,
             &[([0, 0], data), ([0, 0], data)],
         ));
     }
@@ -2893,7 +2930,7 @@ mod tests {
                 foliage: &[[255, 0]; 256 * 256],
             };
             assert_eq!(
-                format!("{:?}", validate_chunk_parts(2, 0.01, [0, 0], &chunk)),
+                format!("{:?}", validate_chunk_parts(2, 0.01, false, [0, 0], &chunk)),
                 format!(
                     "{:?}",
                     validate_chunk_parts_reference(2, 0.01, [0, 0], &chunk)
@@ -3002,6 +3039,18 @@ mod tests {
             ),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn terrain_height_pyramid_counts_spare_ranges_at_every_level() {
+        let mut pyramid = terrain_height_pyramid(&vec![0; HEIGHT_VERTEX_COUNT]).unwrap();
+        let mut expected = 0;
+        for level in &mut pyramid.levels {
+            level.reserve_exact(13);
+            expected += size_of_val(level.as_slice()) + size_of_val(level.spare_capacity_mut());
+        }
+        assert!(expected > 10_920);
+        assert_eq!(pyramid.memory_bytes(), expected);
     }
 
     #[test]

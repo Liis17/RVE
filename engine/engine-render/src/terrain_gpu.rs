@@ -1,10 +1,12 @@
 //! GPU storage, upload publication and per-frame tables for terrain resources.
 
+mod hierarchy;
 use crate::terrain::{
     MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_FAR_VERTICES,
     TERRAIN_PALETTE_SLOTS, TerrainOrigin, validate_terrain_desc,
 };
 use crate::*;
+pub use hierarchy::*;
 use std::collections::BTreeMap;
 
 const TERRAIN_CHUNK_EXTENT: u32 = 257;
@@ -30,7 +32,7 @@ pub(crate) struct TerrainPatchGpu {
 pub(crate) struct TerrainPushConstants {
     pub(crate) origin_cell_size: [f32; 4],
     pub(crate) height_lod_camera_shadow: [f32; 4],
-    /// Anchor of `terrain::TerrainOrigin`; `w` is padding.
+    /// Anchor of `terrain::TerrainOrigin`; `w` selects the hierarchical grid.
     pub(crate) anchor: [i32; 4],
 }
 
@@ -225,6 +227,7 @@ pub(crate) struct TerrainChunk {
 /// The part of a terrain description that chunk preparation depends on. It needs no renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainChunkFormat {
+    hierarchy_normal_step: Option<f64>,
     cell_size: f32,
     height_step: f32,
     layer_tiling: Vec<f32>,
@@ -238,14 +241,28 @@ impl TerrainChunkFormat {
         Self {
             cell_size: desc.cell_size as f32,
             height_step: desc.height_step as f32,
+            hierarchy_normal_step: None,
             layer_tiling: desc.layers.iter().map(|layer| layer.tiling).collect(),
             foliage_types: desc.foliage_types.clone(),
             leaf_ids: Vec::new(),
         }
     }
 
+    /// CPU format for the opt-in path, with i32 halo samples outside the packed grid.
+    pub fn for_hierarchy(desc: &TerrainDesc<'_>) -> Self {
+        Self {
+            hierarchy_normal_step: Some(desc.height_step),
+            ..Self::new(desc)
+        }
+    }
+
     fn validate(&self, chunks: &[([i32; 2], TerrainChunkData<'_>)]) -> Result<(), RenderError> {
-        terrain::validate_chunk_group_parts(self.layer_tiling.len(), self.height_step, chunks)?;
+        terrain::validate_chunk_group_parts(
+            self.layer_tiling.len(),
+            self.height_step,
+            self.hierarchy_normal_step.is_some(),
+            chunks,
+        )?;
         for (_, chunk) in chunks {
             terrain_foliage::validate_map(chunk.foliage, &self.foliage_types)?;
         }
@@ -339,10 +356,8 @@ impl PreparedTerrainChunk {
         coord: [i32; 2],
         chunk: &TerrainChunkData<'_>,
     ) -> Result<Self, RenderError> {
-        let base = terrain::chunk_base(chunk.heights_q).ok_or_else(|| {
-            RenderError::InvalidTerrain("terrain chunk has no heights".to_owned())
-        })?;
-        let max_q = chunk.heights_q.iter().copied().max().unwrap_or(base);
+        let [base, max_q] =
+            terrain::chunk_height_span(chunk.heights_q, format.hierarchy_normal_step.is_some());
         let height_ranges = terrain::terrain_height_pyramid(chunk.heights_q).ok_or_else(|| {
             RenderError::InvalidTerrain("terrain chunk has no height ranges".to_owned())
         })?;
@@ -350,7 +365,9 @@ impl PreparedTerrainChunk {
         let normals = terrain::terrain_normals(
             chunk.heights_q,
             format.cell_size,
-            f64::from(format.height_step),
+            format
+                .hierarchy_normal_step
+                .unwrap_or(f64::from(format.height_step)),
         )?;
         let layout = terrain::terrain_staging_layout();
         let mut staging = Vec::new();
@@ -395,9 +412,21 @@ impl PreparedTerrainChunk {
 
     /// Heap bytes held until publication.
     pub fn memory_bytes(&self) -> usize {
-        self.staging.len()
-            + size_of_val(self.chunk.heights_q.as_slice())
-            + size_of_val(self.chunk.leaf_sources.as_slice())
+        self.staging
+            .capacity()
+            .saturating_add(
+                self.chunk
+                    .heights_q
+                    .capacity()
+                    .saturating_mul(size_of::<i32>()),
+            )
+            .saturating_add(
+                self.chunk
+                    .leaf_sources
+                    .capacity()
+                    .saturating_mul(size_of::<terrain_foliage::Instance>()),
+            )
+            .saturating_add(self.chunk.height_ranges.memory_bytes())
     }
 
     /// The X and Z normal components the shader reads at a chunk vertex, or `None` outside it.
@@ -450,7 +479,7 @@ pub(crate) struct TerrainPreview {
 
 pub(crate) struct TerrainResource {
     _card_materials: Vec<(u8, GpuMaterial)>,
-    scatter: BTreeMap<(usize, TemporalViewId), terrain_foliage::gpu::ScatterBuffers>,
+    scatter: BTreeMap<(usize, InstanceKey), terrain_foliage::gpu::ScatterBuffers>,
     // Descriptor sets must be freed before the images, samplers or buffers they reference.
     _descriptor_pool: OwnedDescriptorPool,
     pub(crate) descriptor_sets: Vec<vk::DescriptorSet>,
@@ -474,6 +503,7 @@ pub(crate) struct TerrainResource {
     exact_steps: [f64; 2],
     pub(crate) lod_base_distance: f32,
     format: Arc<TerrainChunkFormat>,
+    hierarchy: Option<Box<Hierarchy>>,
     far: Option<TerrainFar>,
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
     pub(crate) slots: terrain::TerrainSlotPool,
@@ -750,11 +780,11 @@ fn write_terrain_patch_table_descriptor(
 }
 
 // Plan against stable view identities, including missing views so their buffers retire.
-fn scatter_resource_actions<T>(
-    buffers: &BTreeMap<(usize, TemporalViewId), T>,
+fn scatter_resource_actions<T, V: Copy + Ord>(
+    buffers: &BTreeMap<(usize, V), T>,
     slot: usize,
-    active: impl IntoIterator<Item = (TemporalViewId, bool)>,
-) -> Vec<(TemporalViewId, terrain_foliage::gpu::ResourceAction)> {
+    active: impl IntoIterator<Item = (V, bool)>,
+) -> Vec<(V, terrain_foliage::gpu::ResourceAction)> {
     let mut views: BTreeMap<_, _> = buffers
         .keys()
         .filter(|key| key.0 == slot)
@@ -778,7 +808,7 @@ fn scatter_resource_actions<T>(
 impl Renderer {
     fn prepare_scatter_resources(
         &mut self,
-        sources: &[TerrainFrameSource<'_, '_>],
+        mut active_views: Active,
         slot: usize,
     ) -> Result<(), RenderError> {
         use terrain_foliage::gpu::{ResourceAction, ScatterBuffers};
@@ -786,18 +816,12 @@ impl Renderer {
             let Some(resource) = self.terrains.resources[index].as_ref() else {
                 continue;
             };
-            let active = sources.iter().map(|source| {
-                (
-                    source.view,
-                    source.frame.terrains.iter().any(|t| t.id.0 == index)
-                        && !resource.chunks.is_empty()
-                        && resource
-                            .foliage_types
-                            .iter()
-                            .any(|t| t.kind.is_some() && t.density > 0.),
-                )
-            });
-            let actions = scatter_resource_actions(&resource.scatter, slot, active);
+            let active = active_views.remove(&index).unwrap_or_default();
+            let mut actions = scatter_resource_actions(&resource.scatter, slot, active);
+            let hierarchy = resource.hierarchy.is_some();
+            if hierarchy {
+                actions.sort_by_key(|(_, a)| !matches!(a, ResourceAction::Retire));
+            }
             for (view, action) in actions {
                 let resource = self.terrains.resources[index]
                     .as_ref()
@@ -818,8 +842,12 @@ impl Renderer {
                             .scatter
                             .remove(&(slot, view))
                             .expect("existing scatter");
-                        self.retired
-                            .retire(RetiredResource::Scatter(Box::new(buffers)), 0);
+                        // This frame slot's fence has completed. Hierarchies
+                        // release its old keys before allocating replacements.
+                        if !hierarchy {
+                            self.retired
+                                .retire(RetiredResource::Scatter(Box::new(buffers)), 0);
+                        }
                     }
                     ResourceAction::Reuse => {
                         let _ = resource.scatter[&(slot, view)].set;
@@ -844,8 +872,10 @@ impl Renderer {
         frame_slot: usize,
         capture: bool,
     ) -> Result<Vec<TerrainViewDraws>, RenderError> {
+        let PreparedCuts { cuts, active, keys } =
+            prepare_cuts(&mut self.terrains.resources, sources, capture)?;
         if !capture {
-            self.prepare_scatter_resources(sources, frame_slot)?;
+            self.prepare_scatter_resources(active, frame_slot)?;
         }
         let resource_count = self.terrains.resources.len();
         self.terrains
@@ -858,7 +888,7 @@ impl Renderer {
         self.terrains.used_resources.fill(false);
         let index_ranges = self.terrains.index_ranges;
         let mut output = Vec::with_capacity(sources.len());
-        for source in sources {
+        for (source, instances) in sources.iter().zip(keys) {
             let mut view_draws = TerrainViewDraws::new(self)?;
             let mut plan = decals::Plan::new(self, source);
             view_draws
@@ -867,7 +897,7 @@ impl Renderer {
             view_draws
                 .local_shadows
                 .resize_with(source.local_shadow_matrices.len(), Vec::new);
-            for terrain_frame in source.frame.terrains {
+            for (terrain_frame, instance_key) in source.frame.terrains.iter().zip(instances) {
                 let TerrainSystem {
                     resources,
                     patch_records,
@@ -902,18 +932,34 @@ impl Renderer {
                     .as_ref()
                     .filter(|p| p.ready && terrain_frame.compressed_preview);
                 used_resources[resource_index] = true;
-                if !capture && let Some(buffers) = resource.scatter.get(&(frame_slot, source.view))
+                let selection = cuts.get(&(resource_index, instance_key));
+                if !capture && let Some(buffers) = resource.scatter.get(&(frame_slot, instance_key))
                 {
                     buffers._card.update_wind(
                         &resource.foliage_types,
                         source.frame.wind,
                         source.frame.scene_time,
-                        source.previous_foliage,
+                        if resource
+                            .hierarchy
+                            .as_ref()
+                            .is_some_and(|h| !h.history.contains_key(&instance_key))
+                        {
+                            FoliageSnapshot {
+                                wind: source.frame.wind,
+                                time: source.frame.scene_time,
+                                ..source.previous_foliage
+                            }
+                        } else {
+                            source.previous_foliage
+                        },
                         source.frame.origin,
                     )?;
                     let chunks: Vec<_> = resource
                         .chunks
                         .iter()
+                        .filter(|(coord, _)| {
+                            selection.is_none_or(|(cut, _)| cut.full.contains(*coord))
+                        })
                         .map(|(coord, chunk)| terrain_foliage::TileSource {
                             coord: *coord,
                             masks: &chunk._foliage_masks,
@@ -1100,6 +1146,47 @@ impl Renderer {
                     }
                 }
 
+                if let Some((cut, view)) = selection {
+                    let mut ctx = DrawContext {
+                        resource,
+                        slot: frame_slot,
+                        view: *view,
+                        blocks: &cut.blocks,
+                        records: &mut patch_records[resource_index],
+                    };
+                    let vp = multiply_4x4(source.frame.camera.projection, source.frame.camera.view);
+                    ctx.append(
+                        &mut view_draws.scene,
+                        Frustum::from_view_projection_with_padding(vp, source.culling_padding),
+                        0,
+                        |bounds| {
+                            if plan.active() {
+                                plan.list(terrain_frame.layer, Some((IDENTITY_MATRIX, bounds)))
+                            } else {
+                                None
+                            }
+                        },
+                    )?;
+                    if terrain_frame.casts_shadow {
+                        for (i, matrix) in source.frame.shadow_cascades.iter().enumerate() {
+                            ctx.append(
+                                &mut view_draws.directional_shadows[i],
+                                Frustum::from_view_projection(*matrix),
+                                i,
+                                |_| None,
+                            )?;
+                        }
+                        for (i, matrix) in source.local_shadow_matrices.iter().enumerate() {
+                            ctx.append(
+                                &mut view_draws.local_shadows[i],
+                                Frustum::from_view_projection(*matrix),
+                                i,
+                                |_| None,
+                            )?;
+                        }
+                    }
+                    continue;
+                }
                 if resource.chunks.is_empty() && resource.far.is_none() {
                     continue;
                 }
@@ -1289,6 +1376,14 @@ impl Renderer {
                 resource.chunk_table_bytes[offset..offset + TERRAIN_CHUNK_TABLE_ENTRY_SIZE]
                     .copy_from_slice(bytemuck_bytes(std::slice::from_ref(&record)));
             }
+            if let Some(h) = &resource.hierarchy {
+                for page in h.pages.values() {
+                    let offset =
+                        (h.full_slots + page.table.layer as usize) * TERRAIN_CHUNK_TABLE_ENTRY_SIZE;
+                    resource.chunk_table_bytes[offset..offset + TERRAIN_CHUNK_TABLE_ENTRY_SIZE]
+                        .copy_from_slice(bytemuck_bytes(std::slice::from_ref(&page.table)));
+                }
+            }
             resource.chunk_tables[frame_slot].write(&resource.chunk_table_bytes)?;
 
             let records = &patch_records[resource_index];
@@ -1323,7 +1418,9 @@ impl Renderer {
                     &resource.descriptor_sets,
                     resource.preview.as_ref().map(|p| p.sets.as_slice()),
                     frame_slot,
-                ) {
+                )
+                .chain(resource.hierarchy.iter().map(|h| h.set(frame_slot)))
+                {
                     write_terrain_patch_table_descriptor(&device, set, buffer);
                 }
                 drop(previous);
@@ -1385,7 +1482,18 @@ impl Renderer {
     }
 
     pub fn create_terrain(&mut self, desc: &TerrainDesc<'_>) -> Result<TerrainId, RenderError> {
+        self.create_terrain_resource(desc, None)
+    }
+
+    fn create_terrain_resource(
+        &mut self,
+        desc: &TerrainDesc<'_>,
+        hierarchy: Option<TerrainHierarchyConfig>,
+    ) -> Result<TerrainId, RenderError> {
         validate_terrain_desc(desc)?;
+        let hierarchy = hierarchy
+            .map(|config| self.allocate_hierarchy(desc, config))
+            .transpose()?;
         let layer_size = desc.layers[0].size;
         if layer_size[0] > self.max_texture_size || layer_size[1] > self.max_texture_size {
             return Err(RenderError::Unsupported(
@@ -1465,7 +1573,11 @@ impl Renderer {
             ],
             desc.chunk_capacity,
         )?;
-        let mut format = TerrainChunkFormat::new(desc);
+        let mut format = if hierarchy.is_some() {
+            TerrainChunkFormat::for_hierarchy(desc)
+        } else {
+            TerrainChunkFormat::new(desc)
+        };
         for ty in &desc.foliage_types {
             if ty
                 .mesh_parts
@@ -1478,7 +1590,11 @@ impl Renderer {
         let format = Arc::new(format);
         let mut table = vec![
             terrain::TerrainChunkGpu::default();
-            desc.chunk_capacity as usize + desc.far_chunks.len()
+            desc.chunk_capacity as usize
+                + hierarchy
+                    .as_ref()
+                    .map_or(desc.far_chunks.len(), |h| h.config.budget.slots
+                        as usize)
         ];
         let far =
             self.create_terrain_far(desc, &format, &mut table[desc.chunk_capacity as usize..])?;
@@ -1497,6 +1613,7 @@ impl Renderer {
                         index as u32,
                         role,
                         fallback.as_deref(),
+                        hierarchy.as_ref().map(|h| h.config.budget.staging_bytes),
                     )?;
                 }
                 continue;
@@ -1580,12 +1697,44 @@ impl Renderer {
                 &chunk_weights_0,
                 &chunk_weights_1,
             ],
-            far.as_ref(),
+            hierarchy.as_ref().map(|h| &h.images).or(far.as_ref()),
             &material_sampler,
             &chunk_sampler,
             &chunk_tables,
             &patch_tables,
         )?;
+        let hierarchy = hierarchy
+            .map(|mut h| {
+                let (pool, sets) = self.layer_sets(
+                    &arrays,
+                    [
+                        &chunk_heights,
+                        &chunk_normals,
+                        &chunk_weights_0,
+                        &chunk_weights_1,
+                    ],
+                    Some(&h.images),
+                    &material_sampler,
+                    &chunk_sampler,
+                    &chunk_tables,
+                    &patch_tables,
+                )?;
+                for &set in &sets {
+                    let info = [vk::DescriptorImageInfo::default()
+                        .image_view(h.color.view)
+                        .image_layout(vk::ImageLayout::GENERAL)];
+                    let write = [vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(14)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&info)];
+                    // SAFETY: fresh compatible descriptor, before the first submission.
+                    unsafe { device.update_descriptor_sets(&write, &[]) };
+                }
+                h.descriptors = Some((pool, sets));
+                Ok::<_, RenderError>(Box::new(h))
+            })
+            .transpose()?;
         let mut foliage_types = desc.foliage_types.clone();
         let foliage_parts = terrain_foliage::mesh::resolve(self, &mut foliage_types);
         if terrain_foliage::mesh::has_tree_parts(self, &foliage_types) {
@@ -1614,13 +1763,17 @@ impl Renderer {
             patch_tables,
             chunk_table_bytes: vec![
                 0;
-                desc.chunk_capacity as usize * TERRAIN_CHUNK_TABLE_ENTRY_SIZE
+                hierarchy
+                    .as_ref()
+                    .map_or(desc.chunk_capacity as usize, |_| table.len())
+                    * TERRAIN_CHUNK_TABLE_ENTRY_SIZE
             ],
             cell_size: desc.cell_size as f32,
             height_step: desc.height_step as f32,
             exact_steps: [desc.cell_size, desc.height_step],
             lod_base_distance: desc.lod_base_distance,
             format,
+            hierarchy,
             far,
             chunks: BTreeMap::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
@@ -1631,13 +1784,13 @@ impl Renderer {
         Ok(TerrainId(self.terrains.resources.len() - 1))
     }
 
-    fn create_layer_arrays(&self, desc: &TerrainDesc<'_>) -> Result<LayerArrays, RenderError> {
-        let instance = self.instance()?.clone();
-        let device = self.device()?.clone();
-        let layer_size = desc.layers[0].size;
-        let [w, h] = layer_size;
-        let layer_count = desc.layers.len() as u32;
+    fn terrain_layer_formats(
+        &self,
+        desc: &TerrainDesc<'_>,
+    ) -> Result<([vk::Format; 3], [bool; 3]), RenderError> {
+        let [w, h] = desc.layers[0].size;
         let levels = mip_level_count(w, h);
+        let layer_count = desc.layers.len() as u32;
         let cooked = desc.layers[0].cooked;
         let bc5 = cooked.is_some_and(|m| m.normal.is_some());
         let mut formats = [
@@ -1668,6 +1821,19 @@ impl Renderer {
                 }
             }
         }
+        Ok((formats, direct))
+    }
+
+    fn create_layer_arrays(&self, desc: &TerrainDesc<'_>) -> Result<LayerArrays, RenderError> {
+        let instance = self.instance()?.clone();
+        let device = self.device()?.clone();
+        let layer_size = desc.layers[0].size;
+        let [w, h] = layer_size;
+        let layer_count = desc.layers.len() as u32;
+        let levels = mip_level_count(w, h);
+        let cooked = desc.layers[0].cooked;
+        let bc5 = cooked.is_some_and(|m| m.normal.is_some());
+        let (formats, direct) = self.terrain_layer_formats(desc)?;
         engine_assets::lit::terrain_map_bytes(layer_size, desc.layers.len(), direct)
             .map_err(RenderError::InvalidTerrain)?;
         let create = |i: usize| {
@@ -1765,6 +1931,7 @@ impl Renderer {
         index: u32,
         role: TerrainArrayRole,
         decoded: Option<&[u8]>,
+        staging_limit: Option<usize>,
     ) -> Result<u64, RenderError> {
         let c = layer
             .cooked
@@ -1782,6 +1949,7 @@ impl Renderer {
             arrays.formats[role as usize],
             arrays.size,
             bytes,
+            staging_limit,
         )
     }
 
@@ -1894,6 +2062,11 @@ impl Renderer {
     ) -> Result<TerrainPreviewStep, RenderError> {
         validate_terrain_desc(desc)?;
         let r = self.terrain_resource(id)?;
+        if r.hierarchy.is_some() {
+            return Err(RenderError::InvalidTerrain(
+                "hierarchy uses immutable materials, create a new revision for preview".into(),
+            ));
+        }
         if desc.layers[0].cooked.is_none()
             || desc.layers.len() != r._arrays.count
             || desc.layers[0].size != r._arrays.size
@@ -1946,6 +2119,7 @@ impl Renderer {
                     (n / 3) as u32,
                     TerrainArrayRole::ALL[n % 3],
                     decoded,
+                    None,
                 )?;
                 self.terrain_resource_mut(id)?.max_upload_serial = serial;
             } else if let Some((types, t)) = cards.get(n - steps) {
@@ -2004,6 +2178,11 @@ impl Renderer {
         let terrain = self.terrains.resources[id.0]
             .take()
             .expect("validated terrain");
+        // IDs are never reused. Release the potentially large CPU scratch
+        // immediately, while submitted GPU buffers remain retired by serial.
+        if let Some(records) = self.terrains.patch_records.get_mut(id.0) {
+            *records = Vec::new();
+        }
         self.retired
             .retire(RetiredResource::Terrain(id, Box::new(terrain)), serial);
         Ok(())
@@ -2022,6 +2201,7 @@ impl Renderer {
         let frame = self.completed_frame_generation;
         let upload = self.completed_upload_serial;
         let terrain = self.terrain_resource_mut(id)?;
+        terrain.require_legacy_publication()?;
         Ok(terrain.slots.free_after_reclaim(frame, upload))
     }
 
@@ -2041,7 +2221,9 @@ impl Renderer {
         id: TerrainId,
         chunks: Vec<PreparedTerrainChunk>,
     ) -> Result<(), RenderError> {
-        let format = &self.terrain_resource(id)?.format;
+        let resource = self.terrain_resource(id)?;
+        resource.require_legacy_publication()?;
+        let format = &resource.format;
         if chunks
             .iter()
             .any(|chunk| !Arc::ptr_eq(&chunk.format, format) && chunk.format != *format)
@@ -2058,7 +2240,9 @@ impl Renderer {
         id: TerrainId,
         chunks: &[([i32; 2], TerrainChunkData<'_>)],
     ) -> Result<Vec<PreparedTerrainChunk>, RenderError> {
-        let format = &self.terrain_resource(id)?.format;
+        let resource = self.terrain_resource(id)?;
+        resource.require_legacy_publication()?;
+        let format = &resource.format;
         format.validate(chunks)?;
         chunks
             .iter()
@@ -2919,6 +3103,15 @@ fn terrain_patch_mesh() -> (Vec<[f32; 2]>, Vec<u16>, [TerrainIndexRange; 5]) {
         }
         range.index_count = indices.len() as u32 - range.first_index;
     }
+    for (i, range) in block_ranges().iter().enumerate() {
+        debug_assert_eq!(indices.len() as u32, range.first_index);
+        for z in 0..(16 >> i) {
+            for x in 0..(16 >> i) {
+                let a = z * 17 + x;
+                indices.extend_from_slice(&[a, a + 17, a + 18, a, a + 18, a + 1]);
+            }
+        }
+    }
     (vertices, indices, ranges)
 }
 
@@ -3148,6 +3341,7 @@ mod tests {
         let format = Arc::new(TerrainChunkFormat {
             cell_size: 1.0,
             height_step: 0.5,
+            hierarchy_normal_step: None,
             layer_tiling: vec![4.0],
             foliage_types: Vec::new(),
             leaf_ids: Vec::new(),

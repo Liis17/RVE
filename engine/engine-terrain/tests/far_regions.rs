@@ -566,3 +566,160 @@ fn recomputed_hashes_do_not_bypass_single_frame_and_record_validation() {
         }
     }
 }
+
+#[test]
+fn far_hierarchy_preserves_sparse_nested_nodes_and_signed_limits() {
+    use engine_terrain::{FarHierarchy, FarTileKey};
+    for x in [-32767, -17, -1, 0, 32767] {
+        let coord = c(x, x);
+        let d = desc(&[coord]);
+        let coverage = TerrainCoverage::new(&d).unwrap();
+        let region = FarRegionCoord::of(coord);
+        let bytes = coverage.build_region(region, flat).unwrap();
+        let idx = index(&coverage, region, &bytes);
+        let hierarchy = FarHierarchy::new(&coverage, [&idx], &[[0.5, 1., 0.], [0.; 3]]).unwrap();
+        let page = hierarchy
+            .decode_page(
+                &idx,
+                coord,
+                slice(&bytes, idx.entry(coord).unwrap().range.clone()),
+            )
+            .unwrap();
+        let mut tile = hierarchy.leaf(&page, |_| None).unwrap();
+        for level in 1..=4 {
+            let key = FarTileKey::of(coord, level).unwrap();
+            assert!(hierarchy.parent(key, [None; 4]).is_err());
+            let mut children = [None; 4];
+            let quadrant = tile.key().x.rem_euclid(2) + tile.key().z.rem_euclid(2) * 2;
+            children[quadrant as usize] = Some(&tile);
+            let next = hierarchy.parent(key, children).unwrap();
+            let local = x.rem_euclid(1 << level) as usize;
+            assert_eq!(next.rows()[local], 1 << local);
+            assert_eq!(next.rows().iter().map(|r| r.count_ones()).sum::<u32>(), 1);
+            let k = local * (64 >> level);
+            for i in [k, k + (64 >> level)] {
+                assert_eq!(next.rgba()[i * 66], [188, 255, 0, 204]);
+            }
+            tile = next;
+        }
+        assert_eq!((tile.key().x, tile.key().z), (region.x, region.z));
+    }
+    for x in [i32::MIN, -32768, 32768, i32::MAX] {
+        assert!(FarTileKey::of(c(x, 0), 4).is_err());
+    }
+}
+
+#[test]
+fn far_hierarchy_requires_neighbor_and_rejects_mixed_region_revisions() {
+    use engine_terrain::FarHierarchy;
+    let a = c(15, 15);
+    let b = c(16, 16);
+    let d = desc(&[a, b]);
+    let coverage = TerrainCoverage::new(&d).unwrap();
+    let region = FarRegionCoord::of(b);
+    let bytes = coverage.build_region(HOME, flat).unwrap();
+    let other = coverage.build_region(region, flat).unwrap();
+    let ia = index(&coverage, HOME, &bytes);
+    let ib = index(&coverage, region, &other);
+    let make = || FarHierarchy::new(&coverage, [&ia, &ib], &[[0.; 3]; 2]).unwrap();
+    let h = make();
+    let page = h
+        .decode_page(&ia, a, slice(&bytes, ia.entry(a).unwrap().range.clone()))
+        .unwrap();
+    let raw = slice(&other, ib.entry(b).unwrap().range.clone());
+    let stale = make().decode_page(&ib, b, raw).unwrap();
+    assert!(h.leaf(&page, |_| None).is_err());
+    assert!(h.leaf(&page, |_| Some(&stale)).is_err());
+    let live = h.decode_page(&ib, b, raw).unwrap();
+    h.leaf(&page, |_| Some(&live)).unwrap();
+    let changed = coverage
+        .build_region(region, |c| Ok((TerrainChunk::new(c, 0)?, 1200)))
+        .unwrap();
+    let replacement = index(&coverage, region, &changed);
+    let original = flat(b).unwrap().0;
+    h.validate_full(&ib, &original).unwrap();
+    assert!(h.validate_full(&replacement, &original).is_err());
+    assert!(h.validate_full(&ib, &sloped(b)).is_err());
+    assert!(
+        h.decode_page(
+            &replacement,
+            b,
+            slice(&changed, replacement.entry(b).unwrap().range.clone())
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn far_hierarchy_keeps_i32_relief_extrema_and_uses_more_than_eight_layers() {
+    use engine_terrain::{FarHierarchy, FarTileKey};
+    let mut d = TerrainDesc::new(
+        (0..16)
+            .map(|id| TerrainLayer::new(id + 1, format!("layer{id}"), format!("{id}.png")))
+            .collect(),
+    );
+    d.chunks = vec![c(0, 0), c(3, 3)];
+    let coverage = TerrainCoverage::new(&d).unwrap();
+    let bytes = coverage
+        .build_region(HOME, |coord| {
+            let second = coord.x != 0;
+            let mut heights = vec![
+                if second {
+                    2_000_000_000
+                } else {
+                    -2_000_000_000
+                };
+                257 * 257
+            ];
+            heights[258] += if second { 123 } else { -456 };
+            let palette = std::array::from_fn(|i| if second { 16 - i as u8 } else { 8 - i as u8 });
+            let weights = vec![[31, 32, 32, 32, 32, 32, 32, 32]; 257 * 257];
+            Ok((
+                TerrainChunk::from_parts(
+                    coord,
+                    heights,
+                    palette,
+                    weights,
+                    vec![FoliageCell::EMPTY; 256 * 256],
+                )?,
+                10000,
+            ))
+        })
+        .unwrap();
+    let idx = index(&coverage, HOME, &bytes);
+    let mut means = [[0.; 3]; 16];
+    means[0][0] = 1.;
+    means[8][1] = 1.;
+    let hierarchy = FarHierarchy::new(&coverage, [&idx], &means).unwrap();
+    let l1 = |coord: ChunkCoord| {
+        let page = hierarchy
+            .decode_page(
+                &idx,
+                coord,
+                slice(&bytes, idx.entry(coord).unwrap().range.clone()),
+            )
+            .unwrap();
+        let leaf = hierarchy.leaf(&page, |_| None).unwrap();
+        let mut children = [None; 4];
+        children[coord.x as usize] = Some(&leaf);
+        hierarchy
+            .parent(FarTileKey::of(coord, 1).unwrap(), children)
+            .unwrap()
+    };
+    let a = l1(c(0, 0));
+    let b = l1(c(3, 3));
+    let parent = hierarchy
+        .parent(
+            FarTileKey::of(c(0, 0), 2).unwrap(),
+            [Some(&a), None, None, Some(&b)],
+        )
+        .unwrap();
+    assert_eq!(parent.height_range_q(), [-2_000_000_456, 2_000_000_123]);
+    assert_eq!(
+        [parent.heights()[0], parent.heights()[4224]],
+        [-2_000_000_000, 2_000_000_000]
+    );
+    assert_eq!(parent.rgba()[0], [99, 0, 0, 204]);
+    assert_eq!(parent.rgba()[4224], [0, 99, 0, 204]);
+    assert_eq!(parent.rows()[0..4], [1, 0, 0, 8]);
+}
