@@ -153,6 +153,23 @@ impl<'a> FarHierarchy<'a> {
         self.coverage.contains(c)
     }
 
+    /// Check a full source (also used for each member of its 3x3 halo).
+    pub fn validate_full(
+        &self,
+        index: &FarRegionIndex,
+        chunk: &TerrainChunk,
+    ) -> Result<(), TerrainError> {
+        let c = chunk.coord();
+        if self.regions.get(&FarRegionCoord::of(c)) != Some(&index.digest)
+            || index
+                .entry(c)
+                .is_none_or(|e| e.content_hash != chunk.content_hash())
+        {
+            return Err(invalid("stale full source or halo"));
+        }
+        Ok(())
+    }
+
     pub fn decode_page(
         &self,
         index: &FarRegionIndex,
