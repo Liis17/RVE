@@ -9,6 +9,7 @@ mod backdrop_tests;
 mod clipboard;
 mod dock_pins;
 mod far_world;
+mod hierarchy_rows;
 mod material_form;
 mod precise_position;
 mod spline_tools;
