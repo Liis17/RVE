@@ -566,3 +566,82 @@ fn recomputed_hashes_do_not_bypass_single_frame_and_record_validation() {
         }
     }
 }
+
+#[test]
+fn far_hierarchy_preserves_sparse_nested_nodes_and_signed_limits() {
+    use engine_terrain::{FarHierarchy, FarTileKey};
+    for x in [-32767, -17, -1, 0, 32767] {
+        let coord = c(x, x);
+        let d = desc(&[coord]);
+        let coverage = TerrainCoverage::new(&d).unwrap();
+        let region = FarRegionCoord::of(coord);
+        let bytes = coverage.build_region(region, flat).unwrap();
+        let idx = index(&coverage, region, &bytes);
+        let hierarchy = FarHierarchy::new(&coverage, [&idx], &[[0.5, 1., 0.], [0.; 3]]).unwrap();
+        let page = hierarchy
+            .decode_page(
+                &idx,
+                coord,
+                slice(&bytes, idx.entry(coord).unwrap().range.clone()),
+            )
+            .unwrap();
+        let mut tile = hierarchy.leaf(&page, |_| None).unwrap();
+        for level in 1..=4 {
+            let key = FarTileKey::of(coord, level).unwrap();
+            assert!(hierarchy.parent(key, [None; 4]).is_err());
+            let mut children = [None; 4];
+            let quadrant = tile.key().x.rem_euclid(2) + tile.key().z.rem_euclid(2) * 2;
+            children[quadrant as usize] = Some(&tile);
+            let next = hierarchy.parent(key, children).unwrap();
+            let local = x.rem_euclid(1 << level) as usize;
+            assert_eq!(next.rows()[local], 1 << local);
+            assert_eq!(next.rows().iter().map(|r| r.count_ones()).sum::<u32>(), 1);
+            let k = local * (64 >> level);
+            for i in [k, k + (64 >> level)] {
+                assert_eq!(next.rgba()[i * 66], [188, 255, 0, 204]);
+            }
+            tile = next;
+        }
+        assert_eq!((tile.key().x, tile.key().z), (region.x, region.z));
+    }
+    for x in [i32::MIN, -32768, 32768, i32::MAX] {
+        assert!(FarTileKey::of(c(x, 0), 4).is_err());
+    }
+}
+
+#[test]
+fn far_hierarchy_requires_neighbor_and_rejects_mixed_region_revisions() {
+    use engine_terrain::FarHierarchy;
+    let a = c(15, 15);
+    let b = c(16, 16);
+    let d = desc(&[a, b]);
+    let coverage = TerrainCoverage::new(&d).unwrap();
+    let region = FarRegionCoord::of(b);
+    let bytes = coverage.build_region(HOME, flat).unwrap();
+    let other = coverage.build_region(region, flat).unwrap();
+    let ia = index(&coverage, HOME, &bytes);
+    let ib = index(&coverage, region, &other);
+    let make = || FarHierarchy::new(&coverage, [&ia, &ib], &[[0.; 3]; 2]).unwrap();
+    let h = make();
+    let page = h
+        .decode_page(&ia, a, slice(&bytes, ia.entry(a).unwrap().range.clone()))
+        .unwrap();
+    let raw = slice(&other, ib.entry(b).unwrap().range.clone());
+    let stale = make().decode_page(&ib, b, raw).unwrap();
+    assert!(h.leaf(&page, |_| None).is_err());
+    assert!(h.leaf(&page, |_| Some(&stale)).is_err());
+    let live = h.decode_page(&ib, b, raw).unwrap();
+    h.leaf(&page, |_| Some(&live)).unwrap();
+    let changed = coverage
+        .build_region(region, |c| Ok((TerrainChunk::new(c, 0)?, 1200)))
+        .unwrap();
+    let replacement = index(&coverage, region, &changed);
+    assert!(
+        h.decode_page(
+            &replacement,
+            b,
+            slice(&changed, replacement.entry(b).unwrap().range.clone())
+        )
+        .is_err()
+    );
+}

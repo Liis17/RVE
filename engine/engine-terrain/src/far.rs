@@ -1,4 +1,6 @@
 //! Derived far terrain data with every fourth vertex of each chunk.
+mod hierarchy;
+pub use hierarchy::{FarHierarchy, FarPage, FarTile, FarTileKey};
 
 mod region;
 pub use region::{
