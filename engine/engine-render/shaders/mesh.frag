@@ -1028,18 +1028,30 @@ vec4 terrain_input(bool far_grid, int channel, vec2 pos, int layer, float b) {
     return mix(fine, coarse, b);
 }
 
+// The edge bit can come from just one occupied chunk. At an untouched
+// endpoint its influence must vanish on the seam with an equal-level tile.
+float terrain_edge_contact(uint mask, uint first, uint last, float across, vec2 along, float width) {
+    float margin = width;
+    if ((mask & first) == 0u) margin = min(margin, along.x);
+    if ((mask & last) == 0u) margin = min(margin, along.y);
+    return (1.0 - smoothstep(0.0, width, across)) * smoothstep(0.0, width, margin);
+}
+
 float terrain_contact(uint mask, vec2 pos, float side, float width) {
+    if ((mask & 255u) == 0u) return 0.0;
     vec2 end = vec2(side) - pos;
+    float edge = 0.0;
+    if ((mask & 1u) != 0u) edge = max(edge, terrain_edge_contact(mask, 16u, 64u, pos.x, vec2(pos.y, end.y), width));
+    if ((mask & 2u) != 0u) edge = max(edge, terrain_edge_contact(mask, 32u, 128u, end.x, vec2(pos.y, end.y), width));
+    if ((mask & 4u) != 0u) edge = max(edge, terrain_edge_contact(mask, 16u, 32u, pos.y, vec2(pos.x, end.x), width));
+    if ((mask & 8u) != 0u) edge = max(edge, terrain_edge_contact(mask, 64u, 128u, end.y, vec2(pos.x, end.x), width));
+    // A real corner contact is radial, even on the tile touching only diagonally.
     float d = width;
-    if ((mask & 1u) != 0u) d = min(d, pos.x);
-    if ((mask & 2u) != 0u) d = min(d, end.x);
-    if ((mask & 4u) != 0u) d = min(d, pos.y);
-    if ((mask & 8u) != 0u) d = min(d, end.y);
     if ((mask & 16u) != 0u) d = min(d, length(pos));
     if ((mask & 32u) != 0u) d = min(d, length(vec2(end.x, pos.y)));
     if ((mask & 64u) != 0u) d = min(d, length(vec2(pos.x, end.y)));
     if ((mask & 128u) != 0u) d = min(d, length(end));
-    return 1.0 - smoothstep(0.0, width, d);
+    return max(edge, 1.0 - smoothstep(0.0, width, d));
 }
 
 Surface terrain_surface() {
@@ -1062,8 +1074,12 @@ Surface terrain_surface() {
     vec4 second_weights;
     float contact = 0.0;
     if (hierarchy) {
-        vec2 pos = clamp(weight_position / float(1 << max(source - 1, 0)), vec2(0.0), vec2(vertex_count - 1.0));
-        contact = terrain_contact(in_terrain_lod >> 9u, pos, vertex_count - 1.0, far_chunk ? 16.0 : 32.0);
+        float chunks = float(1 << max(source - 1, 0));
+        float side = vertex_count - 1.0;
+        vec2 pos = clamp(weight_position / chunks, vec2(0.0), vec2(side));
+        // A missing corner chunk must isolate the next live interval, also at L3.
+        float width = far_chunk ? min(16.0, side / chunks) : 32.0;
+        contact = terrain_contact(in_terrain_lod >> 9u, pos, side, width);
         int layer = int(terrain_chunk_table.chunks[chunk_slot].layer);
         encoded_normal = terrain_input(far_chunk, 0, pos, layer, contact).rg;
         first_weights = terrain_input(far_chunk, 1, pos, layer, contact);

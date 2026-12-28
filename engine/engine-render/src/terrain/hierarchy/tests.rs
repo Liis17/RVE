@@ -346,11 +346,18 @@ fn hierarchy_material_samples_nested_endpoints_before_ranking_or_normal_recovery
     assert!(frag.contains("if (b <= 0.0) return fine"));
     assert!(frag.contains("ivec2(ceil(grid)) * stride"));
     assert!(frag.contains("terrain_contact(in_terrain_lod >> 9u"));
+    assert!(frag.contains("min(16.0, side / chunks)"));
+    for (bit, first, last, normal, tangent) in [
+        (1, 16, 64, "pos.x", "y"),
+        (2, 32, 128, "end.x", "y"),
+        (4, 16, 32, "pos.y", "x"),
+        (8, 64, 128, "end.y", "x"),
+    ] {
+        assert!(frag.contains(&format!(
+            "(mask & {bit}u) != 0u) edge = max(edge, terrain_edge_contact(mask, {first}u, {last}u, {normal}, vec2(pos.{tangent}, end.{tangent}), width))"
+        )));
+    }
     for (bit, distance) in [
-        "pos.x",
-        "end.x",
-        "pos.y",
-        "end.y",
         "length(pos)",
         "length(vec2(end.x, pos.y))",
         "length(vec2(pos.x, end.y))",
@@ -361,7 +368,7 @@ fn hierarchy_material_samples_nested_endpoints_before_ranking_or_normal_recovery
     {
         assert!(frag.contains(&format!(
             "(mask & {}u) != 0u) d = min(d, {distance})",
-            1 << bit
+            16 << bit
         )));
     }
 }
@@ -377,7 +384,7 @@ fn material_input(
     let (side, width, stride) = if block.full {
         (256., 32., 4.)
     } else {
-        (64., 16., 2.)
+        (64., 16.0_f32.min(64. / (1 << block.key.level) as f32), 2.)
     };
     let mask = (block.packed_lod() as u32 | 0x80000000) >> 9;
     let distances = [
@@ -390,14 +397,29 @@ fn material_input(
         x.hypot(side - z),
         (side - x).hypot(side - z),
     ];
-    let d = distances
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| mask & (1 << i) != 0)
-        .map(|(_, v)| v)
-        .fold(width, f32::min);
-    let t = d / width;
-    let b = 1. - t * t * (3. - 2. * t);
+    let smooth = |distance: f32| {
+        let t = (distance / width).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let active = |bit: usize| mask & (1u32 << bit) != 0;
+    let mut b = 0.0_f32;
+    for (bit, distance) in distances.into_iter().enumerate() {
+        if !active(bit) {
+            continue;
+        }
+        let mut influence = 1. - smooth(distance);
+        if bit < 4 {
+            let [first, last] = [[4, 6], [5, 7], [4, 5], [6, 7]][bit];
+            let along = if bit < 2 { z } else { x };
+            if !active(first) {
+                influence *= smooth(along);
+            }
+            if !active(last) {
+                influence *= smooth(side - along);
+            }
+        }
+        b = b.max(influence);
+    }
     let mix =
         |a: [f32; 10], b: [f32; 10], t: f32| std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t);
     let mut sample = |step: f32| {
@@ -629,4 +651,128 @@ fn empty_neighbor_does_not_suppress_full_or_morph_its_edge() {
             assert!(near.iter().all(|b| b.key.level == 3 && b.flags != 0));
         }
     }
+}
+
+// Rotate the entire sparse window around the grid origin, reflecting it
+// first to exercise each possible inactive end of each edge.
+fn orient<T: Copy + std::ops::Sub<Output = T>>(
+    [mut x, mut z]: [T; 2],
+    end: T,
+    transform: u8,
+) -> [T; 2] {
+    if transform >= 4 {
+        z = end - z;
+    }
+    for _ in 0..transform % 4 {
+        (x, z) = (end - z, x);
+    }
+    [x, z]
+}
+
+fn sparse_pair(level: u8, neighbor: [i32; 2], hole: Option<[i32; 2]>, transform: u8) -> [Block; 2] {
+    let side = 1 << level;
+    let chunk = |c| orient(c, -1, transform);
+    let coords = (-side..0)
+        .flat_map(|x| (0..2 * side).map(move |z| [x, z]))
+        .filter(|&c| Some(c) != hole)
+        .chain([neighbor])
+        .map(chunk);
+    let mut pages = forest(coords);
+    let coarse = Key::at(chunk(neighbor), level + 1);
+    // Stop the fine side one level before the available coarse neighbour.
+    pages.retain(|k, _| {
+        k.level > level || (k.level == level && Key::at(k.origin(), level + 1) != coarse)
+    });
+    let selected = select_world(&pages, view(0., 0.), 4096);
+    assert!(selected.blocks.iter().any(|b| b.key == coarse));
+    [0, side].map(|z| {
+        let k = Key::at(chunk([-1, z]), level);
+        *selected.blocks.iter().find(|b| b.key == k).unwrap()
+    })
+}
+
+#[test]
+fn partial_edge_material_agrees_across_rotated_equal_level_seams() {
+    for transform in 0..8 {
+        let local = |p| orient(p, 64., transform);
+        // Odd texels produce 0,1,0 at 62..=64, nested samples see only zeros.
+        let spike = |p: [usize; 2]| [(p[usize::from(transform % 2)] % 2) as f32; 10];
+        for (neighbor, corner) in [([0, 0], false), ([0, 1], true), ([1, 0], false)] {
+            let [a, b] = sparse_pair(1, neighbor, None, transform);
+            if neighbor == [1, 0] {
+                assert_eq!([a.flags, b.flags], [0, 0]);
+            }
+            if transform == 0 && neighbor == [0, 0] {
+                assert_eq!([a.flags, b.flags], [34, 0]);
+                let values = [(a, 64.), (b, 0.)].map(|(tile, z)| {
+                    let (color, blend) = material_input(tile, [63., z], spike);
+                    (blend, color[0])
+                });
+                println!("A/B at x=-8: {values:?}");
+                assert_eq!(values, [(0., 1.); 2]);
+            }
+            for i in 0..=256 {
+                let x = i as f32 / 4.;
+                let left = material_input(a, local([x, 64.]), spike);
+                let right = material_input(b, local([x, 0.]), spike);
+                assert_eq!(
+                    left, right,
+                    "transform {transform}, neighbor {neighbor:?}, x={x}"
+                );
+                let t = ((64. - x) / 16.).min(1.);
+                let radial = 1. - t * t * (3. - 2. * t);
+                assert_eq!(left.1, if corner { radial } else { 0. });
+            }
+            if neighbor[0] == 0 {
+                let start = neighbor[1] as f32 * 32.;
+                for i in 0..=128 {
+                    assert_eq!(
+                        material_input(a, local([64., start + i as f32 / 4.]), spike).1,
+                        1.
+                    );
+                }
+                // A smooth fade on the free half, with no effect on the contact itself.
+                let blend = |z| material_input(a, local([64., z]), spike).1;
+                let fade = if corner {
+                    [0., 8., 16.]
+                } else {
+                    [64., 56., 48.]
+                };
+                assert_eq!(fade.map(blend), [0., 0.5, 1.]);
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_material_does_not_cross_missing_l3_corner_chunk() {
+    let [a, b] = sparse_pair(3, [0, 7], Some([-1, 8]), 0);
+    assert_eq!([a.flags, b.flags], [130, 0]);
+    // B has no geometry in its last eight grid intervals. The first
+    // common vertex and all live fragments beyond it must agree.
+    for i in 0..=224 {
+        let x = i as f32 / 4.;
+        let node = |[col, _]: [usize; 2]| [(col % 2) as f32; 10];
+        assert_eq!(
+            material_input(a, [x, 64.], node),
+            material_input(b, [x, 0.], node),
+            "x={x}"
+        );
+    }
+    assert_eq!(material_input(a, [64., 60.], |_| [0.; 10]).1, 1.);
+}
+
+#[test]
+fn diagonal_at_middle_of_sparse_edge_keeps_nested_material() {
+    let mut pages = forest([[-1, 0], [0, 1]]);
+    pages.retain(|k, _| k.level >= 2 || (k.level == 1 && k.origin()[0] < 0));
+    let c = select_world(&pages, view(0., 0.), 4096);
+    let a = *c
+        .blocks
+        .iter()
+        .find(|b| b.key == Key::at([-1, 0], 1))
+        .unwrap();
+    assert_eq!(a.flags, 2);
+    assert_eq!(material_input(a, [64., 32.], |_| [0.; 10]).1, 1.);
+    assert_eq!(material_input(a, [64., 0.], |_| [0.; 10]).1, 0.);
 }
