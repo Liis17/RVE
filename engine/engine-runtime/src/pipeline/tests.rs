@@ -829,7 +829,12 @@ return Walk
         let frames = (0..16)
             .map(|_| scripts.frames.recv_timeout(SIGNAL_TIMEOUT).unwrap())
             .collect::<Vec<_>>();
-        stop_test_scripts(scripts, worker);
+        // Лимит кадров завершает цикл сам, без команды Shutdown.
+        assert!(matches!(
+            scripts.frames.recv_timeout(SIGNAL_TIMEOUT),
+            Err(flume::RecvTimeoutError::Disconnected)
+        ));
+        join_test_scripts(scripts, worker);
         let changes = steps.try_iter().map(|step| step.changes.len());
         let moves = frames.windows(2).map(|pair| {
             (
@@ -2544,7 +2549,9 @@ fn particle_tick(
 
 #[test]
 fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_renders() {
-    let (frame_tx, frame_rx) = flume::bounded(1);
+    // Рендер должен принять второй снимок до снятия паузы, а третий — до Shutdown.
+    // В буферизованном канале команда управления может обогнать последний снимок.
+    let (frame_tx, frame_rx) = flume::bounded(0);
     let (control_tx, control_rx) = flume::unbounded();
     let (script_tx, script_rx) = flume::unbounded();
     let (applied_tx, applied_rx) = mpsc::channel();
@@ -5467,8 +5474,12 @@ fn has_set_velocity(step: &StepRecord) -> bool {
         .any(|command| matches!(command, PhysicsCommand::SetVelocity { .. }))
 }
 
-fn stop_test_scripts(mut scripts: TestScripts, worker: std::thread::JoinHandle<()>) {
+fn stop_test_scripts(scripts: TestScripts, worker: std::thread::JoinHandle<()>) {
     scripts.control.send(ScriptControl::Shutdown).unwrap();
+    join_test_scripts(scripts, worker);
+}
+
+fn join_test_scripts(mut scripts: TestScripts, worker: std::thread::JoinHandle<()>) {
     scripts
         .thread
         .stopped
