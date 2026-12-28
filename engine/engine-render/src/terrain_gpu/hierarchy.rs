@@ -255,6 +255,36 @@ struct Publication {
     dropped_roots: usize,
 }
 
+fn initial_publication<T>(
+    state: &mut T,
+    mut pages: Vec<PreparedTerrainPage>,
+    mut publish: impl FnMut(&mut T, Vec<PreparedTerrainPage>) -> Result<TerrainPublication, RenderError>,
+    mut wait: impl FnMut(&mut T) -> Result<(), RenderError>,
+    resume: impl FnOnce(&mut T) -> Result<TerrainPublication, RenderError>,
+) -> Result<Vec<TerrainDemand>, RenderError> {
+    loop {
+        match publish(state, pages)? {
+            TerrainPublication::Busy(returned) => {
+                wait(state)?;
+                pages = returned;
+            }
+            TerrainPublication::Pending => {
+                return match resume(state)? {
+                    TerrainPublication::Installed(actual) => Ok(actual),
+                    _ => Err(invalid("initial terrain upload stalled")),
+                };
+            }
+            TerrainPublication::Installed(actual) => return Ok(actual),
+        }
+    }
+}
+
+impl Publication {
+    fn confirm(pending: &mut Option<Self>, serial: u64) -> Option<Self> {
+        pending.take_if(|p| p.serial == serial)
+    }
+}
+
 impl TerrainResource {
     pub(super) fn require_legacy_publication(&self) -> Result<(), RenderError> {
         if self.hierarchy.is_some() {
@@ -584,17 +614,16 @@ impl Renderer {
     }
 
     /// All successful submissions, including the ordinary frame flush, go through this hook.
-    pub(crate) fn finish_page_upload(&mut self, id: TerrainId, serial: u64) {
+    pub(crate) fn install_submitted_pages(&mut self, id: TerrainId, serial: u64) {
         let Ok(r) = self.terrain_resource_mut(id) else {
             return;
         }; // retired with this serial
         let Some(h) = r.hierarchy.as_mut() else {
             return;
         };
-        if h.pending.as_ref().is_none_or(|p| p.serial != serial) {
+        let Some(mut p) = Publication::confirm(&mut h.pending, serial) else {
             return;
-        }
-        let mut p = h.pending.take().unwrap();
+        };
         // Old data may have been drawn again while submission was pending.
         p.slots
             .extend_retirement(p.prior_retired[0], r.last_read_frame_serial);
@@ -623,6 +652,26 @@ impl Renderer {
             Err(e) if self.retryable_page_upload(&e) => Ok(TerrainPublication::Pending),
             Err(e) => Err(e),
         }
+    }
+
+    /// During scene creation only, staging may still be occupied by material uploads.
+    /// Each Busy retry must first submit a sealed batch or reclaim a fence.
+    pub fn publish_initial_terrain_window(
+        &mut self,
+        id: TerrainId,
+        desired: &[TerrainDemand],
+        updates: Vec<PreparedTerrainPage>,
+    ) -> Result<Vec<TerrainDemand>, RenderError> {
+        initial_publication(
+            self,
+            updates,
+            |renderer, pages| renderer.publish_terrain_window(id, desired, pages),
+            Self::wait_for_terrain_staging,
+            |renderer| {
+                renderer.retry_terrain_pages(id)?;
+                renderer.installed_pages(id)
+            },
+        )
     }
 
     pub fn publish_terrain_window(

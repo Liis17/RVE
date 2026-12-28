@@ -661,3 +661,110 @@ fn ordered_window_funds_near_full_chain_before_other_views_and_retires_subsets()
     pool.reclaim(3, 2);
     assert_eq!(make(&wanted, &pool, &full).full.len(), 1);
 }
+
+#[test]
+fn terrain_initial_publication_reclaims_staging_before_retry_and_requires_confirmation() {
+    let mut occupied = 2;
+    let actual = initial_publication(
+        &mut occupied,
+        Vec::with_capacity(2),
+        |n, pages| {
+            assert_eq!(pages.capacity(), 2);
+            Ok(if *n > 0 {
+                TerrainPublication::Busy(pages)
+            } else {
+                TerrainPublication::Pending
+            })
+        },
+        |n| {
+            *n -= 1;
+            Ok(())
+        },
+        |_| Ok(TerrainPublication::Installed(vec![(key(0, 4), false)])),
+    )
+    .unwrap();
+    assert_eq!(occupied, 0);
+    assert_eq!(actual, [(key(0, 4), false)]);
+    assert!(
+        initial_publication(
+            &mut (),
+            vec![],
+            |_, _| Ok(TerrainPublication::Pending),
+            |_| panic!(),
+            |_| Ok(TerrainPublication::Pending)
+        )
+        .is_err()
+    );
+    assert!(
+        initial_publication(
+            &mut (),
+            vec![],
+            |_, p| Ok(TerrainPublication::Busy(p)),
+            |_| Err(invalid("no fence")),
+            |_| panic!()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn terrain_common_flush_completes_pending_once_between_transfer_and_retry() {
+    struct Queue {
+        pending: Option<Publication>,
+        sealed: bool,
+        signaled: bool,
+        transfer: usize,
+        graphics: usize,
+        installed: usize,
+    }
+    impl UploadQueue for Queue {
+        fn submit_upload(&mut self) -> Result<Option<(TerrainId, u64)>, RenderError> {
+            if !self.sealed {
+                return Ok(None);
+            }
+            submit_transfer_once(&mut self.signaled, || {
+                self.transfer += 1;
+                Ok(())
+            })?;
+            self.graphics += 1;
+            if self.graphics == 1 {
+                return Err(RenderError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+            }
+            self.sealed = false;
+            Ok(Some((TerrainId(3), 17)))
+        }
+        fn finish_page_upload(&mut self, id: TerrainId, serial: u64) {
+            if id == TerrainId(3) && Publication::confirm(&mut self.pending, serial).is_some() {
+                self.installed += 1;
+            }
+        }
+    }
+    let mut queue = Queue {
+        pending: Some(Publication {
+            serial: 17,
+            prior_retired: [0; 2],
+            previous_upload: 0,
+            pages: Default::default(),
+            slots: TerrainSlotPool::new(3),
+            full_slots: TerrainSlotPool::new(2),
+            new_full: Vec::new(),
+            refused: 0,
+            dropped_roots: 0,
+        }),
+        sealed: true,
+        signaled: false,
+        transfer: 0,
+        graphics: 0,
+        installed: 0,
+    };
+    assert!(queue.flush_uploads().is_err());
+    queue.finish_page_upload(TerrainId(3), 16);
+    queue.finish_page_upload(TerrainId(2), 17);
+    assert!(queue.pending.is_some());
+    queue.flush_uploads().unwrap();
+    assert!(queue.pending.is_none());
+    assert_eq!(queue.installed, 1);
+    queue.flush_uploads().unwrap();
+    queue.finish_page_upload(TerrainId(3), 17);
+    assert_eq!((queue.transfer, queue.graphics, queue.installed), (1, 2, 1));
+}

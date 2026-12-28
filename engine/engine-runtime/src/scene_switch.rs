@@ -568,6 +568,7 @@ impl SceneCommit<'_> {
 /// Состояние замены сцены на scripts thread.
 #[derive(Default)]
 pub(crate) struct SceneSwitch {
+    committed: u64,
     /// Поколение последней заявки. Ответы более старых поколений отбрасываются.
     generation: u64,
     /// Заявка, которая ждёт GPU-ответа; новая заявка её заменяет.
@@ -584,6 +585,10 @@ impl SceneSwitch {
             owned: initial,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn committed_generation(&self) -> u64 {
+        self.committed
     }
 
     /// Регистрирует поколение запроса до CPU-подготовки, чтобы она могла выполняться вне потока
@@ -687,6 +692,8 @@ impl SceneSwitch {
                 let live = SceneGpuIds::of_table(ctx.gpu_scene);
                 ctx.release(ids.minus(&live), 0);
                 failures.push((path, error));
+            } else {
+                self.committed = reply.generation;
             }
         }
         failures
@@ -1730,7 +1737,9 @@ return Script
             )
         );
 
+        assert_eq!(rig.switch.committed_generation(), 0);
         assert!(rig.commit().is_empty());
+        assert_eq!(rig.switch.committed_generation(), upload_a.generation);
         assert_eq!(rig.host.current_scene(), "levels/b.rvescene");
     }
 
@@ -2664,7 +2673,9 @@ return Script
             engine_physics::ShapeCache::default();
         let names = rig.names();
         let bindings = rig.physics.as_ref().unwrap().bindings().to_vec();
+        let owner = rig.switch.committed_generation();
         let failures = rig.commit();
+        assert_eq!(rig.switch.committed_generation(), owner);
         assert_eq!(failures.len(), 1);
         assert!(failures[0].1.contains("terrain"));
         assert_eq!(rig.names(), names);

@@ -496,17 +496,51 @@ impl Renderer {
         }
     }
 
-    /// Отправляет текущую пачку: transfer-часть (если есть) сигналит семафор, graphics-часть
-    /// ждёт его и сигналит fence. После ошибки повтор не отправляет transfer-часть второй раз.
-    pub(crate) fn flush_uploads(&mut self) -> Result<(), RenderError> {
+    /// Startup only. Each successful wait reclaims at least one staging batch.
+    pub(crate) fn wait_for_terrain_staging(&mut self) -> Result<(), RenderError> {
+        if self.pending_upload.is_some() {
+            return self.flush_uploads();
+        }
+        let fence = self
+            .in_flight_uploads
+            .first()
+            .and_then(|b| b.fence)
+            .ok_or(RenderError::InvalidState("terrain staging cannot progress"))?;
+        // SAFETY: the batch owns this submitted fence until poll_uploads.
+        unsafe {
+            self.device()?
+                .wait_for_fences(&[fence], true, 5_000_000_000)
+        }?;
+        self.poll_uploads()
+    }
+}
+
+/// The ordinary frame flush and explicit retry share this transition. A failed
+/// submission keeps its sealed batch. Only a successful submit consumes it.
+pub(crate) trait UploadQueue {
+    fn submit_upload(&mut self) -> Result<Option<(TerrainId, u64)>, RenderError>;
+    fn finish_page_upload(&mut self, owner: TerrainId, serial: u64);
+    fn flush_uploads(&mut self) -> Result<(), RenderError> {
+        if let Some((owner, serial)) = self.submit_upload()? {
+            self.finish_page_upload(owner, serial);
+        }
+        Ok(())
+    }
+}
+
+impl UploadQueue for Renderer {
+    fn finish_page_upload(&mut self, owner: TerrainId, serial: u64) {
+        self.install_submitted_pages(owner, serial);
+    }
+    fn submit_upload(&mut self) -> Result<Option<(TerrainId, u64)>, RenderError> {
         let device = self.device()?.clone();
         let transfer_queue = self.transfer_queue;
         let Some(batch) = self.pending_upload.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         if batch.cursor == 0 {
             self.pending_upload.take();
-            return Ok(());
+            return Ok(None);
         }
         if let Some(transfer) = batch.transfer.as_mut()
             && transfer.recording
@@ -566,15 +600,13 @@ impl Renderer {
         let batch = self.pending_upload.take().ok_or(RenderError::InvalidState(
             "upload batch отсутствует после submit",
         ))?;
-        let owner = batch.terrain_owner;
-        let serial = batch.serial;
+        let completion = batch.terrain_owner.map(|owner| (owner, batch.serial));
         self.in_flight_uploads.push(batch);
-        if let Some(id) = owner {
-            self.finish_page_upload(id, serial)
-        }
-        Ok(())
+        Ok(completion)
     }
+}
 
+impl Renderer {
     pub(crate) fn retryable_page_upload(&self, e: &RenderError) -> bool {
         self.pending_upload.as_ref().is_some_and(|b| {
             b.terrain_owner.is_some()
@@ -694,7 +726,7 @@ fn terrain_cooked_arrays_progress_with_one_batch_and_reject_oversized_slice() {
     );
 }
 
-fn submit_transfer_once(
+pub(crate) fn submit_transfer_once(
     submitted: &mut bool,
     submit: impl FnOnce() -> Result<(), RenderError>,
 ) -> Result<(), RenderError> {

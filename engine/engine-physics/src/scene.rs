@@ -257,6 +257,13 @@ impl PhysicsSceneDesc {
         &self,
         layer: Option<u32>,
     ) -> impl Iterator<Item = (WorldBounds, Vec3)> + '_ {
+        self.terrain_demand_for_layer(layer)
+            .map(|m| (m.bounds, m.velocity))
+    }
+    pub fn terrain_demand_for_layer(
+        &self,
+        layer: Option<u32>,
+    ) -> impl Iterator<Item = crate::query::TerrainMotion> + '_ {
         self.bodies.iter().filter_map(move |body| {
             let desc = &body.desc;
             if desc.kind == BodyKind::Static
@@ -270,10 +277,13 @@ impl PhysicsSceneDesc {
                 return None;
             }
             let pose = desc.pose.offset(desc.collider.offset);
-            Some((
-                collider_bounds(&desc.collider.shape, pose).ok()?,
-                Vec3::ZERO,
-            ))
+            Some(crate::query::TerrainMotion {
+                bounds: collider_bounds(&desc.collider.shape, pose).ok()?,
+                velocity: Vec3::ZERO,
+                mask: u32::MAX,
+                dynamic: desc.kind == BodyKind::Dynamic,
+                held: false,
+            })
         })
     }
 

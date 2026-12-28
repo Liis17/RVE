@@ -8,11 +8,14 @@ pub(crate) use worker::{Output, Worker};
 
 use crate::prefabs::LoadError;
 use engine_files::VirtualPath;
-use engine_physics::{TerrainChunkShape, WorldBounds};
+use engine_physics::TerrainChunkShape;
+#[cfg(test)]
+use engine_physics::WorldBounds;
 use engine_render::{RenderError, Renderer, TerrainId};
 use engine_resources::ResourceHandle;
 use engine_scene::{ViewOrigin, WorldPoint};
 use engine_terrain::{ChunkCoord, TerrainDesc, TerrainFar};
+#[cfg(test)]
 use glam::Vec3;
 use plan::{StreamArea, stream_radius};
 use state::{FullChunk, TerrainSource, TerrainState};
@@ -62,7 +65,7 @@ pub(crate) struct Start<'a> {
     /// Камера в координатах каждого экземпляра, см. [`camera_in_terrain`].
     pub cameras: Vec<[f64; 2]>,
     pub origins: Vec<[f64; 3]>,
-    pub moving: &'a [(WorldBounds, Vec3)],
+    pub moving: &'a [engine_physics::query::TerrainMotion],
     pub distances: Vec<Option<f32>>,
     pub collides: bool,
     pub disabled: &'a HashSet<u8>,
@@ -146,6 +149,7 @@ impl Initial {
                 &start,
                 interrupted,
                 Some(regional),
+                false,
             ) {
                 Err(_) if interrupted() => return Err(LoadError::Interrupted),
                 Err(LoadError::Failed(e)) if !resources.is_packed() => {
@@ -154,7 +158,7 @@ impl Initial {
                 result => return result,
             }
         }
-        Self::prepare(resources, manifest, desc, &start, interrupted, None)
+        Self::prepare(resources, manifest, desc, &start, interrupted, None, false)
     }
 
     fn prepare(
@@ -164,11 +168,12 @@ impl Initial {
         start: &Start<'_>,
         interrupted: &dyn Fn() -> bool,
         regional: Option<Box<regional::Regional>>,
+        rebuild: bool,
     ) -> Result<Self, LoadError> {
         let (far, files, hashes, nav) = if let Some(r) = regional.as_ref() {
             (None, Default::default(), Default::default(), r.nav)
         } else {
-            let files = far::load(resources, manifest, &desc, interrupted)?;
+            let files = far::load(resources, manifest, &desc, interrupted, rebuild)?;
             let f = Arc::new(files.far);
             let hashes = f
                 .chunks()
@@ -201,15 +206,18 @@ impl Initial {
             })
             .fold(0.0, f32::max);
         let area = StreamArea::new(&desc, radius);
-        let capacity = area
-            .capacity()
-            .saturating_mul(start.distances.len())
-            .min(desc.chunks.len())
-            .min(if regional.is_some() {
-                128 / start.resources.max(1)
-            } else {
-                usize::MAX
-            });
+        let capacity = if regional.is_some() {
+            area.capacity()
+        } else {
+            area.legacy_capacity()
+        }
+        .saturating_mul(start.distances.len())
+        .min(desc.chunks.len())
+        .min(if regional.is_some() {
+            128 / start.resources.max(1)
+        } else {
+            usize::MAX
+        });
         let source = Arc::new(TerrainSource {
             path,
             desc,
@@ -234,7 +242,14 @@ impl Initial {
             / start.resources.max(1)
             / start.distances.len().max(1))
         .min(256 / start.resources.max(1));
-        state.update(&start.cameras, &start.origins, Some(start.moving));
+        state.set_demand(
+            far.as_deref(),
+            &[([0.; 3], 0)],
+            Some(start.moving),
+            &Default::default(),
+            &Default::default(),
+        );
+        state.update(&start.cameras, &start.origins, Some(&[]));
         let waker = Waker::from(Arc::new(Notify(thread::current())));
         let mut cx = Context::from_waker(&waker);
         while !state.is_loaded() {
@@ -247,8 +262,27 @@ impl Initial {
                 return Err(LoadError::Failed(error.message));
             }
             match state.decode_next() {
-                Some(Err(error)) if error.stale && state.regional.is_none() => {
-                    log::error!("[terrain] {}", error.message)
+                Some(Err(error))
+                    if error.stale
+                        && state.regional.is_none()
+                        && !rebuild
+                        && !resources.is_packed() =>
+                {
+                    // Release outstanding requests and decoded data before the single rebuild.
+                    drop(state);
+                    drop(far);
+                    let desc = Arc::try_unwrap(source)
+                        .expect("no published terrain before Ready")
+                        .desc;
+                    return Self::prepare(
+                        resources,
+                        manifest,
+                        desc,
+                        start,
+                        interrupted,
+                        None,
+                        true,
+                    );
                 }
                 Some(Err(error)) => return Err(LoadError::Failed(error.message)),
                 Some(Ok(())) => {}
@@ -276,6 +310,14 @@ impl Initial {
                 }
             }
         }
+        state.startup.extend(
+            state
+                .plan
+                .bodies
+                .iter()
+                .take(state.plan.under_count)
+                .copied(),
+        );
         state.initial = false;
         Ok(Self {
             far,
@@ -309,23 +351,27 @@ impl Initial {
                     .batch(&format, &state.chunks, &state.source.area)
                     .map_err(RenderError::InvalidTerrain)?;
                 if pages.is_empty() {
+                    if !r.desired.iter().all(|(k, f)| r.installed.get(k) == Some(f)) {
+                        return Err(RenderError::InvalidTerrain(
+                            "incomplete initial terrain window".into(),
+                        ));
+                    }
                     break;
                 }
-                match renderer.publish_terrain_window(id, &r.desired, pages)? {
-                    engine_render::TerrainPublication::Installed(actual) => {
-                        let installed = actual.into_iter().collect();
-                        if r.installed == installed {
-                            break;
-                        }
-                        r.installed = installed;
-                        r.dirty = false;
-                    }
-                    engine_render::TerrainPublication::Busy(_) => break,
-                    engine_render::TerrainPublication::Pending => {
-                        r.pending = true;
-                        break;
-                    }
+                let installed = renderer
+                    .publish_initial_terrain_window(id, &r.desired, pages)?
+                    .into_iter()
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let progress = |resident: &std::collections::BTreeMap<_, bool>| {
+                    resident.len() + resident.values().filter(|&&full| full).count()
+                };
+                if progress(&installed) <= progress(&r.installed) {
+                    return Err(RenderError::InvalidTerrain(
+                        "initial terrain residency stalled".into(),
+                    ));
                 }
+                r.installed = installed;
+                r.dirty = false;
             }
             return Ok(Seed::new(
                 state,

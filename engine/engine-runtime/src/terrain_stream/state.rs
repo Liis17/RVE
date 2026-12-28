@@ -2,7 +2,7 @@
 //! к публикации. Состояние не знает о потоках: его ведут и подготовка сцены, и поток подгрузки.
 
 use super::plan::{Plan, PlanInput, StreamArea};
-use engine_physics::{TerrainChunkShape, WorldBounds};
+use engine_physics::{BodyHandle, TerrainChunkShape, WorldBounds, query::TerrainMotion};
 use engine_render::{PreparedTerrainChunk, TerrainChunkFormat};
 use engine_resources::{ResourceError, ResourceHandle};
 use engine_scene_render::terrain_chunk_data_from;
@@ -73,13 +73,18 @@ struct PendingRead {
     started: Instant,
 }
 
+pub(super) type Controllers = std::collections::HashMap<BodyHandle, Option<(WorldBounds, u32)>>;
+
 pub(crate) struct TerrainState {
     pub source: Arc<TerrainSource>,
     pub(super) regional: Option<Box<super::regional::Regional>>,
     pub(super) far_distance: f64,
     pub(super) initial: bool,
     pub(super) body_limit: usize,
-    pub(super) requested: BTreeSet<ChunkCoord>,
+    requested: BTreeMap<BodyHandle, (WorldBounds, u32)>,
+    pub(super) controlled: BTreeMap<ChunkCoord, Vec<BodyHandle>>,
+    held: BTreeSet<ChunkCoord>,
+    pub(super) startup: BTreeSet<ChunkCoord>,
     pub(super) forecast: BTreeSet<ChunkCoord>,
     pub(super) urgent: BTreeSet<ChunkCoord>,
     pub(super) probes: BTreeSet<ChunkCoord>,
@@ -110,6 +115,9 @@ impl TerrainState {
             initial: false,
             body_limit: engine_physics::MAX_TERRAIN_BODIES,
             requested: Default::default(),
+            controlled: Default::default(),
+            held: Default::default(),
+            startup: Default::default(),
             forecast: Default::default(),
             urgent: Default::default(),
             probes: Default::default(),
@@ -146,6 +154,104 @@ impl TerrainState {
             chunks: self.chunks.clone(),
             stale: self.stale.clone(),
         }
+    }
+
+    pub(super) fn cancel_controller(&mut self, body: BodyHandle) {
+        self.requested.remove(&body);
+    }
+
+    /// The initial loader supplies bounds local to each placement. Worker
+    /// snapshots use the same tests with exact world origins and layer masks.
+    pub(super) fn set_demand(
+        &mut self,
+        far: Option<&engine_terrain::TerrainFar>,
+        instances: &[([f64; 3], u32)],
+        moving: Option<&[TerrainMotion]>,
+        controllers: &Controllers,
+        installed: &BTreeSet<ChunkCoord>,
+    ) {
+        self.probes.clear();
+        self.urgent.clear();
+        self.held.clear();
+        self.forecast.clear();
+        self.controlled.clear();
+        if moving.is_some() {
+            self.startup.clear();
+        }
+        self.urgent.extend(&self.startup);
+        self.requested
+            .retain(|body, _| controllers.contains_key(body));
+        for (&body, request) in controllers {
+            if let Some(request) = request {
+                self.requested.insert(body, *request);
+            }
+        }
+        let mut visit = |b: WorldBounds, mask: u32, coords: &mut BTreeSet<ChunkCoord>| {
+            for &(o, l) in instances {
+                if mask & (1 << l) == 0 {
+                    continue;
+                }
+                self.source.area.visit(
+                    [
+                        (b.min.x.next_down().next_down() - o[0]).next_down(),
+                        (b.min.z.next_down().next_down() - o[2]).next_down(),
+                    ],
+                    [
+                        (b.max.x.next_up().next_up() - o[0]).next_up(),
+                        (b.max.z.next_up().next_up() - o[2]).next_up(),
+                    ],
+                    |c| {
+                        self.probes.insert(c);
+                        let range = self
+                            .regional
+                            .as_ref()
+                            .and_then(|r| r.ranges.get(&c).copied())
+                            .or_else(|| {
+                                far.and_then(|f| {
+                                    Some(
+                                        f.chunk(c)?
+                                            .height_range_q()
+                                            .map(|h| f64::from(h) * f.height_step()),
+                                    )
+                                })
+                            });
+                        if let Some([lo, hi]) = range
+                            && (b.min.y > (o[1] + hi).next_up().next_up()
+                                || b.max.y < (o[1] + lo).next_down().next_down())
+                        {
+                            return;
+                        }
+                        coords.insert(c);
+                    },
+                );
+            }
+        };
+        for m in moving.unwrap_or_default() {
+            if m.held {
+                visit(m.bounds, m.mask, &mut self.held);
+            } else if m.dynamic {
+                visit(m.bounds.swept(m.velocity / 60.), m.mask, &mut self.urgent);
+            }
+            visit(
+                m.bounds.swept(m.velocity).expanded(32.),
+                m.mask,
+                &mut self.forecast,
+            );
+        }
+        self.urgent.extend(&self.held);
+        self.requested.retain(|&body, &mut (reach, mask)| {
+            let mut coords = BTreeSet::new();
+            visit(reach, mask, &mut coords);
+            coords.retain(|c| !installed.contains(c) && !self.failed.contains(c));
+            for &c in &coords {
+                if !self.urgent.contains(&c) {
+                    self.controlled.entry(c).or_default().push(body);
+                }
+                self.held.insert(c);
+            }
+            !coords.is_empty()
+        });
+        self.urgent.extend(&self.held);
     }
 
     /// Пересчитывает нужные чанки. Чтения и данные остальных чанков сбрасываются.
@@ -209,15 +315,12 @@ impl TerrainState {
         if !self.urgent.is_empty() {
             plan.bodies.retain(|c| !self.urgent.contains(c));
             plan.bodies.splice(0..0, self.urgent.iter().copied());
-            plan.under_count = plan
-                .under_count
-                .saturating_add(self.urgent.len())
-                .min(plan.bodies.len());
+            plan.under_count = self.urgent.len() + self.forecast.difference(&self.urgent).count();
         }
         // Spare capacity absorbs a seam crossing; active supports have first claim.
-        if self.urgent.len() > self.body_limit {
-            plan.bodies[..self.urgent.len()].sort_by_key(|c| !self.bodies.contains(c));
-        }
+        let limited = self.urgent.len() > self.body_limit;
+        plan.bodies[..self.urgent.len()]
+            .sort_by_key(|c| (limited && !self.bodies.contains(c), !self.held.contains(c)));
         let limit = if self.body_limit > 4 {
             self.body_limit
                 .saturating_sub(4)
@@ -292,6 +395,9 @@ impl TerrainState {
         let mut chunks = std::mem::take(&mut self.chunks);
         Arc::make_mut(&mut chunks).retain(|coord, _| self.needs_data(*coord));
         self.chunks = chunks;
+        self.seams.retain(|c, _| {
+            self.chunks.contains_key(c) || self.bodies.contains(c) || self.partial.contains(c)
+        });
         if let Some(r) = &mut self.regional {
             r.full_indices.retain(|c, _| {
                 self.chunks.contains_key(c)
@@ -409,7 +515,7 @@ impl TerrainState {
         })
     }
 
-    fn decode(&self, coord: ChunkCoord, bytes: &[u8]) -> Result<TerrainChunk, (String, bool)> {
+    fn decode(&mut self, coord: ChunkCoord, bytes: &[u8]) -> Result<TerrainChunk, (String, bool)> {
         let chunk =
             TerrainChunk::decode(bytes, coord).map_err(|error| (error.to_string(), false))?;
         let stale = if let Some(r) = &self.regional {
@@ -444,6 +550,7 @@ impl TerrainState {
             .collect();
         desc.validate_seams(&neighbors)
             .map_err(|error| (error.to_string(), false))?;
+        self.seams.insert(coord, seams);
         Ok(chunk)
     }
 
@@ -459,10 +566,6 @@ impl TerrainState {
         Some(match shape {
             Ok(shape) => {
                 self.bodies.insert(coord);
-                self.seams.insert(
-                    coord,
-                    engine_terrain::TerrainSeams::new(&self.chunks[&coord]),
-                );
                 if !self.region.contains(&coord) {
                     Arc::make_mut(&mut self.chunks).remove(&coord);
                 }
@@ -470,6 +573,9 @@ impl TerrainState {
             }
             Err(error) => {
                 Arc::make_mut(&mut self.chunks).remove(&coord);
+                if !self.partial.contains(&coord) {
+                    self.seams.remove(&coord);
+                }
                 Err(self.fail(coord, error.to_string(), false))
             }
         })
@@ -538,10 +644,9 @@ impl TerrainState {
         installed: &BTreeSet<ChunkCoord>,
         cached: &BTreeSet<ChunkCoord>,
     ) {
-        self.requested
-            .retain(|c| !installed.contains(c) && !self.failed.contains(c));
         self.bodies.clone_from(installed);
-        self.seams.retain(|c, _| cached.contains(c));
+        self.seams
+            .retain(|c, _| cached.contains(c) || self.chunks.contains_key(c));
         self.partial = cached.difference(installed).copied().collect();
     }
     pub(super) fn surplus_bodies(&self) -> Vec<ChunkCoord> {
@@ -556,6 +661,7 @@ impl TerrainState {
     pub(super) fn bodies_removed(&mut self, coords: &[ChunkCoord]) {
         for coord in coords {
             self.bodies.remove(coord);
+            self.partial.insert(*coord);
             // Keep seams until the physics thread confirms removal in reconcile().
         }
     }

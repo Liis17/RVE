@@ -722,11 +722,47 @@ fn regional_character_request_commits_once_and_rolls_back_with_callback() {
             ScriptHost::load(&world, "scene", &sources(&[("move.lua", &lua)]), None).unwrap();
         host.set_physics_snapshot(physics.query_snapshot().unwrap(), &bindings);
         host.update(&mut world, 1. / 60., ScriptTime::default());
-        let requests = host.drain_terrain_requests();
-        assert_eq!(requests.len(), usize::from(!rollback));
+        let requests = host.drain_terrain_controllers(&bindings);
+        assert_eq!(requests[&body].is_some(), !rollback);
+        assert!(host.drain_terrain_requests().is_empty());
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        assert!(host.drain_terrain_controllers(&[]).is_empty());
+        assert!(host.drain_terrain_requests().is_empty());
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        host.physics
+            .borrow_mut()
+            .commit([], [], [(body, false)], []);
+        assert!(host.drain_terrain_controllers(&bindings).is_empty());
+        host.physics.borrow_mut().commit([], [], [(body, true)], []);
+        assert!(host.drain_terrain_controllers(&bindings)[&body].is_none());
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        let rejected = super::tests::world(
+            "[[assets]]\npath='/unknown.lua'\n[[objects]]\nid='fail'\n[[objects.lite_scripts]]\npath='/unknown.lua'\n",
+        );
+        assert!(
+            host.replace_scene(
+                &mut world,
+                rejected,
+                &Default::default(),
+                "bad",
+                ScriptTime::default()
+            )
+            .is_err()
+        );
+        assert_eq!(host.drain_terrain_requests().len(), usize::from(!rollback));
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        let replacement = super::tests::world("[[objects]]\nid='new'\n");
+        assert_eq!(world.local_transform(player).unwrap().position.x, 0.);
+        host.replace_scene(
+            &mut world,
+            replacement,
+            &Default::default(),
+            "next",
+            ScriptTime::default(),
+        )
+        .unwrap();
         assert!(host.drain_terrain_requests().is_empty());
         assert!(host.drain_physics_commands().is_empty());
-        assert_eq!(world.local_transform(player).unwrap().position.x, 0.);
     }
 }
 

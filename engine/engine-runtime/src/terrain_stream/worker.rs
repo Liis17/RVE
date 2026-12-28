@@ -1,7 +1,8 @@
+use super::state::Controllers;
 use super::*;
 use crate::pipeline::{GpuSceneTable, TerrainResourceKey};
 use engine_core::profile::{ProfileGroup, ProfileRow, ProfileValue, RollingStat};
-use engine_physics::{BodyChange, PhysicsSceneSync};
+use engine_physics::{BodyChange, PhysicsSceneSync, query::TerrainMotion};
 use engine_render::{PreparedTerrainChunk, PreparedTerrainPage, TerrainDemand, TerrainPublication};
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,8 +25,10 @@ struct Instances {
 
 #[derive(Default)]
 struct Motion {
-    moving: Option<Vec<(WorldBounds, Vec3, u32)>>,
-    requests: Vec<(WorldBounds, u32)>,
+    moving: Option<Vec<TerrainMotion>>,
+    requests: Controllers,
+    // An intermediate disabled tick may get overwritten before the worker sees it.
+    restarted: HashSet<engine_physics::BodyHandle>,
     paths: HashMap<String, PhysicsState>,
 }
 #[derive(Default)]
@@ -38,8 +41,44 @@ struct PhysicsState {
 struct Bodies {
     key: TerrainResourceKey,
     add: Vec<TerrainChunkShape>,
+    controlled: BTreeMap<ChunkCoord, Vec<engine_physics::BodyHandle>>,
     remove: Vec<ChunkCoord>,
     ranges: Option<Arc<BTreeMap<ChunkCoord, [f64; 2]>>>,
+}
+
+fn inherit_requests(current: &mut Controllers, previous: Controllers) {
+    for (body, request) in previous {
+        if let Some(slot @ None) = current.get_mut(&body) {
+            *slot = request;
+        }
+    }
+}
+
+impl Motion {
+    fn merge_pending(&mut self, old: Self) {
+        if self.moving.is_none() {
+            self.moving = old.moving;
+        }
+        self.restarted.extend(
+            self.requests
+                .keys()
+                .filter(|body| old.restarted.contains(body) || !old.requests.contains_key(body))
+                .copied(),
+        );
+        inherit_requests(&mut self.requests, old.requests);
+    }
+}
+
+impl Bodies {
+    fn cancel_inactive(&mut self, live: &Motion) {
+        self.add.retain(|shape| {
+            self.controlled.get(&shape.coord()).is_none_or(|owners| {
+                owners
+                    .iter()
+                    .any(|body| live.requests.contains_key(body) && !live.restarted.contains(body))
+            })
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -219,8 +258,8 @@ impl Worker {
         scene: &GpuSceneTable,
         physics: Option<&mut PhysicsSceneSync>,
         changes: &mut Vec<BodyChange>,
-        mut motion: Option<Vec<(WorldBounds, Vec3, u32)>>,
-        mut requests: Vec<(WorldBounds, u32)>,
+        motion: Option<Vec<TerrainMotion>>,
+        requests: Controllers,
     ) -> Result<(), String> {
         let owner = scene.terrain_streams.keys().next().map(|k| k.owner);
         if worker.as_ref().map(|w| w.owner) != owner {
@@ -250,16 +289,18 @@ impl Worker {
         };
         // Preserve committed controller sweeps even if a newer camera frame overtakes us.
         let mut handoff = worker.shared.motion.lock().unwrap();
+        let mut feedback = Motion {
+            moving: motion,
+            requests,
+            ..Default::default()
+        };
         if let Some(old) = handoff.take() {
-            if motion.is_none() {
-                motion = old.moving;
-            }
-            requests.extend(old.requests);
-            requests.truncate(engine_physics::MAX_TERRAIN_BODIES);
+            feedback.merge_pending(old);
         }
-        if let Some(batch) = worker.shared.bodies.lock().unwrap().take()
+        if let Some(mut batch) = worker.shared.bodies.lock().unwrap().take()
             && scene.terrain_streams.contains_key(&batch.key)
         {
+            batch.cancel_inactive(&feedback);
             match physics.replace_terrain_chunks(
                 &batch.key.path,
                 &batch.remove,
@@ -296,11 +337,8 @@ impl Worker {
                 )
             })
             .collect();
-        *handoff = Some(Motion {
-            moving: motion,
-            requests,
-            paths,
-        });
+        feedback.paths = paths;
+        *handoff = Some(feedback);
         drop(handoff);
         worker.thread.as_ref().unwrap().thread().unpark();
         Ok(())
@@ -362,7 +400,13 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
         // Read feedback and its acknowledgement under the same lock order as sync.
         let (feedback, acknowledged) = {
             let mut feedback = shared.motion.lock().unwrap();
-            let acknowledged = feedback.is_some() && shared.bodies.lock().unwrap().is_none();
+            let acknowledged = feedback.as_ref().is_some_and(|motion| {
+                let mut slot = shared.bodies.lock().unwrap();
+                if let Some(batch) = slot.as_mut() {
+                    batch.cancel_inactive(motion);
+                }
+                slot.is_none()
+            });
             (feedback.take(), acknowledged)
         };
         let changed = feedback.is_some() || latest.is_some();
@@ -370,7 +414,13 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
             if new.moving.is_none() {
                 new.moving = motion.moving.take();
             }
-            new.requests.append(&mut motion.requests);
+            for body in new.restarted.drain() {
+                motion.requests.remove(&body);
+                for item in active.values_mut() {
+                    item.state.cancel_controller(body);
+                }
+            }
+            inherit_requests(&mut new.requests, std::mem::take(&mut motion.requests));
             motion = new;
             if acknowledged {
                 awaiting = false;
@@ -398,72 +448,32 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
                         engine_physics::MAX_TERRAIN_BODIES / count / phys.collisions.len().max(1),
                     );
                 }
-                state.probes.clear();
-                let mut visit = |b: WorldBounds, mask: u32, coords: &mut BTreeSet<ChunkCoord>| {
-                    for &(o, l) in &phys.collisions {
-                        if mask & (1 << l) == 0 {
-                            continue;
-                        }
-                        state.source.area.visit(
-                            [
-                                (b.min.x.next_down().next_down() - o[0]).next_down(),
-                                (b.min.z.next_down().next_down() - o[2]).next_down(),
-                            ],
-                            [
-                                (b.max.x.next_up().next_up() - o[0]).next_up(),
-                                (b.max.z.next_up().next_up() - o[2]).next_up(),
-                            ],
-                            |c| {
-                                state.probes.insert(c);
-                                if let Some([lo, hi]) =
-                                    state.regional.as_ref().and_then(|r| r.ranges.get(&c))
-                                    && (b.min.y > (o[1] + hi).next_up().next_up()
-                                        || b.max.y < (o[1] + lo).next_down().next_down())
-                                {
-                                    return;
-                                }
-                                coords.insert(c);
-                            },
-                        );
-                    }
-                };
-                for &(reach, mask) in &motion.requests {
-                    visit(reach, mask, &mut state.requested);
-                }
-                state.urgent.clone_from(&state.requested);
-                state.forecast.clear();
-                for &(bounds, velocity, mask) in motion.moving.as_deref().unwrap_or_default() {
-                    visit(bounds.swept(velocity / 60.), mask, &mut state.urgent);
-                    visit(
-                        bounds.swept(velocity).expanded(32.),
-                        mask,
-                        &mut state.forecast,
-                    );
-                }
-                if state.urgent.len() > engine_physics::MAX_TERRAIN_BODIES {
-                    state.urgent = state
-                        .urgent
-                        .iter()
-                        .copied()
-                        .take(engine_physics::MAX_TERRAIN_BODIES)
-                        .collect();
-                }
+                state.set_demand(
+                    item.far.as_deref(),
+                    &phys.collisions,
+                    motion.moving.as_deref(),
+                    &motion.requests,
+                    &phys.installed,
+                );
                 if state.urgent.len() > state.body_limit && exhausted.insert(key.clone()) {
                     log::warn!(
                         "[terrain] {}: insufficient physics capacity, uncovered bodies wait",
                         key.path
                     );
                 }
-                state.update(&v.cameras, &v.origins, Some(&[]));
+                state.update(
+                    &v.cameras,
+                    &v.origins,
+                    motion.moving.as_ref().map(|_| &[][..]),
+                );
             }
         }
-        motion.requests.clear();
+        motion.requests.values_mut().for_each(|v| *v = None);
         let available = {
             let mut slot = shared.output.group.lock().unwrap();
             if let Publication::Installed(key, actual) = &*slot {
                 if let Some(r) = active.get_mut(key).and_then(|i| i.state.regional.as_mut()) {
                     r.installed = actual.iter().copied().collect();
-                    r.pending = false;
                 }
                 *slot = Publication::Empty;
             }
@@ -554,6 +564,12 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
                     state.bodies_removed(&remove);
                     *shared.bodies.lock().unwrap() = Some(Bodies {
                         key: key.clone(),
+                        controlled: add
+                            .iter()
+                            .filter_map(|shape| {
+                                Some((shape.coord(), state.controlled.get(&shape.coord())?.clone()))
+                            })
+                            .collect(),
                         add,
                         remove,
                         ranges,
@@ -585,20 +601,14 @@ fn run(shared: Arc<Shared>, mut active: HashMap<TerrainResourceKey, Active>) {
                     }
                 }
                 if can_publish {
-                    let batch = if r.pending {
-                        Ok(Vec::new())
-                    } else {
-                        r.batch(&item.format, &state.chunks, &state.source.area)
-                    };
+                    let batch = r.batch(&item.format, &state.chunks, &state.source.area);
                     match batch {
-                        Ok(pages)
-                            if !pages.is_empty() || (r.dirty && r.can_retire()) || r.pending =>
-                        {
+                        Ok(pages) if !pages.is_empty() || (r.dirty && r.can_retire()) => {
                             *shared.output.group.lock().unwrap() = Publication::Pages(Pages {
                                 key: key.clone(),
                                 desired: r.desired.clone(),
                                 pages,
-                                pending: r.pending,
+                                pending: false,
                             });
                             r.dirty = false;
                             can_publish = false;

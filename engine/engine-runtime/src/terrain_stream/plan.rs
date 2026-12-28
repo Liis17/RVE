@@ -122,6 +122,26 @@ impl StreamArea {
         offsets.len().min(self.coords.len())
     }
 
+    /// Only v1 uses the unbounded capacity for GPU arrays. All chunks in a
+    /// camera window must lie within this diameter of any one member.
+    pub(super) fn legacy_capacity(&self) -> usize {
+        let diameter = (2.0 * self.keep / self.side + 1.0).floor() as u32;
+        let upper = self.capacity();
+        let mut best = 0;
+        for c in &self.coords {
+            best = best.max(
+                self.coords
+                    .iter()
+                    .filter(|p| c.x.abs_diff(p.x) <= diameter && c.z.abs_diff(p.z) <= diameter)
+                    .count(),
+            );
+            if best >= upper {
+                return upper;
+            }
+        }
+        best
+    }
+
     pub(super) fn plan(&self, input: &PlanInput<'_>) -> Plan {
         let mut near = BTreeMap::<ChunkCoord, f64>::new();
         for &camera in input.cameras {
@@ -534,6 +554,17 @@ mod tests {
             assert_eq!(plan(&[body(0.0)]), [near(x)]);
             assert_eq!(plan(&[body(-0.04)]).len(), 1 + usize::from(x == -index));
         }
+    }
+
+    #[test]
+    fn legacy_capacity_does_not_allocate_one_slot_per_sparse_chunk() {
+        let mut d = desc(32);
+        for c in &mut d.chunks {
+            c.x *= 64;
+            c.z *= 64;
+        }
+        let area = StreamArea::new(&d, 4608.);
+        assert_eq!(area.legacy_capacity(), 1);
     }
 
     #[test]

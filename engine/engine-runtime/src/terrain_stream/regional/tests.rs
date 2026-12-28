@@ -167,6 +167,7 @@ fn regional_streaming_measurements() {
             let mut state = TerrainState::new(source.clone());
             state.regional = Some(Box::new(r));
             state.far_distance = 1024.;
+            let mut shapes = BTreeMap::new();
             for initial in [true, false] {
                 let time = if initial { start } else { Instant::now() };
                 let eye = if initial {
@@ -174,21 +175,37 @@ fn regional_streaming_measurements() {
                 } else {
                     [20. * 256. + 128.; 2]
                 };
-                let motion = [(
-                    WorldBounds {
+                let motion = [engine_physics::query::TerrainMotion {
+                    bounds: WorldBounds {
                         min: glam::DVec3::new(eye[0], 0., eye[1]),
                         max: glam::DVec3::new(eye[0] + 1., 1., eye[1] + 1.),
                     },
-                    Vec3::ZERO,
-                )];
+                    velocity: Vec3::ZERO,
+                    mask: 1,
+                    dynamic: true,
+                    held: false,
+                }];
                 state.initial = initial;
-                state.update(&[eye], &[[0.; 3]], Some(&motion));
+                let planning = Instant::now();
+                let installed = shapes.keys().copied().collect();
+                state.set_demand(
+                    None,
+                    &[([0.; 3], 0)],
+                    Some(&motion),
+                    &Default::default(),
+                    &installed,
+                );
+                state.update(&[eye], &[[0.; 3]], Some(&[]));
+                for c in state.surplus_bodies() {
+                    shapes.remove(&c);
+                }
+                let installed = shapes.keys().copied().collect();
+                state.reconcile(&installed, &installed);
+                let mut max_time = planning.elapsed();
                 let mut high = 0;
                 let mut turns = 0;
                 let mut max_reads = 0;
                 let mut max_packet = 0;
-                let mut bodies = 0;
-                let mut max_time = Duration::ZERO;
                 loop {
                     let tick = Instant::now();
                     let calls = data.calls.load(Ordering::Relaxed);
@@ -202,8 +219,8 @@ fn regional_streaming_measurements() {
                         decoded.unwrap()
                     }
                     if let Some(shape) = state.next_body() {
-                        shape.unwrap();
-                        bodies += 1;
+                        let shape = shape.unwrap();
+                        shapes.insert(shape.coord(), shape);
                     }
                     let r = state.regional.as_mut().unwrap();
                     let busy = r.advance(&source.area).unwrap();
@@ -216,7 +233,7 @@ fn regional_streaming_measurements() {
                         .extend(pages.iter().map(PreparedTerrainPage::demand));
                     let peak = packet
                         + state.chunks.len() * 791570
-                        + bodies * 257 * 257 * 4
+                        + shapes.len() * 257 * 257 * 4
                         + (r.pages.len() + r.leaves.len()) * 50700
                         + r.tiles
                             .values()
@@ -235,6 +252,7 @@ fn regional_streaming_measurements() {
                     }
                     assert!(turns < 10000);
                 }
+                assert!(state.plan.bodies.iter().all(|c| shapes.contains_key(c)));
                 let r = state.regional.as_ref().unwrap();
                 let live_gpu = r.installed.len() * 65 * 65 * 18
                     + r.installed.values().filter(|v| **v).count()

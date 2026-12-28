@@ -430,7 +430,7 @@ pub(crate) fn scripts_thread(
                 Ok(PhysicsWait::Idle) => {}
                 Ok(PhysicsWait::Step(result)) => {
                     if !gpu_scene.terrain_streams.is_empty() {
-                        moving = Some(result.snapshot.terrain_motion().collect());
+                        moving = Some(result.snapshot.terrain_demand().collect());
                     }
                     if let Err(error) = apply_physics_step(&mut scripts, &mut world, sync, result) {
                         status.record_failure(format!("ошибка синхронизации физики: {error}"));
@@ -677,6 +677,7 @@ pub(crate) fn scripts_thread(
         log_animation_warnings(&mut animation);
         let world_changes_started = Instant::now();
         net::apply(&mut network, &mut world, &mut scripts);
+        let previous_generation = scene_switch.committed_generation();
         for (path, error) in scene_switch.apply(SceneCommit {
             world: &mut world,
             scripts: &mut scripts,
@@ -694,6 +695,9 @@ pub(crate) fn scripts_thread(
             sequence: frame_number,
         }) {
             scripts.report_scene_failure(&path, &error);
+        }
+        if scene_switch.committed_generation() != previous_generation {
+            moving = None;
         }
         print_script_events(scripts.drain_events());
         spawned_roots.extend(apply_world_changes(
@@ -719,7 +723,6 @@ pub(crate) fn scripts_thread(
             &mut published_catalog_generation,
         );
         let sync_started = Instant::now();
-        let requests = scripts.drain_terrain_requests();
         if physics_sync.is_none()
             && let Err(e) = crate::terrain_stream::Worker::sync(
                 &mut terrain_worker,
@@ -727,7 +730,7 @@ pub(crate) fn scripts_thread(
                 None,
                 &mut Vec::new(),
                 None,
-                Vec::new(),
+                Default::default(),
             )
         {
             status.record_failure(format!("terrain streaming: {e}"));
@@ -755,6 +758,12 @@ pub(crate) fn scripts_thread(
                 }
             }
             commands.append(&mut spawn_physics.velocities);
+            let requests =
+                scripts.drain_terrain_controllers(if gpu_scene.terrain_streams.is_empty() {
+                    &[]
+                } else {
+                    sync.bindings()
+                });
             if let Err(error) = crate::terrain_stream::Worker::sync(
                 &mut terrain_worker,
                 &gpu_scene,

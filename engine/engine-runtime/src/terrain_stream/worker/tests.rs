@@ -115,7 +115,7 @@ fn seed_exposes_startup_chunks_before_sync_and_isolates_scene_owners() {
         let far = far_for(&state);
         if owner == 1 {
             move_to(&mut state, 0);
-            load(&mut state, &reader);
+            load(&mut state, reader.as_ref());
             state.decode_next().unwrap().unwrap();
         }
         let seed = Seed::new(state, far, format, reader.clone());
@@ -215,7 +215,7 @@ fn move_to(state: &mut TerrainState, x: i32) {
     );
 }
 
-fn load(state: &mut TerrainState, reader: &Reader) {
+fn load(state: &mut TerrainState, reader: &dyn ChunkReader) {
     assert!(state.start_reads(reader).is_empty());
     assert!(
         state
@@ -433,6 +433,46 @@ fn regional_minimal_seam_capacity_preserves_support_and_prefetch_yields() {
 }
 
 #[test]
+fn terrain_seams_outlive_evicted_physics_data_until_removal_is_confirmed() {
+    struct Mismatch(Vec<u8>);
+    impl ChunkReader for Mismatch {
+        fn read(&self, path: &str) -> Result<ChunkRead, ResourceError> {
+            assert_eq!(path, "1");
+            Ok(Box::pin(std::future::ready(Ok(self.0.clone()))))
+        }
+    }
+    let mut other = TerrainChunk::new(at(1), 0).unwrap();
+    other.set_height_q(0, 3, 1).unwrap();
+    let reader = Mismatch(other.encode().unwrap());
+    for acknowledged in [false, true] {
+        let (mut state, _) = fixture(2);
+        let source = Arc::get_mut(&mut state.source).unwrap();
+        source.hashes.insert(at(1), other.content_hash());
+        source.collides = true;
+        state.urgent.insert(at(0));
+        state.update(&[], &[], Some(&[]));
+        load(
+            &mut state,
+            &Reader {
+                stale: false,
+                fail: false,
+            },
+        );
+        state.decode_next().unwrap().unwrap();
+        let shape = state.next_body().unwrap().unwrap();
+        assert!(state.chunks.is_empty());
+        state.bodies_removed(&[shape.coord()]);
+        if acknowledged {
+            state.reconcile(&Default::default(), &Default::default());
+        }
+        state.urgent = BTreeSet::from([at(1)]);
+        state.update(&[], &[], Some(&[]));
+        load(&mut state, &reader);
+        assert_eq!(state.decode_next().unwrap().is_ok(), acknowledged);
+    }
+}
+
+#[test]
 fn regional_background_worker_serves_one_shot_requests_without_a_gpu() {
     let shared = Arc::new(Shared::default());
     let mut active = HashMap::new();
@@ -472,8 +512,12 @@ fn regional_background_worker_serves_one_shot_requests_without_a_gpu() {
     };
     let motion = Motion {
         moving: Some(vec![]),
-        requests: vec![(point(1.), 2), (point(300.), 1)],
+        requests: HashMap::from([
+            (engine_physics::BodyHandle(1), Some((point(1.), 2))),
+            (engine_physics::BodyHandle(2), Some((point(300.), 1))),
+        ]),
         paths,
+        ..Default::default()
     };
     *shared.motion.lock().unwrap() = Some(motion);
     *shared.interest.lock().unwrap() = Some(Interest::default());
@@ -528,6 +572,10 @@ fn regional_background_worker_serves_one_shot_requests_without_a_gpu() {
         }
         *shared.motion.lock().unwrap() = Some(Motion {
             paths,
+            requests: HashMap::from([
+                (engine_physics::BodyHandle(1), None),
+                (engine_physics::BodyHandle(2), None),
+            ]),
             ..Default::default()
         });
         worker.thread.as_ref().unwrap().thread().unpark();
@@ -540,4 +588,173 @@ fn regional_background_worker_serves_one_shot_requests_without_a_gpu() {
     ));
     drop(worker);
     assert!(shared.output.stopped.load(Ordering::Acquire));
+}
+
+fn demand_at(x: i32, y: f64) -> TerrainMotion {
+    let point = glam::DVec3::new(f64::from(x) * 256. + 128., y, 128.);
+    TerrainMotion {
+        bounds: WorldBounds {
+            min: point,
+            max: point + glam::DVec3::ONE,
+        },
+        velocity: Vec3::ZERO,
+        mask: 1,
+        dynamic: true,
+        held: false,
+    }
+}
+
+#[test]
+fn legacy_height_filter_and_held_substeps_beat_kinematic_forecast_and_camera() {
+    let (mut state, _) = fixture(257);
+    Arc::get_mut(&mut state.source).unwrap().collides = true;
+    let mut builder = engine_terrain::TerrainFarBuilder::new(&state.source.desc);
+    for c in &state.source.desc.chunks {
+        builder
+            .add(&TerrainChunk::new(*c, 0).unwrap(), 5000)
+            .unwrap();
+    }
+    let far = builder.finish().unwrap();
+    let mut moving: Vec<_> = (0..256)
+        .map(|x| TerrainMotion {
+            dynamic: false,
+            ..demand_at(x, 1000.)
+        })
+        .collect();
+    moving.push(demand_at(256, 0.));
+    let placements = [([0.; 3], 0)];
+    let controllers = HashMap::from([
+        (
+            engine_physics::BodyHandle(4),
+            Some((demand_at(3, 200.).bounds, 1)),
+        ),
+        (
+            engine_physics::BodyHandle(5),
+            Some((demand_at(4, 0.).bounds, 2)),
+        ),
+    ]);
+    state.initial = true;
+    state.body_limit = 256;
+    state.set_demand(
+        Some(&far),
+        &placements,
+        Some(&moving),
+        &controllers,
+        &Default::default(),
+    );
+    state.update(&[], &[], Some(&[]));
+    assert_eq!(state.plan.bodies, [at(256)]);
+    state.initial = false;
+    state.body_limit = 1;
+    moving[0] = TerrainMotion {
+        dynamic: false,
+        ..demand_at(0, 0.)
+    };
+    moving[1] = demand_at(1, 0.);
+    moving[256].held = true;
+    state.set_demand(
+        Some(&far),
+        &placements,
+        Some(&moving),
+        &controllers,
+        &Default::default(),
+    );
+    move_to(&mut state, 0);
+    assert_eq!(state.plan.bodies, [at(256)]);
+    assert!(!state.urgent.contains(&at(0)));
+    assert!(state.forecast.contains(&at(0)));
+}
+
+#[test]
+fn terrain_initial_support_survives_missing_motion_but_explicit_empty_releases_it() {
+    let (mut state, _) = fixture(5);
+    Arc::get_mut(&mut state.source).unwrap().collides = true;
+    let far = far_for(&state);
+    state.body_limit = 1;
+    let installed = BTreeSet::from([at(4)]);
+    state.reconcile(&installed, &installed);
+    state.startup = installed.clone();
+    for moving in [None, None, Some(&[][..])] {
+        state.set_demand(
+            Some(&far),
+            &[([0.; 3], 0)],
+            moving,
+            &Default::default(),
+            &installed,
+        );
+        state.update(&[[128.; 2]], &[], moving.map(|_| &[][..]));
+        if moving.is_none() {
+            assert_eq!(state.plan.bodies, [at(4)]);
+            assert!(state.surplus_bodies().is_empty());
+        } else {
+            assert_eq!(state.surplus_bodies(), [at(4)]);
+            assert_eq!(state.plan.bodies, [at(0)]);
+        }
+    }
+}
+
+#[test]
+fn terrain_controller_disappearing_cancels_queued_reads_and_prepared_shapes() {
+    let (mut state, _) = fixture(3);
+    Arc::get_mut(&mut state.source).unwrap().collides = true;
+    let far = far_for(&state);
+    let controller = engine_physics::BodyHandle(7);
+    let request = HashMap::from([(controller, Some((demand_at(2, 0.).bounds, 1)))]);
+    let mut live = HashMap::from([(controller, None)]);
+    inherit_requests(&mut live, request.clone());
+    let update = |state: &mut TerrainState, requests: &Controllers| {
+        state.set_demand(
+            Some(&far),
+            &[([0.; 3], 0)],
+            Some(&[]),
+            requests,
+            &Default::default(),
+        );
+        state.update(&[], &[], Some(&[]));
+    };
+    update(&mut state, &live);
+    let (entered, waiting) = mpsc::channel();
+    let (cancelled, dropped) = mpsc::channel();
+    assert!(state.start_reads(&Gate(entered, cancelled)).is_empty());
+    assert!(
+        state
+            .poll_reads(&mut Context::from_waker(Waker::noop()), |_| {})
+            .is_empty()
+    );
+    waiting.recv().unwrap();
+    let mut gone = Controllers::new();
+    inherit_requests(&mut gone, live);
+    update(&mut state, &gone);
+    dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(state.plan.bodies.is_empty());
+    update(&mut state, &request);
+    load(
+        &mut state,
+        &Reader {
+            fail: false,
+            stale: false,
+        },
+    );
+    state.decode_next().unwrap().unwrap();
+    let mut batch = Bodies {
+        key: TerrainResourceKey {
+            owner: 1,
+            path: state.source.path.clone(),
+        },
+        add: vec![state.next_body().unwrap().unwrap()],
+        remove: vec![],
+        controlled: state.controlled.clone(),
+        ranges: None,
+    };
+    let mut reenabled = Motion {
+        requests: HashMap::from([(controller, None)]),
+        ..Default::default()
+    };
+    reenabled.merge_pending(Motion {
+        requests: gone,
+        ..Default::default()
+    });
+    assert!(reenabled.restarted.contains(&controller));
+    batch.cancel_inactive(&reenabled);
+    assert!(batch.add.is_empty());
 }

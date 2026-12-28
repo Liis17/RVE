@@ -239,6 +239,14 @@ mod tests {
         assert_eq!(driver.world().body_is_held(body), Some(false));
         steps(&mut driver, 110);
         assert_eq!(driver.world().body_is_held(body), Some(true));
+        let snapshot = driver.world().query_snapshot().unwrap();
+        let demand = snapshot.terrain_demand().next().unwrap();
+        assert!(demand.held && demand.dynamic);
+        assert!(
+            snapshot
+                .pending_regions()
+                .overlaps_layers(demand.bounds, demand.mask)
+        );
         let stopped = position(&driver, body);
         let kept = velocity(&driver, body);
         assert!(stopped.y - 0.5 >= 5.0, "{stopped}");

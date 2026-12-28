@@ -79,6 +79,16 @@ pub struct QueryBodyState {
     pub mass: f32,
 }
 
+/// Demand from a moving collider. Held bounds include the actual substep sweep.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainMotion {
+    pub bounds: WorldBounds,
+    pub velocity: Vec3,
+    pub mask: u32,
+    pub dynamic: bool,
+    pub held: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryError {
     Geometry(GeometryError),
@@ -339,15 +349,20 @@ impl QuerySnapshot {
 
     /// AABB и линейная скорость включённых dynamic- и kinematic-коллайдеров, включая персонажей.
     pub fn terrain_motion(&self) -> impl Iterator<Item = (WorldBounds, Vec3, u32)> + '_ {
+        self.terrain_demand()
+            .map(|m| (m.bounds, m.velocity, m.mask))
+    }
+
+    pub fn terrain_demand(&self) -> impl Iterator<Item = TerrainMotion> + '_ {
         self.colliders
             .iter()
             .filter(|c| c.enabled && !c.asleep && c.body_kind != BodyKind::Static)
-            .map(|c| {
-                (
-                    c.held_bounds.unwrap_or(c.bounds),
-                    c.body_velocity,
-                    self.collision_layer_mask(c.body),
-                )
+            .map(|c| TerrainMotion {
+                bounds: c.held_bounds.unwrap_or(c.bounds),
+                velocity: c.body_velocity,
+                mask: self.collision_layer_mask(c.body),
+                dynamic: c.body_kind == BodyKind::Dynamic,
+                held: c.held_bounds.is_some(),
             })
     }
     pub fn moving_bounds(&self) -> impl Iterator<Item = (WorldBounds, Vec3)> + '_ {
