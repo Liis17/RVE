@@ -43,6 +43,7 @@ mod project_prefabs;
 mod project_repair;
 mod project_splash;
 mod project_tags;
+mod recent_projects;
 mod scene_edit;
 mod settings;
 mod state;
