@@ -49,6 +49,13 @@ cargo run -p rve-build -- build ../examples/demo-game --output ../demo-out
 cargo run --release -p rve-build -- sdk --output ../rve-sdk-dist --rust-toolchain <toolchain-dir>
 ```
 
+Второй пример — [examples/sword-effects](examples/sword-effects): борозда, дуга, обломки и
+трещина от удара меча. Сцена проигрывается сама, R повторяет её:
+
+```sh
+cargo run -p rve-player -- --project ../examples/sword-effects
+```
+
 - `rve-player --project` — запуск проекта без сборки Rust-скриптов.
 - `rve-build run` — собирает скрипты и запускает dev-player с developer console (клавиша `` ` ``/`ё`).
 - `rve-build build` — собирает релиз без console в новый каталог.

@@ -4,17 +4,25 @@
 //! вида `/model/cube.fbx`: такой путь указывает на файл `assets/model/cube.fbx`.
 
 mod animation;
+#[cfg(feature = "gltf")]
+mod gltf_model;
+pub mod lit;
 mod prebuilt;
 mod skin;
+mod tree;
 
 pub use animation::{ModelAnimation, ModelKey, ModelMarker, ModelTrack};
+#[cfg(feature = "gltf")]
+pub use gltf_model::{gltf_references, rewrite_gltf_references};
 /// Возвращает `true`, если байты начинаются с сигнатуры готовой модели.
 pub use prebuilt::{PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION, is_prebuilt_model};
 pub use skin::{ModelInheritMode, ModelJoint, ModelNode, ModelSkeleton, ModelSkin, ModelTransform};
+pub use tree::{LeafFall, ModelTreeKind, ModelTreeSurface, ModelTreeVertex};
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 use bevy_mikktspace::{Geometry, TangentSpace};
 use engine_resources::{ResourceError, ResourceErrorKind, ResourceHandle, ResourceStat};
+use engine_tree::TreeAsset;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -22,6 +30,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Версия крейта (SemVer).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -62,6 +71,7 @@ pub struct ModelVertex {
     ///
     /// Bitangent равен `cross(normal, tangent.xyz) * w` и указывает в сторону роста
     /// исходного FBX `v`, то есть в сторону убывания `uv.y` (загрузчик пишет `uv.y = 1 − v`).
+    /// В glTF `v` уже направлен вниз, поэтому `uv` и `w` файла переносятся без изменений.
     /// `[0, 0, 0, 0]` — tangent отсутствует: у модели нет UV или базис вырожденный.
     pub tangent: [f32; 4],
 }
@@ -69,25 +79,43 @@ pub struct ModelVertex {
 /// Часть модели с одним материалом; каждые три индекса образуют треугольник.
 ///
 /// `skin` задан, если у модели есть скелет: тогда каждая вершина связана с костями.
+/// `tree` задан у деревьев `.rvetree` и содержит по записи на вершину.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelMesh {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub material: ModelMaterial,
     pub skin: Option<ModelSkin>,
+    pub tree: Option<Vec<ModelTreeVertex>>,
 }
 
-/// Режим альфа-смешивания, извлечённый из FBX opacity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl ModelMesh {
+    /// Часть участвует в столкновениях: листва дерева пропускает тела насквозь.
+    pub fn is_solid(&self) -> bool {
+        self.material
+            .tree
+            .is_none_or(|tree| tree.kind != ModelTreeKind::Leaves)
+    }
+}
+
+/// Режим альфы: у FBX извлекается из opacity, у glTF задан материалом, у листвы деревьев —
+/// вырезание по порогу.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ModelAlphaMode {
     #[default]
     Opaque,
     Blend,
+    /// Пиксели с альфой ниже `cutoff` отбрасываются, остальные непрозрачны.
+    Mask {
+        cutoff: f32,
+    },
 }
 
 /// Линейные факторы, двусторонность и индексы текстур материала модели.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelMaterial {
+    /// Manifest indices in lit::SLOTS order for prepared graphical releases only.
+    pub lit_slots: [Option<usize>; 5],
     pub base_color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -107,11 +135,14 @@ pub struct ModelMaterial {
     pub occlusion_texture: Option<usize>,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    /// Поверхность дерева `.rvetree`; `None` у остальных моделей.
+    pub tree: Option<ModelTreeSurface>,
 }
 
 impl Default for ModelMaterial {
     fn default() -> Self {
         Self {
+            lit_slots: [None; 5],
             base_color: [1.0; 3],
             metallic: 0.0,
             roughness: 1.0,
@@ -126,21 +157,33 @@ impl Default for ModelMaterial {
             occlusion_texture: None,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            tree: None,
         }
     }
 }
 
 /// Модель, собранная из всех мешей файла в мировом пространстве сцены.
 ///
-/// `skeleton` и `animations` заданы, если в FBX есть skin или анимационные стеки;
+/// `skeleton` и `animations` заданы, если в файле есть skin или анимационные стеки;
 /// иначе модель статическая, как и раньше.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
+    pub lods: Vec<ModelLod>,
     pub meshes: Vec<ModelMesh>,
     pub textures: Vec<TextureData>,
     pub skeleton: Option<ModelSkeleton>,
     pub animations: Vec<ModelAnimation>,
 }
+
+/// Additional index streams in the same part order as the base model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelLod {
+    pub screen_size: f32,
+    pub parts: Vec<Vec<u32>>,
+}
+
+#[cfg(any(feature = "fbx", feature = "gltf"))]
+mod auto_lod;
 
 impl Model {
     /// Минимальный и максимальный углы bounding box всех вершин.
@@ -239,11 +282,14 @@ impl Error for AssetError {
     }
 }
 
+type ReadHashes = HashMap<String, blake3::Hash>;
+
 /// Каталог ресурсов и загрузка файлов из него.
 #[derive(Clone, Debug)]
 pub struct Assets {
     root: PathBuf,
     resources: Option<ResourceHandle>,
+    read_hashes: Option<Arc<Mutex<ReadHashes>>>,
 }
 
 impl Assets {
@@ -251,6 +297,7 @@ impl Assets {
         Self {
             root: root.into(),
             resources: None,
+            read_hashes: None,
         }
     }
 
@@ -259,6 +306,7 @@ impl Assets {
         Self {
             root: resources.root().to_owned(),
             resources: Some(resources),
+            read_hashes: None,
         }
     }
 
@@ -293,6 +341,14 @@ impl Assets {
         Ok(path)
     }
 
+    /// Inspect the PNG header without allocating the decoded image.
+    pub fn texture_dimensions(&self, asset_path: &str) -> Result<[u32; 2], AssetError> {
+        let path = self.resolve(asset_path)?;
+        require_extension(&path, "png")?;
+        let bytes = self.read_asset_prefix(asset_path, &path, 33)?;
+        png_dimensions(&bytes).map_err(|message| AssetError::Decode { path, message })
+    }
+
     /// Загружает PNG-текстуру и приводит её к RGBA8.
     pub fn load_texture(&self, asset_path: &str) -> Result<TextureData, AssetError> {
         let path = self.resolve(asset_path)?;
@@ -316,12 +372,32 @@ impl Assets {
         decode_hdr(&bytes).map_err(|message| AssetError::Decode { path, message })
     }
 
-    /// Загружает FBX-модель с её PNG-текстурами материалов.
+    /// Загружает модель: FBX, glTF (`.gltf`, `.glb`) или дерево `.rvetree`.
     ///
     /// Внешняя текстура ищется по пути, записанному в FBX относительно файла модели,
     /// а затем по имени файла рядом с моделью. Встроенные в FBX PNG тоже поддерживаются.
+    /// Буферы и изображения glTF читаются только из каталога ресурсов относительно модели.
+    /// Дерево генерируется из параметров файла и не требует features `fbx` и `gltf`.
     pub fn load_model(&self, asset_path: &str) -> Result<Model, AssetError> {
         self.load_model_cancellable(asset_path, &AtomicBool::new(false))
+    }
+
+    /// Like [`Self::load_model_cancellable`], with BLAKE3 hashes of the exact bytes read
+    /// by this load, including external textures and LOD settings. Keys start with `/`.
+    /// Reading different revisions of one file in the same load fails.
+    pub fn load_model_with_hashes(
+        &self,
+        asset_path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(Model, HashMap<String, blake3::Hash>), AssetError> {
+        let hashes = Arc::new(Mutex::new(HashMap::new()));
+        let tracked = Self {
+            read_hashes: Some(hashes.clone()),
+            ..self.clone()
+        };
+        let model = tracked.load_model_cancellable(asset_path, cancel)?;
+        let hashes = std::mem::take(&mut *hashes.lock().unwrap());
+        Ok((model, hashes))
     }
 
     /// Как [`Self::load_model`], но разбор прерывается с [`AssetError::Cancelled`], как только
@@ -332,109 +408,242 @@ impl Assets {
         cancel: &AtomicBool,
     ) -> Result<Model, AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
+        if tree::is_tree(&path) {
+            check_cancel(cancel, &path)?;
+            let tree = tree::parse(&self.read_asset(asset_path, &path)?, &path)?;
+            return tree::build(&tree, &path, self, cancel);
+        }
+        require_model_extension(&path)?;
         check_cancel(cancel, &path)?;
         let bytes = self.read_model_asset(asset_path, &path)?;
+        let virtual_path = virtual_asset_path(asset_path);
         if prebuilt::is_prebuilt_model(&bytes) {
-            load_prebuilt_model(&bytes, &path, &virtual_asset_path(asset_path), self, cancel)
+            let prepared = decode_prebuilt(&bytes, &path)?;
+            return assemble_model(prepared, &path, &virtual_path, self, &|| {
+                cancel.load(Ordering::Relaxed)
+            });
+        }
+        let model = if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                let prepared =
+                    gltf_model::prepare(&bytes, &virtual_path, &path, cancel, &mut |file| {
+                        self.read_source_file(file)
+                    })?;
+                assemble_model(prepared, &path, &virtual_path, self, &|| {
+                    cancel.load(Ordering::Relaxed)
+                })
+            }
+            #[cfg(not(feature = "gltf"))]
+            {
+                Err(unsupported_source(&path, "glTF"))
+            }
         } else {
             #[cfg(feature = "fbx")]
             {
-                load_fbx(&bytes, &virtual_asset_path(asset_path), &path, self, cancel)
+                load_fbx(&bytes, &virtual_path, &path, self, cancel)
             }
             #[cfg(not(feature = "fbx"))]
             {
-                Err(unsupported_fbx(&path))
+                Err(unsupported_source(&path, "FBX"))
             }
+        };
+        #[cfg(any(feature = "fbx", feature = "gltf"))]
+        {
+            let mut model = model?;
+            if let Some(bytes) = self.lod_settings(&virtual_path)? {
+                model.lods = auto_lod::generate(
+                    &bytes,
+                    &path,
+                    model
+                        .meshes
+                        .iter()
+                        .map(|m| (&m.vertices[..], &m.indices[..], m.skin.as_ref())),
+                    cancel,
+                )?;
+            }
+            Ok(model)
+        }
+        #[cfg(not(any(feature = "fbx", feature = "gltf")))]
+        model
+    }
+
+    fn lod_settings(&self, model: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        let file = format!("{model}.lod.toml");
+        match self.read_asset(&file, &self.resolve(&file)?) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if is_missing_texture_candidate(&err) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
-    /// Преобразует FBX в версионированный артефакт готовой модели.
-    #[cfg(feature = "fbx")]
-    pub fn convert_model(&self, asset_path: &str) -> Result<Vec<u8>, AssetError> {
-        let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
-        let bytes = self.read_model_asset(asset_path, &path)?;
-        self.convert_model_from_bytes(asset_path, &bytes)
+    /// Строит модель дерева из параметров в памяти, без файла `.rvetree`.
+    ///
+    /// Результат совпадает с [`Self::load_model`] для сохранённого файла; пользовательские
+    /// текстуры читаются из тех же ресурсов.
+    pub fn build_tree(&self, tree: &TreeAsset) -> Result<Model, AssetError> {
+        tree::build(tree, Path::new("<tree>"), self, &AtomicBool::new(false))
     }
 
-    /// Преобразует переданный снимок FBX в артефакт готовой модели.
-    ///
-    /// Метод позволяет сборщику хешировать и преобразовывать одни и те же байты, не перечитывая
-    /// исходный файл между этими операциями.
-    #[cfg(feature = "fbx")]
+    /// Преобразует FBX или glTF в версионированный артефакт готовой модели.
+    #[cfg(any(feature = "fbx", feature = "gltf"))]
+    pub fn convert_model(&self, asset_path: &str) -> Result<Vec<u8>, AssetError> {
+        self.convert_model_source(&self.read_model_source(asset_path)?)
+    }
+
+    /// Преобразует переданные байты модели в артефакт готовой модели; внешние буферы и JPEG
+    /// glTF читаются с диска.
+    #[cfg(any(feature = "fbx", feature = "gltf"))]
     pub fn convert_model_from_bytes(
         &self,
         asset_path: &str,
         bytes: &[u8],
     ) -> Result<Vec<u8>, AssetError> {
+        self.convert_model_source(&self.model_source_from_bytes(asset_path, bytes.to_vec())?)
+    }
+
+    /// Читает файл модели вместе с внешними файлами, которые попадают внутрь готовой модели.
+    ///
+    /// Снимок позволяет сборщику хешировать и преобразовывать одни и те же байты, не перечитывая
+    /// исходные файлы между этими операциями.
+    pub fn read_model_source(&self, asset_path: &str) -> Result<ModelSource, AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
-        let virtual_path = virtual_asset_path(asset_path);
-        let scene = load_fbx_scene(bytes, &virtual_path, &path)?;
-        let mut meshes = Vec::new();
-        let prepared = prepare_fbx_parts(&scene, &path, &AtomicBool::new(false), |mesh, _| {
-            meshes.push(mesh);
-            Ok(())
-        })?;
-        if meshes.is_empty() && !prepared.has_animation_stacks {
+        require_model_extension(&path)?;
+        let bytes = self.read_model_asset(asset_path, &path)?;
+        self.model_source_from_bytes(asset_path, bytes)
+    }
+
+    /// Как [`Self::read_model_source`], но файл самой модели уже прочитан.
+    pub fn model_source_from_bytes(
+        &self,
+        asset_path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<ModelSource, AssetError> {
+        let path = self.resolve(asset_path)?;
+        require_model_extension(&path)?;
+        let path_in_assets = virtual_asset_path(asset_path);
+        let mut files = Vec::new();
+        if is_gltf(&path) && !prebuilt::is_prebuilt_model(&bytes) {
+            #[cfg(feature = "gltf")]
+            for file in gltf_model::embedded_files(&bytes, &path_in_assets, &path)? {
+                match self.read_source_file(&file.path) {
+                    Ok(bytes) => files.push((file.path, bytes)),
+                    // Изображение может не использоваться ни одним материалом; если оно нужно,
+                    // об отсутствии сообщит преобразование.
+                    Err(error) if !file.required && is_missing_texture_candidate(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            #[cfg(not(feature = "gltf"))]
+            return Err(unsupported_source(&path, "glTF"));
+        }
+        if let Some(settings) = self.lod_settings(&path_in_assets)? {
+            files.push((format!("{path_in_assets}.lod.toml"), settings));
+        }
+        // Повторяющиеся URI дают один файл, порядок не зависит от порядка записей в glTF.
+        files.sort_by(|left: &(String, Vec<u8>), right| left.0.cmp(&right.0));
+        Ok(ModelSource {
+            path: path_in_assets,
+            bytes,
+            files,
+        })
+    }
+
+    /// Преобразует снимок исходных файлов в артефакт готовой модели.
+    #[cfg(any(feature = "fbx", feature = "gltf"))]
+    pub fn convert_model_source(&self, source: &ModelSource) -> Result<Vec<u8>, AssetError> {
+        let path = self.resolve(&source.path)?;
+        let mut prepared = if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                gltf_model::prepare(
+                    &source.bytes,
+                    &source.path,
+                    &path,
+                    &AtomicBool::new(false),
+                    &mut |file| source.file(file, self),
+                )?
+            }
+            #[cfg(not(feature = "gltf"))]
+            {
+                return Err(unsupported_source(&path, "glTF"));
+            }
+        } else {
+            #[cfg(feature = "fbx")]
+            {
+                prepare_fbx(&source.bytes, &source.path, &path)?
+            }
+            #[cfg(not(feature = "fbx"))]
+            {
+                return Err(unsupported_source(&path, "FBX"));
+            }
+        };
+        if prepared.meshes.is_none() && !prepared.has_animation_stacks {
             return Err(AssetError::Decode {
                 path,
                 message: "в модели нет треугольников".to_owned(),
             });
         }
-        let (skeleton, model_animations) = if meshes.is_empty() {
-            (None, Vec::new())
-        } else if let Some(builder) = prepared.skeleton_builder {
-            let animations =
-                animation::bake_model_animations(&builder, &scene).map_err(|message| {
-                    AssetError::Decode {
-                        path: path.clone(),
-                        message,
-                    }
-                })?;
-            (Some(builder.finish()), animations)
-        } else {
-            (None, Vec::new())
-        };
-        let clips = animation::bake_clip_file(
-            &scene,
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("clip"),
-        )
-        .map_err(|message| AssetError::Decode {
-            path: path.clone(),
-            message,
-        })?;
-        prebuilt::encode(&prebuilt::PreparedModel {
-            texture_references: prepared.texture_references,
-            meshes: (!meshes.is_empty()).then_some(meshes),
-            skeleton,
-            model_animations,
-            has_animation_stacks: prepared.has_animation_stacks,
-            clips,
-        })
-        .map_err(|message| AssetError::Decode { path, message })
+        let settings = format!("{}.lod.toml", source.path);
+        if let Some((_, bytes)) = source.files.iter().find(|(name, _)| name == &settings) {
+            prepared.lods = auto_lod::generate(
+                bytes,
+                &path,
+                prepared
+                    .meshes
+                    .iter()
+                    .flatten()
+                    .map(|m| (&m.vertices[..], &m.indices[..], m.skin.as_ref())),
+                &AtomicBool::new(false),
+            )?;
+        }
+        prebuilt::encode(&prepared).map_err(|message| AssetError::Decode { path, message })
     }
 
-    /// Загружает клипы из FBX, в котором нет мешей, например файл Mixamo только с анимацией.
+    /// Загружает клипы файла FBX или glTF; мешей в нём может не быть, например в файле Mixamo
+    /// только с анимацией.
     ///
-    /// Имя клипа — stem файла; если в файле несколько стеков, имя формируется как `stem:stack`.
+    /// Имя клипа — stem файла; если в файле несколько стеков (анимаций glTF), имя
+    /// формируется как `stem:stack`.
     /// Узлы сопоставляются со скелетом модели позже, по именам.
     pub fn load_animations(&self, asset_path: &str) -> Result<Vec<ModelAnimation>, AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
+        if tree::is_tree(&path) {
+            return Err(AssetError::Decode {
+                path,
+                message: "дерево .rvetree не содержит анимаций".to_owned(),
+            });
+        }
+        require_model_extension(&path)?;
         let bytes = self.read_model_asset(asset_path, &path)?;
+        let no_clips = |path| AssetError::Decode {
+            path,
+            message: "нет анимационных стеков с ключами".to_owned(),
+        };
         if prebuilt::is_prebuilt_model(&bytes) {
             let model = decode_prebuilt(&bytes, &path)?;
             if model.clips.is_empty() {
-                return Err(AssetError::Decode {
-                    path,
-                    message: "нет анимационных стеков с ключами".to_owned(),
-                });
+                return Err(no_clips(path));
             }
             return Ok(model.clips);
+        }
+        if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                let clips = gltf_model::clips(
+                    &bytes,
+                    &virtual_asset_path(asset_path),
+                    &path,
+                    &mut |file| self.read_source_file(file),
+                )?;
+                return if clips.is_empty() {
+                    Err(no_clips(path))
+                } else {
+                    Ok(clips)
+                };
+            }
+            #[cfg(not(feature = "gltf"))]
+            return Err(unsupported_source(&path, "glTF"));
         }
         #[cfg(feature = "fbx")]
         {
@@ -450,38 +659,66 @@ impl Assets {
                     message,
                 })?;
             if clips.is_empty() {
-                return Err(AssetError::Decode {
-                    path,
-                    message: "нет анимационных стеков с ключами".to_owned(),
-                });
+                return Err(no_clips(path));
             }
             Ok(clips)
         }
         #[cfg(not(feature = "fbx"))]
         {
-            Err(unsupported_fbx(&path))
+            Err(unsupported_source(&path, "FBX"))
         }
     }
 
-    /// Возвращает внешние PNG-зависимости FBX без декодирования изображений.
+    /// Возвращает внешние PNG, которые модель FBX, glTF или `.rvetree` читает при загрузке.
     ///
-    /// Встроенные изображения пропускаются. Внешние пути возвращаются как
-    /// канонические virtual paths с ведущим `/`, в порядке использования моделью.
+    /// Встроенные изображения, буферы и JPEG glTF пропускаются: они попадают внутрь готовой
+    /// модели, полный список исходных файлов даёт [`Self::model_source_dependencies`]. Внешние
+    /// пути возвращаются как канонические virtual paths с ведущим `/`, в порядке использования
+    /// моделью.
     pub fn model_dependencies(&self, asset_path: &str) -> Result<Vec<String>, AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
+        if !tree::is_tree(&path) {
+            require_model_extension(&path)?;
+        }
         let bytes = self.read_model_asset(asset_path, &path)?;
         self.model_dependencies_from_bytes(asset_path, &bytes)
     }
 
-    /// Возвращает внешние текстурные зависимости для переданного снимка FBX или готовой модели.
+    /// Возвращает внешние файлы, изменение которых меняет модель.
+    ///
+    /// Для glTF это все буферы и изображения из URI, даже отсутствующие на диске: так наблюдатель
+    /// замечает их появление. Для остальных форматов список совпадает с
+    /// [`Self::model_dependencies`].
+    pub fn model_source_dependencies(&self, asset_path: &str) -> Result<Vec<String>, AssetError> {
+        #[cfg(feature = "gltf")]
+        {
+            let path = self.resolve(asset_path)?;
+            if is_gltf(&path) {
+                let bytes = self.read_model_asset(asset_path, &path)?;
+                if !prebuilt::is_prebuilt_model(&bytes) {
+                    return gltf_model::external_files(
+                        &bytes,
+                        &virtual_asset_path(asset_path),
+                        &path,
+                    );
+                }
+            }
+        }
+        self.model_dependencies(asset_path)
+    }
+
+    /// Возвращает внешние текстурные зависимости для переданного снимка FBX, glTF, готовой
+    /// модели или `.rvetree`.
     pub fn model_dependencies_from_bytes(
         &self,
         asset_path: &str,
         bytes: &[u8],
     ) -> Result<Vec<String>, AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
+        if tree::is_tree(&path) {
+            return Ok(tree::parse(bytes, &path)?.dependencies());
+        }
+        require_model_extension(&path)?;
         ensure_model_data_size(bytes, &path, PREBUILT_MODEL_MAX_BYTES)?;
         if prebuilt::is_prebuilt_model(bytes) {
             let model = decode_prebuilt(bytes, &path)?;
@@ -495,6 +732,28 @@ impl Assets {
                 });
             }
             return prebuilt_dependencies(&model, &virtual_asset_path(asset_path), &path, self);
+        }
+        if is_gltf(&path) {
+            #[cfg(feature = "gltf")]
+            {
+                let virtual_path = virtual_asset_path(asset_path);
+                let prepared = gltf_model::prepare(
+                    bytes,
+                    &virtual_path,
+                    &path,
+                    &AtomicBool::new(false),
+                    &mut |file| self.read_source_file(file),
+                )?;
+                if prepared.meshes.is_none() && !prepared.has_animation_stacks {
+                    return Err(AssetError::Decode {
+                        path,
+                        message: "в модели нет треугольников".to_owned(),
+                    });
+                }
+                return prebuilt_dependencies(&prepared, &virtual_path, &path, self);
+            }
+            #[cfg(not(feature = "gltf"))]
+            return Err(unsupported_source(&path, "glTF"));
         }
         #[cfg(feature = "fbx")]
         {
@@ -558,7 +817,7 @@ impl Assets {
         }
         #[cfg(not(feature = "fbx"))]
         {
-            Err(unsupported_fbx(&path))
+            Err(unsupported_source(&path, "FBX"))
         }
     }
 
@@ -569,20 +828,40 @@ impl Assets {
         bytes: &[u8],
     ) -> Result<(), AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
+        require_model_extension(&path)?;
         decode_prebuilt(bytes, &path).map(|_| ())
     }
 
+    /// Читает внешний файл glTF по виртуальному пути.
+    #[cfg(feature = "gltf")]
+    fn read_source_file(&self, asset_path: &str) -> Result<Vec<u8>, AssetError> {
+        let path = self.resolve(asset_path)?;
+        self.read_asset(asset_path, &path)
+    }
+
     fn read_asset(&self, asset_path: &str, path: &Path) -> Result<Vec<u8>, AssetError> {
-        let Some(resources) = &self.resources else {
-            return read_legacy(&self.root, path);
+        let bytes = if let Some(resources) = &self.resources {
+            resources
+                .read_all(asset_path)
+                .and_then(|request| request.wait())
+                .map_err(|error| map_resource_error(path, error))?
+        } else {
+            read_legacy(&self.root, path)?
         };
-        let request = resources
-            .read_all(asset_path)
-            .map_err(|error| map_resource_error(path, error))?;
-        request
-            .wait()
-            .map_err(|error| map_resource_error(path, error))
+        if let Some(hashes) = &self.read_hashes {
+            let hash = blake3::hash(&bytes);
+            let previous = hashes
+                .lock()
+                .unwrap()
+                .insert(virtual_asset_path(asset_path), hash);
+            if previous.is_some_and(|old| old != hash) {
+                return Err(AssetError::Decode {
+                    path: path.to_owned(),
+                    message: "asset changed during model load".into(),
+                });
+            }
+        }
+        Ok(bytes)
     }
 
     fn read_model_asset(&self, asset_path: &str, path: &Path) -> Result<Vec<u8>, AssetError> {
@@ -652,6 +931,46 @@ impl Assets {
     }
 }
 
+/// Снимок исходных файлов модели: сам файл и внешние файлы, байты которых входят в готовую модель.
+///
+/// Внешние PNG в снимок не входят: готовая модель хранит только путь к ним.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSource {
+    path: String,
+    bytes: Vec<u8>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl ModelSource {
+    /// Виртуальный путь модели с ведущим `/`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Байты файла модели.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Настройки LOD, буферы и внешние JPEG glTF: виртуальный путь и байты, по возрастанию пути.
+    pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+    }
+
+    #[cfg(feature = "gltf")]
+    fn file(&self, asset_path: &str, assets: &Assets) -> Result<Vec<u8>, AssetError> {
+        match self.files.iter().find(|(path, _)| path == asset_path) {
+            Some((_, bytes)) => Ok(bytes.clone()),
+            None => Err(AssetError::Io {
+                path: assets.resolve(asset_path)?,
+                error: io::ErrorKind::NotFound.into(),
+            }),
+        }
+    }
+}
+
 fn ensure_model_size(size: u64, path: &Path, limit: usize) -> Result<(), AssetError> {
     if size > limit as u64 {
         return Err(AssetError::Decode {
@@ -685,11 +1004,7 @@ fn ensure_model_data_size(bytes: &[u8], path: &Path, limit: usize) -> Result<(),
 }
 
 fn require_extension(path: &Path, expected: &'static str) -> Result<(), AssetError> {
-    let matches = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected));
-    if matches {
+    if has_extension(path, expected) {
         Ok(())
     } else {
         Err(AssetError::UnsupportedFormat {
@@ -697,6 +1012,29 @@ fn require_extension(path: &Path, expected: &'static str) -> Result<(), AssetErr
             expected,
         })
     }
+}
+
+/// Расширения моделей, которые загружаются из исходного файла или готовой модели.
+fn require_model_extension(path: &Path) -> Result<(), AssetError> {
+    if has_extension(path, "fbx") || is_gltf(path) {
+        Ok(())
+    } else {
+        Err(AssetError::UnsupportedFormat {
+            path: path.to_owned(),
+            expected: "fbx, gltf, glb или rvetree",
+        })
+    }
+}
+
+/// Возвращает `true` для файлов glTF: текстового `.gltf` и двоичного `.glb`.
+fn is_gltf(path: &Path) -> bool {
+    has_extension(path, "gltf") || has_extension(path, "glb")
+}
+
+fn has_extension(path: &Path, expected: &str) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
 
 fn virtual_asset_path(asset_path: &str) -> String {
@@ -782,8 +1120,7 @@ fn read_legacy(root: &Path, path: &Path) -> Result<Vec<u8>, AssetError> {
     fs::read(&path).map_err(|error| AssetError::Io { path, error })
 }
 
-/// Декодирует PNG любого цветового типа и глубины в RGBA8.
-pub fn decode_png(bytes: &[u8]) -> Result<TextureData, String> {
+fn png_decoder(bytes: &[u8]) -> png::Decoder<io::Cursor<&[u8]>> {
     let mut decoder = png::Decoder::new_with_limits(
         io::Cursor::new(bytes),
         png::Limits {
@@ -791,11 +1128,36 @@ pub fn decode_png(bytes: &[u8]) -> Result<TextureData, String> {
         },
     );
     decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder
+}
+
+fn png_header(decoder: &mut png::Decoder<io::Cursor<&[u8]>>) -> Result<[u32; 2], String> {
+    let info = decoder
+        .read_header_info()
+        .map_err(|e| format!("PNG: {e}"))?;
+    (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= PNG_DECODE_LIMIT)
+        .ok_or("PNG RGBA8 exceeds 512 MiB")?;
+    Ok([info.width, info.height])
+}
+
+/// Read and bound the output dimensions without decompressing the pixel stream.
+pub fn png_dimensions(bytes: &[u8]) -> Result<[u32; 2], String> {
+    png_header(&mut png_decoder(bytes))
+}
+
+/// Декодирует PNG любого цветового типа и глубины в RGBA8.
+pub fn decode_png(bytes: &[u8]) -> Result<TextureData, String> {
+    let mut decoder = png_decoder(bytes);
+    png_header(&mut decoder)?;
     let mut reader = decoder
         .read_info()
         .map_err(|error| format!("ошибка PNG: {error}"))?;
     let size = reader
         .output_buffer_size()
+        .filter(|&n| n <= PNG_DECODE_LIMIT)
         .ok_or("PNG слишком велик для памяти")?;
     let mut pixels = vec![0; size];
     let frame = reader
@@ -1113,7 +1475,10 @@ fn write_hdr_pixel(rgb: &mut [f32], index: usize, rgbe: [u8; 4]) {
 }
 
 fn check_cancel(cancel: &AtomicBool, path: &Path) -> Result<(), AssetError> {
-    if cancel.load(Ordering::Relaxed) {
+    check_stopped(&|| cancel.load(Ordering::Relaxed), path)
+}
+fn check_stopped(stop: &dyn Fn() -> bool, path: &Path) -> Result<(), AssetError> {
+    if stop() {
         Err(AssetError::Cancelled {
             path: path.to_owned(),
         })
@@ -1124,12 +1489,12 @@ fn check_cancel(cancel: &AtomicBool, path: &Path) -> Result<(), AssetError> {
 
 fn for_each_cancellable<T>(
     items: impl IntoIterator<Item = T>,
-    cancel: &AtomicBool,
+    cancel: &dyn Fn() -> bool,
     path: &Path,
     mut visit: impl FnMut(T) -> Result<(), AssetError>,
 ) -> Result<(), AssetError> {
     for item in items {
-        check_cancel(cancel, path)?;
+        check_stopped(cancel, path)?;
         visit(item)?;
     }
     Ok(())
@@ -1145,6 +1510,7 @@ fn load_fbx(
 ) -> Result<Model, AssetError> {
     let scene = load_fbx_scene_cancellable(bytes, virtual_path, path, cancel)?;
     let mut model = Model {
+        lods: Vec::new(),
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: None,
@@ -1158,7 +1524,7 @@ fn load_fbx(
             assets,
             model: &mut model,
             texture_cache: &mut texture_cache,
-            cancel,
+            cancel: &|| cancel.load(Ordering::Relaxed),
         };
         prepare_fbx_parts(&scene, path, cancel, |mesh, references| {
             check_cancel(cancel, path)?;
@@ -1168,6 +1534,7 @@ fn load_fbx(
                 indices: mesh.indices,
                 material,
                 skin: mesh.skin,
+                tree: None,
             });
             Ok(())
         })?
@@ -1189,6 +1556,53 @@ fn load_fbx(
         model.skeleton = Some(builder.finish());
     }
     Ok(model)
+}
+
+/// Готовит FBX для записи в RVEMODEL: те же части, что даёт потоковая загрузка, и клипы файла.
+#[cfg(feature = "fbx")]
+fn prepare_fbx(
+    bytes: &[u8],
+    virtual_path: &str,
+    path: &Path,
+) -> Result<prebuilt::PreparedModel, AssetError> {
+    let scene = load_fbx_scene(bytes, virtual_path, path)?;
+    let mut meshes = Vec::new();
+    let prepared = prepare_fbx_parts(&scene, path, &AtomicBool::new(false), |mesh, _| {
+        meshes.push(mesh);
+        Ok(())
+    })?;
+    let (skeleton, model_animations) = if meshes.is_empty() {
+        (None, Vec::new())
+    } else if let Some(builder) = prepared.skeleton_builder {
+        let animations = animation::bake_model_animations(&builder, &scene).map_err(|message| {
+            AssetError::Decode {
+                path: path.to_owned(),
+                message,
+            }
+        })?;
+        (Some(builder.finish()), animations)
+    } else {
+        (None, Vec::new())
+    };
+    let clips = animation::bake_clip_file(
+        &scene,
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("clip"),
+    )
+    .map_err(|message| AssetError::Decode {
+        path: path.to_owned(),
+        message,
+    })?;
+    Ok(prebuilt::PreparedModel {
+        lods: Vec::new(),
+        texture_references: prepared.texture_references,
+        meshes: (!meshes.is_empty()).then_some(meshes),
+        skeleton,
+        model_animations,
+        has_animation_stacks: prepared.has_animation_stacks,
+        clips,
+    })
 }
 
 #[cfg(feature = "fbx")]
@@ -1360,22 +1774,22 @@ fn decode_prebuilt(bytes: &[u8], path: &Path) -> Result<prebuilt::PreparedModel,
     })
 }
 
-#[cfg(not(feature = "fbx"))]
-fn unsupported_fbx(path: &Path) -> AssetError {
+#[cfg(not(all(feature = "fbx", feature = "gltf")))]
+fn unsupported_source(path: &Path, format: &str) -> AssetError {
     AssetError::Decode {
         path: path.to_owned(),
-        message: "FBX не поддерживается этой сборкой; соберите релиз через rve-build".to_owned(),
+        message: format!("{format} не поддерживается этой сборкой; соберите релиз через rve-build"),
     }
 }
 
-fn load_prebuilt_model(
-    bytes: &[u8],
+/// Собирает модель из подготовленных данных: одинаково для готовой модели и glTF.
+fn assemble_model(
+    prepared: prebuilt::PreparedModel,
     path: &Path,
     virtual_path: &str,
     assets: &Assets,
-    cancel: &AtomicBool,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Model, AssetError> {
-    let prepared = decode_prebuilt(bytes, path)?;
     let Some(meshes) = prepared.meshes else {
         return Err(AssetError::Decode {
             path: path.to_owned(),
@@ -1383,6 +1797,7 @@ fn load_prebuilt_model(
         });
     };
     let mut model = Model {
+        lods: prepared.lods,
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: prepared.skeleton,
@@ -1406,6 +1821,7 @@ fn load_prebuilt_model(
                 indices: mesh.indices,
                 material,
                 skin: mesh.skin,
+                tree: None,
             });
             Ok(())
         })?;
@@ -1460,13 +1876,13 @@ fn prebuilt_dependencies(
 }
 
 /// Битовый ключ вершины: позиция, нормаль, UV, tangent, веса и индексы суставов.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 type VertexKey = [u32; 20];
 
 /// Собирает часть меша из углов треугольников, объединяя углы с побитово равными
 /// итоговыми атрибутами. Порядок треугольников и вершин в них сохраняется, поэтому
 /// швы UV/нормалей и skinning остаются отдельными вершинами.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 struct MeshPartBuilder {
     vertices: Vec<ModelVertex>,
     skin: Option<ModelSkin>,
@@ -1474,7 +1890,7 @@ struct MeshPartBuilder {
     lookup: HashMap<VertexKey, u32>,
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 impl MeshPartBuilder {
     fn new(corner_capacity: usize, skinned: bool) -> Self {
         Self {
@@ -1538,6 +1954,7 @@ impl MeshPartBuilder {
             indices: self.indices,
             material,
             skin: self.skin,
+            tree: None,
         }
     }
 }
@@ -1546,13 +1963,13 @@ impl MeshPartBuilder {
 ///
 /// Зеркальный узел переставляет вершины грани так же, как [`MeshPartBuilder::finish`],
 /// поэтому знак `w` соответствует winding, который увидит renderer.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 struct MikkGeometry<'a> {
     corners: &'a mut [ModelVertex],
     mirrored: bool,
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 impl MikkGeometry<'_> {
     /// Индекс угла части для вершины `vert` грани `face` в итоговом порядке.
     fn corner(&self, face: usize, vert: usize) -> usize {
@@ -1565,7 +1982,7 @@ impl MikkGeometry<'_> {
     }
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 impl Geometry for MikkGeometry<'_> {
     fn num_faces(&self) -> usize {
         self.corners.len() / 3
@@ -1585,7 +2002,7 @@ impl Geometry for MikkGeometry<'_> {
 
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
         // Загрузчик хранит uv.y = 1 − v; MikkTSpace должен получить исходный v,
-        // иначе знак `w` инвертируется. Возврат через 1 − (1 − v) ошибается не больше ulp.
+        // направленный вверх, иначе знак `w` инвертируется. Возврат через 1 − (1 − v) ошибается не больше ulp.
         let [u, v] = self.corners[self.corner(face, vert)].uv;
         [u, 1.0 - v]
     }
@@ -1599,7 +2016,7 @@ impl Geometry for MikkGeometry<'_> {
 /// Tangent из слоёв файла: `tangent` ортогонализуется к нормали, `w` выбирает сторону `bitangent`.
 ///
 /// Нулевой tangent или bitangent, лежащий в плоскости tangent и нормали, даёт `[0, 0, 0, 0]`.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 fn tangent_from_layers(normal: [f32; 3], tangent: [f32; 3], bitangent: [f32; 3]) -> [f32; 4] {
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let along_normal = dot(tangent, normal);
@@ -1657,7 +2074,7 @@ struct ModelMaterialLoader<'a> {
     assets: &'a Assets,
     model: &'a mut Model,
     texture_cache: &'a mut ModelTextureCache,
-    cancel: &'a AtomicBool,
+    cancel: &'a dyn Fn() -> bool,
 }
 
 #[cfg(feature = "fbx")]
@@ -1809,6 +2226,8 @@ fn material_recipe(
             invert,
             transparency_scale,
         }),
+        normal_scale: 1.0,
+        alpha: prebuilt::AlphaRecipe::Auto,
     })
 }
 
@@ -1840,6 +2259,8 @@ fn default_material_recipe() -> prebuilt::MaterialRecipe {
         emissive_source: None,
         occlusion_source: None,
         opacity_source: None,
+        normal_scale: 1.0,
+        alpha: prebuilt::AlphaRecipe::Auto,
     }
 }
 
@@ -1908,36 +2329,44 @@ impl ModelMaterialLoader<'_> {
             .occlusion_source
             .map(|source| self.load_texture(source, texture_references))
             .transpose()?;
-        let has_transparent_base_alpha = base_color_texture.is_some_and(|index| {
-            self.model.textures[index]
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| pixel[3] < 255)
-        });
+        let alpha_mode = match recipe.alpha {
+            prebuilt::AlphaRecipe::Explicit(mode) => mode,
+            prebuilt::AlphaRecipe::Auto => {
+                let has_transparent_base_alpha = base_color_texture.is_some_and(|index| {
+                    self.model.textures[index]
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] < 255)
+                });
+                if recipe.opacity < 1.0
+                    || recipe.opacity_source.is_some()
+                    || has_transparent_base_alpha
+                {
+                    ModelAlphaMode::Blend
+                } else {
+                    ModelAlphaMode::Opaque
+                }
+            }
+        };
         Ok(ModelMaterial {
+            lit_slots: [None; 5],
             base_color: recipe.base_color,
             metallic: recipe.metallic,
             roughness: recipe.roughness,
             emissive: recipe.emissive,
             opacity: recipe.opacity,
-            alpha_mode: if recipe.opacity < 1.0
-                || recipe.opacity_source.is_some()
-                || has_transparent_base_alpha
-            {
-                ModelAlphaMode::Blend
-            } else {
-                ModelAlphaMode::Opaque
-            },
+            alpha_mode,
             double_sided: recipe.double_sided,
             base_color_texture,
             metallic_roughness_texture,
             normal_texture,
             emissive_texture,
             occlusion_texture,
-            normal_scale: 1.0,
+            normal_scale: recipe.normal_scale,
             occlusion_strength: recipe.occlusion_strength,
+            tree: None,
         })
     }
 
@@ -1946,7 +2375,7 @@ impl ModelMaterialLoader<'_> {
         source_id: usize,
         texture_references: &[prebuilt::TextureReference],
     ) -> Result<usize, AssetError> {
-        check_cancel(self.cancel, self.model_path)?;
+        check_stopped(self.cancel, self.model_path)?;
         if let Some(&index) = self.texture_cache.loaded_textures.get(&source_id) {
             return Ok(index);
         }
@@ -2217,6 +2646,13 @@ fn load_texture_reference(
                 message: format!("встроенная текстура {name:?}: {message}"),
             })
         }
+        #[cfg(feature = "gltf")]
+        prebuilt::TextureReference::Jpeg { name, bytes } => {
+            gltf_model::decode_jpeg(bytes).map_err(|message| AssetError::Decode {
+                path: model.to_owned(),
+                message: format!("текстура {name:?}: {message}"),
+            })
+        }
         prebuilt::TextureReference::External {
             filename,
             relative_filename,
@@ -2388,7 +2824,7 @@ fn normalize_texture_reference(model: &str, reference: &str, rooted: bool) -> Op
     Some(components.join("/"))
 }
 
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 fn normalize([x, y, z]: [f32; 3]) -> [f32; 3] {
     let length = (x * x + y * y + z * z).sqrt();
     if length > 0.0 && length.is_finite() {
@@ -2402,20 +2838,19 @@ fn normalize([x, y, z]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetError, Assets, ExternalTextureSource, HdrImageData, Model, ModelMaterial, ModelMesh,
-        ModelVertex, TextureData, TextureResolveContext, decode_hdr, decode_png,
-        ensure_model_data_size, ensure_model_size_if_prebuilt, for_each_cancellable,
-        is_missing_texture_candidate, map_resource_error, pack_metallic_roughness,
-        resolve_external_texture_source, texture_candidates,
+        AssetError, Assets, ExternalTextureSource, HdrImageData, Model, ModelAlphaMode,
+        ModelMaterial, ModelMesh, ModelTreeKind, ModelTreeSurface, ModelVertex, TextureData,
+        TextureResolveContext, decode_hdr, decode_png, ensure_model_data_size,
+        ensure_model_size_if_prebuilt, for_each_cancellable, is_missing_texture_candidate,
+        map_resource_error, pack_metallic_roughness, resolve_external_texture_source,
+        texture_candidates,
     };
     #[cfg(feature = "fbx")]
-    use super::{
-        MeshPartBuilder, ModelAlphaMode, normalize, supports_metallic_roughness,
-        tangent_from_layers,
-    };
+    use super::{MeshPartBuilder, normalize, supports_metallic_roughness, tangent_from_layers};
     use engine_files::VirtualPath;
     use engine_pak::{ArchiveId, ArchiveWriter, BlobId, WriterOptions};
     use engine_resources::{ResourceConfig, ResourceError, ResourceErrorKind, ResourceSystem};
+    use engine_tree::TreeAsset;
     use std::fs;
     use std::io::{self, Cursor};
     use std::path::{Path, PathBuf};
@@ -3030,6 +3465,29 @@ mod tests {
     }
 
     #[test]
+    fn oversized_png_headers_are_rejected_before_allocating_pixels() {
+        for (color, width) in [
+            (png::ColorType::Grayscale, 16384),
+            (png::ColorType::Rgb, 12288),
+        ] {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, width, width);
+            encoder.set_color(color);
+            drop(encoder.write_header().unwrap());
+            bytes.truncate(33);
+            assert!(super::png_dimensions(&bytes).unwrap_err().contains("RGBA8"));
+            assert!(decode_png(&bytes).unwrap_err().contains("RGBA8"));
+        }
+    }
+
+    #[test]
+    fn size_probe_needs_only_ihdr_but_decode_requires_pixels() {
+        let bytes = rgba_png();
+        assert_eq!(super::png_dimensions(&bytes[..33]).unwrap(), [2, 1]);
+        assert!(decode_png(&bytes[..33]).is_err());
+    }
+
+    #[test]
     fn invalid_png_bytes_report_a_decode_error() {
         assert!(decode_png(b"not a png").is_err());
         let truncated = rgba_png();
@@ -3610,6 +4068,41 @@ mod tests {
 
     #[cfg(feature = "fbx")]
     #[test]
+    fn model_hashes_cover_only_files_used_by_this_load() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = TempAssets::new("model-hashes");
+        let fbx = quad_fbx(Some("../texture/paint.png"));
+        let png = rgba_png();
+        let lod = b"[[levels]]\nscreen_size=0.5\nratio=0.5\nmax_error=0.1";
+        temp.write("model/test.fbx", fbx.as_bytes());
+        temp.write("model/test.fbx.lod.toml", lod);
+        temp.write("model/paint.png", b"unused fallback");
+        temp.write("texture/paint.png", &png);
+        let assets = temp.assets();
+        let cancel = AtomicBool::new(false);
+        let (model, hashes) = assets
+            .load_model_with_hashes("model/test.fbx", &cancel)
+            .unwrap();
+        assert_eq!(model, assets.load_model("/model/test.fbx").unwrap());
+        assert_eq!(
+            hashes,
+            HashMap::from([
+                ("/model/test.fbx".into(), blake3::hash(fbx.as_bytes())),
+                ("/model/test.fbx.lod.toml".into(), blake3::hash(lod)),
+                ("/texture/paint.png".into(), blake3::hash(&png)),
+            ])
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            assets.load_model_with_hashes("model/test.fbx", &cancel),
+            Err(AssetError::Cancelled { .. })
+        ));
+    }
+
+    #[cfg(feature = "fbx")]
+    #[test]
     fn fbx_texture_is_loaded_relative_to_the_model_or_by_file_name() {
         let temp = TempAssets::new("textured");
         temp.write(
@@ -3929,6 +4422,26 @@ mod tests {
                 error
                     .to_string()
                     .contains("FBX не поддерживается этой сборкой")
+            );
+        }
+    }
+
+    #[cfg(not(feature = "gltf"))]
+    #[test]
+    fn gltf_bytes_report_a_clear_error_without_the_feature() {
+        let temp = TempAssets::new("no-gltf");
+        temp.write("unsupported.gltf", b"{}");
+        let assets = temp.assets();
+        for error in [
+            assets.load_model("/unsupported.gltf").unwrap_err(),
+            assets.load_animations("/unsupported.gltf").unwrap_err(),
+            assets.model_dependencies("/unsupported.gltf").unwrap_err(),
+        ] {
+            assert!(matches!(error, AssetError::Decode { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("glTF не поддерживается этой сборкой")
             );
         }
     }
@@ -4870,8 +5383,10 @@ mod tests {
             indices: vec![0, 1, 2],
             material: ModelMaterial::default(),
             skin: None,
+            tree: None,
         };
         let model = Model {
+            lods: Vec::new(),
             meshes: vec![
                 mesh([[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 3.0]]),
                 mesh([[-1.0, 0.0, 0.0], [0.0, -2.0, 0.0], [0.0, 0.0, -3.0]]),
@@ -4882,12 +5397,195 @@ mod tests {
         };
         assert_eq!(model.bounds(), Some(([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0])));
         let empty = Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: None,
             animations: Vec::new(),
         };
         assert_eq!(empty.bounds(), None);
+    }
+
+    #[test]
+    fn trees_load_from_files_resources_and_archives_like_from_memory() {
+        let mut tree = TreeAsset::default();
+        tree.leaves.texture = Some("/texture/leaf.png".to_owned());
+        let source = tree.to_toml().unwrap();
+        let loose = TempAssets::new("tree-loose");
+        loose.write("model/oak.rvetree", source.as_bytes());
+        loose.write("texture/leaf.png", &rgba_png());
+        let expected = loose.assets().load_model("/model/oak.rvetree").unwrap();
+        assert_eq!(loose.assets().build_tree(&tree).unwrap(), expected);
+        let (_loose_system, assets) = loose.resource_assets();
+        assert_eq!(assets.load_model("model/oak.rvetree").unwrap(), expected);
+
+        let packed = TempAssets::new("tree-packed");
+        write_archive(
+            &packed.root,
+            "assets.rvepak",
+            &[
+                ("model/oak.rvetree", source.as_bytes()),
+                ("texture/leaf.png", &rgba_png()),
+            ],
+        );
+        let (_packed_system, assets) = packed.resource_assets();
+        assert_eq!(assets.load_model("/model/oak.rvetree").unwrap(), expected);
+        assert_eq!(
+            assets.model_dependencies("/model/oak.rvetree").unwrap(),
+            ["/texture/leaf.png"]
+        );
+
+        let [bark, leaves] = expected.meshes.as_slice() else {
+            panic!("ожидались кора и листья");
+        };
+        for mesh in [bark, leaves] {
+            assert_eq!(mesh.tree.as_ref().unwrap().len(), mesh.vertices.len());
+            assert!(mesh.skin.is_none());
+        }
+        assert_eq!(bark.material.alpha_mode, ModelAlphaMode::Opaque);
+        assert_eq!(bark.material.base_color, tree.bark.color);
+        assert_eq!(bark.material.base_color_texture, Some(0));
+        assert_eq!(bark.material.normal_texture, Some(1));
+        assert_eq!(
+            bark.material.tree,
+            Some(ModelTreeSurface {
+                fall: None,
+                kind: ModelTreeKind::Bark,
+                pixelated: false,
+                translucency: 0.0,
+            })
+        );
+        assert_eq!(
+            leaves.material.alpha_mode,
+            ModelAlphaMode::Mask { cutoff: 0.5 }
+        );
+        assert!(leaves.material.double_sided);
+        assert_eq!(leaves.material.base_color_texture, Some(2));
+        assert_eq!(
+            leaves.material.tree,
+            Some(ModelTreeSurface {
+                fall: None,
+                kind: ModelTreeKind::Leaves,
+                pixelated: false,
+                translucency: tree.leaves.translucency,
+            })
+        );
+        assert_eq!(expected.textures.len(), 3);
+        assert_eq!(expected.textures[2].rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn falling_cards_follow_the_leaf_texture_source() {
+        let temp = TempAssets::new("falling-leaves");
+        temp.write("leaf.png", &rgba_png());
+        let mut tree = TreeAsset::default();
+        tree.leaves.falling = true;
+        tree.leaves.fall_rate = 4.0;
+        tree.leaves.lifetime = 6.0;
+        tree.leaves.collisions = false;
+        for texture in [None, Some("/leaf.png".to_string())] {
+            tree.leaves.texture = texture;
+            let model = temp.assets().build_tree(&tree).unwrap();
+            assert!(model.meshes[0].material.tree.unwrap().fall.is_none());
+            let settings = model.meshes[1].material.tree.unwrap().fall.unwrap();
+            assert_eq!(settings.atlas, tree.leaves.texture.is_none());
+            assert_eq!(
+                (settings.rate, settings.lifetime, settings.collisions),
+                (4., 6., false)
+            );
+        }
+    }
+
+    #[test]
+    fn tree_presets_build_and_custom_bark_replaces_the_procedural_normal_map() {
+        let temp = TempAssets::new("tree-presets");
+        temp.write("texture/bark.png", &rgba_png());
+        for preset in engine_tree::presets() {
+            let model = temp.assets().build_tree(&preset.tree).unwrap();
+            assert_eq!(model.meshes.len(), 2, "{}", preset.name);
+            let pixelated = preset.tree.style == engine_tree::TreeStyle::Ps1;
+            for mesh in &model.meshes {
+                let surface = mesh.material.tree.unwrap();
+                assert_eq!(surface.pixelated, pixelated, "{}", preset.name);
+            }
+            assert_eq!(
+                model.meshes[0].material.normal_texture.is_none(),
+                pixelated,
+                "{}",
+                preset.name
+            );
+        }
+
+        let mut tree = TreeAsset::default();
+        tree.bark.texture = Some("/texture/bark.png".to_owned());
+        let model = temp.assets().build_tree(&tree).unwrap();
+        assert_eq!(model.meshes[0].material.normal_texture, None);
+        tree.bark.normal_texture = Some("/texture/bark.png".to_owned());
+        let model = temp.assets().build_tree(&tree).unwrap();
+        assert_eq!(model.meshes[0].material.normal_texture, Some(1));
+
+        // Без ствола и веток кора пропускается, листья становятся первой частью.
+        let mut tree = TreeAsset::default();
+        tree.trunk.height = 0.0;
+        tree.branches.clear();
+        let model = temp.assets().build_tree(&tree).unwrap();
+        assert_eq!(model.meshes.len(), 1);
+        assert_eq!(
+            model.meshes[0].material.tree.unwrap().kind,
+            ModelTreeKind::Leaves
+        );
+    }
+
+    #[test]
+    fn tree_errors_name_the_file_and_the_reason() {
+        use std::sync::atomic::AtomicBool;
+
+        let temp = TempAssets::new("tree-errors");
+        let assets = temp.assets();
+        for (name, source, reason) in [
+            ("range", "version = 1\n[trunk]\nheight = 99", "trunk.height"),
+            ("field", "version = 1\nsize = 1", "size"),
+            ("version", "version = 7", "version 7"),
+            (
+                "complex",
+                "version = 1\n[foliage]\nleaf_size = 0.02\ncluster_radius = 10",
+                "too complex",
+            ),
+        ] {
+            temp.write(&format!("{name}.rvetree"), source.as_bytes());
+            let error = assets.load_model(&format!("/{name}.rvetree")).unwrap_err();
+            assert!(matches!(error, AssetError::Decode { .. }), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(&format!("{name}.rvetree")), "{message}");
+            assert!(message.contains(reason), "{message}");
+        }
+        temp.write("binary.rvetree", &[0xff, 0xfe]);
+        assert!(matches!(
+            assets.model_dependencies("/binary.rvetree"),
+            Err(AssetError::Decode { .. })
+        ));
+
+        temp.write("tree.rvetree", b"version = 1");
+        let error = assets.load_animations("/tree.rvetree").unwrap_err();
+        assert!(
+            error.to_string().contains("не содержит анимаций"),
+            "{error}"
+        );
+        let error = assets
+            .load_model_cancellable("/tree.rvetree", &AtomicBool::new(true))
+            .unwrap_err();
+        assert!(matches!(error, AssetError::Cancelled { .. }), "{error}");
+
+        temp.write(
+            "missing.rvetree",
+            b"version = 1\n[bark]\ntexture = \"/none.png\"",
+        );
+        assert_eq!(
+            assets.model_dependencies("/missing.rvetree").unwrap(),
+            ["/none.png"]
+        );
+        let error = assets.load_model("/missing.rvetree").unwrap_err();
+        assert!(error.to_string().contains("none.png"), "{error}");
     }
 
     #[test]
@@ -4936,14 +5634,15 @@ mod tests {
         let path = Path::new("ready.fbx");
         let cancel = AtomicBool::new(false);
         let mut visited = Vec::new();
-        let error = for_each_cancellable([0, 1], &cancel, path, |part| {
-            visited.push(part);
-            if part == 0 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            Ok(())
-        })
-        .unwrap_err();
+        let error =
+            for_each_cancellable([0, 1], &|| cancel.load(Ordering::Relaxed), path, |part| {
+                visited.push(part);
+                if part == 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .unwrap_err();
         assert_eq!(visited, [0]);
         assert!(matches!(error, AssetError::Cancelled { .. }));
 
@@ -4951,6 +5650,7 @@ mod tests {
         let assets = temp.assets();
         let cancel = AtomicBool::new(true);
         let mut model = Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: None,
@@ -4963,7 +5663,7 @@ mod tests {
             assets: &assets,
             model: &mut model,
             texture_cache: &mut texture_cache,
-            cancel: &cancel,
+            cancel: &|| cancel.load(Ordering::Relaxed),
         };
         let references = [super::prebuilt::TextureReference::Embedded {
             name: "texture.png".to_owned(),

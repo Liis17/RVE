@@ -366,14 +366,14 @@ mod tests {
     fn reject_can_echo_a_foreign_version_header() {
         let datagram = reject_datagram_as(
             2,
-            "версия сетевого протокола не совпадает: сервер 3, клиент 2",
+            "версия сетевого протокола не совпадает: сервер 4, клиент 2",
         );
         let (version, header) = Header::decode_any(&datagram).unwrap();
         assert_eq!(version, 2);
         assert_eq!(header.kind, Kind::Reject);
         assert_eq!(
             parse_reject(&datagram[HEADER_LEN..]),
-            "версия сетевого протокола не совпадает: сервер 3, клиент 2"
+            "версия сетевого протокола не совпадает: сервер 4, клиент 2"
         );
         assert!(
             Header::decode(&datagram).is_none(),

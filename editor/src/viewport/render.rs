@@ -1,35 +1,39 @@
 //! Подготовка кадра сцены: GPU-кэш ресурсов и команды отрисовки.
 
+pub mod thumbnail;
 use crate::asset_watch::AssetChanges;
 use crate::console::ConsoleLog;
 use crate::materials::MaterialLibrary;
-use crate::project::OpenProject;
+use crate::project::{OpenProject, read_resource_text};
 use crate::scene_edit::EditorScene;
 use crate::state::{MaterialPreviewPrimitive, SceneMaterialDrag};
 use crate::terrain_edit::{EditorTerrain, EditorTerrains, MAX_TERRAIN_CHUNKS, TerrainRegistryId};
 use crate::viewport::animation::{
     AnimationPreview, EditorAnimation, PreviewStatus, project_preview_bridge,
 };
+use crate::viewport::billboards::{BillboardCache, Loaded};
 use crate::viewport::image_loader::{DecodedImage, ImageKind, ImageLoader};
 use crate::viewport::model_loader::ModelLoader;
 use crate::viewport::placement::{PlacementCache, PlacementPreview};
 use engine_animation::{AnimationBridge, PaletteRemap};
-use engine_assets::{Assets, Model, ModelAlphaMode, ModelSkeleton, TextureData, decode_png};
+use engine_assets::{Assets, Model, ModelSkeleton, decode_png};
 use engine_files::VirtualPath;
 use engine_render::AlphaMode;
 use engine_render::{
     AntiAliasing as RenderAntiAliasing, DebugView, DirectionalLight, DrawCommand, EnvironmentId,
     EnvironmentSource, Exposure, FogVolume, Frame, FrameCamera, FrameEnvironment, LocalLight,
     LocalLightShadow, LocalLightShadowMatrices, Material, MaterialId, MeshId, NormalMipChain,
-    ParticleEmitterFrame, ParticleEmitterId, PostProcess, ProceduralSky, RenderError, Renderer,
-    SHADOW_MAP_RESOLUTION, ShaderId, SkinBinding, SkinId, SkinVertex, SurfaceLighting,
-    SurfaceShaderSource, TerrainChunkData, TerrainFrame, TerrainId, TextureColorSpace, TextureId,
-    TextureRole, Tonemapper as RenderTonemapper, Vertex, ViewSettings, ViewportId,
+    ParticleEmitterFrame, ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess,
+    ProbeDraw, ProceduralSky, ReflectionProbe, RenderError, Renderer, SHADOW_MAP_RESOLUTION,
+    ShaderId, SkinBinding, SkinId, SurfaceLighting, SurfaceShaderSource, TerrainChunkData,
+    TerrainFrame, TerrainId, TextureColorSpace, TextureId, TextureRole,
+    Tonemapper as RenderTonemapper, TreeSurface, Vertex, ViewSettings, ViewportId,
 };
 use engine_render::{
     ColorLutId, SCREEN_SHADER_PARAM_COUNT, ScreenShaderId, ScreenShaderPass, ScreenShaderStage,
     ScreenShaders,
 };
+use engine_resources::ResourceHandle;
 use engine_scene::camera::Camera;
 use engine_scene::document::{LodGroup, MaterialOverride, MeshRenderer};
 use engine_scene::light::{
@@ -39,16 +43,19 @@ use engine_scene::world::ObjectHandle;
 use engine_scene::world::ParticleCommand;
 use engine_scene::{
     AntiAliasing, CameraSettings, EnvironmentState, LightState, LocalLightState, LodSelector,
-    MaterialAlphaMode, MaterialAsset, MeshInstance, ParticleEmitterComponent,
+    LodSphere, MaterialAlphaMode, MaterialAsset, MeshInstance, ParticleEmitterComponent,
     ResolvedMaterialAsset, SceneFrame, ShaderAsset, ShaderColorSpace, ShaderPropertyKind,
-    TerrainInstance, Tonemapper, World,
+    TerrainInstance, Tonemapper, ViewEye, ViewOrigin, World, WorldCamera, WorldObject, WorldPoint,
 };
 use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
+use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
+use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
 use engine_scene_render::{
-    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps, particle_emitter_desc,
-    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,
-    terrain_render_desc,
+    ParticleCommandQueue, PlacedModel, TerrainChunkBuffers, TerrainImage, TerrainLayerImages,
+    TerrainLayerMaps, create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
+    particle_emitter_desc, terrain_chunk_data, terrain_layer_maps, terrain_publish_group,
+    terrain_publish_regions, terrain_render_desc,
 };
 use engine_terrain::{ChunkCoord, Terrain};
 use glam::{Mat3, Mat4, Vec3};
@@ -60,9 +67,10 @@ use std::time::{Duration, Instant};
 const GRID_HALF_CELLS: f32 = 2000.0;
 const GRID_FADE_END: f32 = 100.0;
 
-struct GpuModel {
-    bounds: Option<([f32; 3], [f32; 3])>,
-    meshes: Vec<(MeshId, Material, MaterialId)>,
+pub(super) struct GpuModel {
+    lod_thresholds: Vec<f32>,
+    pub(super) bounds: Option<([f32; 3], [f32; 3])>,
+    pub(super) meshes: Vec<(MeshId, Material, MaterialId)>,
     textures: Vec<TextureId>,
     /// Меши созданы со скином: модель имеет скелет.
     skinned: bool,
@@ -104,7 +112,74 @@ struct GpuSurfaceShader {
     id: ShaderId,
 }
 
-type TerrainResources<Id> = HashMap<(TerrainRegistryId, u64), GpuTerrain<Id>>;
+type TerrainKey = (TerrainRegistryId, u64);
+struct TerrainUpload<Id> {
+    revision: u64,
+    resource: Option<(Id, u32)>,
+    remaining: BTreeSet<ChunkCoord>,
+    total: usize,
+    started: Instant,
+    max_batch: Duration,
+}
+struct TerrainResources<Id> {
+    visible: HashMap<TerrainKey, GpuTerrain<Id>>,
+    uploads: HashMap<TerrainKey, TerrainUpload<Id>>,
+    retired: HashMap<TerrainKey, Vec<(Id, u32)>>,
+    external_capacity: HashMap<TerrainKey, u32>,
+    exact_capacity: bool,
+    suspended: Option<TerrainKey>,
+}
+impl<Id> Default for TerrainResources<Id> {
+    fn default() -> Self {
+        Self {
+            visible: HashMap::new(),
+            uploads: HashMap::new(),
+            retired: HashMap::new(),
+            external_capacity: HashMap::new(),
+            exact_capacity: false,
+            suspended: None,
+        }
+    }
+}
+impl<Id> TerrainResources<Id> {
+    fn compression_target(&self, key: TerrainKey, entry: &EditorTerrain) -> Option<Id>
+    where
+        Id: Copy,
+    {
+        let gpu = self.get(&key)?;
+        (self.suspended != Some(key)
+            && entry.render_error().is_none()
+            && !entry.manifest_render_dirty()
+            && !self.uploads.contains_key(&key))
+        .then_some(gpu.id)
+    }
+
+    fn needs_redraw(&self) -> bool {
+        !self.uploads.is_empty() || self.retired.values().any(|retired| !retired.is_empty())
+    }
+    fn awaits_creation(&self) -> bool {
+        self.uploads
+            .values()
+            .any(|upload| upload.resource.is_none())
+    }
+    /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
+    fn upload_progress(&self, key: TerrainKey) -> Option<(usize, usize, bool)> {
+        self.uploads
+            .get(&key)
+            .map(|u| (u.total - u.remaining.len(), u.total, u.resource.is_none()))
+    }
+}
+impl<Id> std::ops::Deref for TerrainResources<Id> {
+    type Target = HashMap<TerrainKey, GpuTerrain<Id>>;
+    fn deref(&self) -> &Self::Target {
+        &self.visible
+    }
+}
+impl<Id> std::ops::DerefMut for TerrainResources<Id> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.visible
+    }
+}
 
 struct GpuTerrain<Id> {
     id: Id,
@@ -119,12 +194,13 @@ struct GpuTerrain<Id> {
 trait TerrainResourcePublisher {
     type Id: Copy;
 
+    /// `None` while resources are prepared in the background; the caller asks again.
     fn create(
         &mut self,
         entry: &EditorTerrain,
         capacity: u32,
         log: &mut ConsoleLog,
-    ) -> Result<Self::Id, RenderError>;
+    ) -> Result<Option<Self::Id>, RenderError>;
     fn publish(
         &mut self,
         id: Self::Id,
@@ -133,6 +209,7 @@ trait TerrainResourcePublisher {
     ) -> Result<(), RenderError>;
     fn free_slots(&mut self, id: Self::Id) -> Result<usize, RenderError>;
     fn destroy(&mut self, id: Self::Id) -> Result<(), RenderError>;
+    fn allocated(&self, id: Self::Id) -> bool;
 }
 
 fn terrain_capacity(chunk_count: usize) -> u32 {
@@ -147,13 +224,19 @@ fn terrain_capacity(chunk_count: usize) -> u32 {
 struct FoliageGpuResources {
     dependencies: std::collections::HashSet<String>,
     models: Vec<GpuModel>,
+    meshes: Vec<MeshId>,
     textures: Vec<TextureId>,
     materials: Vec<MaterialId>,
+    /// Keeps the baked pictures for the next creation of the terrain.
+    billboards: Vec<Arc<Billboard>>,
 }
 impl FoliageGpuResources {
     fn destroy(self, renderer: &mut Renderer) -> Result<(), RenderError> {
         for model in self.models {
             destroy_model(renderer, model)?;
+        }
+        for mesh in self.meshes {
+            renderer.destroy_mesh(mesh)?;
         }
         for material in self.materials {
             renderer.destroy_material(material)?;
@@ -165,9 +248,11 @@ impl FoliageGpuResources {
     }
 }
 struct RendererTerrainPublisher<'a> {
+    cell_multiplier: u32,
     renderer: &'a mut Renderer,
     project: &'a OpenProject,
     foliage: &'a mut HashMap<TerrainId, FoliageGpuResources>,
+    billboards: &'a mut BillboardCache,
 }
 
 impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
@@ -178,16 +263,34 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         entry: &EditorTerrain,
         capacity: u32,
         log: &mut ConsoleLog,
-    ) -> Result<TerrainId, RenderError> {
+    ) -> Result<Option<TerrainId>, RenderError> {
         let desc = entry.terrain().desc();
-        let maps = load_terrain_maps(self.project, entry).map_err(RenderError::InvalidTerrain)?;
+        if !self.billboards.ready(
+            &self.project.assets,
+            &self.project.resource_handle(),
+            &desc.foliage_types,
+        ) {
+            return Ok(None);
+        }
+        let maps = load_terrain_maps(
+            &self.project.assets,
+            entry,
+            self.renderer.max_texture_size(),
+        )
+        .map_err(RenderError::InvalidTerrain)?;
         for warning in &maps.warnings {
             log.warn(format!("{}: {warning}", entry.path()));
         }
         let mut layer_descs = Vec::with_capacity(desc.layers.len());
         let mut render_desc = terrain_render_desc(desc, &maps, capacity, &mut layer_descs)
             .map_err(RenderError::InvalidTerrain)?;
+        render_desc.cell_size *= f64::from(self.cell_multiplier);
+        render_desc.lod_base_distance *= self.cell_multiplier as f32;
         let mut resources = FoliageGpuResources::default();
+        // A layer PNG reload also replaces the GPU terrain backing the compression preview.
+        resources
+            .dependencies
+            .extend(crate::terrain_compression::sources(desc).map(str::to_owned));
         let result = (|| {
             for (source, target) in desc
                 .foliage_types
@@ -196,6 +299,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
             {
                 let Some(assets) = prepare_foliage_type(
                     self.project,
+                    self.billboards,
                     entry.path(),
                     source,
                     log,
@@ -241,6 +345,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
                                 .unwrap()
                                 .resolve(&schema);
                             let mut material = resolved_asset_material(&resolved, None);
+                            material.tree = resources.models.last().unwrap().meshes[index].1.tree;
                             for property in &schema.properties {
                                 if property.property.kind != ShaderPropertyKind::Texture {
                                     continue;
@@ -269,6 +374,33 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
                             resources.materials.push(id);
                             target.mesh_parts[index].1 = Some(id);
                         }
+                        if let Some(billboard) = self.billboards.get(source) {
+                            let albedo = self.renderer.create_color_texture_from_mips(
+                                BILLBOARD_SIZE,
+                                BILLBOARD_SIZE,
+                                &billboard.albedo,
+                            )?;
+                            resources.textures.push(albedo);
+                            let normals = self
+                                .renderer
+                                .create_texture_from_mip_chain(&billboard.normals)?;
+                            resources.textures.push(normals);
+                            let material = self
+                                .renderer
+                                .create_material(&billboard.material(albedo, normals))?;
+                            resources.materials.push(material);
+                            let mesh = create_model_mesh(self.renderer, &billboard.mesh)?;
+                            resources.meshes.push(mesh);
+                            target.billboard = Some((mesh, material));
+                            for (shadow, (_, material)) in
+                                billboard.shadows.iter().zip(&target.mesh_parts)
+                            {
+                                let mesh = create_model_mesh(self.renderer, shadow)?;
+                                resources.meshes.push(mesh);
+                                target.shadow_parts.push((mesh, material.unwrap()));
+                            }
+                            resources.billboards.push(billboard);
+                        }
                     }
                     None => {}
                 }
@@ -278,7 +410,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         match result {
             Ok(id) => {
                 self.foliage.insert(id, resources);
-                Ok(id)
+                Ok(Some(id))
             }
             Err(error) => {
                 resources.destroy(self.renderer)?;
@@ -305,6 +437,10 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         self.renderer.terrain_free_chunk_slots(id)
     }
 
+    fn allocated(&self, id: TerrainId) -> bool {
+        self.renderer.terrain_resource_allocated(id)
+    }
+
     fn destroy(&mut self, id: TerrainId) -> Result<(), RenderError> {
         self.renderer.destroy_terrain(id)?;
         if let Some(resources) = self.foliage.remove(&id) {
@@ -314,97 +450,119 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
     }
 }
 
-fn prepare_foliage_type(
+pub(super) fn prepare_foliage_type(
     project: &OpenProject,
+    billboards: &BillboardCache,
     terrain_path: &str,
     source: &engine_terrain::TerrainFoliageType,
     log: &mut ConsoleLog,
     dependencies: &mut std::collections::HashSet<String>,
-) -> Option<engine_scene_render::foliage::FoliageAssets> {
-    let mut assets = engine_scene_render::foliage::FoliageAssets::default();
-    let dependencies = std::cell::RefCell::new(dependencies);
-    match engine_scene_render::foliage::prepare_type(
-        source,
-        &mut assets,
-        &mut |path| {
-            dependencies.borrow_mut().insert(path.to_owned());
-            project.read_text(path)
-        },
-        &mut |path| {
-            dependencies.borrow_mut().insert(path.to_owned());
-            project.assets.load_model(path).map_err(|e| e.to_string())
-        },
-        &mut |path| {
-            dependencies.borrow_mut().insert(path.to_owned());
-            project.assets.load_texture(path).map_err(|e| e.to_string())
-        },
-    ) {
-        Ok(()) => Some(assets),
-        Err(error) => {
+) -> Option<Arc<engine_scene_render::foliage::FoliageAssets>> {
+    let loaded: Loaded = if let Some((loaded, files)) = billboards.assets(source) {
+        dependencies.extend(files.iter().cloned());
+        loaded
+    } else {
+        prepare_foliage_assets(
+            &project.assets,
+            &project.resource_handle(),
+            source,
+            dependencies,
+        )
+        .map(Arc::new)
+    };
+    loaded
+        .inspect_err(|error| {
             log.warn(format!(
                 "{terrain_path}: foliage type {} ({}): {error}; skipped",
                 source.id, source.name
             ));
-            None
-        }
-    }
+        })
+        .ok()
+}
+
+pub(super) fn prepare_foliage_assets(
+    project_assets: &Assets,
+    project_resources: &ResourceHandle,
+    source: &engine_terrain::TerrainFoliageType,
+    dependencies: &mut std::collections::HashSet<String>,
+) -> Result<engine_scene_render::foliage::FoliageAssets, String> {
+    let mut assets = engine_scene_render::foliage::FoliageAssets::default();
+    let dependencies = std::cell::RefCell::new(dependencies);
+    engine_scene_render::foliage::prepare_type(
+        source,
+        &mut assets,
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            read_resource_text(project_resources, path)
+        },
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            // Recorded before loading: a missing file must bring the model back when it appears.
+            if crate::assets_fs::is_tree(path) || crate::assets_fs::is_gltf(path) {
+                let textures = project_assets.model_source_dependencies(path);
+                dependencies
+                    .borrow_mut()
+                    .extend(textures.unwrap_or_default());
+            }
+            project_assets.load_model(path).map_err(|e| e.to_string())
+        },
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            project_assets.load_texture(path).map_err(|e| e.to_string())
+        },
+    )?;
+    Ok(assets)
 }
 
 fn load_terrain_maps(
-    project: &OpenProject,
+    assets: &Assets,
     entry: &EditorTerrain,
+    max_texture_size: u32,
 ) -> Result<TerrainLayerMaps, String> {
-    let layers = &entry.terrain().desc().layers;
-    let images = layers
+    let desc = entry.terrain().desc();
+    let paths = crate::terrain_compression::sources(desc).collect::<BTreeSet<_>>();
+    let mut size = [0; 2];
+    for &path in &paths {
+        let [w, h] =
+            crate::terrain_compression::dimensions(assets, path, entry.created_file(path))?;
+        size = [size[0].max(w), size[1].max(h)];
+    }
+    if size.into_iter().max().unwrap() > max_texture_size {
+        return Err(format!(
+            "terrain layer size {size:?} exceeds GPU limit {max_texture_size}"
+        ));
+    }
+    engine_assets::lit::terrain_map_bytes(size, desc.layers.len(), [false; 3])?;
+
+    let mut images = HashMap::new();
+    for path in paths {
+        let t = if let Some(bytes) = entry.created_file(path) {
+            decode_png(bytes).map_err(|e| format!("{path}: {e}"))?
+        } else {
+            assets.load_texture(path).map_err(|e| e.to_string())?
+        };
+        if t.width > size[0] || t.height > size[1] {
+            return Err(format!("terrain texture {path} changed during loading"));
+        }
+        images.insert(path, t);
+    }
+    let image = |path: &str| {
+        let t = &images[path];
+        TerrainImage {
+            size: [t.width, t.height],
+            rgba: &t.rgba,
+        }
+    };
+    let layers = desc
+        .layers
         .iter()
-        .map(|layer| {
-            Ok((
-                load_terrain_image(project, entry, &layer.albedo)?,
-                layer
-                    .normal
-                    .as_deref()
-                    .map(|path| load_terrain_image(project, entry, path))
-                    .transpose()?,
-                layer
-                    .height
-                    .as_deref()
-                    .map(|path| load_terrain_image(project, entry, path))
-                    .transpose()?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let layer_images = images
-        .iter()
-        .map(|(albedo, normal, height)| TerrainLayerImages {
-            albedo: TerrainImage {
-                size: [albedo.width, albedo.height],
-                rgba: &albedo.rgba,
-            },
-            normal: normal.as_ref().map(|image| TerrainImage {
-                size: [image.width, image.height],
-                rgba: &image.rgba,
-            }),
-            height: height.as_ref().map(|image| TerrainImage {
-                size: [image.width, image.height],
-                rgba: &image.rgba,
-            }),
+        .map(|layer| TerrainLayerImages {
+            albedo: image(&layer.albedo),
+            normal: layer.normal.as_deref().map(image),
+            height: layer.height.as_deref().map(image),
         })
         .collect::<Vec<_>>();
-    terrain_layer_maps(&layer_images)
-}
-
-fn load_terrain_image(
-    project: &OpenProject,
-    entry: &EditorTerrain,
-    path: &str,
-) -> Result<TextureData, String> {
-    if let Some(bytes) = entry.created_file(path) {
-        return decode_png(bytes);
-    }
-    project
-        .assets
-        .load_texture(path)
-        .map_err(|error| error.to_string())
+    terrain_layer_maps(&layers)
 }
 
 fn terrain_chunk_buffers(
@@ -429,6 +587,7 @@ fn publish_terrain<P: TerrainResourcePublisher>(
     entry: &EditorTerrain,
     previous: Option<&GpuTerrain<P::Id>>,
     log: &mut ConsoleLog,
+    recreate: &mut bool,
 ) -> Result<crate::terrain_edit::TerrainPublication<GpuTerrain<P::Id>>, RenderError> {
     use crate::terrain_edit::TerrainPublication;
     let terrain = entry.terrain();
@@ -444,8 +603,7 @@ fn publish_terrain<P: TerrainResourcePublisher>(
         )));
     }
     let revision = entry.revision();
-    let capacity = terrain_capacity(chunks.len());
-    let mut publish_error = None;
+
     if let Some(old) = previous.filter(|old| {
         !entry.manifest_render_dirty()
             && (old.chunks.len() >= chunks.len()
@@ -521,7 +679,7 @@ fn publish_terrain<P: TerrainResourcePublisher>(
             && let Err(error) = publisher.publish(old.id, &removed, &buffers)
         {
             log.warn(format!("{}: {error}", entry.path()));
-            publish_error = Some(error);
+            *recreate = true;
         } else {
             let complete = group.is_empty();
             return Ok(TerrainPublication::Published {
@@ -539,53 +697,221 @@ fn publish_terrain<P: TerrainResourcePublisher>(
         }
     }
 
-    recreate_terrain(publisher, entry, previous, log, chunks, capacity)
-        .map(|resource| TerrainPublication::Published {
-            resource,
-            complete: true,
-        })
-        .map_err(|error| match publish_error {
-            Some(first) => RenderError::InvalidTerrain(format!(
-                "Публикация тирейна — {first}. Пересоздание ресурса — {error}"
-            )),
-            None => error,
-        })
+    *recreate = true;
+    Ok(TerrainPublication::Deferred)
 }
 
 fn terrain_batch_limit(capacity: u32, live: usize) -> usize {
     (capacity as usize).saturating_sub(live).min(16)
 }
 
-fn recreate_terrain<P: TerrainResourcePublisher>(
+// All retired capacities stay charged until the publisher confirms actual release.
+fn retire_terrain<P: TerrainResourcePublisher>(
     publisher: &mut P,
-    entry: &EditorTerrain,
-    previous: Option<&GpuTerrain<P::Id>>,
-    log: &mut ConsoleLog,
-    chunks: BTreeSet<ChunkCoord>,
+    resources: &mut TerrainResources<P::Id>,
+    key: TerrainKey,
+    id: P::Id,
     capacity: u32,
-) -> Result<GpuTerrain<P::Id>, RenderError> {
-    let terrain = entry.terrain();
-    let buffers = terrain_chunk_buffers(terrain, chunks.iter().copied())
-        .map_err(RenderError::InvalidTerrain)?;
-    let id = publisher.create(entry, capacity, log)?;
-    if let Err(error) = publisher.publish(id, &[], &buffers) {
-        let _ = publisher.destroy(id);
-        return Err(error);
-    }
-    if let Some(old) = previous
-        && let Err(error) = publisher.destroy(old.id)
+) -> Result<(), RenderError> {
+    publisher.destroy(id)?;
+    resources
+        .retired
+        .entry(key)
+        .or_default()
+        .push((id, capacity));
+    Ok(())
+}
+fn cancel_terrain_upload<P: TerrainResourcePublisher>(
+    publisher: &mut P,
+    resources: &mut TerrainResources<P::Id>,
+    key: TerrainKey,
+) -> Result<(), RenderError> {
+    if let Some(upload) = resources.uploads.remove(&key)
+        && let Some((id, capacity)) = upload.resource
     {
-        let _ = publisher.destroy(id);
-        return Err(error);
+        retire_terrain(publisher, resources, key, id, capacity)?;
     }
-    Ok(GpuTerrain {
-        id,
-        chunks,
-        revision: entry.revision(),
-        capacity,
-        target_revision: entry.revision(),
-        pending: BTreeSet::new(),
-        last_publication: None,
+    Ok(())
+}
+/// Creates the terrain anew at the next publication; the visible one is drawn until then.
+fn restart_terrain_upload<P: TerrainResourcePublisher>(
+    publisher: &mut P,
+    resources: &mut TerrainResources<P::Id>,
+    key: TerrainKey,
+) -> Result<(), RenderError> {
+    cancel_terrain_upload(publisher, resources, key)?;
+    // The unknown revision is replaced by that of the terrain.
+    resources.uploads.insert(
+        key,
+        TerrainUpload {
+            revision: u64::MAX,
+            resource: None,
+            remaining: BTreeSet::new(),
+            total: 0,
+            started: Instant::now(),
+            max_batch: Duration::ZERO,
+        },
+    );
+    Ok(())
+}
+fn prepare_preview_budget<P: TerrainResourcePublisher>(
+    publisher: &mut P,
+    real: &mut TerrainResources<P::Id>,
+    preview: &mut TerrainResources<P::Id>,
+    key: TerrainKey,
+    capacity: u32,
+) -> Result<bool, RenderError> {
+    cancel_terrain_upload(publisher, real, key)?;
+    for (key, retired) in preview.retired.drain() {
+        real.retired.entry(key).or_default().extend(retired);
+    }
+    let retired = real.retired.entry(key).or_default();
+    retired.retain(|(id, _)| publisher.allocated(*id));
+    let charged: u32 = retired.iter().map(|(_, c)| *c).sum();
+    let live = real.get(&key).map_or(0, |g| g.capacity);
+    let picture = preview.get(&key).map_or(0, |g| g.capacity);
+    if live + charged + picture + capacity > MAX_TERRAIN_CHUNKS as u32 && live > 0 {
+        let gpu = real.remove(&key).unwrap();
+        retire_terrain(publisher, real, key, gpu.id, gpu.capacity)?;
+        return Ok(false);
+    }
+    preview.external_capacity.insert(key, live + charged);
+    Ok(live + charged + picture + capacity <= MAX_TERRAIN_CHUNKS as u32)
+}
+
+fn terrain_upload_budget_allows(published: usize, elapsed: Duration) -> bool {
+    published == 0 || (published < 16 && elapsed < Duration::from_millis(8))
+}
+
+fn advance_terrain_upload<P: TerrainResourcePublisher>(
+    publisher: &mut P,
+    resources: &mut TerrainResources<P::Id>,
+    key: TerrainKey,
+    entry: &EditorTerrain,
+    log: &mut ConsoleLog,
+) -> Result<crate::terrain_edit::TerrainPublication<()>, RenderError> {
+    use crate::terrain_edit::TerrainPublication;
+    if resources
+        .uploads
+        .get(&key)
+        .is_some_and(|u| u.revision != entry.revision())
+    {
+        cancel_terrain_upload(publisher, resources, key)?;
+    }
+    resources
+        .retired
+        .entry(key)
+        .or_default()
+        .retain(|(id, _)| publisher.allocated(*id));
+    resources
+        .uploads
+        .entry(key)
+        .or_insert_with(|| TerrainUpload {
+            revision: entry.revision(),
+            resource: None,
+            remaining: entry.terrain().desc().chunks.iter().copied().collect(),
+            total: entry.terrain().desc().chunks.len(),
+            started: Instant::now(),
+            max_batch: Duration::ZERO,
+        });
+    let capacity = if resources.exact_capacity {
+        resources.uploads[&key].total as u32
+    } else {
+        terrain_capacity(resources.uploads[&key].total)
+    };
+    let large = resources.uploads[&key].total > 16;
+    if resources.uploads[&key].resource.is_none() {
+        let retired: u32 = resources.retired[&key].iter().map(|(_, c)| *c).sum();
+        let live = resources.get(&key).map_or(0, |g| g.capacity);
+        if retired + live + capacity + resources.external_capacity.get(&key).copied().unwrap_or(0)
+            > MAX_TERRAIN_CHUNKS as u32
+        {
+            if let Some(old) = resources.remove(&key) {
+                retire_terrain(publisher, resources, key, old.id, old.capacity)?;
+            }
+            return Ok(TerrainPublication::Deferred);
+        }
+        let id = match publisher.create(entry, capacity, log) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(TerrainPublication::Deferred),
+            Err(error) => {
+                resources.uploads.remove(&key);
+                return Err(error);
+            }
+        };
+        resources.uploads.get_mut(&key).unwrap().resource = Some((id, capacity));
+        if large {
+            return Ok(TerrainPublication::Deferred);
+        }
+    }
+    let upload = &resources.uploads[&key];
+    let (id, capacity) = upload.resource.unwrap();
+    if !upload.remaining.is_empty() {
+        let frame_started = Instant::now();
+        if large {
+            let mut published = 0;
+            loop {
+                let coord = *resources.uploads[&key].remaining.iter().next().unwrap();
+                let result = terrain_chunk_buffers(entry.terrain(), std::iter::once(coord))
+                    .map_err(RenderError::InvalidTerrain)
+                    .and_then(|buffers| publisher.publish(id, &[], &buffers));
+                if let Err(error) = result {
+                    cancel_terrain_upload(publisher, resources, key)?;
+                    return Err(error);
+                }
+                let upload = resources.uploads.get_mut(&key).unwrap();
+                upload.remaining.remove(&coord);
+                published += 1;
+                if upload.remaining.is_empty()
+                    || !terrain_upload_budget_allows(published, frame_started.elapsed())
+                {
+                    break;
+                }
+            }
+        } else {
+            let result = terrain_chunk_buffers(entry.terrain(), upload.remaining.iter().copied())
+                .map_err(RenderError::InvalidTerrain)
+                .and_then(|buffers| publisher.publish(id, &[], &buffers));
+            if let Err(error) = result {
+                cancel_terrain_upload(publisher, resources, key)?;
+                return Err(error);
+            }
+            resources.uploads.get_mut(&key).unwrap().remaining.clear();
+        }
+        let upload = resources.uploads.get_mut(&key).unwrap();
+        upload.max_batch = upload.max_batch.max(frame_started.elapsed());
+        if !resources.uploads[&key].remaining.is_empty() || large {
+            return Ok(TerrainPublication::Deferred);
+        }
+    }
+    let upload = &resources.uploads[&key];
+    if large {
+        log.info(format!(
+            "Terrain GPU upload: {} chunks in {:.3}s, max frame CPU {:.3}ms",
+            upload.total,
+            upload.started.elapsed().as_secs_f64(),
+            upload.max_batch.as_secs_f64() * 1000.0
+        ));
+    }
+    resources.uploads.remove(&key);
+    if let Some(old) = resources.remove(&key) {
+        retire_terrain(publisher, resources, key, old.id, old.capacity)?;
+    }
+    resources.insert(
+        key,
+        GpuTerrain {
+            id,
+            capacity,
+            chunks: entry.terrain().desc().chunks.iter().copied().collect(),
+            revision: entry.revision(),
+            target_revision: entry.revision(),
+            pending: BTreeSet::new(),
+            last_publication: None,
+        },
+    );
+    Ok(TerrainPublication::Published {
+        resource: (),
+        complete: true,
     })
 }
 
@@ -593,22 +919,57 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
     publisher: &mut P,
     resources: &mut TerrainResources<P::Id>,
     terrains: &mut EditorTerrains,
+    referenced: &HashSet<u64>,
     log: &mut ConsoleLog,
     active_stroke: Option<u64>,
     frame_time: Duration,
 ) -> Result<(), RenderError> {
+    resources.retired.retain(|_, retired| {
+        retired.retain(|(id, _)| publisher.allocated(*id));
+        !retired.is_empty()
+    });
     let registry = terrains.registry_id;
     let stale = resources
         .keys()
+        .chain(resources.uploads.keys())
         .copied()
-        .filter(|&(id, slot)| id != registry || terrains.by_slot(slot).is_none())
-        .collect::<Vec<_>>();
+        .filter(|&(id, slot)| {
+            id != registry || terrains.by_slot(slot).is_none() || !referenced.contains(&slot)
+        })
+        .collect::<HashSet<_>>();
     for key in stale {
-        publisher.destroy(resources[&key].id)?;
-        resources.remove(&key);
+        cancel_terrain_upload(publisher, resources, key)?;
+        if let Some(old) = resources.remove(&key) {
+            retire_terrain(publisher, resources, key, old.id, old.capacity)?;
+        }
     }
     for entry in terrains.iter_mut() {
+        if !referenced.contains(&entry.slot()) {
+            continue;
+        }
         let key = (registry, entry.slot());
+        if resources.suspended == Some(key) {
+            continue;
+        }
+        if entry.manifest_render_dirty()
+            || resources.uploads.contains_key(&key)
+            || !resources.contains_key(&key)
+        {
+            if active_stroke == Some(entry.slot()) {
+                continue;
+            }
+            let result = entry.sync_render(None, |entry| {
+                advance_terrain_upload(publisher, resources, key, entry, log)
+            });
+            if let Err(error) = result {
+                log.error(format!("{}: {error}", entry.path()));
+            } else if !resources.uploads.contains_key(&key)
+                && let Some(gpu) = resources.get_mut(&key)
+            {
+                gpu.last_publication = Some(frame_time);
+            }
+            continue;
+        }
         let previous = resources.get(&key);
         if active_stroke == Some(entry.slot())
             && previous
@@ -617,8 +978,9 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
         {
             continue;
         }
+        let mut recreate = false;
         let result = entry.sync_render(previous.map(|gpu| gpu.revision), |entry| {
-            publish_terrain(publisher, entry, previous, log)
+            publish_terrain(publisher, entry, previous, log, &mut recreate)
         });
         match result {
             Ok(Some(mut gpu)) => {
@@ -627,6 +989,17 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
             }
             Ok(None) => {}
             Err(error) => log.error(format!("{}: {error}", entry.path())),
+        }
+        if recreate {
+            if let Err(error) = entry.sync_render(None, |entry| {
+                advance_terrain_upload(publisher, resources, key, entry, log)
+            }) {
+                log.error(format!("{}: {error}", entry.path()));
+            } else if !resources.uploads.contains_key(&key)
+                && let Some(gpu) = resources.get_mut(&key)
+            {
+                gpu.last_publication = Some(frame_time);
+            }
         }
     }
     Ok(())
@@ -643,6 +1016,35 @@ fn terrain_draws<'a, Id: Copy>(
             .get(&(terrains.registry_id, slot))
             .map(|gpu| (gpu.id, instance))
     })
+}
+
+fn scene_terrain_draws<Id: Copy>(
+    real: &TerrainResources<Id>,
+    preview: &TerrainResources<Id>,
+    terrains: &EditorTerrains,
+    instances: &[TerrainInstance],
+    origin: [f32; 3],
+) -> Vec<(Id, WorldPoint, bool, u8)> {
+    instances
+        .iter()
+        .filter_map(|instance| {
+            let key = (
+                terrains.registry_id,
+                terrains.slot_for_path(instance.path.as_str())?,
+            );
+            let (gpu, offset) = if let Some(gpu) = preview.get(&key) {
+                (gpu, origin)
+            } else {
+                (real.get(&key)?, [0.0; 3])
+            };
+            Some((
+                gpu.id,
+                instance.position.translated(offset.map(f64::from)),
+                instance.casts_shadow,
+                instance.layer,
+            ))
+        })
+        .collect()
 }
 
 pub struct MaterialPreviewDraw {
@@ -691,6 +1093,7 @@ pub struct SceneRenderer {
     /// консоли), камера рисуется без неё.
     color_luts: HashMap<String, Option<ColorLutId>>,
     pub material_preview_viewport: Option<ViewportId>,
+    pub tree_preview: super::tree_preview::TreePreviewRenderer,
     models: HashMap<String, Option<GpuModel>>,
     model_dependencies: HashMap<String, Vec<VirtualPath>>,
     failed_reloads: HashSet<String>,
@@ -699,7 +1102,13 @@ pub struct SceneRenderer {
     model_versions: HashMap<String, u64>,
     textures: HashMap<EditorTextureKey, Option<TextureId>>,
     terrains: TerrainResources<TerrainId>,
+    terrain_preview: TerrainResources<TerrainId>,
+    preview_entry: Option<EditorTerrain>,
+    preview_chunks: Option<Arc<Vec<engine_terrain::TerrainChunk>>>,
+    preview_origin: [f32; 3],
+    preview_visible_origin: [f32; 3],
     foliage_resources: HashMap<TerrainId, FoliageGpuResources>,
+    billboards: BillboardCache,
     texture_revisions: HashMap<EditorTextureKey, u64>,
     next_texture_revision: u64,
     asset_materials: HashMap<String, GpuAssetMaterial>,
@@ -729,13 +1138,19 @@ pub struct SceneRenderer {
     grid: Option<MeshId>,
     grid_material: Option<MaterialId>,
     grid_shader: Option<ShaderId>,
+    /// Декали видов в порядке [`Panel`]: матрицы принадлежат своему виду.
+    decals: [Vec<engine_render::Decal>; 3],
+    probe_draws: Option<Vec<ProbeDraw>>,
     scene_draws: Vec<DrawCommand>,
+    scene_masks: HashSet<(ObjectHandle, usize)>,
+    pub(crate) leaves: [engine_scene_render::leaves::LeafFall; 3],
     game_draws: Vec<DrawCommand>,
     /// Viewport захвата с отдельной камерой; создаётся только на время `capture_view`.
     capture_viewport: Option<ViewportId>,
     /// Список захвата: тот же мир, что и панели, но отсечение и LOD по камере захвата.
     capture_draws: Vec<DrawCommand>,
-    motion_history: MotionHistory,
+    /// Истории видов в порядке [`Panel`].
+    motion: [MotionHistory; 3],
     /// Скиннинг аниматоров сцены по объектам.
     skins: HashMap<ObjectHandle, SkinnedObject>,
     /// Палитры уровней LOD кадра; в `joint_palette_refs` идут после палитр моста.
@@ -754,47 +1169,134 @@ pub struct SceneRenderer {
     skin_mismatch_reported: HashSet<ObjectHandle>,
     particle_emitters: HashMap<ObjectHandle, EditorParticleEmitter>,
     particle_frames: Vec<ParticleEmitterFrame>,
+    /// Объекты и материалы частиц-мешей, о пропуске которых уже сообщено.
+    reported_particle_parts: HashSet<(ObjectHandle, MaterialId)>,
     particle_step: f32,
+    ribbon_builder: RibbonBuilder,
+    /// Ленты и следы кадра: Scene, Game и захват рисуют одну геометрию.
+    ribbons: RibbonGeometry,
     particle_clock: Option<Instant>,
     particles_playing: Option<bool>,
     playing: bool,
 }
 
+/// Вид редактора, который рисует сцену. Списки отрисовки и история движения у каждого свои.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Panel {
+    Scene,
+    Game,
+    Capture,
+}
+
+/// Сцена кадра в координатах одного вида: точка отсчёта лежит рядом с его глазом.
+pub(crate) struct ViewScene {
+    pub camera: Camera,
+    pub frame: SceneFrame,
+    local_lights: Vec<LocalLight>,
+    local_light_shadows: Vec<LocalLightShadow>,
+    pub fog_volumes: Vec<FogVolume>,
+}
+
+impl ViewScene {
+    /// `frame` — кадр [`World::build_frame`] в мировых координатах.
+    pub fn new(
+        frame: &SceneFrame,
+        camera: WorldCamera,
+        fog_quality: engine_scene::FogQuality,
+    ) -> Self {
+        let (origin, camera) = camera.view();
+        let frame = frame.clone().into_view(origin);
+        let (local_lights, local_light_shadows) = render_local_lights(&frame.local_lights);
+        let fog_volumes = frame
+            .fog_volumes
+            .iter()
+            .filter_map(|instance| engine_scene_render::fog_volume(instance, fog_quality))
+            .collect();
+        Self {
+            camera,
+            frame,
+            local_lights,
+            local_light_shadows,
+            fog_volumes,
+        }
+    }
+
+    pub fn origin(&self) -> ViewOrigin {
+        self.frame.origin
+    }
+
+    fn eye(&self) -> ViewEye {
+        ViewEye {
+            origin: self.origin(),
+            position: self.camera.position,
+        }
+    }
+}
+
+/// История матриц одного вида. Продвигается только вместе с его отправленным кадром, поэтому
+/// скрытая панель не влияет на остальные и сама начинает историю заново.
 #[derive(Default)]
 struct MotionHistory {
-    previous_models: HashMap<ObjectHandle, [[f32; 4]; 4]>,
-    current_models: HashMap<ObjectHandle, [[f32; 4]; 4]>,
-    game_camera: Option<ObjectHandle>,
-    playing: Option<bool>,
+    origin: Option<ViewOrigin>,
+    previous_models: HashMap<ObjectHandle, PlacedModel>,
+    current_models: HashMap<ObjectHandle, PlacedModel>,
+    /// Камера вида, если её выбирает пользователь, и режим Play.
+    source: Option<(Option<ObjectHandle>, bool)>,
     reset_pending: bool,
 }
 
 impl MotionHistory {
-    fn begin_frame(&mut self, game_camera: ObjectHandle, playing: bool) {
-        let reset = self
-            .game_camera
-            .is_some_and(|previous| previous != game_camera)
-            || self.playing.is_some_and(|previous| previous != playing);
-        if reset {
-            self.previous_models.clear();
-            self.reset_pending = true;
+    fn begin_frame(&mut self, camera: Option<ObjectHandle>, playing: bool) {
+        let source = (camera, playing);
+        if self.source.is_some_and(|previous| previous != source) {
+            self.reset();
         }
-        self.game_camera = Some(game_camera);
-        self.playing = Some(playing);
+        self.source = Some(source);
         self.current_models.clear();
     }
 
-    fn previous_model(&self, object: ObjectHandle) -> Option<[[f32; 4]; 4]> {
-        self.previous_models.get(&object).copied()
+    /// Задаёт точку отсчёта кадра. Переход в другой сектор историю сохраняет, смена точного и
+    /// абсолютного режима сбрасывает. Возвращает `true`, если вид только что стал абсолютным.
+    fn enter_view(&mut self, origin: ViewOrigin) -> bool {
+        let absolute = origin == ViewOrigin::Absolute;
+        let was_absolute = self
+            .origin
+            .replace(origin)
+            .map(|previous| previous == ViewOrigin::Absolute);
+        if was_absolute.is_some_and(|previous| previous != absolute) {
+            self.reset();
+        }
+        absolute && was_absolute != Some(true)
     }
 
-    fn record_current(&mut self, object: ObjectHandle, model: [[f32; 4]; 4]) {
+    fn reset(&mut self) {
+        self.previous_models.clear();
+        self.reset_pending = true;
+    }
+
+    fn previous_model(&self, object: ObjectHandle) -> Option<[[f32; 4]; 4]> {
+        self.previous_models
+            .get(&object)?
+            .in_view(self.origin.unwrap_or_default())
+    }
+
+    fn record_current(&mut self, object: ObjectHandle, model: PlacedModel) {
         self.current_models.insert(object, model);
     }
 
     fn commit_frame(&mut self) {
         self.previous_models = std::mem::take(&mut self.current_models);
         self.reset_pending = false;
+    }
+
+    /// Итог кадра: `drawn` — вид был в кадре, `submitted` — кадр ушёл на GPU.
+    fn finish_frame(&mut self, drawn: bool, submitted: bool) {
+        if !drawn {
+            self.current_models.clear();
+            self.reset();
+        } else if submitted {
+            self.commit_frame();
+        }
     }
 }
 
@@ -859,18 +1361,37 @@ fn replace_entry<K: Eq + Hash, V, E>(
 }
 
 impl SceneRenderer {
+    /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
+    pub fn terrain_upload_progress(
+        &self,
+        terrains: &EditorTerrains,
+        slot: u64,
+    ) -> Option<(usize, usize, bool)> {
+        self.terrains.upload_progress((terrains.registry_id, slot))
+    }
+
     pub fn new(renderer: &mut Renderer) -> Result<Self, RenderError> {
         Ok(Self {
             viewport: renderer.create_viewport(1, 1)?,
             game_viewport: renderer.create_viewport(1, 1)?,
             material_preview_viewport: None,
+            tree_preview: Default::default(),
             models: HashMap::new(),
             model_dependencies: HashMap::new(),
             failed_reloads: HashSet::new(),
             model_versions: HashMap::new(),
             textures: HashMap::new(),
-            terrains: HashMap::new(),
+            terrains: TerrainResources::default(),
+            terrain_preview: TerrainResources {
+                exact_capacity: true,
+                ..Default::default()
+            },
+            preview_entry: None,
+            preview_chunks: None,
+            preview_origin: [0.0; 3],
+            preview_visible_origin: [0.0; 3],
             foliage_resources: HashMap::new(),
+            billboards: BillboardCache::default(),
             images: ImageLoader::default(),
             images_root: None,
             texture_wants: HashMap::new(),
@@ -891,7 +1412,10 @@ impl SceneRenderer {
             reported_material_warnings: HashSet::new(),
             particle_emitters: HashMap::new(),
             particle_frames: Vec::new(),
+            reported_particle_parts: HashSet::new(),
             particle_step: 0.0,
+            ribbon_builder: RibbonBuilder::default(),
+            ribbons: RibbonGeometry::default(),
             particle_clock: None,
             particles_playing: None,
             screen_shaders: HashMap::new(),
@@ -907,11 +1431,15 @@ impl SceneRenderer {
             grid: None,
             grid_material: None,
             grid_shader: None,
+            decals: Default::default(),
             scene_draws: Vec::new(),
+            scene_masks: HashSet::new(),
+            leaves: Default::default(),
             game_draws: Vec::new(),
             capture_viewport: None,
             capture_draws: Vec::new(),
-            motion_history: MotionHistory::default(),
+            motion: Default::default(),
+            probe_draws: None,
             skins: HashMap::new(),
             lod_palettes: Vec::new(),
             scene_lod: LodSelector::default(),
@@ -967,6 +1495,7 @@ impl SceneRenderer {
         for (_, material) in self.asset_materials.drain() {
             renderer.destroy_material(material.id)?;
         }
+        self.ribbons = RibbonGeometry::default();
         self.preview_asset_material = None;
         if let Some((_, _, _, material)) = self.preview_shader_material.take() {
             renderer.destroy_material(material)?;
@@ -986,6 +1515,23 @@ impl SceneRenderer {
         for texture in self.textures.drain().filter_map(|(_, texture)| texture) {
             renderer.destroy_texture(texture)?;
         }
+        for upload in self.terrains.uploads.drain().map(|(_, upload)| upload) {
+            if let Some((id, _)) = upload.resource {
+                renderer.destroy_terrain(id)?;
+            }
+        }
+        for upload in self.terrain_preview.uploads.drain().map(|(_, u)| u) {
+            if let Some((id, _)) = upload.resource {
+                renderer.destroy_terrain(id)?;
+            }
+        }
+        for (_, gpu) in self.terrain_preview.drain() {
+            renderer.destroy_terrain(gpu.id)?;
+        }
+        self.terrain_preview.retired.clear();
+        self.preview_entry = None;
+        self.preview_chunks = None;
+        self.terrains.retired.clear();
         for terrain in self.terrains.drain().map(|(_, terrain)| terrain) {
             renderer.destroy_terrain(terrain.id)?;
         }
@@ -1005,6 +1551,7 @@ impl SceneRenderer {
         for (_, resources) in self.foliage_resources.drain() {
             resources.destroy(renderer)?;
         }
+        self.billboards.clear();
         self.texture_revisions.clear();
         self.reported_material_errors.clear();
         self.reported_material_warnings.clear();
@@ -1231,6 +1778,175 @@ impl SceneRenderer {
         Some((request.path.clone(), bounds))
     }
 
+    pub fn sync_terrain_preview(
+        &mut self,
+        renderer: &mut Renderer,
+        project: &OpenProject,
+        scene: &EditorScene,
+        manager: &mut crate::terrain_generate::TerrainGenerateManager,
+        log: &mut ConsoleLog,
+    ) -> Result<(), RenderError> {
+        let source = manager.preview_source();
+        let preview = manager.preview();
+        let mut publisher = RendererTerrainPublisher {
+            cell_multiplier: preview.map_or(1, |p| p.cell_multiplier),
+            renderer,
+            project,
+            foliage: &mut self.foliage_resources,
+            billboards: &mut self.billboards,
+        };
+        let wanted = source.map(|(slot, _)| (scene.terrains().registry_id, slot));
+        let stale: HashSet<_> = self
+            .terrain_preview
+            .keys()
+            .chain(self.terrain_preview.uploads.keys())
+            .copied()
+            .filter(|key| Some(*key) != wanted || preview.is_none())
+            .collect();
+        for key in stale {
+            cancel_terrain_upload(&mut publisher, &mut self.terrain_preview, key)?;
+            if let Some(gpu) = self.terrain_preview.remove(&key) {
+                retire_terrain(
+                    &mut publisher,
+                    &mut self.terrain_preview,
+                    key,
+                    gpu.id,
+                    gpu.capacity,
+                )?;
+            }
+        }
+        for (key, retired) in self.terrain_preview.retired.drain() {
+            self.terrains
+                .retired
+                .entry(key)
+                .or_default()
+                .extend(retired);
+        }
+        let (Some((slot, desc)), Some(preview)) = (source, preview) else {
+            self.preview_entry = None;
+            self.preview_chunks = None;
+            self.terrain_preview.external_capacity.clear();
+            return Ok(());
+        };
+        let key = (scene.terrains().registry_id, slot);
+        cancel_terrain_upload(&mut publisher, &mut self.terrains, key)?;
+        if self
+            .preview_chunks
+            .as_ref()
+            .is_none_or(|chunks| !Arc::ptr_eq(chunks, &preview.chunks))
+        {
+            cancel_terrain_upload(&mut publisher, &mut self.terrain_preview, key)?;
+            let mut desc = desc.clone();
+            desc.chunks = preview.chunks.iter().map(|c| c.coord()).collect();
+            let terrain = Terrain::from_parts(desc, preview.chunks.as_ref().clone())
+                .map_err(|e| RenderError::InvalidTerrain(e.to_string()))?;
+            let revision = self
+                .preview_entry
+                .as_ref()
+                .map_or(1, |e| e.revision().wrapping_add(1));
+            self.preview_entry = Some(
+                scene
+                    .terrains()
+                    .by_slot(slot)
+                    .unwrap()
+                    .preview_entry(terrain, revision),
+            );
+            self.preview_origin = preview.offset(
+                self.preview_entry
+                    .as_ref()
+                    .unwrap()
+                    .terrain()
+                    .desc()
+                    .cell_size,
+            );
+            self.preview_chunks = Some(preview.chunks.clone());
+        }
+        let entry = self.preview_entry.as_ref().unwrap();
+        if self
+            .terrain_preview
+            .get(&key)
+            .is_some_and(|g| g.revision == entry.revision())
+        {
+            return Ok(());
+        }
+        let capacity = entry.terrain().desc().chunks.len() as u32;
+        if !prepare_preview_budget(
+            &mut publisher,
+            &mut self.terrains,
+            &mut self.terrain_preview,
+            key,
+            capacity,
+        )? {
+            return Ok(());
+        }
+        match advance_terrain_upload(&mut publisher, &mut self.terrain_preview, key, entry, log) {
+            Ok(crate::terrain_edit::TerrainPublication::Published { .. }) => {
+                self.preview_visible_origin = self.preview_origin
+            }
+            Ok(_) => {}
+            Err(error) => {
+                cancel_terrain_upload(&mut publisher, &mut self.terrain_preview, key)?;
+                if let Some(gpu) = self.terrain_preview.remove(&key) {
+                    retire_terrain(
+                        &mut publisher,
+                        &mut self.terrain_preview,
+                        key,
+                        gpu.id,
+                        gpu.capacity,
+                    )?;
+                }
+                manager.preview_failed(error.to_string());
+            }
+        }
+        Ok(())
+    }
+    pub fn sync_compression(
+        &self,
+        renderer: &mut Renderer,
+        project: &OpenProject,
+        scene: &EditorScene,
+        preview: &mut crate::terrain_compression::Preview,
+        playing: bool,
+        frames: &mut [TerrainFrame],
+    ) {
+        preview.sync(
+            renderer,
+            project,
+            scene.terrains(),
+            |key| {
+                if playing {
+                    return None;
+                }
+                self.terrains
+                    .compression_target(key, scene.terrains().by_slot(key.1)?)
+            },
+            frames,
+        );
+    }
+
+    pub fn scene_terrain_frames(
+        &self,
+        scene: &EditorScene,
+        instances: &[TerrainInstance],
+    ) -> Vec<TerrainFrame> {
+        scene_terrain_draws(
+            &self.terrains,
+            &self.terrain_preview,
+            scene.terrains(),
+            instances,
+            self.preview_visible_origin,
+        )
+        .into_iter()
+        .map(|(id, origin, casts_shadow, layer)| TerrainFrame {
+            layer,
+            compressed_preview: false,
+            id,
+            origin,
+            casts_shadow,
+        })
+        .collect()
+    }
+
     pub fn sync_terrains(
         &mut self,
         renderer: &mut Renderer,
@@ -1241,22 +1957,51 @@ impl SceneRenderer {
     ) -> Result<Vec<TerrainFrame>, RenderError> {
         let active_stroke = scene.terrain_stroke_slot();
         let frame_time = self.screen_shader_started.elapsed();
+        let referenced: HashSet<u64> = scene
+            .view()
+            .objects
+            .iter()
+            .filter_map(|object| object.terrain.as_ref())
+            .filter_map(|terrain| scene.terrains().slot_for_path(terrain.terrain.as_str()))
+            .collect();
+        self.terrains.external_capacity.clear();
+        self.terrains.suspended = None;
+        if let Some(entry) = &self.preview_entry {
+            let key = (scene.terrains().registry_id, entry.slot());
+            let charged = self.terrain_preview.get(&key).map_or(0, |g| g.capacity)
+                + self
+                    .terrain_preview
+                    .uploads
+                    .get(&key)
+                    .and_then(|u| u.resource)
+                    .map_or(0, |(_, c)| c);
+            self.terrains.external_capacity.insert(key, charged);
+            self.terrains.suspended = Some(key);
+        }
         sync_terrain_resources(
             &mut RendererTerrainPublisher {
+                cell_multiplier: 1,
                 renderer,
                 project,
                 foliage: &mut self.foliage_resources,
+                billboards: &mut self.billboards,
             },
             &mut self.terrains,
             scene.terrains_mut(),
+            &referenced,
             log,
             active_stroke,
             frame_time,
         )?;
+        if !self.terrains.awaits_creation() && !self.terrain_preview.awaits_creation() {
+            self.billboards.prune();
+        }
         Ok(terrain_draws(&self.terrains, scene.terrains(), instances)
             .map(|(id, instance)| TerrainFrame {
+                layer: instance.layer,
+                compressed_preview: false,
                 id,
-                origin: instance.origin,
+                origin: instance.position,
                 casts_shadow: instance.casts_shadow,
             })
             .collect())
@@ -1375,8 +2120,7 @@ impl SceneRenderer {
         Ok(())
     }
 
-    /// Перезагружает ресурсы по изменённым зависимостям. Тирейны пересоздаются
-    /// только при изменении зависимостей растительности, включая каталоги и rescan.
+    /// Перезагружает ресурсы по изменённым зависимостям, включая карты слоёв и растительность.
     pub fn reload_changed(
         &mut self,
         renderer: &mut Renderer,
@@ -1386,6 +2130,21 @@ impl SceneRenderer {
         log: &mut ConsoleLog,
         screen_errors: &mut HashMap<String, String>,
     ) -> Result<(), RenderError> {
+        self.billboards
+            .reload(|dependencies| foliage_matches_changes(dependencies, changes));
+        let uploading: Vec<_> = self.terrains.uploads.keys().copied().collect();
+        {
+            let mut publisher = RendererTerrainPublisher {
+                cell_multiplier: 1,
+                renderer,
+                project,
+                foliage: &mut self.foliage_resources,
+                billboards: &mut self.billboards,
+            };
+            for key in uploading {
+                restart_terrain_upload(&mut publisher, &mut self.terrains, key)?;
+            }
+        }
         let changed_terrains = self
             .terrains
             .iter()
@@ -1393,17 +2152,18 @@ impl SceneRenderer {
                 self.foliage_resources
                     .get(&terrain.id)
                     .filter(|resources| foliage_matches_changes(&resources.dependencies, changes))
-                    .map(|_| (*key, terrain.id))
+                    .map(|_| *key)
             })
             .collect::<Vec<_>>();
         let mut publisher = RendererTerrainPublisher {
+            cell_multiplier: 1,
             renderer,
             project,
             foliage: &mut self.foliage_resources,
+            billboards: &mut self.billboards,
         };
-        for (key, id) in changed_terrains {
-            publisher.destroy(id)?;
-            self.terrains.remove(&key);
+        for key in changed_terrains {
+            restart_terrain_upload(&mut publisher, &mut self.terrains, key)?;
         }
         if changes.rescan || changes.tree_changed || changes.prefab_paths().next().is_some() {
             self.placement = PlacementCache::default();
@@ -1501,7 +2261,7 @@ impl SceneRenderer {
             &pending,
         );
         let unknown_dependencies_changed = changes.rescan
-            || changes.png_paths().next().is_some()
+            || changes.model_dependency_paths().next().is_some()
             || !changes.directory_paths.is_empty();
         if unknown_dependencies_changed {
             loader.stale_pending();
@@ -1702,9 +2462,19 @@ impl SceneRenderer {
         }
     }
 
-    /// Есть изображения, которые ещё декодируются: окно должно проснуться, чтобы показать их.
+    pub fn decals(&self) -> &[engine_render::Decal] {
+        &self.decals[Panel::Scene as usize]
+    }
+
+    pub fn probe_asset_revisions(&self) -> [u64; 2] {
+        [self.model_generation, self.next_texture_revision]
+    }
+
+    /// Images and staged terrain publication need another frame, including GPU retirement waits.
     pub fn images_pending(&self) -> bool {
         self.images.has_pending()
+            || self.terrains.needs_redraw()
+            || self.terrain_preview.needs_redraw()
     }
 
     /// Запрашивает текстуру, если её ещё нет в кэше. PNG декодируется в фоне: до готовности
@@ -1979,15 +2749,7 @@ impl SceneRenderer {
                 .get(&(texture_path.as_str().to_owned(), render_space, role))
                 .copied()
                 .flatten();
-            if schema.builtin_lit {
-                if let Some(property) = schema.properties.iter().find(|property| {
-                    property.property.kind == ShaderPropertyKind::Texture && property.slot == slot
-                }) {
-                    set_lit_texture(&mut material, &property.property.name, texture_id);
-                }
-            } else if let Some(target) = material.user_textures.get_mut(slot) {
-                *target = texture_id;
-            }
+            bind_asset_texture(&mut material, &schema, slot, texture_id);
             let revision = self
                 .texture_revisions
                 .get(&(texture_path.as_str().to_owned(), render_space, role))
@@ -2219,32 +2981,47 @@ impl SceneRenderer {
     /// Освобождает offscreen-viewport после завершения или отмены захвата.
     pub fn release_capture_viewport(&mut self, renderer: &mut Renderer) -> Result<(), RenderError> {
         self.capture_draws.clear();
+        self.motion[Panel::Capture as usize] = MotionHistory::default();
         if let Some(viewport) = self.capture_viewport.take() {
             renderer.free_viewport(viewport)?;
         }
         Ok(())
     }
 
-    /// Список захвата текущего кадра; пуст, если захвата нет.
-    pub fn capture_draws(&self) -> &[DrawCommand] {
-        &self.capture_draws
-    }
-
-    pub(crate) fn scene_pick_lods(&self, world: &World) -> HashMap<String, Option<usize>> {
-        world
+    /// Снимок построенного кадра Scene: по нему щелчок попадает в те же уровни LOD и части, что
+    /// нарисованы. Действует после отправки кадра.
+    pub(crate) fn shown_scene(
+        &self,
+        world: &World,
+        view: &ViewScene,
+        size: [u32; 2],
+    ) -> ShownScene {
+        let lods = world
             .objects()
             .iter()
-            .filter_map(|object| {
-                Some((
-                    object.id.clone(),
-                    self.scene_lod.previous_level(object.handle)?,
-                ))
+            .filter(|object| {
+                object.lod_group.is_some() || self.scene_lod.previous_level(object.handle).is_some()
             })
-            .collect()
+            .map(|object| {
+                let pick = ScenePickLod {
+                    sphere: lod_sphere(&self.models, object),
+                    level: self.scene_lod.previous_level(object.handle),
+                };
+                (object.id.clone(), pick)
+            })
+            .collect();
+        ShownScene {
+            origin: view.origin(),
+            camera: view.camera,
+            size,
+            lods,
+            masks: self.scene_masks.clone(),
+        }
     }
 
     /// Строит отдельные draw lists для Scene и Game; сетка добавляется только в Scene.
-    /// Список захвата строится только при `capture_camera`, без захвата работы нет.
+    /// Список захвата строится только при `capture_view`, без захвата работы нет. `frame` содержит
+    /// мировые данные; меши для зондов собираются, когда `bake_probes` предупреждает о запекании.
     #[allow(clippy::too_many_arguments)]
     pub fn build_draws(
         &mut self,
@@ -2256,13 +3033,17 @@ impl SceneRenderer {
         scene_material_drag: Option<&SceneMaterialDrag>,
         world: &World,
         frame: &SceneFrame,
-        particle_commands: &[ParticleCommand],
+        particle_commands: &ParticleCommandQueue,
+        scene_terrain_frames: &[TerrainFrame],
+        terrain_frames: &[TerrainFrame],
+        scene_time: f64,
         particle_dt: Option<f32>,
-        scene_camera: Camera,
-        game_camera: Camera,
-        grid_camera_distance: Option<f32>,
+        scene_view: &ViewScene,
+        game_view: &ViewScene,
+        capture_view: Option<&ViewScene>,
+        grid: Option<(WorldPoint, f32)>,
         play_bridge: Option<&AnimationBridge>,
-        capture_camera: Option<Camera>,
+        bake_probes: bool,
     ) -> Result<(), RenderError> {
         let scene_drag_active = scene_material_drag.is_some() || self.placement.active.is_some();
         // Never blend transient objects/materials into Scene's next frame. Game/capture are
@@ -2296,6 +3077,47 @@ impl SceneRenderer {
             preview_shader_path,
             log,
         )?;
+        let views = [Some(scene_view), Some(game_view), capture_view];
+        for ((history, view), name) in self
+            .motion
+            .iter_mut()
+            .zip(views)
+            .zip(["Scene", "Game", "capture"])
+        {
+            if let Some(view) = view
+                && history.enter_view(view.origin())
+            {
+                log.warn(format!(
+                    "{name}: камера за пределами точных координат, вид рисуется в f32"
+                ));
+            }
+        }
+        self.decals.iter_mut().for_each(Vec::clear);
+        let mut resolved = HashMap::new();
+        for instance in &frame.decals {
+            let path = instance.decal.material.as_str();
+            let result = resolved.entry(path).or_insert_with(|| {
+                materials
+                    .decal_material(path)
+                    .and_then(|asset| decal_material(&asset, &self.textures))
+            });
+            match result {
+                Ok(Some(_)) => {}
+                Ok(None) => {} // Texture is still loading.
+                Err(error) => {
+                    let id = &world.object(instance.object).expect("live decal").id;
+                    self.report_material_error(log, format!("{id}: decal {path}: {error}"));
+                }
+            }
+        }
+        for (decals, view) in self.decals.iter_mut().zip(views) {
+            let Some(view) = view else { continue };
+            decals.extend(view.frame.decals.iter().filter_map(|instance| {
+                let material = resolved.get(instance.decal.material.as_str())?;
+                let material = material.as_ref().ok()?.as_ref()?;
+                Some(engine_scene_render::decal(instance, *material))
+            }));
+        }
         self.preview_asset_material = preview_asset
             .filter(|path| path.to_ascii_lowercase().ends_with(".rvemat"))
             .and_then(|path| {
@@ -2304,6 +3126,7 @@ impl SceneRenderer {
                     .map(|(_, material)| (path.to_owned(), *material))
             });
         self.scene_draws.clear();
+        self.scene_masks.clear();
         self.game_draws.clear();
         self.capture_draws.clear();
         self.sync_particles(renderer, world, frame, particle_commands, particle_dt)?;
@@ -2324,45 +3147,111 @@ impl SceneRenderer {
                 lod_palettes: &mut self.lod_palettes,
                 lod_palette_index: HashMap::new(),
             };
+            let [scene_motion, game_motion, capture_motion] = &mut self.motion;
             append_world_draws(
                 renderer,
                 world,
-                frame,
-                scene_camera,
+                &scene_view.frame,
+                (scene_view.eye(), scene_view.camera.fov_narrow),
                 &mut self.scene_lod,
                 &mut resources,
-                &mut self.motion_history,
+                scene_motion,
                 &mut self.scene_draws,
+                Some(&mut self.scene_masks),
                 scene_material_drag,
             )?;
             append_world_draws(
                 renderer,
                 world,
-                frame,
-                game_camera,
+                &game_view.frame,
+                (game_view.eye(), game_view.camera.fov_narrow),
                 &mut self.game_lod,
                 &mut resources,
-                &mut self.motion_history,
+                game_motion,
                 &mut self.game_draws,
                 None,
+                None,
             )?;
-            if let Some(camera) = capture_camera {
+            if let Some(view) = capture_view {
                 append_world_draws(
                     renderer,
                     world,
-                    frame,
-                    camera,
+                    &view.frame,
+                    (view.eye(), view.camera.fov_narrow),
                     &mut self.capture_lod,
                     &mut resources,
-                    &mut self.motion_history,
+                    capture_motion,
                     &mut self.capture_draws,
+                    None,
                     None,
                 )?;
             }
+            self.probe_draws = if bake_probes {
+                Some(probe_draws(renderer, world, frame, &mut resources)?)
+            } else {
+                None
+            };
+            append_particle_parts(
+                renderer,
+                world,
+                frame,
+                &self.particle_emitters,
+                &mut self.particle_frames,
+                &mut resources,
+                &mut self.reported_particle_parts,
+                log,
+            )?;
             resources.used_object_materials
         };
+        self.ribbons = self.ribbon_builder.build(world, |handle| {
+            let id = |path: Option<&VirtualPath>| {
+                path.and_then(|path| asset_materials.get(path.as_str()))
+                    .map(|(_, id)| *id)
+            };
+            let mesh = world.spline_mesh(handle);
+            let trail = world.trail_renderer(handle);
+            RibbonMaterials {
+                spline_mesh: id(mesh.and_then(|mesh| mesh.material.as_ref())),
+                trail: id(trail.and_then(|trail| trail.material.as_ref())),
+            }
+        });
+        let obstacles = std::cell::OnceCell::new();
+        let [scene, game, capture] = &mut self.leaves;
+        for (simulation, draws, view, terrains) in [
+            (
+                scene,
+                &mut self.scene_draws,
+                Some(scene_view),
+                scene_terrain_frames,
+            ),
+            (game, &mut self.game_draws, Some(game_view), terrain_frames),
+            (
+                capture,
+                &mut self.capture_draws,
+                capture_view,
+                terrain_frames,
+            ),
+        ] {
+            let Some(view) = view else {
+                *simulation = Default::default();
+                continue;
+            };
+            let cards = simulation.update(
+                renderer,
+                draws,
+                terrains,
+                view.origin(),
+                view.camera.position,
+                scene_time,
+                engine_scene_render::scene_wind(world.wind()),
+                || obstacles.get_or_init(|| engine_scene_render::leaves::obstacles(world)),
+            );
+            draws.extend(cards);
+        }
         let mut used_placement_materials = HashSet::new();
-        if let Some((preview, ghost)) = &self.placement.active {
+        if let Some((preview, ghost)) = &self.placement.active
+            && let Some(offset) = preview.position.in_view(scene_view.origin())
+        {
             let mut placement_resources = DrawResources {
                 models: &self.models,
                 textures: &self.textures,
@@ -2377,25 +3266,25 @@ impl SceneRenderer {
                 lod_palette_index: HashMap::new(),
             };
             let start = self.scene_draws.len();
-            let offset = Vec3::from_array(preview.position);
-            let mut relative_camera = scene_camera;
             // The origin-relative cached prefab gives the same LOD as placing it at offset.
-            relative_camera.position -= offset;
-            relative_camera.target -= offset;
+            let eye = scene_view.camera.position - Vec3::from_array(offset);
             append_world_draws(
                 renderer,
                 &ghost.world,
                 &ghost.frame,
-                relative_camera,
+                (eye.into(), scene_view.camera.fov_narrow),
                 &mut LodSelector::default(),
                 &mut placement_resources,
                 &mut MotionHistory::default(),
                 &mut self.scene_draws,
                 None,
+                None,
             )?;
             used_placement_materials = placement_resources.used_object_materials;
             for draw in &mut self.scene_draws[start..] {
-                for (component, offset) in draw.model[3].iter_mut().zip(preview.position) {
+                let [x, y, z, _] = draw.model[3];
+                draw.position = Some(preview.position.translated([x, y, z].map(f64::from)));
+                for (component, offset) in draw.model[3].iter_mut().zip(offset) {
                     *component += offset;
                 }
                 draw.previous_model = None;
@@ -2436,7 +3325,8 @@ impl SceneRenderer {
             }
         }
         self.retire_unused_surface_shaders(renderer, preview_shader_path)?;
-        if let Some(model) = grid_camera_distance.and_then(|d| grid_model(scene_camera.position, d))
+        if let Some(model) =
+            grid.and_then(|(eye, distance)| grid_model(eye, scene_view.origin(), distance))
         {
             let grid = match self.grid {
                 Some(grid) => grid,
@@ -2463,12 +3353,19 @@ impl SceneRenderer {
                 }
             };
             self.scene_draws.push(DrawCommand {
+                position: Some(WorldPoint::from_view(
+                    scene_view.origin(),
+                    model.w_axis.truncate().to_array(),
+                )),
+                layer: 0,
+                is_static: false,
                 wetness: None,
                 ripple_strength: None,
                 mesh: grid,
                 material: Some(grid_material),
                 model: model.to_cols_array_2d(),
                 previous_model: None,
+                mesh_lod: 0,
                 lod_level: 0,
                 casts_shadow: false,
                 skin: None,
@@ -2631,45 +3528,59 @@ impl SceneRenderer {
     }
 
     pub fn begin_motion_frame(&mut self, game_camera: ObjectHandle, playing: bool) {
+        if self.playing != playing {
+            self.leaves = Default::default();
+        }
         self.playing = playing;
-        self.motion_history.begin_frame(game_camera, playing);
+        let [scene, game, capture] = &mut self.motion;
+        scene.begin_frame(None, playing);
+        game.begin_frame(Some(game_camera), playing);
+        capture.begin_frame(None, playing);
     }
 
-    pub fn commit_motion_history(&mut self) {
-        self.motion_history.commit_frame();
+    /// Итог кадра для историй движения; `drawn` — виды в порядке [`Panel`], вошедшие в кадр.
+    pub fn finish_motion_frame(&mut self, drawn: [bool; 3], submitted: bool) {
+        for (history, drawn) in self.motion.iter_mut().zip(drawn) {
+            history.finish_frame(drawn, submitted);
+        }
+    }
+
+    /// Шаг частиц текущего кадра для вида, который симулирует их вместо скрытого Game.
+    pub fn particle_step(&self) -> f32 {
+        self.particle_step
     }
 
     pub fn preview_time(&self) -> f64 {
         self.screen_shader_started.elapsed().as_secs_f64()
     }
 
-    /// Собирает `Frame` для заданной матрицы камеры; `with_grid` выбирает Scene draw list.
+    /// Собирает `Frame` вида `panel`; `with_grid` включает настройки картинки Scene.
     #[allow(clippy::too_many_arguments)]
     pub fn frame<'a>(
         &'a self,
-        camera: Camera,
+        panel: Panel,
+        scene: &'a ViewScene,
         width: u32,
         height: u32,
         settings: CameraSettings,
         post: &PostProcessSettings,
         screens: &[ScreenShaderRef],
-        light: &LightState,
-        local_lights: &'a [LocalLight],
-        local_light_shadows: &'a [LocalLightShadow],
         scene_has_light: bool,
-        environment_state: Option<&EnvironmentState>,
         shadow_cascades: &'a [[[f32; 4]; 4]],
         joint_palettes: &'a [&'a [[[f32; 4]; 4]]],
         with_grid: bool,
         debug_view: DebugView,
         terrains: &'a [TerrainFrame],
-        fog_volumes: &'a [FogVolume],
+        reflection_probes: &'a [ReflectionProbe],
         scene_time: f64,
         wind: engine_scene::SceneWind,
     ) -> Frame<'a> {
-        let light = frame_light(light, scene_has_light);
-        let environment = self.frame_environment(environment_state);
+        let light = frame_light(&scene.frame.light, scene_has_light);
+        let environment = self.frame_environment(scene.frame.environment.as_ref());
+        let camera = scene.camera;
+        let motion = &self.motion[panel as usize];
         Frame {
+            origin: scene.origin(),
             scene_time,
             wind: engine_scene_render::scene_wind(wind),
             joint_palettes,
@@ -2687,22 +3598,26 @@ impl SceneRenderer {
             environment,
             shadow_cascades,
             light,
-            lights: local_lights,
-            local_light_shadows,
-            draws: if with_grid {
-                &self.scene_draws
-            } else {
-                &self.game_draws
+            lights: &scene.local_lights,
+            light_positions: &scene.frame.local_light_positions,
+            local_light_shadows: &scene.local_light_shadows,
+            draws: match panel {
+                Panel::Scene => &self.scene_draws,
+                Panel::Game => &self.game_draws,
+                Panel::Capture => &self.capture_draws,
             },
             overlay: &[],
             ui: &[],
             debug_view,
-            reset_history: self.motion_history.reset_pending
-                || (with_grid && self.scene_drag_resets_history),
+            reset_history: motion.reset_pending || (with_grid && self.scene_drag_resets_history),
             // Симулирует вид, который показывает игру: Scene в редактировании, Game во время Play.
             particles: &self.particle_frames,
+            ribbons: self.ribbons.frame(),
             terrains,
-            fog_volumes,
+            fog_volumes: &scene.fog_volumes,
+            reflection_probes,
+            probe_draws: self.probe_draws.as_deref(),
+            decals: &self.decals[panel as usize],
             particle_step: if with_grid != self.playing {
                 self.particle_step
             } else {
@@ -2765,12 +3680,16 @@ impl SceneRenderer {
             material
         };
         let draw = DrawCommand {
+            position: None,
+            layer: 0,
+            is_static: false,
             wetness: None,
             ripple_strength: None,
             mesh,
             material: Some(material),
             model: Mat4::IDENTITY.to_cols_array_2d(),
             previous_model: None,
+            mesh_lod: 0,
             lod_level: 0,
             casts_shadow: false,
             skin: None,
@@ -2935,7 +3854,7 @@ impl SceneRenderer {
         renderer: &mut Renderer,
         world: &World,
         frame: &SceneFrame,
-        commands: &[ParticleCommand],
+        commands: &ParticleCommandQueue,
         particle_dt: Option<f32>,
     ) -> Result<(), RenderError> {
         // Старые ссылки на эмиттеры могут уйти на замену; при ошибке кадр не должен их использовать.
@@ -3003,8 +3922,16 @@ impl SceneRenderer {
             if let Some(entry) = self.particle_emitters.get(&instance.object) {
                 frames.push(ParticleEmitterFrame {
                     emitter: entry.id,
+                    position: instance.position,
                     transform: instance.model.to_cols_array_2d(),
                     emitting: instance.emitting,
+                    // Части модели добавляет `build_draws`, когда готовы материалы объекта.
+                    mesh: instance.mesh.map(|mesh| ParticleMeshFrame {
+                        parts: Vec::new(),
+                        visible: mesh.visible,
+                        wetness: mesh.wetness,
+                        ripple_strength: mesh.ripple_strength,
+                    }),
                 });
             }
         }
@@ -3019,8 +3946,8 @@ impl SceneRenderer {
                 renderer.destroy_particle_emitter(old.id)?;
             }
         }
-        for command in commands {
-            let (object, burst) = match *command {
+        for placed in commands.iter() {
+            let (object, burst) = match placed.command {
                 ParticleCommand::Restart { object } => (object, None),
                 ParticleCommand::Burst { object, count } => (object, Some(count)),
             };
@@ -3029,7 +3956,14 @@ impl SceneRenderer {
             };
             match burst {
                 None => renderer.restart_particle_emitter(entry.id)?,
-                Some(count) => renderer.emit_particle_burst(entry.id, count)?,
+                Some(count) => {
+                    renderer.emit_particle_burst(
+                        entry.id,
+                        count,
+                        placed.position,
+                        placed.transform,
+                    )?;
+                }
             }
         }
         self.particle_frames = frames;
@@ -3161,6 +4095,7 @@ impl SceneRenderer {
 
     pub fn shadow_cascades(
         camera: Camera,
+        origin: ViewOrigin,
         width: u32,
         height: u32,
         light: &LightState,
@@ -3174,6 +4109,7 @@ impl SceneRenderer {
         };
         cascade_view_projections(
             camera,
+            origin,
             width.max(1) as f32 / height.max(1) as f32,
             Vec3::from_array(light.direction),
             settings,
@@ -3183,6 +4119,36 @@ impl SceneRenderer {
         .map(|matrix| matrix.to_cols_array_2d())
         .collect()
     }
+}
+
+/// Последний отправленный кадр панели Scene: камера, точка отсчёта и всё, что нужно, чтобы щелчок
+/// относился к показанной картинке, даже если камера с тех пор сменила сектор.
+#[derive(Clone, Debug)]
+pub(crate) struct ShownScene {
+    pub origin: ViewOrigin,
+    pub camera: Camera,
+    pub size: [u32; 2],
+    /// Выбор LOD по id объектов.
+    pub lods: HashMap<String, ScenePickLod>,
+    /// Части с альфа-маской: видимость пикселя в них решает глубина кадра.
+    pub masks: HashSet<(ObjectHandle, usize)>,
+}
+
+/// Сфера модели уровня 0 и уровень, нарисованный в панели Scene прошлым кадром.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScenePickLod {
+    pub sphere: Option<LodSphere>,
+    pub level: Option<Option<usize>>,
+}
+
+/// Сфера модели уровня 0; `None`, пока модель не загружена.
+fn lod_sphere(
+    models: &HashMap<String, Option<GpuModel>>,
+    object: &WorldObject,
+) -> Option<LodSphere> {
+    let model = object.mesh_renderer.as_ref()?.model.as_str();
+    let (min, max) = models.get(model)?.as_ref()?.bounds?;
+    Some(LodSphere::from_bounds(min, max))
 }
 
 pub(crate) fn lod_model_path<'a>(
@@ -3269,6 +4235,15 @@ impl DrawResources<'_> {
     }
 }
 
+/// Назначенный на часть дерева Lit-материал сохраняет шейдер деревьев модели, как в runtime:
+/// иначе эта часть стояла бы на месте, пока остальные качаются.
+fn with_model_tree(material: Material, tree: Option<TreeSurface>, custom_shader: bool) -> Material {
+    Material {
+        tree: if custom_shader { material.tree } else { tree },
+        ..material
+    }
+}
+
 // Both viewports can reference the same model with different LOD textures in one frame.
 fn object_material_key(
     object: ObjectHandle,
@@ -3299,165 +4274,335 @@ fn append_world_draws(
     renderer: &mut Renderer,
     world: &World,
     frame: &SceneFrame,
-    camera: Camera,
+    view: (ViewEye, f32),
     lod: &mut LodSelector,
     resources: &mut DrawResources<'_>,
     motion_history: &mut MotionHistory,
     draws: &mut Vec<DrawCommand>,
+    mut masks: Option<&mut HashSet<(ObjectHandle, usize)>>,
     scene_material_drag: Option<&SceneMaterialDrag>,
 ) -> Result<(), RenderError> {
-    for (instance, level) in visible_mesh_levels(world, frame, camera, lod) {
-        let Some(object) = world.object(instance.object) else {
-            continue;
-        };
-        let Some(mesh) = &object.mesh_renderer else {
-            continue;
-        };
-        let Some(model_path) = lod_model_path(mesh, object.lod_group.as_ref(), level) else {
-            continue;
-        };
-        let Some(Some(model)) = resources.models.get(model_path) else {
-            continue;
-        };
-        let replacement =
-            lod_texture_path(mesh, object.lod_group.as_ref(), level).and_then(|path| {
-                resources
-                    .textures
-                    .get(&(path.to_owned(), TextureColorSpace::Srgb, TextureRole::Color))
-                    .copied()
-                    .flatten()
-            });
-        for (mesh_index, (mesh_id, base_material, base_material_id)) in
-            model.meshes.iter().enumerate()
-        {
-            // Путь из set_material заменяет слоты всех частей, как в runtime.
-            let preview = drag_material_for_part(scene_material_drag, &object.id, mesh_index);
-            let slot = world
-                .mesh_material_path(instance.object)
-                .or(preview)
-                .or_else(|| mesh.materials.get(mesh_index).and_then(Option::as_ref));
-            let assigned = slot.and_then(|path| resources.asset_materials.get(path.as_str()));
-            let (base_material, base_material_id) = assigned
-                .map_or((*base_material, *base_material_id), |(material, id)| {
-                    (*material, *id)
-                });
-            let custom_shader = base_material.shader.is_some()
-                || resources.error_material == Some(base_material_id);
-            let override_material = mesh.material.as_ref();
-            let mr_texture = override_material
-                .and_then(|material| material.metallic_roughness_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Linear,
-                            TextureRole::Color,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let normal_texture = override_material
-                .and_then(|material| material.normal_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Linear,
-                            TextureRole::Normal,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let emissive_texture = override_material
-                .and_then(|material| material.emissive_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Srgb,
-                            TextureRole::Color,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let occlusion_texture = override_material
-                .and_then(|material| material.occlusion_texture.as_ref())
-                .and_then(|path| {
-                    resources
-                        .textures
-                        .get(&(
-                            path.as_str().to_owned(),
-                            TextureColorSpace::Linear,
-                            TextureRole::Color,
-                        ))
-                        .copied()
-                        .flatten()
-                });
-            let resolved = if custom_shader {
-                base_material
-            } else {
-                resolve_material(
-                    base_material,
-                    replacement,
-                    override_material,
-                    mr_texture,
-                    normal_texture,
-                    emissive_texture,
-                    occlusion_texture,
-                )
-            };
-            let material_id = if custom_shader || resolved == base_material {
-                base_material_id
-            } else {
-                // Keep the transient preview combination distinct from Game/capture's material.
-                let mut key = object_material_key(instance.object, model_path, level, mesh_index);
-                key.preview = preview.is_some();
-                resources.used_object_materials.insert(key.clone());
-                match resources.object_materials.get(&key) {
-                    Some((cached, id)) if *cached == resolved => *id,
-                    previous => {
-                        let id = renderer.create_material(&resolved)?;
-                        if let Some((_, old_id)) = previous {
-                            renderer.destroy_material(*old_id)?;
-                        }
-                        resources.object_materials.insert(key, (resolved, id));
-                        id
-                    }
-                }
-            };
-            let skin = resources.skin_binding(instance.object, level, mesh_index);
-            draws.push(DrawCommand {
-                wetness: instance.wetness,
-                ripple_strength: instance.ripple_strength,
-                mesh: *mesh_id,
-                material: Some(material_id),
-                model: instance.model.to_cols_array_2d(),
-                previous_model: motion_history.previous_model(instance.object),
-                lod_level: u8::try_from(level).unwrap_or(u8::MAX),
-                casts_shadow: true,
-                skin,
-            });
-            motion_history.record_current(instance.object, instance.model.to_cols_array_2d());
-        }
+    let models = resources.models;
+    let sphere = |object: &WorldObject| {
+        let thresholds = object
+            .mesh_renderer
+            .as_ref()
+            .and_then(|mesh| models.get(mesh.model.as_str()))
+            .and_then(Option::as_ref)
+            .map_or(&[][..], |m| m.lod_thresholds.as_slice());
+        (lod_sphere(models, object), thresholds)
+    };
+    for (instance, level) in visible_mesh_levels(world, frame, view, lod, sphere) {
+        append_object_draws(
+            renderer,
+            world,
+            instance,
+            level,
+            resources,
+            motion_history,
+            draws,
+            masks.as_deref_mut(),
+            scene_material_drag,
+        )?;
     }
     lod.finish_frame();
     Ok(())
 }
 
-/// Мешевые экземпляры кадра с уровнем LOD для камеры одного вида. Объект, отсечённый
+/// Угол грани куба зонда.
+const PROBE_FACE_FOV: f32 = std::f32::consts::FRAC_PI_2;
+
+/// Статические меши для запекания каждого зонда. Уровень детализации выбирается от центра зонда,
+/// поэтому отражение не зависит от камер панелей.
+fn probe_draws(
+    renderer: &mut Renderer,
+    world: &World,
+    frame: &SceneFrame,
+    resources: &mut DrawResources<'_>,
+) -> Result<Vec<ProbeDraw>, RenderError> {
+    let mut result = Vec::new();
+    for probe in &frame.reflection_probes {
+        let origin = probe
+            .position
+            .exact()
+            .map_or(ViewOrigin::Absolute, ViewOrigin::around);
+        let Some(center) = probe.position.in_view(origin) else {
+            continue;
+        };
+        let eye = ViewEye {
+            origin,
+            position: Vec3::from_array(center),
+        };
+        let mut draws = Vec::new();
+        append_world_draws(
+            renderer,
+            world,
+            frame,
+            (eye, PROBE_FACE_FOV),
+            &mut LodSelector::default(),
+            resources,
+            &mut MotionHistory::default(),
+            &mut draws,
+            None,
+            None,
+        )?;
+        let key = engine_scene_render::reflection_probe(probe).key;
+        result.extend(
+            draws
+                .into_iter()
+                .filter(|draw| draw.is_static)
+                .map(|draw| ProbeDraw { probe: key, draw }),
+        );
+    }
+    Ok(result)
+}
+
+/// Части модели одного экземпляра на уровне `level` с материалами объекта.
+#[allow(clippy::too_many_arguments)]
+fn append_object_draws(
+    renderer: &mut Renderer,
+    world: &World,
+    instance: &MeshInstance,
+    (level, mesh_lod): (usize, u8),
+    resources: &mut DrawResources<'_>,
+    motion_history: &mut MotionHistory,
+    draws: &mut Vec<DrawCommand>,
+    mut masks: Option<&mut HashSet<(ObjectHandle, usize)>>,
+    scene_material_drag: Option<&SceneMaterialDrag>,
+) -> Result<(), RenderError> {
+    let Some(object) = world.object(instance.object) else {
+        return Ok(());
+    };
+    let Some(mesh) = &object.mesh_renderer else {
+        return Ok(());
+    };
+    let Some(model_path) = lod_model_path(mesh, object.lod_group.as_ref(), level) else {
+        return Ok(());
+    };
+    let Some(Some(model)) = resources.models.get(model_path) else {
+        return Ok(());
+    };
+    let replacement = lod_texture_path(mesh, object.lod_group.as_ref(), level).and_then(|path| {
+        resources
+            .textures
+            .get(&(path.to_owned(), TextureColorSpace::Srgb, TextureRole::Color))
+            .copied()
+            .flatten()
+    });
+    for (mesh_index, (mesh_id, base_material, base_material_id)) in model.meshes.iter().enumerate()
+    {
+        // Путь из set_material заменяет слоты всех частей, как в runtime.
+        let preview = drag_material_for_part(scene_material_drag, &object.id, mesh_index);
+        let slot = world
+            .mesh_material_path(instance.object)
+            .or(preview)
+            .or_else(|| mesh.materials.get(mesh_index).and_then(Option::as_ref));
+        let assigned = slot.and_then(|path| resources.asset_materials.get(path.as_str()));
+        let tree = base_material.tree;
+        let (shared_material, base_material_id) = assigned
+            .map_or((*base_material, *base_material_id), |(material, id)| {
+                (*material, *id)
+            });
+        let custom_shader =
+            shared_material.shader.is_some() || resources.error_material == Some(base_material_id);
+        let base_material = with_model_tree(shared_material, tree, custom_shader);
+        let override_material = mesh.material.as_ref();
+        let mr_texture = override_material
+            .and_then(|material| material.metallic_roughness_texture.as_ref())
+            .and_then(|path| {
+                resources
+                    .textures
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Linear,
+                        TextureRole::Color,
+                    ))
+                    .copied()
+                    .flatten()
+            });
+        let normal_texture = override_material
+            .and_then(|material| material.normal_texture.as_ref())
+            .and_then(|path| {
+                resources
+                    .textures
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Linear,
+                        TextureRole::Normal,
+                    ))
+                    .copied()
+                    .flatten()
+            });
+        let emissive_texture = override_material
+            .and_then(|material| material.emissive_texture.as_ref())
+            .and_then(|path| {
+                resources
+                    .textures
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Srgb,
+                        TextureRole::Color,
+                    ))
+                    .copied()
+                    .flatten()
+            });
+        let occlusion_texture = override_material
+            .and_then(|material| material.occlusion_texture.as_ref())
+            .and_then(|path| {
+                resources
+                    .textures
+                    .get(&(
+                        path.as_str().to_owned(),
+                        TextureColorSpace::Linear,
+                        TextureRole::Color,
+                    ))
+                    .copied()
+                    .flatten()
+            });
+        let resolved = if custom_shader {
+            base_material
+        } else {
+            resolve_material(
+                base_material,
+                replacement,
+                override_material,
+                mr_texture,
+                normal_texture,
+                emissive_texture,
+                occlusion_texture,
+            )
+        };
+        if let Some(masks) = masks.as_deref_mut()
+            && matches!(resolved.alpha_mode, AlphaMode::Mask { .. })
+        {
+            masks.insert((instance.object, mesh_index));
+        }
+        let material_id = if resolved == shared_material {
+            base_material_id
+        } else {
+            // Keep the transient preview combination distinct from Game/capture's material.
+            let mut key = object_material_key(instance.object, model_path, level, mesh_index);
+            key.preview = preview.is_some();
+            resources.used_object_materials.insert(key.clone());
+            match resources.object_materials.get(&key) {
+                Some((cached, id)) if *cached == resolved => *id,
+                previous => {
+                    let id = renderer.create_material(&resolved)?;
+                    if let Some((_, old_id)) = previous {
+                        renderer.destroy_material(*old_id)?;
+                    }
+                    resources.object_materials.insert(key, (resolved, id));
+                    id
+                }
+            }
+        };
+        let skin = resources.skin_binding(instance.object, level, mesh_index);
+        draws.push(DrawCommand {
+            position: Some(instance.position),
+            layer: instance.layer,
+            is_static: world.is_static(instance.object).unwrap_or(false),
+            wetness: instance.wetness,
+            ripple_strength: instance.ripple_strength,
+            mesh: *mesh_id,
+            material: Some(material_id),
+            model: instance.model.to_cols_array_2d(),
+            previous_model: motion_history.previous_model(instance.object),
+            mesh_lod,
+            lod_level: u8::try_from(level).unwrap_or(u8::MAX).max(mesh_lod),
+            casts_shadow: true,
+            skin,
+        });
+        let placed = PlacedModel {
+            position: instance.position,
+            model: instance.model.to_cols_array_2d(),
+        };
+        motion_history.record_current(instance.object, placed);
+    }
+    Ok(())
+}
+
+/// Добавляет эмиттерам частиц-мешей части модели их объектов. О части с неподдерживаемым
+/// материалом сообщает один раз на объект и материал; renderer её пропускает.
+#[allow(clippy::too_many_arguments)]
+fn append_particle_parts(
+    renderer: &mut Renderer,
+    world: &World,
+    frame: &SceneFrame,
+    emitters: &HashMap<ObjectHandle, EditorParticleEmitter>,
+    frames: &mut [ParticleEmitterFrame],
+    resources: &mut DrawResources<'_>,
+    reported: &mut HashSet<(ObjectHandle, MaterialId)>,
+    log: &mut ConsoleLog,
+) -> Result<(), RenderError> {
+    for instance in &frame.particle_emitters {
+        let Some(mesh) = emitters
+            .get(&instance.object)
+            .and_then(|entry| frames.iter_mut().find(|frame| frame.emitter == entry.id))
+            .and_then(|frame| frame.mesh.as_mut())
+        else {
+            continue;
+        };
+        let model = MeshInstance {
+            layer: 0,
+            object: instance.object,
+            position: instance.position,
+            wetness: None,
+            ripple_strength: None,
+            model: instance.model,
+        };
+        let mut draws = Vec::new();
+        // `lod_group` рядом с таким эмиттером запрещён, поэтому уровень всегда нулевой.
+        append_object_draws(
+            renderer,
+            world,
+            &model,
+            (0, 0),
+            resources,
+            &mut MotionHistory::default(),
+            &mut draws,
+            None,
+            None,
+        )?;
+        for draw in &draws {
+            if let Some(material) = draw.material
+                && !renderer.supports_particle_mesh(material)
+                && reported.insert((instance.object, material))
+            {
+                let id = world
+                    .object(instance.object)
+                    .map_or("", |object| object.id.as_str());
+                log.warn(format!(
+                    "{id}: частицы-меши пропускают часть модели; её материал должен быть Lit без Blend, custom shader и дерева"
+                ));
+            }
+        }
+        mesh.parts = draws
+            .iter()
+            .map(|draw| ParticleMeshPart {
+                mesh: draw.mesh,
+                material: draw.material,
+            })
+            .collect();
+    }
+    Ok(())
+}
+
+/// Мешевые экземпляры кадра с уровнем LOD для глаза и угла обзора одного вида. Объект, отсечённый
 /// `cull_distance` этого вида, пропускается; список кадра при этом не фильтруется по камерам.
 fn visible_mesh_levels<'a>(
     world: &'a World,
     frame: &'a SceneFrame,
-    camera: Camera,
+    (eye, fov_narrow): (ViewEye, f32),
     lod: &'a mut LodSelector,
-) -> impl Iterator<Item = (&'a MeshInstance, usize)> + 'a {
+    sphere: impl Fn(&WorldObject) -> (Option<LodSphere>, &'a [f32]) + 'a,
+) -> impl Iterator<Item = (&'a MeshInstance, (usize, u8))> + 'a {
     frame.meshes.iter().filter_map(move |instance| {
-        let level = lod.select(world, instance.object, camera.position, camera.fov_narrow)?;
-        Some((instance, level))
+        let object = world.object(instance.object)?;
+        let (bounds, thresholds) = sphere(object);
+        let level = lod.select(world, instance.object, bounds, eye, fov_narrow)?;
+        let stream =
+            lod.select_embedded(world, instance.object, bounds, eye, fov_narrow, thresholds);
+        Some((instance, (level, stream)))
     })
 }
 
@@ -3652,7 +4797,7 @@ fn is_failed_model(
     models.get(path).is_some_and(Option::is_none) || failed_reloads.contains(path)
 }
 
-fn destroy_model(renderer: &mut Renderer, model: GpuModel) -> Result<(), RenderError> {
+pub(super) fn destroy_model(renderer: &mut Renderer, model: GpuModel) -> Result<(), RenderError> {
     for (mesh, _, material) in model.meshes {
         renderer.destroy_mesh(mesh)?;
         renderer.destroy_material(material)?;
@@ -3675,7 +4820,7 @@ fn cache_update<T>(
     }
 }
 
-fn is_resource_error(error: &RenderError) -> bool {
+pub(super) fn is_resource_error(error: &RenderError) -> bool {
     matches!(
         error,
         RenderError::InvalidTexture(_)
@@ -3698,8 +4843,14 @@ fn model_reload_plan<T>(
     pending: &[String],
 ) -> ModelReloadPlan {
     let unknown_dependencies_changed = changes.rescan
-        || changes.png_paths().next().is_some()
+        || changes.model_dependency_paths().next().is_some()
         || !changes.directory_paths.is_empty();
+    // У внешнего буфера glTF может быть любое расширение или ни одного. До успешной
+    // загрузки точный список зависимостей текущей версии модели неизвестен.
+    let retry_unknown = |path: &str| {
+        unknown_dependencies_changed
+            || (!changes.paths.is_empty() && crate::assets_fs::is_gltf(path))
+    };
     let cached = models
         .iter()
         .filter_map(|(path, model)| {
@@ -3714,14 +4865,13 @@ fn model_reload_plan<T>(
             (changes.rescan
                 || key_matches_model(changes, path)
                 || dependency_changed
-                || ((model.is_none() || failed_reloads.contains(path))
-                    && unknown_dependencies_changed))
-                .then(|| path.clone())
+                || ((model.is_none() || failed_reloads.contains(path)) && retry_unknown(path)))
+            .then(|| path.clone())
         })
         .collect();
     let pending = pending
         .iter()
-        .filter(|path| unknown_dependencies_changed || key_matches_model(changes, path))
+        .filter(|path| retry_unknown(path) || key_matches_model(changes, path))
         .cloned()
         .collect();
     ModelReloadPlan { cached, pending }
@@ -3858,9 +5008,10 @@ fn key_matches_model(changes: &AssetChanges, key: &str) -> bool {
     if changes.rescan {
         return true;
     }
-    changes
-        .fbx_paths()
-        .any(|changed| same_virtual_path(changed.as_str(), key))
+    (!crate::assets_fs::is_tree(key) && key_matches_changes(changes, &format!("{key}.lod.toml")))
+        || changes
+            .model_paths()
+            .any(|changed| same_virtual_path(changed.as_str(), key))
         || changes
             .directory_paths
             .iter()
@@ -3882,7 +5033,7 @@ fn same_virtual_path(left: &str, right: &str) -> bool {
     )
 }
 
-fn upload_model(
+pub(super) fn upload_model(
     renderer: &mut Renderer,
     model: &Model,
     normal_chains: &HashMap<usize, NormalMipChain>,
@@ -3892,7 +5043,7 @@ fn upload_model(
     let mut meshes = Vec::with_capacity(model.meshes.len());
     let mut materials = Vec::with_capacity(model.meshes.len());
     let upload = (|| {
-        for model_mesh in &model.meshes {
+        for (part, model_mesh) in model.meshes.iter().enumerate() {
             let base = &model_mesh.material;
             let material = Material {
                 base_color: base.base_color,
@@ -3900,10 +5051,7 @@ fn upload_model(
                 roughness: base.roughness,
                 emissive: base.emissive,
                 opacity: base.opacity,
-                alpha_mode: match base.alpha_mode {
-                    ModelAlphaMode::Opaque => AlphaMode::Opaque,
-                    ModelAlphaMode::Blend => AlphaMode::Blend,
-                },
+                alpha_mode: model_alpha_mode(base.alpha_mode),
                 base_color_texture: model_texture(
                     renderer,
                     model,
@@ -3957,30 +5105,12 @@ fn upload_model(
                 normal_scale: base.normal_scale,
                 occlusion_strength: base.occlusion_strength,
                 double_sided: base.double_sided,
+                tree: model_tree_surface(base),
                 ..Material::default()
             };
             let material_id = renderer.create_material(&material)?;
             materials.push(material_id);
-            let vertices = model_mesh
-                .vertices
-                .iter()
-                .map(|vertex| Vertex {
-                    position: vertex.position,
-                    normal: vertex.normal,
-                    uv: vertex.uv,
-                    color: [1.0; 3],
-                    tangent: vertex.tangent,
-                })
-                .collect::<Vec<_>>();
-            let mesh_id = match (&model_mesh.skin, model.skeleton.as_ref()) {
-                (Some(skin), Some(skeleton)) => renderer.create_skinned_mesh(
-                    &vertices,
-                    &skin_vertices(skin),
-                    &model_mesh.indices,
-                    skeleton.joints.len() as u32,
-                )?,
-                _ => renderer.create_mesh(&vertices, &model_mesh.indices)?,
-            };
+            let mesh_id = create_scene_part(renderer, model, part, true)?;
             meshes.push((mesh_id, material, material_id));
         }
         Ok::<(), RenderError>(())
@@ -3998,6 +5128,7 @@ fn upload_model(
         return Err(error);
     }
     Ok(GpuModel {
+        lod_thresholds: model.lods.iter().map(|lod| lod.screen_size).collect(),
         bounds: model.bounds(),
         meshes,
         textures,
@@ -4008,17 +5139,6 @@ fn upload_model(
             .map_or(0, |skeleton| skeleton.joints.len() as u32),
         skeleton: model.skeleton.clone(),
     })
-}
-
-fn skin_vertices(skin: &engine_assets::ModelSkin) -> Vec<SkinVertex> {
-    skin.joints
-        .iter()
-        .zip(&skin.weights)
-        .map(|(joints, weights)| SkinVertex {
-            joints: *joints,
-            weights: *weights,
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4130,6 +5250,32 @@ fn error_material() -> Material {
     }
 }
 
+fn decal_material(
+    asset: &ResolvedMaterialAsset,
+    textures: &HashMap<EditorTextureKey, Option<TextureId>>,
+) -> Result<Option<engine_scene_render::DecalMaterial>, String> {
+    let lit = asset.lit.as_ref().ok_or("expected built-in Lit")?;
+    let texture = if let Some((path, _)) = &asset.textures[0] {
+        let key = (
+            path.as_str().to_owned(),
+            TextureColorSpace::Srgb,
+            TextureRole::Color,
+        );
+        match textures.get(&key) {
+            Some(Some(id)) => Some(*id),
+            Some(None) => return Err(format!("{}: texture unavailable", path.as_str())),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    Ok(Some(engine_scene_render::DecalMaterial {
+        base_color: lit.base_color,
+        texture,
+        texture_scale: asset.texture_scales[0],
+    }))
+}
+
 fn resolved_asset_material(resolved: &ResolvedMaterialAsset, shader: Option<ShaderId>) -> Material {
     let mut material = Material {
         shader,
@@ -4161,7 +5307,7 @@ fn resolved_asset_material(resolved: &ResolvedMaterialAsset, shader: Option<Shad
 }
 
 /// Роль текстуры слота шаблона: `Normal` только у `normal_texture` встроенного Lit.
-fn slot_texture_role(schema: &engine_scene::ShaderSchema, slot: usize) -> TextureRole {
+pub(crate) fn slot_texture_role(schema: &engine_scene::ShaderSchema, slot: usize) -> TextureRole {
     let is_lit_normal = schema.builtin_lit
         && schema.properties.iter().any(|property| {
             property.property.kind == ShaderPropertyKind::Texture
@@ -4175,6 +5321,22 @@ fn slot_texture_role(schema: &engine_scene::ShaderSchema, slot: usize) -> Textur
     }
 }
 
+fn bind_asset_texture(
+    material: &mut Material,
+    schema: &engine_scene::ShaderSchema,
+    slot: usize,
+    texture_id: Option<TextureId>,
+) {
+    if schema.builtin_lit {
+        if let Some(property) = schema.properties.iter().find(|property| {
+            property.property.kind == ShaderPropertyKind::Texture && property.slot == slot
+        }) {
+            set_lit_texture(material, &property.property.name, texture_id);
+        }
+    } else if let Some(target) = material.user_textures.get_mut(slot) {
+        *target = texture_id;
+    }
+}
 fn set_lit_texture(material: &mut Material, name: &str, texture: Option<TextureId>) {
     if let Some(target) = lit_texture_field(material, name) {
         *target = texture;
@@ -4342,16 +5504,25 @@ fn grid_scale(camera_distance: f32) -> f32 {
     10_f32.powf(camera_distance.max(1e-3).log10().floor())
 }
 
-// Перенос на целое число крупных ячеек сохраняет привязку линий к мировым координатам.
-fn grid_model(position: Vec3, distance: f32) -> Option<Mat4> {
+// Перенос на целое число крупных ячеек сохраняет привязку линий к мировым координатам. Место
+// центра считается в f64 от мирового нуля и только затем переводится в координаты вида.
+fn grid_model(eye: WorldPoint, origin: ViewOrigin, distance: f32) -> Option<Mat4> {
+    let (eye, origin) = (eye.to_meters(), origin.to_meters());
     // Даже ближайшая точка плоскости XZ уже за пределом видимости.
-    if position.y.abs() >= GRID_FADE_END {
+    if eye[1].abs() >= f64::from(GRID_FADE_END) {
         return None;
     }
     let step = grid_scale(distance);
-    let period = 5.0 * step;
-    let center = (Vec3::new(position.x, 0.0, position.z) / period).round() * period;
-    Some(Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(step)))
+    let period = 5.0 * 10_f64.powf(f64::from(step).log10().round());
+    let center = std::array::from_fn(|axis| {
+        let world = if axis == 1 {
+            0.0
+        } else {
+            (eye[axis] / period).round() * period
+        };
+        (world - origin[axis]) as f32
+    });
+    Some(Mat4::from_translation(Vec3::from_array(center)) * Mat4::from_scale(Vec3::splat(step)))
 }
 
 fn grid_surface_source() -> SurfaceShaderSource {
@@ -4381,9 +5552,12 @@ void surface(inout Surface s) {
     vec2 minor = grid_coverage(p - round(p), pixel) * (1.0 - smoothstep(0.08, 0.20, pixel));
     vec2 major = grid_coverage(p - 5.0 * round(p / 5.0), pixel)
                * (1.0 - smoothstep(0.40, 1.0, pixel));
-    vec2 axes = grid_coverage(s.position.xz, grid_pixel(s.position.xz))
+    // The eye is subtracted before interpolation: the derivatives do not lose precision far
+    // from the world zero, and near an axis its own coordinate is small.
+    vec3 relative = rve_camera_relative_position();
+    vec2 axes = grid_coverage(relative.xz + frame.camera_position.xz, grid_pixel(relative.xz))
               * (1.0 - smoothstep(0.70, 1.60, pixel));
-    float range = distance(frame.camera_position.xyz, s.position);
+    float range = length(relative);
     float minor_alpha = max(minor.x, minor.y) * (1.0 - smoothstep(12.0, 42.0, range));
     float major_alpha = max(major.x, major.y) * (1.0 - smoothstep(28.0, 76.0, range));
     float axis = max(axes.x, axes.y) * (1.0 - smoothstep(42.0, GRID_FADE_END, range));
@@ -4510,6 +5684,7 @@ fn render_post_process(
             focal_length_mm: dof.focal_length_mm,
             max_blur_px: dof.max_blur_px,
         },
+        ssr: engine_scene_render::ssr(post.ssr),
         motion_blur: engine_render::MotionBlur {
             enabled: motion.enabled && !scene_view,
             shutter_angle_deg: motion.shutter_angle_deg,
@@ -4553,6 +5728,13 @@ fn active_material_paths(world: &World, preview_asset: Option<&str>) -> HashSet<
         .flat_map(|mesh| mesh.materials.iter().flatten())
         .map(|path| path.as_str().to_owned())
         .collect::<HashSet<_>>();
+    paths.extend(
+        world
+            .objects()
+            .iter()
+            .filter_map(|o| o.decal.as_ref())
+            .map(|d| d.material.as_str().to_owned()),
+    );
     // Все объявленные `.rvemat` готовятся, а не только слоты: скрипт назначает их через set_material.
     paths.extend(
         world
@@ -4612,6 +5794,33 @@ fn take_wants_for_role(
 mod tests {
     use super::*;
     use engine_files::VirtualPath;
+
+    #[test]
+    fn ssr_maps_all_camera_parameters() {
+        let post = engine_scene::PostProcessSettings {
+            ssr: engine_scene::SsrSettings {
+                enabled: true,
+                max_distance: 17.,
+                thickness: 0.03,
+                max_steps: 31,
+                roughness_cutoff: 0.42,
+            },
+            ..Default::default()
+        };
+        for scene in [false, true] {
+            let mapped = render_post_process(&post, None, scene);
+            assert_eq!(
+                mapped.ssr,
+                engine_render::Ssr {
+                    enabled: true,
+                    max_distance: 17.,
+                    thickness: 0.03,
+                    max_steps: 31,
+                    roughness_cutoff: 0.42
+                }
+            );
+        }
+    }
 
     #[test]
     fn foliage_reload_only_invalidates_dependent_terrains() {
@@ -4676,6 +5885,7 @@ mod tests {
         assert!(
             prepare_foliage_type(
                 &project,
+                &Default::default(),
                 "ground.rveterrain",
                 &ty,
                 &mut log,
@@ -4699,6 +5909,7 @@ mod tests {
         ty.texture = Some("/textures/shared.png".into());
         let loaded = prepare_foliage_type(
             &project,
+            &Default::default(),
             "ground.rveterrain",
             &ty,
             &mut log,
@@ -4707,6 +5918,72 @@ mod tests {
         .unwrap();
         assert!(loaded.textures.contains_key("textures/shared.png"));
         assert_eq!(log.entries().count(), 1);
+    }
+
+    #[test]
+    fn foliage_trees_load_and_reload_with_their_textures() {
+        let root = std::env::temp_dir().join(format!("rve-foliage-tree-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Assets/trees")).unwrap();
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/demo-game/project.rveproject"
+            ),
+            root.join("project.rveproject"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Assets/trees/oak.rvetree"),
+            "version = 1\nstyle = 'ps1'\n[leaves]\ntexture = '/trees/leaf.png'",
+        )
+        .unwrap();
+        let project = OpenProject::open(&root).unwrap();
+        let mut ty = engine_terrain::TerrainFoliageType::new(0, "Oak");
+        ty.kind = Some(engine_terrain::TerrainFoliageKind::Mesh);
+        ty.model = Some("/trees/oak.rvetree".into());
+        let mut log = ConsoleLog::default();
+        let mut load = || {
+            let mut dependencies = Default::default();
+            let assets = prepare_foliage_type(
+                &project,
+                &Default::default(),
+                "a.rveterrain",
+                &ty,
+                &mut log,
+                &mut dependencies,
+            );
+            (assets, dependencies)
+        };
+        let changed = |path| AssetChanges {
+            paths: [VirtualPath::parse(path).unwrap()].into_iter().collect(),
+            ..Default::default()
+        };
+        // Without its PNG the type is skipped, but still waits for the file.
+        let (assets, dependencies) = load();
+        assert!(assets.is_none());
+        assert!(foliage_matches_changes(
+            &dependencies,
+            &changed("trees/leaf.png")
+        ));
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/demo-game/Assets/textures/shared.png"
+            ),
+            root.join("Assets/trees/leaf.png"),
+        )
+        .unwrap();
+        let (assets, dependencies) = load();
+        let model = &assets.unwrap().models["trees/oak.rvetree"];
+        assert!(model.meshes.iter().all(|mesh| mesh.tree.is_some()));
+        for path in ["trees/oak.rvetree", "trees/leaf.png"] {
+            assert!(foliage_matches_changes(&dependencies, &changed(path)));
+        }
+        assert!(!foliage_matches_changes(
+            &dependencies,
+            &changed("trees/pine.rvetree")
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4852,6 +6129,53 @@ mod tests {
     }
 
     #[test]
+    fn decal_texture_loading_and_failure_never_become_solid_color() {
+        let mut textures = HashMap::new();
+        let mut resolved = MaterialAsset::default().resolve_decal().unwrap();
+        assert!(
+            decal_material(&resolved, &textures)
+                .unwrap()
+                .unwrap()
+                .texture
+                .is_none()
+        );
+        let path = VirtualPath::parse("stamp.png").unwrap();
+        resolved.textures[0] = Some((path, ShaderColorSpace::Srgb));
+        assert!(decal_material(&resolved, &textures).unwrap().is_none());
+        textures.insert(
+            (
+                "stamp.png".to_owned(),
+                TextureColorSpace::Srgb,
+                TextureRole::Color,
+            ),
+            None,
+        );
+        assert!(decal_material(&resolved, &textures).is_err());
+    }
+
+    #[test]
+    fn spawned_decal_only_prefab_is_active_for_play_rendering() {
+        let document = engine_scene::SceneDocument::parse(
+            "materials.rvescene",
+            "[[objects]]\nid='camera'\n[objects.camera]\n",
+        )
+        .unwrap();
+        let mut world = World::from_document(&document).unwrap();
+        let prefab = PrefabTemplate::load(&VirtualPath::parse("stamp.rveprefab").unwrap(), &mut |_| {
+            Ok("[[assets]]\npath='/stamp.rvemat'\n[[objects]]\nid='stamp'\n[objects.decal]\nsize=[1,1,1]\nmaterial='/stamp.rvemat'".to_owned())
+        }).unwrap();
+        world
+            .spawn(
+                vec![world.reserve_object()],
+                &prefab,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        assert!(active_material_paths(&world, None).contains("stamp.rvemat"));
+        assert_eq!(world.build_frame().0.decals.len(), 1);
+    }
+
+    #[test]
     fn spawned_prefab_material_is_active_for_play_rendering() {
         let document = engine_scene::SceneDocument::parse(
             "materials.rvescene",
@@ -4922,6 +6246,28 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_change_retries_only_its_model_even_when_missing_or_pending() {
+        let models = HashMap::from([
+            ("models/a.fbx".to_owned(), None),
+            ("models/b.fbx".to_owned(), Some(())),
+        ]);
+        let changes = AssetChanges {
+            paths: HashSet::from([VirtualPath::parse("/models/a.fbx.lod.toml").unwrap()]),
+            ..AssetChanges::default()
+        };
+        let plan = model_reload_plan(
+            &changes,
+            &models,
+            &HashMap::new(),
+            &HashSet::new(),
+            &["models/a.fbx".to_owned()],
+        );
+        let expected = HashSet::from(["models/a.fbx".to_owned()]);
+        assert_eq!(plan.cached, expected);
+        assert_eq!(plan.pending, expected);
+    }
+
+    #[test]
     fn changed_png_selects_only_models_that_use_it_and_normalizes_slashes() {
         let models = HashMap::from([
             ("/models/a.fbx".to_owned(), Some(())),
@@ -4950,6 +6296,36 @@ mod tests {
         };
         let plan = model_reload_plan(&fbx_change, &models, &dependencies, &HashSet::new(), &[]);
         assert_eq!(plan.cached, HashSet::from(["/models/a.fbx".to_owned()]));
+    }
+
+    #[test]
+    fn changed_gltf_buffer_reloads_its_model_and_models_that_failed_to_load() {
+        let models = HashMap::from([
+            ("models/a.gltf".to_owned(), Some(())),
+            ("models/b.gltf".to_owned(), Some(())),
+            ("models/failed.gltf".to_owned(), None),
+        ]);
+        let dependencies = HashMap::from([
+            (
+                "models/a.gltf".to_owned(),
+                vec![VirtualPath::parse("models/a.bin").unwrap()],
+            ),
+            (
+                "models/b.gltf".to_owned(),
+                vec![VirtualPath::parse("models/b.bin").unwrap()],
+            ),
+        ]);
+        let changes = AssetChanges {
+            paths: HashSet::from([VirtualPath::parse("models/a.bin").unwrap()]),
+            ..AssetChanges::default()
+        };
+        let pending = ["models/loading.gltf".to_owned()];
+        let plan = model_reload_plan(&changes, &models, &dependencies, &HashSet::new(), &pending);
+        assert_eq!(
+            plan.cached,
+            HashSet::from(["models/a.gltf".to_owned(), "models/failed.gltf".to_owned()])
+        );
+        assert_eq!(plan.pending, HashSet::from(pending));
     }
 
     #[test]
@@ -5079,6 +6455,48 @@ mod tests {
             }],
         };
         assert_eq!(slot_texture_role(&custom, 0), TextureRole::Color);
+    }
+
+    #[test]
+    fn arbitrary_buffer_creation_retries_only_unresolved_gltf_and_known_dependents() {
+        let models = HashMap::from([
+            ("missing.gltf".to_owned(), None),
+            ("reload.GLB".to_owned(), Some(())),
+            ("other.gltf".to_owned(), Some(())),
+            ("owner.glb".to_owned(), Some(())),
+            ("missing.fbx".to_owned(), None),
+        ]);
+        let failed = HashSet::from(["reload.GLB".to_owned()]);
+        let pending = ["loading.glb".to_owned(), "loading.fbx".to_owned()];
+        for file in ["buffers/mesh.dat", "buffers/mesh"] {
+            let buffer = VirtualPath::parse(file).unwrap();
+            let dependencies = HashMap::from([
+                ("owner.glb".to_owned(), vec![buffer.clone()]),
+                (
+                    "other.gltf".to_owned(),
+                    vec![VirtualPath::parse("other.dat").unwrap()],
+                ),
+                (
+                    "reload.GLB".to_owned(),
+                    vec![VirtualPath::parse("old.bin").unwrap()],
+                ),
+            ]);
+            let changes = AssetChanges {
+                paths: HashSet::from([buffer]),
+                tree_changed: true,
+                ..AssetChanges::default()
+            };
+            let plan = model_reload_plan(&changes, &models, &dependencies, &failed, &pending);
+            assert_eq!(
+                plan.cached,
+                HashSet::from([
+                    "missing.gltf".to_owned(),
+                    "reload.GLB".to_owned(),
+                    "owner.glb".to_owned()
+                ])
+            );
+            assert_eq!(plan.pending, HashSet::from(["loading.glb".to_owned()]));
+        }
     }
 
     #[test]
@@ -5262,27 +6680,28 @@ distance=10.0
         let (frame, _) = world.build_frame();
         let prop = world.handle("prop").unwrap();
         // Обе панельные камеры отсекают объект, а capture-камера рядом с ним видит его уровень 0.
-        let camera = |position: Vec3| Camera {
-            position,
-            target: Vec3::ZERO,
-            up: Vec3::Y,
-            fov_narrow: engine_scene::LOD_REFERENCE_FOV,
-            near: 0.1,
-            far: 100.0,
-        };
+        let fov = engine_scene::LOD_REFERENCE_FOV;
         for panel_eye in [Vec3::new(40.0, 0.0, 0.0), Vec3::new(-40.0, 0.0, 0.0)] {
             let mut lod = LodSelector::default();
             assert!(
-                visible_mesh_levels(&world, &frame, camera(panel_eye), &mut lod)
-                    .all(|(instance, _)| instance.object != prop)
+                visible_mesh_levels(&world, &frame, (panel_eye.into(), fov), &mut lod, |_| (
+                    None,
+                    &[]
+                ))
+                .all(|(instance, _)| instance.object != prop)
             );
         }
         let mut lod = LodSelector::default();
-        let captured =
-            visible_mesh_levels(&world, &frame, camera(Vec3::new(5.0, 0.0, 0.0)), &mut lod)
-                .find(|(instance, _)| instance.object == prop)
-                .map(|(_, level)| level);
-        assert_eq!(captured, Some(0));
+        let captured = visible_mesh_levels(
+            &world,
+            &frame,
+            (Vec3::new(5.0, 0.0, 0.0).into(), fov),
+            &mut lod,
+            |_| (None, &[]),
+        )
+        .find(|(instance, _)| instance.object == prop)
+        .map(|(_, level)| level);
+        assert_eq!(captured, Some((0, 0)));
     }
 
     #[test]
@@ -5316,7 +6735,8 @@ distance=10.0
     fn grid_follows_the_camera_without_shifting_the_major_lines() {
         for distance in [0.2, 8.0, 25.0] {
             let eye = Vec3::new(12345.0, 20.0, -6789.0);
-            let model = grid_model(eye, distance).unwrap();
+            let place = WorldPoint::from_meters(eye.to_array());
+            let model = grid_model(place, ViewOrigin::Absolute, distance).unwrap();
             let center = model.transform_point3(Vec3::ZERO);
             let step = grid_scale(distance);
             assert_eq!(center.y, 0.0);
@@ -5329,10 +6749,14 @@ distance=10.0
 
     #[test]
     fn grid_visibility_depends_on_height_above_or_below_the_plane_not_orbit_radius() {
+        let visible = |eye: Vec3, distance| {
+            let eye = WorldPoint::from_meters(eye.to_array());
+            grid_model(eye, ViewOrigin::Absolute, distance)
+        };
         for sign in [-1.0, 1.0] {
-            assert!(grid_model(Vec3::Y * (99.0 * sign), 500.0).is_some());
-            assert!(grid_model(Vec3::Y * (100.0 * sign), 1.0).is_none());
-            assert!(grid_model(Vec3::Y * (120.0 * sign), 1.0).is_none());
+            assert!(visible(Vec3::Y * (99.0 * sign), 500.0).is_some());
+            assert!(visible(Vec3::Y * (100.0 * sign), 1.0).is_none());
+            assert!(visible(Vec3::Y * (120.0 * sign), 1.0).is_none());
         }
     }
 
@@ -5367,15 +6791,18 @@ distance=10.0
                 LodLevel {
                     model: "/models/lod1.fbx".to_owned(),
                     texture: Some("/textures/lod.png".to_owned()),
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/models/lod2.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: None,
+            ..LodGroup::default()
         };
         assert_eq!(
             lod_model_path(&mesh, Some(&group), 0),
@@ -5408,7 +6835,17 @@ distance=10.0
         let state = LightState::default();
         let light = frame_light(&state, false);
         assert_eq!(light.direction, DirectionalLight::default().direction);
-        assert!(SceneRenderer::shadow_cascades(camera(), 1280, 720, &state, false).is_empty());
+        assert!(
+            SceneRenderer::shadow_cascades(
+                camera(),
+                ViewOrigin::Absolute,
+                1280,
+                720,
+                &state,
+                false
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -5425,7 +6862,8 @@ distance=10.0
         let light = frame_light(&state, true);
         assert_eq!(light.color, [0.5; 3]);
         assert_eq!(
-            SceneRenderer::shadow_cascades(camera(), 1280, 720, &state, true).len(),
+            SceneRenderer::shadow_cascades(camera(), ViewOrigin::Absolute, 1280, 720, &state, true)
+                .len(),
             2
         );
         let without_shadow = LightState {
@@ -5433,7 +6871,15 @@ distance=10.0
             ..state
         };
         assert!(
-            SceneRenderer::shadow_cascades(camera(), 1280, 720, &without_shadow, true).is_empty()
+            SceneRenderer::shadow_cascades(
+                camera(),
+                ViewOrigin::Absolute,
+                1280,
+                720,
+                &without_shadow,
+                true
+            )
+            .is_empty()
         );
     }
 
@@ -5563,8 +7009,10 @@ range = 10
         let mut second = first;
         second.position += Vec3::X * 12.0;
         second.target += Vec3::X * 12.0;
-        let first_cascades = SceneRenderer::shadow_cascades(first, 1280, 720, &light, true);
-        let second_cascades = SceneRenderer::shadow_cascades(second, 1280, 720, &light, true);
+        let first_cascades =
+            SceneRenderer::shadow_cascades(first, ViewOrigin::Absolute, 1280, 720, &light, true);
+        let second_cascades =
+            SceneRenderer::shadow_cascades(second, ViewOrigin::Absolute, 1280, 720, &light, true);
         assert_eq!(first_cascades.len(), 3);
         assert_eq!(second_cascades.len(), 3);
         assert_ne!(first_cascades[0], second_cascades[0]);
@@ -5614,42 +7062,167 @@ range = 10
         assert_eq!(resolved.normal_texture, None);
     }
 
-    #[test]
-    fn editor_motion_history_is_shared_until_frame_commit_and_resets_on_camera_or_play_change() {
+    fn placed(x: f64, origin: ViewOrigin) -> PlacedModel {
+        let position = WorldPoint::default().translated([x, 0.5, 0.0]);
+        let local = Vec3::from_array(position.in_view(origin).unwrap());
+        PlacedModel {
+            position,
+            model: Mat4::from_translation(local).to_cols_array_2d(),
+        }
+    }
+
+    fn sector_of(x: f64) -> ViewOrigin {
+        let point = WorldPoint::default().translated([x, 0.0, 0.0]);
+        ViewOrigin::around(point.exact().unwrap())
+    }
+
+    fn motion_handles() -> [ObjectHandle; 3] {
         let document = engine_scene::SceneDocument::parse(
             "motion.rvescene",
             "[[objects]]\nid = \"main\"\n[objects.camera]\nactive = true\n[[objects]]\nid = \"game\"\n[objects.camera]\n[[objects]]\nid = \"mesh\"\n[objects.transform]\n",
         )
         .unwrap();
         let world = World::from_document(&document).unwrap();
-        let main_camera = world.handle("main").unwrap();
-        let game_camera = world.handle("game").unwrap();
-        let mesh = world.handle("mesh").unwrap();
-        let first_model = Mat4::from_translation(Vec3::X).to_cols_array_2d();
-        let next_model = Mat4::from_translation(Vec3::Y).to_cols_array_2d();
+        ["main", "game", "mesh"].map(|id| world.handle(id).unwrap())
+    }
+
+    #[test]
+    fn motion_history_advances_with_submitted_frames_and_resets_on_camera_or_play_change() {
+        let [main_camera, game_camera, mesh] = motion_handles();
+        let origin = sector_of(0.0);
+        let (first, next) = (placed(1.0, origin), placed(2.0, origin));
         let mut history = MotionHistory::default();
+        history.enter_view(origin);
 
-        history.begin_frame(game_camera, false);
-        history.record_current(mesh, first_model);
+        history.begin_frame(Some(game_camera), false);
+        history.record_current(mesh, first);
         assert_eq!(history.previous_model(mesh), None);
-        history.record_current(mesh, first_model);
+        // Кадр не ушёл на GPU: история остаётся прежней.
+        history.finish_frame(true, false);
         assert_eq!(history.previous_model(mesh), None);
-        history.commit_frame();
+        history.begin_frame(Some(game_camera), false);
+        history.record_current(mesh, first);
+        history.finish_frame(true, true);
 
-        history.begin_frame(game_camera, false);
-        history.record_current(mesh, next_model);
-        assert_eq!(history.previous_model(mesh), Some(first_model));
-        assert_eq!(history.previous_model(mesh), Some(first_model));
-        history.commit_frame();
-        assert_eq!(history.previous_model(mesh), Some(next_model));
+        history.begin_frame(Some(game_camera), false);
+        history.record_current(mesh, next);
+        assert_eq!(history.previous_model(mesh), Some(first.model));
+        history.finish_frame(true, true);
+        assert_eq!(history.previous_model(mesh), Some(next.model));
 
-        history.begin_frame(main_camera, false);
+        history.begin_frame(Some(main_camera), false);
         assert!(history.reset_pending);
         assert_eq!(history.previous_model(mesh), None);
-        history.commit_frame();
-        history.begin_frame(main_camera, true);
+        history.finish_frame(true, true);
+        history.begin_frame(Some(main_camera), true);
         assert!(history.reset_pending);
         assert_eq!(history.previous_model(mesh), None);
+    }
+
+    #[test]
+    fn hidden_game_panel_resets_only_its_own_history() {
+        let [_, camera, mesh] = motion_handles();
+        let origin = sector_of(10_000_000.0);
+        let mut scene = MotionHistory::default();
+        let mut game = MotionHistory::default();
+        // Объект движется каждый кадр, Game скрыта на кадрах 2–4.
+        for frame in 0..7 {
+            let x = 10_000_000.0 + f64::from(frame);
+            let game_drawn = !(2..5).contains(&frame);
+            for (history, camera) in [(&mut scene, None), (&mut game, Some(camera))] {
+                history.enter_view(origin);
+                history.begin_frame(camera, true);
+                history.record_current(mesh, placed(x, origin));
+            }
+            let previous = (frame > 0).then(|| placed(x - 1.0, origin).model);
+            assert_eq!(scene.previous_model(mesh), previous);
+            assert!(!scene.reset_pending);
+            match frame {
+                // Первый кадр после паузы: ни старой позы, ни скорости за время паузы.
+                3..=5 => {
+                    assert!(game.reset_pending);
+                    assert_eq!(game.previous_model(mesh), None);
+                }
+                _ => assert_eq!(game.previous_model(mesh), previous),
+            }
+            scene.finish_frame(true, true);
+            game.finish_frame(game_drawn, true);
+        }
+        assert!(!game.reset_pending);
+    }
+
+    #[test]
+    fn sector_change_keeps_motion_history_and_mode_change_resets_it() {
+        let [_, _, mesh] = motion_handles();
+        for base in [0.0, 9_999_360.0, -10_000_384.0] {
+            let (left, right) = (sector_of(base + 511.0), sector_of(base + 513.0));
+            let mut history = MotionHistory::default();
+            assert!(!history.enter_view(left));
+            history.begin_frame(None, false);
+            history.record_current(mesh, placed(base + 500.37, left));
+            history.finish_frame(true, true);
+            assert!(!history.enter_view(right));
+            history.begin_frame(None, false);
+            assert!(!history.reset_pending);
+            let expected = placed(base + 500.37, right).model;
+            assert_eq!(history.previous_model(mesh), Some(expected));
+            history.record_current(mesh, placed(base + 500.37, right));
+            history.finish_frame(true, true);
+
+            assert!(history.enter_view(ViewOrigin::Absolute));
+            assert!(history.reset_pending);
+            assert!(!history.enter_view(ViewOrigin::Absolute));
+        }
+    }
+
+    #[test]
+    fn views_in_different_sectors_show_the_same_exact_world() {
+        let document = engine_scene::SceneDocument::parse(
+            "views.rvescene",
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n[[objects]]\nid = \"lamp\"\n[objects.transform]\nposition_parts = { sector = [9765, 0, 0], offset = [500.01, 0.0, 0.0] }\n[objects.point_light]\n",
+        )
+        .unwrap();
+        let mut world = World::from_document(&document).unwrap();
+        let (frame, _) = world.build_frame();
+        let lamp =
+            engine_scene::WorldPosition::from_parts([9765, 0, 0], [500.01, 0.0, 0.0]).unwrap();
+        // Scene, Game и захват стоят по разные стороны границы сектора.
+        for shift in [-3.0, 11.0, 13.0] {
+            let position = lamp.translated([shift, 0.0, 5.0]).unwrap();
+            let camera = WorldCamera::new(WorldPoint::Exact(position), Vec3::NEG_Z, frame.camera);
+            let view = ViewScene::new(&frame, camera, engine_scene::FogQuality::default());
+            let light = view.frame.local_light_positions[0]
+                .in_view(view.origin())
+                .unwrap();
+            let relative = Vec3::from_array(light) - view.camera.position;
+            assert!(
+                relative.distance(Vec3::new(-shift as f32, 0.0, -5.0)) < 1e-4,
+                "{relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_lines_stay_on_world_multiples_in_every_sector() {
+        for x in [600.0, 511.9, 512.1, 10_000_000.0, -10_000_000.0] {
+            for distance in [0.2, 8.0, 25.0] {
+                let eye = WorldPoint::default().translated([x, 50.0, 3.0]);
+                let origin = ViewOrigin::around(eye.exact().unwrap());
+                let model = grid_model(eye, origin, distance).unwrap();
+                let center = model.w_axis.truncate();
+                let world: [f64; 3] =
+                    std::array::from_fn(|axis| f64::from(center[axis]) + origin.to_meters()[axis]);
+                let step = f64::from(grid_scale(distance));
+                assert!(world[1].abs() < 1e-6);
+                let cells = world[0] / (5.0 * 10_f64.powf(step.log10().round()));
+                assert!((cells - cells.round()).abs() * step < 1e-4, "{x}: {cells}");
+                assert!((world[0] - x).abs() <= 2.5 * step + 1e-4);
+            }
+        }
+        // Высота считается от мировой плоскости, а не от центра сектора.
+        let high = WorldPoint::default().translated([0.0, 1024.0, 0.0]);
+        let origin = ViewOrigin::around(high.exact().unwrap());
+        assert!(grid_model(high, origin, 8.0).is_none());
     }
 
     /// Два объекта с аниматором, использующие одну модель, и один без аниматора.
@@ -5907,6 +7480,12 @@ range = 10
         groups: Vec<usize>,
         uploaded: std::collections::BTreeMap<[i32; 2], TerrainChunkBuffers>,
         fail_create: bool,
+        not_ready: bool,
+        live: std::collections::BTreeMap<usize, u32>,
+        retired: Vec<(usize, usize)>,
+        release_delay: usize,
+        peak: u32,
+        budget_only: bool,
         fail_publish: Option<usize>,
     }
 
@@ -5918,13 +7497,20 @@ range = 10
             _: &EditorTerrain,
             capacity: u32,
             _: &mut ConsoleLog,
-        ) -> Result<usize, RenderError> {
+        ) -> Result<Option<usize>, RenderError> {
+            if self.not_ready {
+                return Ok(None);
+            }
             self.capacities.push(capacity);
             if self.fail_create {
                 return Err(RenderError::InvalidTerrain("create failed".into()));
             }
+            let slots = self.live.values().sum::<u32>() + capacity;
+            assert!(slots <= 1024, "slot budget exceeded: {slots}");
+            self.peak = self.peak.max(slots);
+            self.live.insert(self.capacities.len(), capacity);
             self.free = capacity as usize;
-            Ok(self.capacities.len())
+            Ok(Some(self.capacities.len()))
         }
 
         fn publish(
@@ -5937,8 +7523,10 @@ range = 10
             if self.fail_publish == Some(id) {
                 return Err(RenderError::InvalidTerrain("publish failed".into()));
             }
-            self.uploaded
-                .extend(chunks.iter().map(|c| (c.coord, c.clone())));
+            if !self.budget_only {
+                self.uploaded
+                    .extend(chunks.iter().map(|c| (c.coord, c.clone())));
+            }
             self.free = self
                 .free
                 .checked_sub(chunks.len())
@@ -5950,8 +7538,18 @@ range = 10
             Ok(self.free)
         }
 
+        fn allocated(&self, id: usize) -> bool {
+            self.live.contains_key(&id)
+        }
+
         fn destroy(&mut self, id: usize) -> Result<(), RenderError> {
+            assert!(!self.destroyed.contains(&id), "double destroy");
             self.destroyed.push(id);
+            if self.release_delay == 0 {
+                self.live.remove(&id);
+            } else {
+                self.retired.push((id, self.release_delay));
+            }
             Ok(())
         }
     }
@@ -5985,10 +7583,27 @@ range = 10
         }
 
         fn sync_at(&mut self, stroke: Option<u64>, millis: u64) {
+            let referenced = self.terrains.iter().map(EditorTerrain::slot).collect();
+            self.sync_referenced(stroke, millis, &referenced);
+        }
+
+        fn sync_referenced(&mut self, stroke: Option<u64>, millis: u64, referenced: &HashSet<u64>) {
+            for (_, remaining) in &mut self.publisher.retired {
+                *remaining = remaining.saturating_sub(1);
+            }
+            for (id, remaining) in &self.publisher.retired {
+                if *remaining == 0 {
+                    self.publisher.live.remove(id);
+                }
+            }
+            self.publisher
+                .retired
+                .retain(|(_, remaining)| *remaining > 0);
             sync_terrain_resources(
                 &mut self.publisher,
                 &mut self.resources,
                 &mut self.terrains,
+                referenced,
                 &mut ConsoleLog::default(),
                 stroke,
                 Duration::from_millis(millis),
@@ -6008,6 +7623,656 @@ range = 10
     }
 
     #[test]
+    fn preview_budget_releases_large_real_and_charges_retirement_before_replacement() {
+        for chunks in [247, 248, 1024] {
+            let mut test = TerrainTest::new();
+            let key = (test.terrains.registry_id, 0);
+            let real_capacity = terrain_capacity(chunks);
+            test.resources.get_mut(&key).unwrap().capacity = real_capacity;
+            test.publisher.live.insert(1, real_capacity);
+            test.publisher.release_delay = 3;
+            test.resources.suspended = Some(key);
+            let mut preview = TerrainResources {
+                exact_capacity: true,
+                ..Default::default()
+            };
+            let ready = prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                256,
+            )
+            .unwrap();
+            assert_eq!(ready, chunks != 1024);
+            if !ready {
+                assert!(test.resources.is_empty());
+                assert!(test.publisher.allocated(1));
+                for _ in 0..3 {
+                    test.sync();
+                }
+                assert!(!test.publisher.allocated(1));
+                assert!(
+                    prepare_preview_budget(
+                        &mut test.publisher,
+                        &mut test.resources,
+                        &mut preview,
+                        key,
+                        256
+                    )
+                    .unwrap()
+                );
+            }
+            let id = test
+                .publisher
+                .create(
+                    test.terrains.by_slot(0).unwrap(),
+                    256,
+                    &mut ConsoleLog::default(),
+                )
+                .unwrap()
+                .unwrap();
+            retire_terrain(&mut test.publisher, &mut preview, key, id, 256).unwrap();
+            // Full replacement retires the preview first; its capacity remains charged.
+            for (key, retired) in preview.retired.drain() {
+                test.resources
+                    .retired
+                    .entry(key)
+                    .or_default()
+                    .extend(retired);
+            }
+            test.resources.suspended = None;
+            let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+            let mut after = before.clone();
+            after
+                .render
+                .get_or_insert_with(Default::default)
+                .lod_base_distance = Some(300.0);
+            test.terrains
+                .apply_edit(
+                    &crate::terrain_edit::TerrainEdit::SetManifest {
+                        slot: 0,
+                        before,
+                        after,
+                    },
+                    true,
+                )
+                .unwrap();
+            // A sparse CPU fixture is enough to exercise a replacement allocation
+            // of the original size without allocating 1024 CPU chunks in this test.
+            let entry = test.terrains.by_slot(0).unwrap();
+            test.resources.uploads.insert(
+                key,
+                TerrainUpload {
+                    revision: entry.revision(),
+                    resource: None,
+                    remaining: entry.terrain().desc().chunks.iter().copied().collect(),
+                    total: chunks,
+                    started: Instant::now(),
+                    max_batch: Duration::ZERO,
+                },
+            );
+            for _ in 0..10 {
+                test.sync();
+            }
+            assert_eq!(test.resources[&key].capacity, real_capacity);
+            assert!(test.resources.uploads.is_empty());
+            assert!(test.publisher.peak <= 1024);
+            assert!(!test.publisher.allocated(id));
+        }
+    }
+    #[test]
+    fn preview_draws_replace_scene_only_and_preserve_each_instance_origin() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let mut preview = TerrainResources::default();
+        let mut gpu = test.resources.remove(&key).unwrap();
+        gpu.id = 99;
+        preview.insert(key, gpu);
+        test.sync();
+        let instances = [[20.0, 2.0, 30.0], [-30.0, 5.0, 100.0]].map(|origin| TerrainInstance {
+            layer: 31,
+            object: ObjectHandle::from_abi(1).unwrap(),
+            path: VirtualPath::parse("a.rveterrain").unwrap(),
+            position: WorldPoint::from_meters(origin),
+            origin,
+            casts_shadow: true,
+        });
+        let game = terrain_draws(&test.resources, &test.terrains, &instances)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        let scene = scene_terrain_draws(
+            &test.resources,
+            &preview,
+            &test.terrains,
+            &instances,
+            [256.0, 0.0, -512.0],
+        );
+        assert_eq!(game.len(), 2);
+        assert!(game.iter().all(|id| *id != 99));
+        assert_eq!(
+            scene,
+            vec![
+                (99, WorldPoint::from_meters([276.0, 2.0, -482.0]), true, 31),
+                (99, WorldPoint::from_meters([226.0, 5.0, -412.0]), true, 31)
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_retirement_wait_keeps_previous_picture() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let mut preview = TerrainResources {
+            exact_capacity: true,
+            ..Default::default()
+        };
+        preview.insert(key, test.resources.remove(&key).unwrap());
+        test.publisher.release_delay = 3;
+        let retired = test
+            .publisher
+            .create(
+                test.terrains.by_slot(0).unwrap(),
+                800,
+                &mut ConsoleLog::default(),
+            )
+            .unwrap()
+            .unwrap();
+        retire_terrain(&mut test.publisher, &mut test.resources, key, retired, 800).unwrap();
+        assert!(
+            !prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                256
+            )
+            .unwrap()
+        );
+        assert_eq!(preview[&key].id, 1);
+        assert!(test.publisher.allocated(1));
+        assert!(!test.publisher.destroyed.contains(&1));
+        test.resources.suspended = Some(key);
+        for _ in 0..3 {
+            test.sync();
+        }
+        assert!(
+            prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                256
+            )
+            .unwrap()
+        );
+        assert_eq!(preview[&key].id, 1);
+    }
+
+    #[test]
+    fn failed_preview_upload_retires_partial_resource() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let mut preview = TerrainResources {
+            exact_capacity: true,
+            ..Default::default()
+        };
+        test.publisher.release_delay = 3;
+        test.publisher.fail_publish = Some(2);
+        assert!(
+            prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                1
+            )
+            .unwrap()
+        );
+        assert!(
+            advance_terrain_upload(
+                &mut test.publisher,
+                &mut preview,
+                key,
+                test.terrains.by_slot(0).unwrap(),
+                &mut ConsoleLog::default()
+            )
+            .is_err()
+        );
+        assert!(preview.is_empty());
+        assert!(preview.uploads.is_empty());
+        assert_eq!(preview.retired[&key], vec![(2, 1)]);
+        assert!(test.publisher.allocated(2));
+        assert!(test.resources.contains_key(&key));
+    }
+
+    #[test]
+    #[ignore = "writes a temporary external project for the release window smoke test"]
+    fn write_large_terrain_project() {
+        let root = std::env::temp_dir().join(format!("rve-gpu-1024-{}", std::process::id()));
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(assets.join("world.chunks")).unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../examples/demo-game/Assets/terrain/hills.layers/ground.png"),
+            assets.join("ground.png"),
+        )
+        .unwrap();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0,
+            "Ground",
+            "/ground.png",
+        )]);
+        desc.chunks = (0..1024).map(|n| ChunkCoord::new(n % 32, n / 32)).collect();
+        for coord in &desc.chunks {
+            let mut chunk = engine_terrain::TerrainChunk::new(*coord, 0).unwrap();
+            let heights: Vec<_> = (0..257 * 257)
+                .map(|n| i64::from(coord.x) * 256 + (n % 257) as i64)
+                .collect();
+            chunk.replace_heights_q(&heights).unwrap();
+            std::fs::write(
+                assets.join(format!("world.chunks/c_{}_{}.rvetchunk", coord.x, coord.z)),
+                chunk.encode().unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(assets.join("world.rveterrain"), desc.to_toml().unwrap()).unwrap();
+        std::fs::write(root.join("bootstrap.rves"), "WindowSizeX=1920\nWindowSizeY=1080\nWindowTitle=GPU Smoke 1024\nAllowMultipleInstances=true\n").unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            r#"id = "gpu-smoke"
+name = "GPU Smoke 1024"
+version = "1.0.0"
+start_scene = "/world.rvescene"
+[[scenes]]
+path = "/world.rvescene"
+enabled = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("world.rvescene"),
+            r#"
+[[assets]]
+path = "/world.rveterrain"
+[[objects]]
+id = "sun"
+name = "Sun"
+[objects.transform]
+rotation = [-45.0, 30.0, 0.0]
+[objects.directional_light]
+color = [1.0, 1.0, 1.0]
+ambient = [0.3, 0.3, 0.3]
+[[objects]]
+id = "terrain"
+name = "Terrain 1024"
+static = true
+[objects.terrain]
+terrain = "/world.rveterrain"
+
+[[objects]]
+id = "camera"
+name = "Camera"
+[objects.transform]
+position = [8.0, 6.0, 8.0]
+rotation = [-25.0, 45.0, 0.0]
+[objects.camera]
+active = true
+"#,
+        )
+        .unwrap();
+        println!("GPU_SMOKE_PROJECT={}", root.display());
+    }
+
+    #[test]
+    fn waiting_terrain_upload_keeps_background_redraw_active() {
+        let mut resources = TerrainResources::<usize>::default();
+        assert!(!resources.needs_redraw());
+        let terrains = EditorTerrains::default();
+        resources.uploads.insert(
+            (terrains.registry_id, 0),
+            TerrainUpload {
+                revision: 0,
+                resource: None,
+                remaining: BTreeSet::from([ChunkCoord::new(0, 0)]),
+                total: 1,
+                started: Instant::now(),
+                max_batch: Duration::ZERO,
+            },
+        );
+        assert!(resources.needs_redraw());
+        resources.uploads.clear();
+        resources
+            .retired
+            .insert((terrains.registry_id, 0), vec![(1, 512)]);
+        assert!(resources.needs_redraw());
+        resources.retired.clear();
+        assert!(!resources.needs_redraw());
+    }
+
+    #[test]
+    fn staged_upload_waits_for_stroke_commit_without_recreating_each_frame() {
+        let mut test = TerrainTest::default();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0, "Ground", "a.png",
+        )]);
+        desc.chunks = (0..32).map(|x| ChunkCoord::new(x, 0)).collect();
+        test.terrains
+            .add_loaded("a.rveterrain".into(), Terrain::new(desc).unwrap())
+            .unwrap();
+        test.sync();
+        let creates = test.publisher.capacities.len();
+        let edit = crate::terrain_edit::TerrainEdit::AddChunk {
+            slot: 0,
+            coord: ChunkCoord::new(32, 0),
+        };
+        for frame in 1..10 {
+            test.terrains.apply_edit(&edit, frame % 2 == 1).unwrap();
+            test.sync_at(Some(0), frame * 34);
+            assert_eq!(test.publisher.capacities.len(), creates);
+        }
+        for _ in 0..20 {
+            test.sync();
+        }
+        assert!(test.resources.uploads.is_empty());
+        let entry = test.terrains.by_slot(0).unwrap();
+        for buffers in terrain_chunk_buffers(
+            entry.terrain(),
+            entry.terrain().desc().chunks.iter().copied(),
+        )
+        .unwrap()
+        {
+            assert_eq!(test.publisher.uploaded[&buffers.coord], buffers);
+        }
+    }
+
+    #[test]
+    fn terrain_upload_budget_guarantees_progress_and_bounds_work() {
+        assert!(terrain_upload_budget_allows(0, Duration::from_secs(1)));
+        assert!(terrain_upload_budget_allows(15, Duration::from_millis(7)));
+        assert!(!terrain_upload_budget_allows(1, Duration::from_millis(8)));
+        assert!(!terrain_upload_budget_allows(16, Duration::ZERO));
+    }
+
+    #[test]
+    fn full_replacement_obeys_capacity_and_upload_budget() {
+        use crate::terrain_edit::TerrainEdit;
+        for count in [1, 16, 247, 248, 1008, 1024] {
+            let mut test = TerrainTest::default();
+            test.publisher.release_delay = 3;
+            test.publisher.budget_only = true;
+            let mut desc =
+                engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+                    0, "Ground", "a.png",
+                )]);
+            desc.chunks = (0..count)
+                .map(|n| ChunkCoord::new(n % 32, n / 32))
+                .collect();
+            test.terrains
+                .add_loaded("a.rveterrain".into(), Terrain::new(desc).unwrap())
+                .unwrap();
+            test.sync();
+            if count <= 16 {
+                assert!(test.resources.uploads.is_empty());
+                assert_eq!(test.publisher.groups, vec![count as usize]);
+            }
+            for _ in 0..count + 1 {
+                test.sync();
+            }
+            assert!(test.resources.uploads.is_empty());
+            let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+            let mut after = before.clone();
+            after
+                .render
+                .get_or_insert_with(Default::default)
+                .lod_base_distance = Some(300.0);
+            let edit = TerrainEdit::SetManifest {
+                slot: 0,
+                before,
+                after,
+            };
+            test.terrains.apply_edit(&edit, true).unwrap();
+            test.sync();
+            if count >= 248 {
+                assert!(test.resources.is_empty());
+            } else if count > 16 {
+                assert_eq!(test.resources[&(test.terrains.registry_id, 0)].id, 1);
+            }
+            if count == 247 {
+                test.sync();
+            }
+            // Undo while waiting or filling restarts with the current revision.
+            test.terrains.apply_edit(&edit, false).unwrap();
+            for _ in 0..count + 10 {
+                test.sync();
+            }
+            assert!(test.resources.uploads.is_empty());
+            assert_eq!(test.resources.len(), 1);
+            assert!(test.publisher.peak <= 1024);
+            assert!(test.publisher.groups.iter().all(|n| *n <= 16));
+            test.terrains.apply_edit(&edit, true).unwrap();
+            test.sync();
+            // Deleting the last referencing object keeps the CPU registry for Undo.
+            let retained = test.terrains.by_slot(0).unwrap().terrain_arc();
+            for _ in 0..5 {
+                test.sync_referenced(None, 0, &HashSet::new());
+            }
+            assert!(test.publisher.live.is_empty());
+            assert!(test.resources.uploads.is_empty());
+            assert!(test.resources.is_empty());
+            assert_eq!(test.terrains.by_slot(0).unwrap().terrain_arc(), retained);
+        }
+    }
+
+    #[test]
+    fn retired_preview_capacity_delays_creation_until_actual_release() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        // An oversized resource remains oversized after its CPU terrain has shrunk.
+        test.resources.get_mut(&key).unwrap().capacity = 512;
+        test.publisher.live.insert(1, 512);
+        test.publisher.release_delay = 3;
+        let preview = test
+            .publisher
+            .create(
+                test.terrains.by_slot(0).unwrap(),
+                498,
+                &mut ConsoleLog::default(),
+            )
+            .unwrap()
+            .unwrap();
+        retire_terrain(&mut test.publisher, &mut test.resources, key, preview, 498).unwrap();
+        let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+        let mut after = before.clone();
+        after
+            .render
+            .get_or_insert_with(Default::default)
+            .lod_base_distance = Some(300.0);
+        test.terrains
+            .apply_edit(
+                &crate::terrain_edit::TerrainEdit::SetManifest {
+                    slot: 0,
+                    before,
+                    after,
+                },
+                true,
+            )
+            .unwrap();
+        test.sync();
+        assert!(test.resources.uploads[&key].resource.is_none());
+        assert_eq!(test.publisher.capacities.len(), 2);
+        for _ in 0..5 {
+            test.sync();
+        }
+        assert!(test.resources.uploads.is_empty());
+        assert_eq!(test.resources.len(), 1);
+        assert!(test.publisher.peak <= 1024);
+        test.terrains = EditorTerrains::default();
+        for _ in 0..5 {
+            test.sync();
+        }
+        assert!(test.publisher.live.is_empty());
+    }
+
+    #[test]
+    fn partial_upload_failure_retry_and_removal_release_every_resource() {
+        let mut test = TerrainTest::default();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0, "Ground", "a.png",
+        )]);
+        desc.chunks = (0..247).map(|x| ChunkCoord::new(x % 16, x / 16)).collect();
+        test.terrains
+            .add_loaded("a.rveterrain".into(), Terrain::new(desc).unwrap())
+            .unwrap();
+        for _ in 0..249 {
+            test.sync();
+        }
+        test.publisher.release_delay = 3;
+        let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+        let mut after = before.clone();
+        after
+            .render
+            .get_or_insert_with(Default::default)
+            .lod_base_distance = Some(300.0);
+        let edit = crate::terrain_edit::TerrainEdit::SetManifest {
+            slot: 0,
+            before,
+            after,
+        };
+        test.terrains.apply_edit(&edit, true).unwrap();
+        test.sync(); // Allocate the replacement.
+        test.sync(); // First group succeeds. Fail the next group.
+        test.publisher.fail_publish = Some(2);
+        test.sync();
+        assert!(test.terrains.by_slot(0).unwrap().render_error().is_some());
+        assert_eq!(test.resources.len(), 1);
+        assert!(test.resources.needs_redraw());
+        test.publisher.fail_publish = None;
+        test.terrains.iter_mut().next().unwrap().retry_render();
+        test.sync();
+        let key = (test.terrains.registry_id, 0);
+        assert!(test.resources.uploads[&key].resource.is_none());
+        assert!(test.resources.needs_redraw());
+        for _ in 0..257 {
+            test.sync();
+        }
+        assert!(test.resources.uploads.is_empty());
+        assert!(test.publisher.peak <= 1024);
+        assert!(test.terrains.by_slot(0).unwrap().render_error().is_none());
+        test.terrains = EditorTerrains::default();
+        for _ in 0..5 {
+            test.sync();
+        }
+        assert!(test.publisher.live.is_empty());
+    }
+
+    #[test]
+    fn original_terrain_probes_unsaved_headers_before_decoding_and_resampling() {
+        use engine_terrain::{TerrainDesc, TerrainLayer};
+        let probe = |width, height, count, limit, full| {
+            let mut bytes = Vec::new();
+            drop(
+                png::Encoder::new(&mut bytes, width, height)
+                    .write_header()
+                    .unwrap(),
+            );
+            bytes.truncate(33);
+            let layers = (0..count)
+                .map(|id| TerrainLayer::new(id, format!("Layer {id}"), "/earth.png"))
+                .collect();
+            let mut entries = EditorTerrains::default();
+            let edit = entries
+                .creation_edit(
+                    "earth.rveterrain".into(),
+                    Terrain::new(TerrainDesc::new(layers)).unwrap(),
+                    [(
+                        "earth.png".into(),
+                        if full {
+                            crate::terrain_edit::grey_albedo_png().unwrap()
+                        } else {
+                            bytes
+                        },
+                    )]
+                    .into(),
+                )
+                .unwrap();
+            entries.apply_edit(&edit, true).unwrap();
+            load_terrain_maps(
+                &Assets::new("unused"),
+                entries.by_slot(edit.slot()).unwrap(),
+                limit,
+            )
+        };
+        // Only IHDR is present. Neither error should depend on the missing pixel stream.
+        assert!(
+            probe(4096, 4096, 3, 8192, false)
+                .unwrap_err()
+                .contains("512 MiB")
+        );
+        assert!(
+            probe(4096, 1, 1, 2048, false)
+                .unwrap_err()
+                .contains("GPU limit")
+        );
+        assert!(probe(8, 8, 1, 2048, false).is_err());
+        let maps = probe(256, 256, 2, 256, true).unwrap();
+        assert_eq!(maps.size, [256; 2]);
+        assert_eq!(maps.layers[0].albedo, maps.layers[1].albedo);
+    }
+
+    #[test]
+    fn failed_png_reload_blocks_compression_of_retained_id_until_retry_publishes() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let target = |t: &TerrainTest| {
+            t.resources
+                .compression_target(key, t.terrains.by_slot(0).unwrap())
+        };
+        // An unsaved chunk change keeps the manifest and original resource in place.
+        test.replace_chunk();
+        assert_eq!(target(&test), Some(1));
+        restart_terrain_upload(&mut test.publisher, &mut test.resources, key).unwrap();
+        assert_eq!(target(&test), None);
+        test.publisher.fail_create = true;
+        test.sync();
+        assert!(test.resources.uploads.is_empty());
+        assert_eq!(test.resources[&key].id, 1);
+        assert!(test.terrains.by_slot(0).unwrap().render_error().is_some());
+        assert_eq!(target(&test), None);
+        assert!(!test.resources.needs_redraw());
+        test.terrains.iter_mut().next().unwrap().retry_render();
+        assert_eq!(target(&test), None);
+        test.publisher.fail_create = false;
+        test.sync();
+        assert_eq!(test.publisher.destroyed, [1]);
+        assert_eq!(target(&test), Some(3));
+    }
+
+    #[test]
+    fn changed_foliage_files_keep_the_old_terrain_until_the_new_one_is_prepared() {
+        let mut test = TerrainTest::new();
+        let key = *test.resources.keys().next().unwrap();
+        assert_eq!(test.resources[&key].id, 1);
+        test.publisher.not_ready = true;
+        // A second change while the pictures are baked must not lose the first.
+        for _ in 0..2 {
+            restart_terrain_upload(&mut test.publisher, &mut test.resources, key).unwrap();
+            test.sync();
+            test.sync();
+            assert_eq!(test.resources[&key].id, 1);
+            assert!(test.resources.needs_redraw());
+            // The prepared assets are kept until then.
+            assert!(test.resources.awaits_creation());
+            assert!(test.publisher.destroyed.is_empty());
+        }
+        test.publisher.not_ready = false;
+        test.sync();
+        assert_eq!(test.resources[&key].id, 2);
+        assert_eq!(test.publisher.destroyed, [1]);
+        assert!(test.resources.uploads.is_empty());
+    }
+
+    #[test]
     fn failed_creation_in_another_scene_never_draws_the_previous_slot() {
         let mut test = TerrainTest::new();
         let mut desc = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
@@ -6020,8 +8285,10 @@ range = 10
         test.sync();
         test.sync();
         let instance = TerrainInstance {
+            layer: 31,
             object: ObjectHandle::from_abi(1).unwrap(),
             path: VirtualPath::parse("b.rveterrain").unwrap(),
+            position: WorldPoint::default(),
             origin: [0.; 3],
             casts_shadow: true,
         };
@@ -6039,14 +8306,17 @@ range = 10
         );
         assert_eq!(test.publisher.destroyed, [1]);
         assert_eq!(test.publisher.capacities, [49, 49]);
+        assert!(!test.resources.needs_redraw());
     }
 
     #[test]
     fn renamed_terrain_keeps_both_draws_until_retry_succeeds() {
         let mut test = TerrainTest::new();
         let mut instances = [1, 2].map(|object| TerrainInstance {
+            layer: 31,
             object: ObjectHandle::from_abi(object).unwrap(),
             path: VirtualPath::parse("a.rveterrain").unwrap(),
+            position: WorldPoint::from_meters([object as f32, 0., 0.]),
             origin: [object as f32, 0., 0.],
             casts_shadow: true,
         });

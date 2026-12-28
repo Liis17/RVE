@@ -4,7 +4,7 @@ Build an object hierarchy in edit mode. The last selected object is active. Insp
 
 ## Concepts
 
-Use **GameObject** to create an empty object, Camera, Directional Light, Point Light, Spot Light, Terrain, Environment, Volumetric Fog or a mesh from an FBX. Only one Environment is available. Hierarchy also offers Cube, Pyramid, Sphere and Capsule primitives. First use creates reusable models under `Assets/RVE Primitives/`.
+Use **GameObject** to create an empty object, Camera, Directional Light, Point Light, Spot Light, Terrain, Environment, Volumetric Fog or a mesh from an FBX, a glTF (`.gltf`, `.glb`) or a [tree model](../rendering/trees.md). Only one Environment is available. Hierarchy also offers Cube, Pyramid, Sphere and Capsule primitives. First use creates reusable models under `Assets/RVE Primitives/`.
 
 ## Reference
 
@@ -14,9 +14,13 @@ Select objects in Hierarchy or Scene. Drag a Hierarchy entry onto a parent to or
 ### Inspector
 
 Use Inspector for name, ID, active state, tag, layer and local Transform. Distinguish a display name from the ID used for references. Mark stationary objects Static. **Apply to children** extends the setting down the subtree. Clearing Static clears descendants. Change prefab static flags in the prefab.
+
+**Position** is in metres relative to the parent. Type values such as `10000000.01` directly: Inspector keeps centimetres at any supported distance and changes only the axis you edit. Leaving a field without typing keeps its value. Text that is not a number or a value outside the supported range keeps the last valid position. On save the editor writes `position` or, when 32-bit floats cannot hold the value, [`position_parts`](../scenes/scene-files.md#precise-positions). Values that exceed the 512 m sector, such as 600.1, usually need `position_parts`; 100.1 and 2000.25 do not.
+
+Console shows one warning when a scene with such positions opens or when the first one appears after an edit. The scene is drawn, edited and simulated exactly, while scripts and networking still use 32-bit coordinates.
 ### Transform tools
 
-Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling rounds to multiples with a minimum of one step.
+Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling rounds to multiples with a minimum of one step. Handles work with 32-bit offsets, so type exact coordinates in Inspector. Rotating or scaling an object keeps its exact position.
 ### Add Component
 
 Use **Add Component** for supported components. Existing sections expose fields, asset pickers and removal where permitted. Transform is required. Undo and redo scene edits through Edit. Save after checking Game.
@@ -24,15 +28,84 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | Inspector area | What to check |
 |---|---|
 | Camera | Active camera, cursor behavior, camera settings and post-processing assets. Configure anti-aliasing and screen shaders on assigned settings |
-| Mesh Renderer and LOD Group | Model, materials and detail levels. Select a material or shader in Project for Material Preview. Orbit by dragging and compare Plane, Cube and Sphere |
+| Mesh Renderer and LOD Group | Model, materials and detail levels. Select a material or shader in Project for Material Preview. Orbit by dragging and compare Plane, Cube and Sphere. **Mode** of LOD Group switches between Distance and Screen Size thresholds. Changing it replaces all thresholds with defaults for the new mode |
 | Lights and Environment | Choose the light type, adjust illumination and check Game. Use environment settings for the scene background |
 | Collider, Rigid Body, Character Controller | Check shape, motion and layer assignment together |
+| Rigid Body → CCD | Auto checks fast relative motion. On checks any motion. Off allows the body to be a sweep target. Only dynamic bodies initiate checks. |
+| Joint | Offered for objects with a Dynamic rigid body. Choose Kind and drag the second object into Connected, or leave None for the world. See [Joint editing](#joint-editing) |
+| Spline | Choose Kind, edit the points in the list or press Edit Points to move them in Scene. See [Spline editing](#spline-editing) |
+| Spline Mesh and Trail Renderer | Set the material, size and texture scale. See [Ribbons and trails](#ribbons-and-trails) |
 | Audio Source, Audio Zone, Acoustic Shape and Acoustic Probes | Assign the clip or sound event, check attenuation and acoustic geometry. Use Bake acoustics after relevant changes |
 | Animator and Particle Emitter | Configure clips, markers and blend trees or emitter properties |
 | Volumetric Fog | Set the box size, density, opacity, animation and lighting. Keep Quality on Global to follow Project Settings or choose Low, Medium or High for this object. See [volumetric fog](../rendering/volumetric-fog.md) |
 | Network Identity and Network Transform | Review network identity and transform replication on networked objects |
 | UI Canvas | Choose a saved UI document and check visibility and layer |
 | Lua Script / Rust Script | Select a Lua asset or enter the registered Rust script name and click Add. Set declared parameters on the object. Numeric sliders require two distinct finite bounds |
+
+### Joint editing
+
+**Joint** shows the fields used by the selected kind. See [joints](../physics/joints.md) for their meaning.
+
+| Control | Behavior |
+|---|---|
+| Kind | Fixed, Ball Socket, Hinge, Distance or Spring. Settings of other kinds are kept |
+| Connected | Object with a Collider. Drag it from Hierarchy, pick it with the round button or clear it to use the world |
+| Anchor | Point in the object's local space |
+| Connected Anchor | Off uses the point where Anchor is at the start. On edits a local point of the connected object or a world position |
+| Limits, Break Force, Break Torque | The checkbox turns the value on. New limits start at −45° and 45°, break values at 1000 |
+| Motor Max Torque | Zero turns the motor off |
+| Collide Connected | Allow contacts between the two objects |
+
+Scene draws the joint of selected objects: a cross at each anchor, lines from the bodies through the anchors and the hinge axis. Enable **Colliders** to draw all joints.
+
+Renaming an object ID updates joints that refer to it. Duplicating both objects connects the copies. Pasting an object into a scene without its connected object drops the joint. Deleting an object, or removing its Collider, also removes joints to it in the same Undo entry. Removing the last Dynamic body of a joined pair is rejected until the joint is removed.
+
+For a minimal joint, add Collider and Rigid Body to a cube, then **Add Component → Joint** and press Play: the cube stays in place. For a door, add a post with a Collider, set Kind to Hinge, drag the post into Connected, move Anchor to the edge of the door and enable Limits.
+
+### Spline editing
+
+**Add Component → Spline** creates a Catmull-Rom curve with two points. See [splines](../scenes/splines.md) for the kinds.
+
+| Control | Behavior |
+|---|---|
+| Kind | Linear, Catmull-Rom or Bezier. The first switch to Bezier creates handles that keep the current shape |
+| Closed | Join the last point to the first |
+| Length | World length in metres with the scale of the object and its parents |
+| Edit Points | Turn point editing in Scene on or off |
+| Add | Add a point after the last one |
+| + / × | Insert a point in the middle of the next segment / delete the point |
+| In / Out | Handles of a Bezier point, as offsets from it |
+
+Scene draws the line of every spline. Turn **Splines** off in **Overlays** to see only those of selected objects. A selected object also shows its points and Bezier handles.
+
+With **Edit Points** on and the Scene tab visible, clicks and drags in Scene act on the points of the active object:
+
+| Action | Result |
+|---|---|
+| Click a point or handle | Select it. The Move arrows appear at it with any tool chosen. Clicking elsewhere clears the point selection |
+| Drag an arrow or plane | Move the point or handle as one Undo entry. Global, Local and Snap work as for objects |
+| Drag a Bezier handle | The opposite handle turns with it and keeps its length. Hold Shift to leave it in place |
+| Shift+click the line | Insert a point there. A Bezier curve keeps its shape |
+| Delete | Delete the selected point. The object is not deleted, even without a selected point |
+| Escape | Leave the mode and keep the object selected |
+
+Selecting another object, opening another scene, hiding the Scene tab, choosing a terrain tool, a modal window and Play also leave the mode. The point selection is cleared when the number of points changes, including after Undo and Redo.
+
+### Ribbons and trails
+
+**Add Component → Spline Mesh** draws a [strip along the spline](../scenes/ribbons.md). If the object has no Spline, one with two points is added in the same Undo entry. Scene and Game show the strip at once, also while points are dragged. Removing Spline removes Spline Mesh too.
+
+**Add Component → Trail Renderer** adds a trail. **Source** chooses between Points from a script and Blade. For Blade of a selected object, Scene draws a line between **Blade start** and **Blade end**. Trails grow only in Play, stop with Pause and disappear when Play ends.
+
+Material accepts a Lit `.rvemat`. An empty field gives white Lit. The preview of an object being placed does not show ribbons.
+
+### Mesh particles
+
+In Particle Emitter, set **Render mode** to **Mesh** to emit copies of the model from Mesh Renderer on the same object. Inspector then hides the settings that only affect billboards, shows **Casts shadow** and limits Capacity to 4096. Without a Mesh Renderer the choice is unavailable, and removing Mesh Renderer from such an emitter is rejected with an explanation.
+
+Scene shows an **FX** marker instead of the model. For the **Segment** shape of a selected emitter it also draws the spawn line and its direction. Size keys can be edited in **Size over life**.
+
+For a minimal setup, add Mesh Renderer with a block model and Particle Emitter to one object, then set Render mode to Mesh. For debris on the ground, set Shape to Segment, Gravity Y to −9.81 and enable Collision, then watch it in Game. See [mesh particles](../scenes/components.md#mesh-particles) for material and collision limits.
 
 ### Particle emitter wind
 
@@ -53,6 +126,22 @@ Clear the object and Project asset selection to show **Scene → Wind** in Inspe
 | Gust Frequency | 0–4 Hz | 0.5 |
 
 Each completed drag occupies one Undo entry. Add, remove and field edits support Undo/Redo. Save stores `[wind]` in the scene; Play snapshots include unsaved wind settings. Scene and Game frames use the current world's wind, including changes made by scripts during Play. Wind affects vegetation and particle emitters with nonzero `wind_influence`.
+
+### Scene navigation
+
+Clear the object and Project asset selection to show **Scene → Navigation** in Inspector, below wind. **Add Navigation** adds the `[navigation]` section; **Remove Navigation** removes it. The controls are disabled during Play and are unavailable in prefabs.
+
+| Control | Range | Default |
+|---|---|---|
+| Agent Radius | 0–10 metres | 0.4 |
+| Agent Height | 0.1–20 metres | 1.8 |
+| Max Climb | 0–5 metres, less than Agent Height | 0.3 |
+| Max Slope | 0–89 degrees | 45 |
+| Cell Size | 0.05–10 metres | 0.2 |
+| Cell Height | 0.01–5 metres | 0.1 |
+| Layers | one or more of 32 layers | All |
+
+**Bake Navigation** writes `<scene>.rvenav` next to the scene in the background; **Cancel** stops it. The status line shows the polygon count or the error, and Console receives the same result. Bake again after changing static colliders or terrain: Play warns about a stale mesh and runs without path queries. See [Navigation mesh](../scenes/navigation.md).
 
 ## Examples
 

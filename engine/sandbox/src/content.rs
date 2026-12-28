@@ -8,12 +8,13 @@ use crate::scene::{
 use engine_assets::{Model, ModelAlphaMode, ModelMaterial, TextureData};
 use engine_render::{
     DirectionalLight, LocalLight, LocalLightShadow, LocalLightShadowMatrices,
-    SHADOW_MAP_RESOLUTION, Vertex,
+    SHADOW_MAP_RESOLUTION, TreeVertex, Vertex,
 };
 use engine_scene::light::{
     cascade_view_projections, point_shadow_view_projections, spot_shadow_view_projection,
 };
 use engine_scene::{CameraSettings, ShadowSettings};
+use engine_scene_render::{model_tree_vertices, model_vertices};
 use glam::{Mat4, Vec3};
 
 /// Меш с CPU-материалом и индексами его текстур в [`Content::textures`].
@@ -22,6 +23,8 @@ pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub material: ModelMaterial,
+    /// Данные ветра модели `.rvetree`, по записи на вершину.
+    pub tree: Option<Vec<TreeVertex>>,
     /// Окружение остаётся неподвижным и не наследует fit или движение объекта.
     pub environment: bool,
 }
@@ -55,9 +58,10 @@ impl Content {
                 base_color_texture: (!textures.is_empty()).then_some(0),
                 ..ModelMaterial::default()
             },
+            tree: None,
             environment: false,
         }];
-        if matches!(scene, Scene::Shadows | Scene::Stress) {
+        if matches!(scene, Scene::Shadows | Scene::Particles | Scene::Stress) {
             let (vertices, indices) = floor_mesh(scene);
             meshes.push(Mesh {
                 vertices,
@@ -66,6 +70,7 @@ impl Content {
                     double_sided: true,
                     ..ModelMaterial::default()
                 },
+                tree: None,
                 environment: true,
             });
         }
@@ -111,6 +116,7 @@ impl Content {
                     },
                     ..ModelMaterial::default()
                 },
+                tree: None,
                 environment: false,
             })
             .collect::<Vec<_>>();
@@ -126,6 +132,7 @@ impl Content {
                 double_sided: true,
                 ..ModelMaterial::default()
             },
+            tree: None,
             environment: true,
         });
         Self {
@@ -148,23 +155,17 @@ impl Content {
             .meshes
             .into_iter()
             .map(|mesh| Mesh {
-                vertices: mesh
-                    .vertices
-                    .into_iter()
-                    .map(|vertex| Vertex {
-                        position: vertex.position,
-                        normal: vertex.normal,
-                        uv: vertex.uv,
-                        color: [1.0, 1.0, 1.0],
-                        tangent: vertex.tangent,
-                    })
-                    .collect(),
+                vertices: model_vertices(&mesh),
+                tree: model_tree_vertices(&mesh),
                 indices: mesh.indices,
                 material: mesh.material,
                 environment: false,
             })
             .collect::<Vec<_>>();
-        if matches!(scene, Scene::Shadows | Scene::Materials | Scene::Stress) {
+        if matches!(
+            scene,
+            Scene::Shadows | Scene::Materials | Scene::Particles | Scene::Stress
+        ) {
             let (vertices, indices) = if scene == Scene::Materials {
                 materials_plane_mesh()
             } else {
@@ -174,6 +175,7 @@ impl Content {
                 vertices,
                 indices,
                 material: ModelMaterial::default(),
+                tree: None,
                 environment: true,
             });
         }
@@ -227,7 +229,7 @@ impl Content {
     pub fn light(&self, elapsed: f32) -> DirectionalLight {
         if !matches!(
             self.motion,
-            Scene::Shadows | Scene::Materials | Scene::Stress | Scene::Terrain
+            Scene::Shadows | Scene::Materials | Scene::Particles | Scene::Stress | Scene::Terrain
         ) {
             return DirectionalLight::default();
         }
@@ -280,7 +282,7 @@ impl Content {
         }
         if !matches!(
             self.motion,
-            Scene::Shadows | Scene::Materials | Scene::Stress
+            Scene::Shadows | Scene::Materials | Scene::Particles | Scene::Stress
         ) {
             return Vec::new();
         }
@@ -327,7 +329,10 @@ impl Content {
             }
             return shadows;
         }
-        if !matches!(self.motion, Scene::Shadows | Scene::Stress) {
+        if !matches!(
+            self.motion,
+            Scene::Shadows | Scene::Particles | Scene::Stress
+        ) {
             return Vec::new();
         }
         let mut shadows = Vec::with_capacity(2);
@@ -379,6 +384,7 @@ impl Content {
         };
         cascade_view_projections(
             camera,
+            engine_scene::ViewOrigin::Absolute,
             width.max(1) as f32 / height.max(1) as f32,
             shadows_light_direction(elapsed),
             shadow_settings,
@@ -390,12 +396,12 @@ impl Content {
     }
 }
 
-/// Пол сцен с тенями: малый квадрат для `Shadows`, широкий пол под сеткой `Stress`.
+/// Пол сцен с тенями: малый квадрат для `Shadows`, широкий под обломками и сеткой `Stress`.
 fn floor_mesh(scene: Scene) -> (Vec<Vertex>, Vec<u32>) {
-    if scene == Scene::Stress {
-        tiled_plane_mesh(STRESS_FLOOR_HALF_EXTENT, STRESS_FLOOR_HALF_EXTENT)
-    } else {
-        plane_mesh()
+    match scene {
+        Scene::Stress => tiled_plane_mesh(STRESS_FLOOR_HALF_EXTENT, STRESS_FLOOR_HALF_EXTENT),
+        Scene::Particles => tiled_plane_mesh(4.0, 4.0),
+        _ => plane_mesh(),
     }
 }
 
@@ -435,6 +441,7 @@ mod tests {
             tangent: [0.0; 4],
         };
         Model {
+            lods: Vec::new(),
             meshes: vec![
                 ModelMesh {
                     vertices: vec![
@@ -455,12 +462,14 @@ mod tests {
                         ..ModelMaterial::default()
                     },
                     skin: None,
+                    tree: None,
                 },
                 ModelMesh {
                     vertices: vec![vertex([12.0, 1.0, 0.5]); 3],
                     indices: vec![0, 1, 2],
                     material: ModelMaterial::default(),
                     skin: None,
+                    tree: None,
                 },
             ],
             textures: vec![texture(7)],

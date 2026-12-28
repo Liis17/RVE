@@ -32,6 +32,7 @@ mod profiling;
 mod scene;
 mod scene_switch;
 mod splash_screen;
+mod terrain_stream;
 
 use activation::{ActivationFailure, InstanceOutcome, PendingActivation, acquire_or_activate};
 use cli::{PlayerArgs, SERVER_USAGE, USAGE};
@@ -633,6 +634,7 @@ fn run_from_args(
                 prefabs,
                 sound_events,
                 physics_shapes,
+                navigation,
                 ui,
                 ..
             } = prepared;
@@ -665,7 +667,10 @@ fn run_from_args(
             if headless {
                 // Сервер без render thread работает фоновыми тиками с пустой GPU-таблицей.
                 let _ = script_tx.send(ScriptControl::Background(true));
-                let _ = script_tx.send(ScriptControl::Go(Box::default()));
+                let _ = script_tx.send(ScriptControl::Go(Box::new(pipeline::GpuSceneTable {
+                    full_terrains: render_assets.full_terrains(),
+                    ..Default::default()
+                })));
             }
             let script_thread = match start_scripts(
                 &mut modules,
@@ -690,6 +695,7 @@ fn run_from_args(
                         .map(|scene| scene.path.clone())
                         .collect(),
                     sources,
+                    navigation,
                     sound_events,
                     input_settings: project.input.clone(),
                     spatializer: match project.audio.spatializer {
@@ -814,6 +820,7 @@ fn run_from_args(
             }
         };
         modules.absorb(std::mem::take(&mut ready.modules));
+        drop(ready.render_assets);
         run_headless(
             &mut modules,
             &status,

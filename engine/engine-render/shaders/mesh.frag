@@ -6,7 +6,11 @@
 
 layout(location = 0) in vec3 in_normal;
 layout(location = 1) in vec2 in_uv;
+#ifdef RIBBON
+layout(location = 2) in vec4 in_color;
+#else
 layout(location = 2) in vec3 in_color;
+#endif
 layout(location = 3) in vec4 in_shadow_clip[4];
 layout(location = 7) in vec3 in_world_position;
 layout(location = 8) in vec4 in_current_clip;
@@ -22,8 +26,19 @@ layout(location = 12) flat in uint in_terrain_lod;
 layout(location = 13) flat in uint in_terrain_chunk_slot;
 #endif
 
+#ifndef DEPTH_ONLY
 layout(location = 0) out vec4 out_color;
+#ifdef RIBBON
+vec2 out_velocity; // the ribbon pass has no velocity attachment
+#else
 layout(location = 1) out vec2 out_velocity;
+#ifdef rve_ssr_mrt
+layout(location = 2) out vec4 ssr_normal;
+layout(location = 3) out vec4 ssr_factor;
+layout(location = 4) out vec4 ssr_fallback;
+#endif
+#endif
+#endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 view_projection;
@@ -41,9 +56,13 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cluster_params;
     mat4 previous_view_projection;
     vec4 render_params;
-#ifdef RVE_LIT_WATER_FILM
     vec4 water_time; // x: wrapped phase in radians; other frame layouts keep the same prefix
-#endif
+    vec4 wind;
+    vec4 wind_time;
+    vec4 previous_wind;
+    vec4 previous_wind_time;
+    vec4 view_origin; // xyz: world metres of the view origin; w: first ripple phase
+    vec4 ripple_phases; // the other four ripple phases of the view origin
 } frame;
 
 layout(set = 0, binding = 1) uniform texture2DArray shadow_map;
@@ -82,12 +101,18 @@ layout(set = 0, binding = 8) uniform texture2D ao_image;
 #endif
 
 #ifndef TERRAIN
+#ifdef BINDLESS
+// BINDLESS_MATERIAL_SHARED
+#else
 layout(set = 1, binding = 0) uniform MaterialUniforms {
     vec4 base_color;
     vec4 parameters;
     vec4 emissive;
     vec4 alpha_parameters;
     vec4 film_parameters; // x: fill; y: real height map assigned; z: ripple strength
+#ifdef TREE
+    vec4 tree_parameters; // x: leaves; y: pixelated albedo; z: translucency
+#endif
 } material;
 layout(set = 1, binding = 1) uniform texture2D base_color_texture;
 layout(set = 1, binding = 2) uniform texture2D metallic_roughness_texture;
@@ -99,7 +124,6 @@ layout(set = 1, binding = 7) uniform UserMaterialUniforms {
     vec4 values[16];
     vec4 uv_scales[2];
 } rve_user;
-float rve_texture_scale(int slot) { return rve_user.uv_scales[slot / 4][slot % 4]; }
 layout(set = 1, binding = 8) uniform texture2D rve_user_texture0;
 layout(set = 1, binding = 9) uniform texture2D rve_user_texture1;
 layout(set = 1, binding = 10) uniform texture2D rve_user_texture2;
@@ -114,6 +138,35 @@ layout(set = 1, binding = 15) uniform texture2D rve_lit_height_texture;
 #endif
 layout(set = 1, binding = 16) uniform texture2D roughness_texture;
 layout(set = 1, binding = 17) uniform texture2D metallic_texture;
+#define RVE_MATERIAL material
+#define RVE_USER_VALUES rve_user.values
+#define RVE_UV_SCALES rve_user.uv_scales
+#define RVE_TEXTURE texture2D
+#define RVE_SAMPLE(map, uv, bias) texture(sampler2D(map, material_sampler), uv, bias)
+#define RVE_SAMPLE_LOD(map, uv, level) textureLod(sampler2D(map, material_sampler), uv, level)
+#define RVE_SAMPLE_GRAD(map, uv, grad_x, grad_y) textureGrad(sampler2D(map, material_sampler), uv, grad_x, grad_y)
+#define RVE_TEXTURE_SIZE(map) vec2(textureSize(map, 0))
+#define RVE_BASE_COLOR_TEXTURE base_color_texture
+#define RVE_METALLIC_ROUGHNESS_TEXTURE metallic_roughness_texture
+#define RVE_NORMAL_TEXTURE normal_texture
+#define RVE_EMISSIVE_TEXTURE emissive_texture
+#define RVE_OCCLUSION_TEXTURE occlusion_texture
+#define RVE_ROUGHNESS_TEXTURE roughness_texture
+#define RVE_METALLIC_TEXTURE metallic_texture
+#define RVE_USER_TEXTURE0 rve_user_texture0
+#define RVE_USER_TEXTURE1 rve_user_texture1
+#define RVE_USER_TEXTURE2 rve_user_texture2
+#define RVE_USER_TEXTURE3 rve_user_texture3
+#define RVE_USER_TEXTURE4 rve_user_texture4
+#define RVE_USER_TEXTURE5 rve_user_texture5
+#define RVE_USER_TEXTURE6 rve_user_texture6
+#ifdef CUSTOM_SURFACE
+#define RVE_USER_TEXTURE7 rve_user_texture7
+#else
+#define RVE_USER_TEXTURE7 rve_lit_height_texture
+#endif
+#endif
+float rve_texture_scale(int slot) { return RVE_UV_SCALES[slot / 4][slot % 4]; }
 #else
 layout(set = 1, binding = 0) uniform utexture2DArray terrain_chunk_heights;
 layout(set = 1, binding = 1) uniform texture2DArray terrain_chunk_normals;
@@ -145,12 +198,23 @@ struct TerrainChunkGpu {
     ivec4 tile_cell_origin[8];
     vec4 tile_fraction[8];
     ivec2 global_vertex_origin;
-    ivec2 padding;
+    int far;
+    int padding;
 };
 layout(set = 1, binding = 10, std430) readonly buffer TerrainChunkTable {
     TerrainChunkGpu chunks[];
 } terrain_chunk_table;
+layout(set = 1, binding = 13) uniform texture2DArray terrain_far_normals;
+layout(set = 1, binding = 14) uniform texture2DArray terrain_far_weights_0;
+layout(set = 1, binding = 15) uniform texture2DArray terrain_far_weights_1;
 #endif
+
+// Positions inside the engine are relative to a view origin near the camera, so they stay exact far
+// from the world origin. The eye in the same coordinates is local_light_params.yzw.
+vec3 rve_view_eye() { return frame.local_light_params.yzw; }
+
+// Vector from the camera to the fragment in world axes, exact at any distance from the origin.
+vec3 rve_camera_relative_position() { return in_world_position - rve_view_eye(); }
 
 struct Surface {
     vec2 uv;
@@ -168,19 +232,29 @@ struct Surface {
 #endif
 };
 
-layout(set = 2, binding = 0) uniform textureCube environment_map;
+layout(set = 2, binding = 0) uniform texture2DArray probe_faces;
 layout(set = 2, binding = 1) uniform sampler environment_sampler;
 layout(set = 2, binding = 2) uniform textureCube irradiance_map;
 layout(set = 2, binding = 3) uniform textureCube prefiltered_map;
 layout(set = 2, binding = 4) uniform texture2D brdf_lut;
 layout(set = 2, binding = 5) uniform sampler brdf_sampler;
+struct ProbeVolume {
+    vec4 center_blend;
+    vec4 axis_x;
+    vec4 axis_y;
+    vec4 axis_z;
+};
+layout(set = 2, binding = 7, std140) uniform ProbeTable {
+    vec4 counts;
+    ProbeVolume volumes[8];
+} probe_table;
 
 #ifdef TERRAIN
 layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
 } terrain_push;
-#else
+#elif !defined(BILLBOARD_TRANSITION) && !(defined(FOLIAGE) && defined(BINDLESS)) // which read the push block of foliage
 // params.x — уровень LOD для отладочного вида; одинаков у всех экземпляров вызова.
 layout(push_constant) uniform PushConstants {
     uvec4 params;
@@ -195,6 +269,72 @@ vec3 safe_normalize(vec3 value, vec3 fallback) {
         return fallback;
     }
     return value * inversesqrt(length_squared);
+}
+
+// The table is ordered by stable object key. Strict comparisons preserve ties.
+vec4 select_probes(vec3 point) {
+    vec2 weights = vec2(0.0);
+    vec2 slots = vec2(0.0);
+    for (int i = 0; i < int(probe_table.counts.x); ++i) {
+        ProbeVolume p = probe_table.volumes[i];
+        vec3 offset = point - p.center_blend.xyz;
+        vec3 local = offset * mat3(p.axis_x.xyz, p.axis_y.xyz, p.axis_z.xyz);
+        vec3 remaining = vec3(p.axis_x.w, p.axis_y.w, p.axis_z.w) - abs(local);
+        float depth = p.axis_x.w < 0.0 ? p.axis_y.w - length(offset)
+            : min(remaining.x, min(remaining.y, remaining.z));
+        if (depth < 0.0) continue;
+        float weight = p.center_blend.w > 0.0 ? min(depth / p.center_blend.w, 1.0) : 1.0;
+        if (weight > weights.x) {
+            weights = vec2(weight, weights.x);
+            slots = vec2(float(i), slots.x);
+        } else if (weight > weights.y) {
+            weights.y = weight;
+            slots.y = float(i);
+        }
+    }
+    return vec4(slots, weights / max(1.0, weights.x + weights.y));
+}
+
+vec3 sample_probe(int slot, vec3 point, vec3 ray, float lod) {
+    ProbeVolume p = probe_table.volumes[slot];
+    vec3 offset = point - p.center_blend.xyz;
+    float t = 1e30;
+    if (p.axis_x.w < 0.0) {
+        float b = dot(offset, ray);
+        t = -b + sqrt(max(0.0, b*b + p.axis_y.w*p.axis_y.w - dot(offset, offset)));
+    } else {
+        mat3 axes = mat3(p.axis_x.xyz, p.axis_y.xyz, p.axis_z.xyz);
+        vec3 origin = offset * axes;
+        vec3 v = ray * axes;
+        vec3 bounds = vec3(p.axis_x.w, p.axis_y.w, p.axis_z.w);
+        for (int i = 0; i < 3; ++i) {
+            if (v[i] != 0.0) t = min(t, (sign(v[i])*bounds[i] - origin[i]) / v[i]);
+        }
+    }
+    vec3 d = t > 0.0 ? safe_normalize(offset + ray*t, ray) : ray;
+    // Same face order and orientation as prefilter.comp. A 2D array needs no imageCubeArray.
+    vec3 a = abs(d);
+    vec2 uv;
+    int face;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = d.x > 0.0 ? 0 : 1;
+        uv = vec2(-sign(d.x)*d.z, -d.y) / a.x;
+    } else if (a.y >= a.z) {
+        face = d.y > 0.0 ? 2 : 3;
+        uv = vec2(d.x, sign(d.y)*d.z) / a.y;
+    } else {
+        face = d.z > 0.0 ? 4 : 5;
+        uv = vec2(sign(d.z)*d.x, -d.y) / a.z;
+    }
+    return textureLod(sampler2DArray(probe_faces, environment_sampler),
+        vec3(uv*0.5 + 0.5, float(6*slot + face)), lod).rgb;
+}
+
+vec3 probe_radiance(vec4 pair, vec3 fallback, vec3 point, vec3 ray, float lod) {
+    vec3 result = fallback * max(0.0, 1.0 - pair.z - pair.w);
+    if (pair.z > 0.0) result += pair.z * sample_probe(int(pair.x), point, ray, lod);
+    if (pair.w > 0.0) result += pair.w * sample_probe(int(pair.y), point, ray, lod);
+    return result;
 }
 
 float distribution_ggx(float normal_dot_half_input, float alpha) {
@@ -247,12 +387,13 @@ vec3 ripple_wave(vec3 direction, float wave_number, float phase, float slope,
 vec3 water_ripple_normal(vec3 calm_normal, float amount, vec3 position_dx, vec3 position_dy) {
     // Mix different spatial wavelengths/directions, independent of UV or object seams.
     // Integral cycle counts keep every wave continuous when the shared time phase wraps.
+    // The phases of the view origin keep the waves in place when the origin changes.
     float t = frame.water_time.x;
-    vec3 slope = ripple_wave(vec3(0.94, 0.26, 0.22), 22.0, 67.0*t, 0.21, position_dx, position_dy)
-        + ripple_wave(vec3(-0.27, 0.81, 0.52), 34.0, -103.0*t + 1.9, 0.16, position_dx, position_dy)
-        + ripple_wave(vec3(0.58, -0.76, 0.29), 52.0, 157.0*t + 3.2, 0.115, position_dx, position_dy)
-        + ripple_wave(vec3(-0.81, -0.16, 0.56), 78.0, 191.0*t + 5.1, 0.09, position_dx, position_dy)
-        + ripple_wave(vec3(0.10, 0.58, -0.81), 114.0, -263.0*t + 0.8, 0.073, position_dx, position_dy);
+    vec3 slope = ripple_wave(vec3(0.94, 0.26, 0.22), 22.0, 67.0*t + frame.view_origin.w, 0.21, position_dx, position_dy)
+        + ripple_wave(vec3(-0.27, 0.81, 0.52), 34.0, -103.0*t + 1.9 + frame.ripple_phases.x, 0.16, position_dx, position_dy)
+        + ripple_wave(vec3(0.58, -0.76, 0.29), 52.0, 157.0*t + 3.2 + frame.ripple_phases.y, 0.115, position_dx, position_dy)
+        + ripple_wave(vec3(-0.81, -0.16, 0.56), 78.0, 191.0*t + 5.1 + frame.ripple_phases.z, 0.09, position_dx, position_dy)
+        + ripple_wave(vec3(0.10, 0.58, -0.81), 114.0, -263.0*t + 0.8 + frame.ripple_phases.w, 0.073, position_dx, position_dy);
     slope -= calm_normal * dot(slope, calm_normal);
     vec3 perturbation = amount * slope;
     // No surviving ripple (e.g. at a distance): leave the original normal bit-for-bit alone.
@@ -260,6 +401,34 @@ vec3 water_ripple_normal(vec3 calm_normal, float amount, vec3 position_dx, vec3 
         return calm_normal;
     }
     return safe_normalize(calm_normal - perturbation, calm_normal);
+}
+#endif
+
+#ifdef TREE
+// Leaf normals are spherical: they shade the crown as a volume and often face away from the
+// camera or the light although the leaf itself is visible and lit.
+const float LEAF_WRAP = 0.5;
+const float LEAF_SPECULAR = 0.5;
+// Keeps grazing Fresnel off the crown outline, where it would draw a bright halo.
+const float LEAF_MIN_FACING = 0.35;
+
+// Same units as direct_brdf. A squared wrap of 0.5 reflects exactly as much light as Lambert.
+vec3 leaf_direct(
+    vec3 light,
+    vec3 normal,
+    vec3 view,
+    vec3 diffuse_color,
+    vec3 specular
+) {
+    float normal_dot_light = dot(normal, light);
+    float wrapped = clamp((normal_dot_light + LEAF_WRAP) / (1.0 + LEAF_WRAP), 0.0, 1.0);
+    // Light passing through the leaf towards the camera picks up a more saturated colour.
+    float through = clamp(-dot(view, safe_normalize(light + 0.3 * normal, light)), 0.0, 1.0);
+    float brightest = max(max(diffuse_color.r, diffuse_color.g), max(diffuse_color.b, 1e-4));
+    vec3 transmitted = diffuse_color * diffuse_color
+        * (RVE_MATERIAL.tree_parameters.z * through * through * through / brightest);
+    return diffuse_color * (wrapped * wrapped) + transmitted
+        + specular * (LEAF_SPECULAR * max(normal_dot_light, 0.0) * PI);
 }
 #endif
 
@@ -290,6 +459,11 @@ vec3 direct_brdf(
     vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
     vec3 specular = distribution * visibility * fresnel;
     vec3 substrate = (diffuse + specular) * normal_dot_light * PI;
+#ifdef TREE
+    if (RVE_MATERIAL.tree_parameters.x > 0.5) {
+        substrate = leaf_direct(light, normal, view, diffuse_color, specular);
+    }
+#endif
 #ifdef RVE_LIT_WATER_FILM
     if (coverage > 0.0) {
         float nl = max(dot(ripple_normal, light), 0.0);
@@ -337,6 +511,46 @@ uint point_shadow_face_index(vec3 direction) {
     return direction.z >= 0.0 ? 4u : 5u;
 }
 
+#ifdef BILLBOARD_TRANSITION
+layout(location=15) flat in vec4 in_crown;
+// Share of the light left after one crown radius of leaves is exp(-CROWN_DENSITY).
+const float CROWN_DENSITY = 0.1;
+// Light that the leaves of a crown take from each other where it falls along the surface.
+const float LEAF_SHADE = 0.2;
+struct Crown { vec3 center; vec3 extent; };
+// The crown is an ellipsoid as high as the tree.
+Crown billboard_crown() {
+    CardType ty = card_types.values[card_push.type_id];
+    float scale = in_crown.w / ty.shape.x;
+    float half_height = ty.wind_shape.w > 0.0 ? 0.5 * scale / ty.wind_shape.w : in_crown.w;
+    return Crown(in_crown.xyz + vec3(0.0, scale * ty.wind_shape.z + half_height, 0.0),
+        vec3(in_crown.w, half_height, in_crown.w));
+}
+// Distance from a point to the edge of the crown or of one `size` times larger; zero outside.
+float crown_exit(Crown crown, vec3 position, vec3 direction, float size) {
+    vec3 from = (position - crown.center) / crown.extent;
+    vec3 step = direction / crown.extent;
+    float a = dot(step, step);
+    float b = dot(from, step);
+    float inside = b * b - a * (dot(from, from) - size * size);
+    return inside > 0.0 ? max((sqrt(inside) - b) / a, 0.0) : 0.0;
+}
+// The planes of a billboard must not cast hard shadows on each other, so they read shadow maps
+// where the ray to the light has left the whole tree: x is the way there. Other trees so close
+// lose their shadow on it. Instead y is the light that the leaves let through to the surface
+// shown by the picture, which bulges from the plane towards the viewer.
+vec2 crown_shadow(vec3 to_light) {
+    if (card_push.list_offset < FAR_RANGE) return vec2(0.0, 1.0);
+    Crown crown = billboard_crown();
+    vec3 view = normalize(-rve_camera_relative_position());
+    vec3 surface = in_world_position + view * crown_exit(crown, in_world_position, view, 1.0);
+    vec3 outward = normalize((surface - crown.center) / (crown.extent * crown.extent));
+    float leaves = 1.0 - LEAF_SHADE * smoothstep(0.0, 0.25, 1.0 - dot(outward, to_light));
+    return vec2(crown_exit(crown, in_world_position, to_light, 1.5),
+        leaves * exp(-CROWN_DENSITY * crown_exit(crown, surface, to_light, 1.0) / in_crown.w));
+}
+#endif
+
 float local_shadow_visibility(LocalLightData light, vec3 geometric_normal, vec3 to_light) {
     if (light.shadow_params.z == 0u || light.shadow_params.x >= uint(MAX_LOCAL_SHADOW_LAYERS)) {
         return 1.0;
@@ -350,8 +564,15 @@ float local_shadow_visibility(LocalLightData light, vec3 geometric_normal, vec3 
     if (layer >= uint(MAX_LOCAL_SHADOW_LAYERS)) {
         return 1.0;
     }
+#ifdef BILLBOARD_TRANSITION
+    vec2 crown = crown_shadow(to_light);
+    float light_distance = distance(in_world_position, light.position_range.xyz);
+    vec4 shadow_clip = local_shadow_matrix_buffer.matrices[layer]
+        * vec4(in_world_position + to_light * min(crown.x, 0.9 * light_distance), 1.0);
+#else
     vec4 shadow_clip = local_shadow_matrix_buffer.matrices[layer]
         * vec4(in_world_position, 1.0);
+#endif
     if (shadow_clip.w <= 0.0) {
         return 1.0;
     }
@@ -373,6 +594,9 @@ float local_shadow_visibility(LocalLightData light, vec3 geometric_normal, vec3 
             );
         }
     }
+#ifdef BILLBOARD_TRANSITION
+    visibility *= crown.y;
+#endif
     return visibility / 9.0;
 }
 
@@ -394,6 +618,21 @@ vec3 cascade_color(int index) {
     if (index == 2) return vec3(0.2, 0.4, 1.0);
     return vec3(1.0, 0.82, 0.18);
 }
+
+#ifdef RIBBON
+// A tight turn folds the ribbon over and flips the winding, so the side is taken from the normal.
+bool rve_front_facing() {
+    bool orthographic = all(equal(vec3(frame.view_projection[0].w,
+        frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
+    vec3 view = orthographic
+        ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
+        : -rve_camera_relative_position();
+    return dot(view, in_normal) >= 0.0;
+}
+#define RVE_FRONT_FACING rve_front_facing()
+#else
+#define RVE_FRONT_FACING gl_FrontFacing
+#endif
 
 bool rve_tangent_basis(vec3 geometric_normal, out vec3 tangent, out vec3 bitangent) {
     // Производные считаются безусловно до любых ветвлений: dFdx/dFdy требуют uniform control flow.
@@ -453,7 +692,7 @@ vec3 rve_perturb_normal(vec3 tangent_normal) {
             geometric_normal
         );
     }
-    if (!gl_FrontFacing) {
+    if (!RVE_FRONT_FACING) {
         normal = -normal;
     }
     return normal;
@@ -633,6 +872,10 @@ TerrainLayerSurface terrain_layer_projection(
             sampler2DArray(terrain_layer_normals, terrain_material_sampler),
             array_uv, gradient_x, gradient_y
         ).xyz * 2.0 - 1.0;
+        // A negative layer count marks XY-only normals, including decoded BC5.
+        if (terrain_layer_params.terrain_params.z < 0.0) {
+            sampled_normal.z = sqrt(max(0.0, 1.0 - dot(sampled_normal.xy, sampled_normal.xy)));
+        }
         vec3 base_normal = terrain_unproject_normal(
             geometric_normal, geometric_normal, projection
         );
@@ -715,6 +958,10 @@ TerrainLayerSurface terrain_layer_projection(
                 sampler2DArray(terrain_layer_normals, terrain_material_sampler),
                 array_uv, uv_gradient_x[index], uv_gradient_y[index]
             ).xyz * 2.0 - 1.0;
+            // A negative layer count marks XY-only normals, including decoded BC5.
+            if (terrain_layer_params.terrain_params.z < 0.0) {
+                sampled_normal.z = sqrt(max(0.0, 1.0 - dot(sampled_normal.xy, sampled_normal.xy)));
+            }
             sampled_normal.xy = transpose(rotations[index]) * sampled_normal.xy;
             vec3 base_normal = terrain_unproject_normal(
                 geometric_normal, geometric_normal, projection
@@ -747,34 +994,141 @@ TerrainLayerSurface terrain_layer_projection(
     return result;
 }
 
+// Channel 0 is geometric XZ, 1 is weights 0..3 or baked sRGB/roughness,
+// 2 is weights 4..7. Every fetch stays in this source's own image layer.
+vec4 terrain_node(bool far_grid, int channel, ivec3 p) {
+    if (far_grid) {
+        if (channel == 0) return texelFetch(sampler2DArray(terrain_far_normals, terrain_chunk_sampler), p, 0);
+        if (channel == 1) return texelFetch(sampler2DArray(terrain_far_weights_0, terrain_chunk_sampler), p, 0);
+        return texelFetch(sampler2DArray(terrain_far_weights_1, terrain_chunk_sampler), p, 0);
+    }
+    if (channel == 0) return texelFetch(sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler), p, 0);
+    if (channel == 1) return texelFetch(sampler2DArray(terrain_chunk_weights_0, terrain_chunk_sampler), p, 0);
+    return texelFetch(sampler2DArray(terrain_chunk_weights_1, terrain_chunk_sampler), p, 0);
+}
+
+vec4 terrain_bilinear(bool far_grid, int channel, vec2 pos, int layer, int stride) {
+    vec2 grid = pos / float(stride);
+    ivec2 lo = ivec2(floor(grid)) * stride;
+    // At an exact edge ceil == floor, so no lookup crosses into a hole.
+    ivec2 hi = ivec2(ceil(grid)) * stride;
+    vec2 f = fract(grid);
+    return mix(
+        mix(terrain_node(far_grid, channel, ivec3(lo, layer)),
+            terrain_node(far_grid, channel, ivec3(hi.x, lo.y, layer)), f.x),
+        mix(terrain_node(far_grid, channel, ivec3(lo.x, hi.y, layer)),
+            terrain_node(far_grid, channel, ivec3(hi, layer)), f.x), f.y);
+}
+
+vec4 terrain_input(bool far_grid, int channel, vec2 pos, int layer, float b) {
+    if (b >= 1.0) return terrain_bilinear(far_grid, channel, pos, layer, far_grid ? 2 : 4);
+    vec4 fine = terrain_bilinear(far_grid, channel, pos, layer, 1);
+    if (b <= 0.0) return fine;
+    vec4 coarse = terrain_bilinear(far_grid, channel, pos, layer, far_grid ? 2 : 4);
+    return mix(fine, coarse, b);
+}
+
+// The edge bit can come from just one occupied chunk. At an untouched
+// endpoint its influence must vanish on the seam with an equal-level tile.
+float terrain_edge_contact(uint mask, uint first, uint last, float across, vec2 along, float width) {
+    float margin = width;
+    if ((mask & first) == 0u) margin = min(margin, along.x);
+    if ((mask & last) == 0u) margin = min(margin, along.y);
+    return (1.0 - smoothstep(0.0, width, across)) * smoothstep(0.0, width, margin);
+}
+
+float terrain_contact(uint mask, vec2 pos, float side, float width) {
+    if ((mask & 255u) == 0u) return 0.0;
+    vec2 end = vec2(side) - pos;
+    float edge = 0.0;
+    if ((mask & 1u) != 0u) edge = max(edge, terrain_edge_contact(mask, 16u, 64u, pos.x, vec2(pos.y, end.y), width));
+    if ((mask & 2u) != 0u) edge = max(edge, terrain_edge_contact(mask, 32u, 128u, end.x, vec2(pos.y, end.y), width));
+    if ((mask & 4u) != 0u) edge = max(edge, terrain_edge_contact(mask, 16u, 32u, pos.y, vec2(pos.x, end.x), width));
+    if ((mask & 8u) != 0u) edge = max(edge, terrain_edge_contact(mask, 64u, 128u, end.y, vec2(pos.x, end.x), width));
+    // A real corner contact is radial, even on the tile touching only diagonally.
+    float d = width;
+    if ((mask & 16u) != 0u) d = min(d, length(pos));
+    if ((mask & 32u) != 0u) d = min(d, length(vec2(end.x, pos.y)));
+    if ((mask & 64u) != 0u) d = min(d, length(vec2(pos.x, end.y)));
+    if ((mask & 128u) != 0u) d = min(d, length(end));
+    return max(edge, 1.0 - smoothstep(0.0, width, d));
+}
+
 Surface terrain_surface() {
     // Keep derivatives uniform: every terrain texture is sampled with textureGrad below.
     vec3 local_dx = dFdx(in_terrain_local_position);
     vec3 local_dy = dFdy(in_terrain_local_position);
     uint chunk_slot = in_terrain_chunk_slot;
-    vec2 weight_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w;
-    vec2 weight_uv = (weight_position + vec2(0.5)) / 257.0;
-    vec2 encoded_normal = textureLod(
-        sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler),
-        vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer)),
-        0.0
-    ).rg;
+    int source = terrain_chunk_table.chunks[chunk_slot].far;
+    bool hierarchy = (in_terrain_lod & 0x80000000u) != 0u;
+    bool far_chunk = source != 0;
+    // Texels are chunk vertices: 257 with a step of one cell or 65 with a step of four.
+    float vertex_spacing = terrain_push.origin_cell_size.w * (far_chunk ? 4.0 : 1.0);
+    float vertex_count = far_chunk ? 65.0 : 257.0;
+    vec2 weight_position = in_terrain_local_position.xz / vertex_spacing;
+    vec2 weight_uv = (weight_position + vec2(0.5)) / vertex_count;
+    vec3 chunk_uv = vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer));
+    // The arrays have one mip level, so the explicit level equals gradient sampling.
+    vec2 encoded_normal;
+    vec4 first_weights;
+    vec4 second_weights;
+    float contact = 0.0;
+    if (hierarchy) {
+        float chunks = float(1 << max(source - 1, 0));
+        float side = vertex_count - 1.0;
+        vec2 pos = clamp(weight_position / chunks, vec2(0.0), vec2(side));
+        // A missing corner chunk must isolate the next live interval, also at L3.
+        float width = far_chunk ? min(16.0, side / chunks) : 32.0;
+        contact = terrain_contact(in_terrain_lod >> 9u, pos, side, width);
+        int layer = int(terrain_chunk_table.chunks[chunk_slot].layer);
+        encoded_normal = terrain_input(far_chunk, 0, pos, layer, contact).rg;
+        first_weights = terrain_input(far_chunk, 1, pos, layer, contact);
+        second_weights = vec4(0.0);
+        if (source <= 1) second_weights = terrain_input(far_chunk, 2, pos, layer, contact);
+    } else if (far_chunk) {
+        encoded_normal = textureLod(
+            sampler2DArray(terrain_far_normals, terrain_chunk_sampler), chunk_uv, 0.0
+        ).rg;
+        first_weights = textureLod(
+            sampler2DArray(terrain_far_weights_0, terrain_chunk_sampler), chunk_uv, 0.0
+        );
+        second_weights = textureLod(
+            sampler2DArray(terrain_far_weights_1, terrain_chunk_sampler), chunk_uv, 0.0
+        );
+    } else {
+        encoded_normal = textureLod(
+            sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler), chunk_uv, 0.0
+        ).rg;
+        vec2 weight_dx = local_dx.xz / vertex_spacing / vertex_count;
+        vec2 weight_dy = local_dy.xz / vertex_spacing / vertex_count;
+        first_weights = textureGrad(
+            sampler2DArray(terrain_chunk_weights_0, terrain_chunk_sampler),
+            chunk_uv, weight_dx, weight_dy
+        );
+        second_weights = textureGrad(
+            sampler2DArray(terrain_chunk_weights_1, terrain_chunk_sampler),
+            chunk_uv, weight_dx, weight_dy
+        );
+    }
     float normal_y = sqrt(max(1.0 - dot(encoded_normal, encoded_normal), 0.0));
     vec3 geometric_normal = safe_normalize(
         vec3(encoded_normal.x, normal_y, encoded_normal.y),
         vec3(0.0, 1.0, 0.0)
     );
-    vec2 weight_dx = local_dx.xz / terrain_push.origin_cell_size.w / 257.0;
-    vec2 weight_dy = local_dy.xz / terrain_push.origin_cell_size.w / 257.0;
-    vec3 chunk_uv = vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer));
-    vec4 first_weights = textureGrad(
-        sampler2DArray(terrain_chunk_weights_0, terrain_chunk_sampler),
-        chunk_uv, weight_dx, weight_dy
-    );
-    vec4 second_weights = textureGrad(
-        sampler2DArray(terrain_chunk_weights_1, terrain_chunk_sampler),
-        chunk_uv, weight_dx, weight_dy
-    );
+    Surface result;
+    result.uv = in_uv;
+    result.position = in_world_position + frame.view_origin.xyz;
+    result.opacity = 1.0;
+    result.geometric_normal = geometric_normal;
+    result.normal = geometric_normal;
+    result.metallic = 0.0;
+    result.occlusion = 1.0;
+    result.emissive = vec3(0.0);
+    if (source > 1) {
+        result.albedo = first_weights.rgb;
+        result.roughness = first_weights.a;
+        return result;
+    }
     float weights[8] = float[8](
         first_weights.r, first_weights.g, first_weights.b, first_weights.a,
         second_weights.r, second_weights.g, second_weights.b, second_weights.a
@@ -801,6 +1155,22 @@ Surface terrain_surface() {
         palette_slots[insertion] = uint(slot);
         ordered_weights[insertion] = weights[slot];
         count += 1;
+    }
+    vec4 mean = vec4(0.0);
+    float simplified = 0.0;
+    if (hierarchy) {
+        for (int i = 0; i < count; ++i) {
+            TerrainLayerGpu material = terrain_layer_params.terrain_layers[layers[i]];
+            mean += vec4(material.mean_albedo.rgb, material.roughness) * ordered_weights[i];
+        }
+        float d = length(vec3(in_world_position.xz - frame.local_light_params.yw, terrain_push.height_lod_camera_shadow.z));
+        float base = terrain_push.height_lod_camera_shadow.y;
+        simplified = max(smoothstep(4.0 * base, 8.0 * base, d), far_chunk ? contact : 0.0);
+        if (simplified >= 1.0) {
+            result.albedo = mean.rgb;
+            result.roughness = mean.a;
+            return result;
+        }
     }
     uint selected_layers[4];
     uint selected_palette_slots[4];
@@ -871,17 +1241,10 @@ Surface terrain_surface() {
         normal += layer_normal[index] * final_weights[index];
         roughness += layer_roughness[index] * final_weights[index];
     }
-    Surface result;
-    result.uv = in_uv;
-    result.position = in_world_position;
-    result.albedo = albedo;
-    result.opacity = 1.0;
-    result.geometric_normal = geometric_normal;
+    result.albedo = mix(albedo, mean.rgb, simplified);
     result.normal = terrain_normalize3(normal);
-    result.metallic = 0.0;
-    result.roughness = roughness;
-    result.occlusion = 1.0;
-    result.emissive = vec3(0.0);
+    if (simplified > 0.0) result.normal = terrain_normalize3(mix(result.normal, geometric_normal, simplified));
+    result.roughness = mix(roughness, mean.a, simplified);
     return result;
 }
 #endif
@@ -903,17 +1266,17 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
         frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
     vec3 view = orthographic
         ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
-        : safe_normalize(frame.camera_position.xyz - in_world_position, n);
+        : safe_normalize(-rve_camera_relative_position(), n);
     float facing = min(abs(dot(view, n)), 1.0);
     vec2 travel = vec2(dot(view, t), -dot(view, b))
-        * (material.emissive.w * smoothstep(0.0, 0.12, facing) / max(facing, 0.20));
+        * (RVE_MATERIAL.emissive.w * smoothstep(0.0, 0.12, facing) / max(facing, 0.20));
     if (dot(travel, travel) < 1e-14) return in_uv;
 
     int layers = int(mix(32.0, 8.0, facing));
     float layer_step = 1.0 / float(layers);
     float height_tiling = rve_texture_scale(7);
     vec2 height_grad_x = grad_x * height_tiling, height_grad_y = grad_y * height_tiling;
-    float prev_gap = textureGrad(sampler2D(rve_lit_height_texture, material_sampler),
+    float prev_gap = RVE_SAMPLE_GRAD(RVE_USER_TEXTURE7,
         in_uv * height_tiling, height_grad_x, height_grad_y).r - 1.0;
     if (prev_gap >= 0.0) return in_uv;
     // First ray/height crossing: refine between the last two layers. Explicit
@@ -921,8 +1284,8 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
     for (int i = 1; i <= layers; ++i) {
         float depth = min(float(i) * layer_step, 1.0);
         vec2 uv = in_uv - travel * depth;
-        float gap = depth - (1.0 - textureGrad(sampler2D(rve_lit_height_texture,
-            material_sampler), uv * height_tiling, height_grad_x, height_grad_y).r);
+        float gap = depth - (1.0 - RVE_SAMPLE_GRAD(RVE_USER_TEXTURE7,
+            uv * height_tiling, height_grad_x, height_grad_y).r);
         if (gap >= 0.0) {
             float weight = clamp(-prev_gap / max(gap - prev_gap, 1e-8), 0.0, 1.0);
             return in_uv - travel * ((float(i - 1) + weight) * layer_step);
@@ -933,24 +1296,42 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
 }
 #endif
 
-vec4 rve_lit_sample(texture2D map, vec2 uv, vec2 grad_x, vec2 grad_y, int slot) {
+vec4 rve_lit_sample(RVE_TEXTURE map, vec2 uv, vec2 grad_x, vec2 grad_y, int slot) {
 #ifndef CUSTOM_SURFACE
     float tiling = rve_texture_scale(slot);
     uv *= tiling;
-    if (material.emissive.w > 0.0) {
-        return textureGrad(sampler2D(map, material_sampler), uv, grad_x * tiling, grad_y * tiling);
+    if (RVE_MATERIAL.emissive.w > 0.0) {
+        return RVE_SAMPLE_GRAD(map, uv, grad_x * tiling, grad_y * tiling);
     }
 #endif
     // Keep the old implicit-LOD path for legacy materials and user surface shaders.
-    return texture(sampler2D(map, material_sampler), uv, frame.render_params.z);
+    return RVE_SAMPLE(map, uv, frame.render_params.z);
 }
 #ifndef CUSTOM_SURFACE
 // Shared with height-aware shading effects: sample the same displaced UV at the
 // height texture's frequency, including when parallax itself is switched off.
-vec4 rve_lit_sample(texture2D height_map, vec2 uv, vec2 grad_x, vec2 grad_y) {
+vec4 rve_lit_sample(RVE_TEXTURE height_map, vec2 uv, vec2 grad_x, vec2 grad_y) {
     return rve_lit_sample(height_map, uv, grad_x, grad_y, 7);
 }
 #endif
+#endif
+
+#ifdef TREE
+// Nearest-texel albedo without a second sampler: UV snaps to the texel centre, and the mip level
+// comes from the smooth UV. An explicit level also avoids anisotropic blending of neighbours.
+vec4 tree_base_sample(vec2 uv, vec2 grad_x, vec2 grad_y) {
+    if (RVE_MATERIAL.tree_parameters.y < 0.5) {
+        return rve_lit_sample(RVE_BASE_COLOR_TEXTURE, uv, grad_x, grad_y, 0);
+    }
+    float tiling = rve_texture_scale(0);
+    vec2 size = RVE_TEXTURE_SIZE(RVE_BASE_COLOR_TEXTURE);
+    vec2 texel_x = dFdx(in_uv) * tiling * size;
+    vec2 texel_y = dFdy(in_uv) * tiling * size;
+    float footprint = max(max(dot(texel_x, texel_x), dot(texel_y, texel_y)), 1e-12);
+    float level = max(0.5 * log2(footprint) + frame.render_params.z, 0.0);
+    vec2 snapped = (floor(uv * tiling * size) + vec2(0.5)) / size;
+    return RVE_SAMPLE_LOD(RVE_BASE_COLOR_TEXTURE, snapped, level);
+}
 #endif
 
 Surface rve_default_surface() {
@@ -960,42 +1341,66 @@ Surface rve_default_surface() {
     vec2 uv = in_uv;
     vec2 grad_x = vec2(0.0), grad_y = vec2(0.0);
 #ifndef CUSTOM_SURFACE
-    if (material.emissive.w > 0.0) {
+    if (RVE_MATERIAL.emissive.w > 0.0) {
         float mip_scale = exp2(frame.render_params.z);
         grad_x = dFdx(in_uv) * mip_scale;
         grad_y = dFdy(in_uv) * mip_scale;
         uv = rve_parallax_uv(grad_x, grad_y);
     }
 #endif
-    vec4 base_sample = rve_lit_sample(base_color_texture, uv, grad_x, grad_y, 0);
-    vec4 metallic_roughness_sample = rve_lit_sample(metallic_roughness_texture, uv, grad_x, grad_y, 1);
-    float roughness_sample = rve_lit_sample(roughness_texture, uv, grad_x, grad_y, 5).r;
-    float metallic_sample = rve_lit_sample(metallic_texture, uv, grad_x, grad_y, 6).r;
-    vec3 normal_sample = rve_lit_sample(normal_texture, uv, grad_x, grad_y, 2).rgb;
-    vec3 emissive_sample = rve_lit_sample(emissive_texture, uv, grad_x, grad_y, 3).rgb;
-    float occlusion = rve_lit_sample(occlusion_texture, uv, grad_x, grad_y, 4).r;
+#ifdef TREE
+    vec4 base_sample = tree_base_sample(uv, grad_x, grad_y);
+#else
+    vec4 base_sample = rve_lit_sample(RVE_BASE_COLOR_TEXTURE, uv, grad_x, grad_y, 0);
+#endif
+    vec4 metallic_roughness_sample = rve_lit_sample(RVE_METALLIC_ROUGHNESS_TEXTURE, uv, grad_x, grad_y, 1);
+    float roughness_sample = rve_lit_sample(RVE_ROUGHNESS_TEXTURE, uv, grad_x, grad_y, 5).r;
+    float metallic_sample = rve_lit_sample(RVE_METALLIC_TEXTURE, uv, grad_x, grad_y, 6).r;
+    vec3 normal_sample = rve_lit_sample(RVE_NORMAL_TEXTURE, uv, grad_x, grad_y, 2).rgb;
+    vec3 emissive_sample = rve_lit_sample(RVE_EMISSIVE_TEXTURE, uv, grad_x, grad_y, 3).rgb;
+    float occlusion = rve_lit_sample(RVE_OCCLUSION_TEXTURE, uv, grad_x, grad_y, 4).r;
     vec3 geometric_normal = safe_normalize(in_normal, vec3(0.0, 0.0, 1.0));
     vec3 normal = geometric_normal;
-    if (material.parameters.w > 0.5) {
+    if (RVE_MATERIAL.parameters.w > 0.5) {
         vec3 tangent_normal = normal_sample * 2.0 - 1.0;
-        tangent_normal.xy *= material.parameters.z;
+        if (RVE_MATERIAL.parameters.w > 1.5) {
+            tangent_normal.z = sqrt(max(0.0, 1.0 - dot(tangent_normal.xy, tangent_normal.xy)));
+        }
+        tangent_normal.xy *= RVE_MATERIAL.parameters.z;
         normal = rve_perturb_normal(tangent_normal);
-    } else if (!gl_FrontFacing) {
+    } else if (!RVE_FRONT_FACING) {
         normal = -normal;
     }
-    if (!gl_FrontFacing) {
+    if (!RVE_FRONT_FACING) {
         geometric_normal = -geometric_normal;
     }
+#ifdef BILLBOARD_TRANSITION
+    // The picture seen from behind is the mirrored model: only the depth of its normal turns.
+    bool billboard_back = card_push.list_offset >= FAR_RANGE && !gl_FrontFacing;
+    if (billboard_back) {
+        normal = reflect(-normal, geometric_normal);
+    }
+#endif
+#ifdef TREE
+    // Leaves share the normal of the crown on both sides: undo the back-face flips above.
+#ifdef BILLBOARD_TRANSITION
+    if (!billboard_back)
+#endif
+    if (RVE_MATERIAL.tree_parameters.x > 0.5 && !gl_FrontFacing) {
+        normal = -normal;
+        geometric_normal = -geometric_normal;
+    }
+#endif
     Surface result;
     result.uv = uv;
-    result.albedo = base_sample.rgb * material.base_color.rgb * in_color;
+    result.albedo = base_sample.rgb * RVE_MATERIAL.base_color.rgb * in_color.rgb;
 #ifdef RVE_LIT_WATER_FILM
-    float fill = in_instance_film.x >= 1.0 ? in_instance_film.x - 1.0 : material.film_parameters.x;
+    float fill = in_instance_film.x >= 1.0 ? in_instance_film.x - 1.0 : RVE_MATERIAL.film_parameters.x;
     result.water_coverage = fill;
     // Exactly dry/full and no-map materials take no extra texture sample. R = elevation,
     // the opposite of POM ray depth. Sample the visible point, not the undisplaced UV.
-    if (fill > 0.0 && fill < 1.0 && material.film_parameters.y > 0.5) {
-        float height = clamp(rve_lit_sample(rve_lit_height_texture, uv, grad_x, grad_y).r, 0.0, 1.0);
+    if (fill > 0.0 && fill < 1.0 && RVE_MATERIAL.film_parameters.y > 0.5) {
+        float height = clamp(rve_lit_sample(RVE_USER_TEXTURE7, uv, grad_x, grad_y).r, 0.0, 1.0);
         const float band = 0.08;
         float start = height * (1.0 - band);
         result.water_coverage = smoothstep(start, start + band, fill);
@@ -1004,18 +1409,22 @@ Surface rve_default_surface() {
         result.albedo *= mix(1.0, 0.84, result.water_coverage);
     }
 #endif
-    result.position = in_world_position;
-    result.opacity = base_sample.a * material.alpha_parameters.x;
+    result.position = in_world_position + frame.view_origin.xyz;
+    result.opacity = base_sample.a * RVE_MATERIAL.alpha_parameters.x;
     result.geometric_normal = geometric_normal;
     result.normal = normal;
     result.metallic = clamp(
-        material.parameters.x * metallic_roughness_sample.b * metallic_sample, 0.0, 1.0
+        RVE_MATERIAL.parameters.x * metallic_roughness_sample.b * metallic_sample, 0.0, 1.0
     );
     result.roughness = clamp(
-        material.parameters.y * metallic_roughness_sample.g * roughness_sample, 0.0, 1.0
+        RVE_MATERIAL.parameters.y * metallic_roughness_sample.g * roughness_sample, 0.0, 1.0
     );
-    result.occlusion = mix(1.0, occlusion, material.alpha_parameters.w);
-    result.emissive = material.emissive.rgb * emissive_sample;
+    result.occlusion = mix(1.0, occlusion, RVE_MATERIAL.alpha_parameters.w);
+    result.emissive = RVE_MATERIAL.emissive.rgb * emissive_sample;
+#ifdef RIBBON
+    result.opacity *= in_color.a;
+    result.emissive *= in_color.rgb;
+#endif
     return result;
 #endif
 }
@@ -1026,7 +1435,64 @@ void surface(inout Surface s) { }
 
 // CUSTOM_SURFACE_INSERTION_POINT
 
+// Depth variants keep the surface above and define their own main.
+#ifndef DEPTH_ONLY
+#ifdef rve_decals
+struct RveProjector {
+    vec4 row_x;
+    vec4 row_y;
+    vec4 row_z;
+    vec4 tint_scale;
+    vec4 texture_slot;
+};
+layout(set = 3, binding = 0, std140) uniform RveDecalList {
+    vec4 counts;
+    RveProjector projectors[16];
+} rve_decal_list;
+layout(set = 3, binding = 1) uniform texture2D rve_decal_0;
+layout(set = 3, binding = 2) uniform texture2D rve_decal_1;
+layout(set = 3, binding = 3) uniform texture2D rve_decal_2;
+layout(set = 3, binding = 4) uniform texture2D rve_decal_3;
+#ifdef TERRAIN
+#define RVE_DECAL_SAMPLER terrain_material_sampler
+#elif defined(BINDLESS)
+#define RVE_DECAL_SAMPLER rve_bindless_sampler
+#else
+#define RVE_DECAL_SAMPLER material_sampler
+#endif
+
+vec3 rve_project_decals(vec3 albedo, vec3 world_dx, vec3 world_dy) {
+    vec4 point = vec4(in_world_position, 1.0);
+    for (int i = 0; i < int(rve_decal_list.counts.x); ++i) {
+        RveProjector p = rve_decal_list.projectors[i];
+        vec3 local = vec3(dot(p.row_x, point), dot(p.row_y, point), dot(p.row_z, point));
+        if (any(greaterThan(abs(local), vec3(0.5)))) continue;
+        vec2 scale = vec2(1.0, -1.0) * p.tint_scale.w;
+        vec2 uv = (local.xy + vec2(0.5, -0.5)) * scale;
+        vec2 dx = vec2(dot(p.row_x.xyz, world_dx), dot(p.row_y.xyz, world_dx)) * scale;
+        vec2 dy = vec2(dot(p.row_x.xyz, world_dy), dot(p.row_y.xyz, world_dy)) * scale;
+        vec4 texel = vec4(1.0);
+        int slot = int(p.texture_slot.x);
+        if (slot == 0) texel = textureGrad(sampler2D(rve_decal_0, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 1) texel = textureGrad(sampler2D(rve_decal_1, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 2) texel = textureGrad(sampler2D(rve_decal_2, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 3) texel = textureGrad(sampler2D(rve_decal_3, RVE_DECAL_SAMPLER), uv, dx, dy);
+        albedo = mix(albedo, p.tint_scale.rgb * texel.rgb, texel.a);
+    }
+    return albedo;
+}
+#endif
+
 void main() {
+#ifdef rve_decals
+    vec3 decal_dx = dFdx(in_world_position);
+    vec3 decal_dy = dFdy(in_world_position);
+#endif
+#ifdef rve_ssr_mrt
+    ssr_normal = vec4(0.0);
+    ssr_factor = vec4(0.0);
+    ssr_fallback = vec4(0.0);
+#endif
 #ifdef FOLIAGE_MESH
     if (!foliage_coverage(1.0, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
 #endif
@@ -1046,16 +1512,19 @@ void main() {
 #endif
     Surface surface_data = rve_default_surface();
     surface(surface_data);
+#ifdef rve_decals
+    surface_data.albedo = rve_project_decals(surface_data.albedo, decal_dx, decal_dy);
+#endif
 #ifdef FOLIAGE_CARD
     surface_data.normal = normalize(in_normal);
     surface_data.geometric_normal = surface_data.normal;
 #endif
     float surface_alpha = surface_data.opacity;
 #ifdef FOLIAGE_MESH
-    if (material.alpha_parameters.z > 0.5 && material.alpha_parameters.z < 1.5 && surface_alpha < material.alpha_parameters.y) discard;
+    if (RVE_MATERIAL.alpha_parameters.z > 0.5 && RVE_MATERIAL.alpha_parameters.z < 1.5 && surface_alpha < RVE_MATERIAL.alpha_parameters.y) discard;
 #endif
 #ifdef ALPHA_MASK
-    if (surface_alpha < material.alpha_parameters.y) {
+    if (surface_alpha < RVE_MATERIAL.alpha_parameters.y) {
         discard;
     }
     float output_alpha = 1.0;
@@ -1081,8 +1550,13 @@ void main() {
 #ifndef UNLIT
     vec3 f0 = mix(vec3(0.04), base_color, metallic);
 
-    vec3 view = safe_normalize(frame.camera_position.xyz - in_world_position, geometric_normal);
+    vec3 view = safe_normalize(-rve_camera_relative_position(), geometric_normal);
     float normal_dot_view = max(dot(normal, view), 1e-4);
+#ifdef TREE
+    if (RVE_MATERIAL.tree_parameters.x > 0.5) {
+        normal_dot_view = max(abs(dot(normal, view)), LEAF_MIN_FACING);
+    }
+#endif
     float coverage = 0.0;
     vec3 coat_normal = geometric_normal;
     vec3 ripple_normal = geometric_normal;
@@ -1092,7 +1566,7 @@ void main() {
         coat_normal = safe_normalize(mix(normal, geometric_normal, 0.75), geometric_normal);
         ripple_normal = coat_normal;
         float strength = in_instance_film.y >= 1.0
-            ? in_instance_film.y - 1.0 : material.film_parameters.z;
+            ? in_instance_film.y - 1.0 : RVE_MATERIAL.film_parameters.z;
         if (strength > 0.0) {
             float amount = coverage * strength * mix(0.5, 1.0, strength);
             ripple_normal = water_ripple_normal(coat_normal, amount, position_dx, position_dy);
@@ -1104,7 +1578,13 @@ void main() {
     float geometric_light_dot = dot(geometric_normal, directional_light);
     if (debug_view == 4) {
 #ifdef TERRAIN
-        vec3 color = lod_color(in_terrain_lod)
+        vec3 color = lod_color(in_terrain_lod & 255u)
+            * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
+#elif defined(BILLBOARD_TRANSITION)
+        vec3 color = lod_color(uint(card_push.list_offset >= FAR_RANGE))
+            * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
+#elif defined(FOLIAGE) && defined(BINDLESS)
+        vec3 color = lod_color(card_push.pass_index)
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
 #else
         vec3 color = lod_color(push_constants.params.x)
@@ -1117,8 +1597,16 @@ void main() {
     float shadow = 1.0;
     int selected_cascade = -1;
     if (frame.shadow_params.x > 0.5) {
+#ifdef BILLBOARD_TRANSITION
+        vec2 crown = crown_shadow(directional_light);
+#endif
         for (int cascade = 0; cascade < int(frame.shadow_params.z); ++cascade) {
             vec4 light_clip = in_shadow_clip[cascade];
+#ifdef BILLBOARD_TRANSITION
+            // A step along the light of an orthographic cascade changes only the depth.
+            light_clip.z = max(light_clip.z + (frame.shadow_view_projections[cascade]
+                * vec4(directional_light * crown.x, 0.0)).z, 0.0);
+#endif
             if (light_clip.w == 0.0) {
                 continue;
             }
@@ -1144,6 +1632,9 @@ void main() {
             shadow = cascade_shadow / 9.0;
             break;
         }
+#ifdef BILLBOARD_TRANSITION
+        shadow *= crown.y;
+#endif
     }
 
     vec3 direct = direct_brdf(
@@ -1238,8 +1729,23 @@ void main() {
     vec2 brdf = texture(
         sampler2D(brdf_lut, brdf_sampler), vec2(normal_dot_view, effective_roughness)
     ).rg;
-    vec3 indirect_diffuse = irradiance * diffuse_color / PI;
-    vec3 indirect_specular = prefiltered * (f0 * brdf.x + brdf.y);
+    // Captures already contain world-space linear HDR lighting, including sky intensity.
+    vec3 global_scale = mix(frame.ambient_color.rgb, vec3(frame.environment_params.x),
+        frame.environment_params.z);
+    vec4 pair = select_probes(in_world_position);
+    prefiltered = probe_radiance(pair, global_scale * prefiltered, in_world_position,
+        reflected, prefilter_lod);
+    vec3 indirect_diffuse = global_scale * irradiance * diffuse_color / PI;
+    vec3 base_factor = f0 * brdf.x + brdf.y;
+    vec3 indirect_specular = prefiltered * base_factor;
+#ifdef TREE
+    if (RVE_MATERIAL.tree_parameters.x > 0.5) {
+        indirect_specular *= LEAF_SPECULAR;
+#ifdef rve_ssr_mrt
+        base_factor *= LEAF_SPECULAR;
+#endif
+    }
+#endif
 #ifdef RVE_LIT_WATER_FILM
     if (coverage > 0.0) {
         float nv = clamp(dot(coat_normal, view), 0.0, 1.0);
@@ -1249,10 +1755,15 @@ void main() {
         vec3 film_reflection = world_to_environment * reflect(-view, ripple_normal);
         vec3 film_environment = textureLod(samplerCube(prefiltered_map, environment_sampler),
             film_reflection, FILM_ROUGHNESS * 5.0).rgb;
+        film_environment = probe_radiance(pair, global_scale * film_environment,
+            in_world_position, reflect(-view, ripple_normal), FILM_ROUGHNESS * 5.0);
         float ripple_nv = max(dot(ripple_normal, view), 1e-4);
         vec2 film_brdf = textureLod(sampler2D(brdf_lut, brdf_sampler),
             vec2(ripple_nv, FILM_ROUGHNESS), 0.0).rg;
         indirect_diffuse *= through;
+#ifdef rve_ssr_mrt
+        base_factor *= through;
+#endif
         indirect_specular = through * indirect_specular
             + coverage * film_environment * (FILM_F0 * film_brdf.x + film_brdf.y);
     }
@@ -1264,13 +1775,16 @@ void main() {
     float screen_ao = texelFetch(ao_image, ao_pixel, 0).r;
     indirect_diffuse *= screen_ao;
     indirect_specular *= screen_ao;
+#ifdef rve_ssr_mrt
+    base_factor *= screen_ao;
 #endif
-    float environment_weight = frame.environment_params.z;
-    vec3 ambient = mix(
-        frame.ambient_color.rgb * (indirect_diffuse + indirect_specular),
-        frame.environment_params.x * (indirect_diffuse + indirect_specular),
-        environment_weight
-    ) * surface_data.occlusion;
+#endif
+#ifdef rve_ssr_mrt
+    ssr_normal = vec4(normalize(mat3(frame.view) * normal), effective_roughness);
+    ssr_factor = vec4(base_factor * surface_data.occlusion, 1.0);
+    ssr_fallback = vec4(prefiltered * ssr_factor.rgb, 1.0);
+#endif
+    vec3 ambient = (indirect_diffuse + indirect_specular) * surface_data.occlusion;
     vec3 emissive = surface_data.emissive;
     vec3 lit_color = ambient + direct + emissive;
     if (debug_view == 5) {
@@ -1288,3 +1802,4 @@ void main() {
     vec2 previous_uv = vec2(previous_ndc.x * 0.5 + 0.5, 0.5 - previous_ndc.y * 0.5);
     out_velocity = previous_uv - current_uv;
 }
+#endif

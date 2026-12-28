@@ -97,7 +97,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.has_changes == 'true' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       CARGO_PACKAGES: ${{ needs.changes.outputs.packages }}
     defaults:

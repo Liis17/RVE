@@ -94,6 +94,10 @@ pub fn file_icon(kind: AssetKind) -> Option<&'static str> {
 /// Один выбор для Project, Inspector и системного drag-and-drop. Размер/наличие
 /// файла не опрашивается: список и карточку перетаскивания рисуем каждый кадр.
 pub fn project_file_icon(path: &str) -> &'static str {
+    // Дерево — модель, но в списке файлов отличается от FBX.
+    if crate::assets_fs::is_tree(path) {
+        return "tree";
+    }
     if let Some(icon) = file_icon(AssetKind::of(path)) {
         return icon;
     }
@@ -110,8 +114,12 @@ pub fn project_file_icon(path: &str) -> &'static str {
     for (extension, icon) in [
         ("rveacoustic", "acoustic-material"),
         ("rveacoustics", "acoustic-probes"),
+        ("rvenav", "Folders/scene"),
         ("rvepadpreset", "pad-preset"),
         ("rvetchunk", "terrain"),
+        ("rvetfar", "terrain"),
+        ("rveterraingen", "terrain"),
+        ("rvegeo", "terrain"),
         ("rveprefabs", "prefab"),
         ("rveproject", "project-settings"),
         ("rves", "project-settings"),
@@ -147,11 +155,14 @@ pub fn component_icon(kind: ComponentKind) -> &'static str {
         ComponentKind::Camera => "camera",
         ComponentKind::MeshRenderer => "mesh-renderer",
         ComponentKind::DirectionalLight => "directional-light",
+        ComponentKind::Decal => "texture",
+        ComponentKind::ReflectionProbe => "hdr-environment",
         ComponentKind::PointLight => "point-light",
         ComponentKind::SpotLight => "spot-light",
         ComponentKind::Collider => "collider",
         ComponentKind::RigidBody => "rigidbody",
         ComponentKind::CharacterController => "character-controller",
+        ComponentKind::Joint => "joint",
         ComponentKind::AudioSource => "audio-component",
         ComponentKind::AudioZone => "audio-zone",
         ComponentKind::AcousticShape => "acoustic-shape",
@@ -162,6 +173,9 @@ pub fn component_icon(kind: ComponentKind) -> &'static str {
         ComponentKind::NetworkIdentity => "network-identity",
         ComponentKind::NetworkTransform => "network-transform",
         ComponentKind::UiCanvas => "ui-canvas",
+        ComponentKind::Spline => "spline",
+        ComponentKind::SplineMesh => "spline-mesh",
+        ComponentKind::TrailRenderer => "trail",
         ComponentKind::Terrain => "terrain",
         ComponentKind::LodGroup => "lod-group",
         ComponentKind::Environment => "environment",
@@ -194,6 +208,7 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
         collider,
         rigid_body,
         character_controller,
+        joint,
         audio_source,
         audio_zone,
         acoustic_shape,
@@ -202,9 +217,14 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
 
         particle_emitter,
         volumetric_fog,
+        decal,
+        reflection_probe,
         network_identity,
         network_transform,
         ui_canvas,
+        spline,
+        spline_mesh,
+        trail_renderer,
         lite_scripts,
         heavy_scripts,
         keep_on_load: _,
@@ -214,6 +234,12 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
     }
     if directional_light.is_some() {
         return "directional-light";
+    }
+    if decal.is_some() {
+        return component_icon(ComponentKind::Decal);
+    }
+    if reflection_probe.is_some() {
+        return component_icon(ComponentKind::ReflectionProbe);
     }
     if point_light.is_some() {
         return "point-light";
@@ -246,6 +272,7 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
             character_controller.is_some(),
             ComponentKind::CharacterController,
         ),
+        (joint.is_some(), ComponentKind::Joint),
         (audio_source.is_some(), ComponentKind::AudioSource),
         (audio_zone.is_some(), ComponentKind::AudioZone),
         (acoustic_shape.is_some(), ComponentKind::AcousticShape),
@@ -256,6 +283,9 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
         (network_identity.is_some(), ComponentKind::NetworkIdentity),
         (network_transform.is_some(), ComponentKind::NetworkTransform),
         (ui_canvas.is_some(), ComponentKind::UiCanvas),
+        (spline_mesh.is_some(), ComponentKind::SplineMesh),
+        (spline.is_some(), ComponentKind::Spline),
+        (trail_renderer.is_some(), ComponentKind::TrailRenderer),
     ] {
         if present {
             return component_icon(kind);
@@ -446,10 +476,12 @@ mod tests {
             ("splash.webm", "file"),
             ("a.HDR", "hdr-environment"),
             ("a.FBX", "3d-model"),
+            ("a.RVETREE", "tree"),
             ("a.lua", "script"),
             ("a.RS", "script"),
             ("a.rveterrain", "terrain"),
             ("a.rvetchunk", "terrain"),
+            ("a.rvetfar", "terrain"),
             ("a.camerasettings", "camera-settings"),
             ("a.postprocess", "post-process-volume"),
             ("a.GLSL", "screen-shader"),
@@ -461,6 +493,7 @@ mod tests {
             ("a.rvesound", "audio-file"),
             ("a.RVEACOUSTIC", "acoustic-material"),
             ("a.rveacoustics", "acoustic-probes"),
+            ("a.rvenav", "Folders/scene"),
             ("a.rvepadpreset", "pad-preset"),
             ("a.cube", "color-lut"),
             ("a.ttf", "font"),
@@ -487,12 +520,15 @@ mod tests {
             MeshRenderer,
             LodGroup,
             DirectionalLight,
+            Decal,
+            ReflectionProbe,
             PointLight,
             SpotLight,
             Environment,
             Collider,
             RigidBody,
             CharacterController,
+            Joint,
             AudioSource,
             AudioZone,
             AcousticShape,
@@ -503,6 +539,9 @@ mod tests {
             NetworkIdentity,
             NetworkTransform,
             UiCanvas,
+            Spline,
+            SplineMesh,
+            TrailRenderer,
         ];
         let mut component_names = std::collections::HashSet::new();
         for kind in all {

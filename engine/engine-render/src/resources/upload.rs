@@ -29,19 +29,16 @@ impl Renderer {
     ) -> Result<Texture, RenderError> {
         match role {
             TextureRole::Color => {
+                let slot = self.reserve_texture_slot()?;
                 let (image, upload_serial) = self.upload_image(
                     texture_format(color_space),
                     mip_level_count(width, height),
                     width,
                     height,
                     rgba,
-                    role,
+                    MipSource::BaseLevel,
                 )?;
-                Ok(Texture {
-                    image,
-                    color_space,
-                    upload_serial,
-                })
+                Ok(self.finish_texture(image, color_space, upload_serial, slot))
             }
             TextureRole::Normal => {
                 self.upload_mip_chain(&NormalMipChain::build(width, height, rgba)?)
@@ -54,34 +51,49 @@ impl Renderer {
         &mut self,
         chain: &NormalMipChain,
     ) -> Result<Texture, RenderError> {
+        let slot = self.reserve_texture_slot()?;
         let (image, upload_serial) = self.upload_image(
             texture_format(TextureColorSpace::Linear),
             chain.mip_levels(),
             chain.width(),
             chain.height(),
             chain.data(),
-            TextureRole::Normal,
+            MipSource::AllLevels,
         )?;
-        Ok(Texture {
-            image,
-            color_space: TextureColorSpace::Linear,
-            upload_serial,
-        })
+        Ok(self.finish_texture(image, TextureColorSpace::Linear, upload_serial, slot))
     }
 
-    /// `data` — либо базовый уровень, либо вся mip-цепочка (для `Normal`).
-    pub(crate) fn upload_image(
-        &mut self,
-        format: vk::Format,
-        mip_levels: u32,
-        width: u32,
-        height: u32,
-        data: &[u8],
-        role: TextureRole,
-    ) -> Result<(DeviceImage, u64), RenderError> {
+    /// Место в таблице текстур занимается до загрузки: переполнение не должно её начинать.
+    pub(crate) fn reserve_texture_slot(&self) -> Result<Option<BindlessSlot>, RenderError> {
+        self.bindless
+            .as_ref()
+            .map(BindlessMaterials::allocate_texture)
+            .transpose()
+    }
+
+    pub(crate) fn finish_texture(
+        &self,
+        image: DeviceImage,
+        color_space: TextureColorSpace,
+        upload_serial: u64,
+        slot: Option<BindlessSlot>,
+    ) -> Texture {
+        if let (Some(bindless), Some(slot)) = (&self.bindless, &slot) {
+            bindless.write_texture(slot, image.view);
+        }
+        Texture {
+            reconstruct_z: false,
+            image,
+            color_space,
+            upload_serial,
+            slot,
+        }
+    }
+
+    fn reserve_image_upload(&mut self, len: usize) -> Result<(), RenderError> {
         let instance = self.instance()?.clone();
         let device = self.device()?.clone();
-        let layout = upload_data_layout(0, data.len(), self.upload_alignment).ok_or(
+        let layout = upload_data_layout(0, len, self.upload_alignment).ok_or(
             RenderError::InvalidTexture("размер данных текстуры переполняет DeviceSize".to_owned()),
         )?;
         let capacity = upload_batch_capacity(layout.1, self.upload_alignment).ok_or(
@@ -92,7 +104,7 @@ impl Renderer {
                 batch.oversized,
                 batch.cursor,
                 batch.capacity,
-                data.len(),
+                len,
                 self.upload_alignment,
             )
         });
@@ -116,6 +128,115 @@ impl Renderer {
             )?);
             self.next_upload_serial = next_serial;
         }
+        Ok(())
+    }
+
+    /// Record one complete array slice in the ordinary transfer batch. Keep the image
+    /// alive even if the terrain is cancelled or construction fails before publication.
+    pub(crate) fn upload_array_mips(
+        &mut self,
+        image: &Arc<DeviceImage>,
+        layer: u32,
+        format: vk::Format,
+        [w, h]: [u32; 2],
+        data: &[u8],
+        staging_limit: Option<usize>,
+    ) -> Result<u64, RenderError> {
+        let levels = mip_level_count(w, h);
+        let mut len = 0;
+        let mut copies = Vec::new();
+        for n in 0..levels {
+            let width = (w >> n).max(1);
+            let height = (h >> n).max(1);
+            let (x, y) = (width as usize, height as usize);
+            let bytes = match format {
+                vk::Format::BC7_SRGB_BLOCK | vk::Format::BC5_UNORM_BLOCK => {
+                    x.div_ceil(4) * y.div_ceil(4) * 16
+                }
+                vk::Format::BC4_UNORM_BLOCK => x.div_ceil(4) * y.div_ceil(4) * 8,
+                vk::Format::R8_UNORM => x * y,
+                _ => x * y * 4,
+            };
+            copies.push((n, len, bytes, vk::Extent2D { width, height }));
+            len += bytes;
+        }
+        if len != data.len() {
+            return Err(RenderError::InvalidTexture(
+                "invalid array mip chain".into(),
+            ));
+        }
+        let padded: usize = copies
+            .iter()
+            .map(|(_, _, bytes, _)| bytes.next_multiple_of(4))
+            .sum();
+        if let Some(limit) = staging_limit {
+            // Only synchronous creation of cooked hierarchy arrays passes a
+            // limit. Per-frame uploads and preview never wait on this path.
+            loop {
+                let pending = self
+                    .pending_upload
+                    .as_ref()
+                    .map(|b| (b.oversized, b.cursor, b.capacity));
+                match array_staging_action(
+                    padded,
+                    self.upload_alignment,
+                    limit,
+                    self.staging_in_use(),
+                    pending,
+                )? {
+                    StagingAction::Ready => break,
+                    StagingAction::Submit => self.flush_uploads()?,
+                    StagingAction::Wait => {
+                        let fence = self
+                            .in_flight_uploads
+                            .first()
+                            .and_then(|b| b.fence)
+                            .ok_or(RenderError::InvalidState("missing terrain upload fence"))?;
+                        // SAFETY: the oldest submitted batch retains this fence until poll_uploads.
+                        unsafe { self.device()?.wait_for_fences(&[fence], true, u64::MAX) }?;
+                        self.poll_uploads()?;
+                    }
+                }
+            }
+        }
+        self.reserve_image_upload(padded)?;
+        let batch = self.pending_upload.as_mut().expect("reserved image upload");
+        let (base, end) = upload_data_layout(batch.cursor, padded, self.upload_alignment)
+            .expect("reserved staging range");
+        let mut cursor = base;
+        let mut regions = Vec::with_capacity(copies.len());
+        for (level, start, bytes, extent) in copies {
+            batch
+                .staging
+                .write_at(cursor, &data[start..start + bytes])?;
+            regions.push((level, cursor, extent));
+            cursor += bytes.next_multiple_of(4);
+        }
+        batch.arrays.push(image.clone());
+        batch.record_image_upload(
+            image.image,
+            w,
+            h,
+            levels,
+            (MipUploadPlan::Copies(regions), base, layer),
+            MipSource::AllLevels,
+        );
+        batch.cursor = end;
+        Ok(batch.serial)
+    }
+
+    pub(crate) fn upload_image(
+        &mut self,
+        format: vk::Format,
+        mip_levels: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        source: MipSource,
+    ) -> Result<(DeviceImage, u64), RenderError> {
+        let instance = self.instance()?.clone();
+        let device = self.device()?.clone();
+        self.reserve_image_upload(data.len())?;
         let image = DeviceImage::new(
             &instance,
             &device,
@@ -123,7 +244,11 @@ impl Renderer {
             vk::Extent2D { width, height },
             format,
             vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC
+                | if source == MipSource::BaseLevel {
+                    vk::ImageUsageFlags::TRANSFER_SRC
+                } else {
+                    vk::ImageUsageFlags::empty()
+                }
                 | vk::ImageUsageFlags::TRANSFER_DST,
             color_mip_subresource_range(0, mip_levels),
         )?;
@@ -135,7 +260,26 @@ impl Renderer {
             RenderError::InvalidTexture("размер данных текстуры переполняет DeviceSize".to_owned()),
         )?;
         batch.staging.write_at(layout.0, data)?;
-        batch.record_image_upload(image.image, width, height, mip_levels, layout.0, role);
+        let plan = match (source, format) {
+            (MipSource::AllLevels, vk::Format::BC4_UNORM_BLOCK) => {
+                block_plan(width, height, layout.0, 8)
+            }
+            (
+                MipSource::AllLevels,
+                vk::Format::BC5_UNORM_BLOCK
+                | vk::Format::BC7_UNORM_BLOCK
+                | vk::Format::BC7_SRGB_BLOCK,
+            ) => block_plan(width, height, layout.0, 16),
+            _ => mip_upload_plan(source, layout.0, width, height, mip_levels),
+        };
+        batch.record_image_upload(
+            image.image,
+            width,
+            height,
+            mip_levels,
+            (plan, layout.0, 0),
+            source,
+        );
         batch.cursor = layout.1;
         let upload_serial = batch.serial;
         Ok((image, upload_serial))
@@ -383,7 +527,7 @@ impl Renderer {
         }
         let mut wait_infos = Vec::new();
         if let Some(transfer) = batch.transfer.as_mut() {
-            if !transfer.submitted {
+            submit_transfer_once(&mut transfer.submitted, || {
                 let command_infos = [vk::CommandBufferSubmitInfo::default()
                     .command_buffer(transfer.command_buffer)
                     .device_mask(0)];
@@ -400,8 +544,8 @@ impl Renderer {
                 {
                     log::info!("first upload batch submitted to transfer queue family {family}");
                 }
-                transfer.submitted = true;
-            }
+                Ok(())
+            })?;
             wait_infos.push(
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(transfer.semaphore)
@@ -455,6 +599,116 @@ impl Renderer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StagingAction {
+    Ready,
+    Submit,
+    Wait,
+}
+
+fn array_staging_action(
+    size: usize,
+    alignment: usize,
+    limit: usize,
+    used: usize,
+    pending: Option<(bool, usize, usize)>,
+) -> Result<StagingAction, RenderError> {
+    if let Some((oversized, cursor, capacity)) = pending
+        && used <= limit
+        && !upload_flush_required(oversized, cursor, capacity, size, alignment)
+    {
+        return Ok(StagingAction::Ready);
+    }
+    // Match reserve_image_upload, including the nonzero first offset.
+    let required = upload_data_layout(0, size, alignment)
+        .and_then(|(_, end)| upload_batch_capacity(end, alignment))
+        .ok_or_else(|| RenderError::InvalidTerrain("terrain array staging overflow".into()))?;
+    if required > limit {
+        return Err(RenderError::InvalidTerrain(
+            "single cooked terrain slice exceeds staging budget".into(),
+        ));
+    }
+    Ok(if pending.is_some() {
+        StagingAction::Submit
+    } else if required > limit.saturating_sub(used) {
+        StagingAction::Wait
+    } else {
+        StagingAction::Ready
+    })
+}
+
+#[test]
+fn terrain_cooked_arrays_progress_with_one_batch_and_reject_oversized_slice() {
+    let limit = 64 << 20;
+    let (mut pending, mut inflight, mut submits, mut waits) = (None, 0, 0, 0);
+    for size in [40, 20, 40, 20, 40, 20].map(|n| n << 20) {
+        for attempt in 0..=2 {
+            let used = inflight + if pending.is_some() { limit } else { 0 };
+            assert!(used <= limit);
+            match array_staging_action(size, 256, limit, used, pending).unwrap() {
+                StagingAction::Ready => {
+                    let cursor = pending.map_or(0, |(_, cursor, _)| cursor);
+                    let end = upload_data_layout(cursor, size, 256).unwrap().1;
+                    assert!(end <= limit);
+                    assert_eq!(inflight, 0);
+                    pending = Some((false, end, limit));
+                    break;
+                }
+                StagingAction::Submit => {
+                    assert!(pending.take().is_some());
+                    inflight = limit;
+                    submits += 1;
+                }
+                StagingAction::Wait => {
+                    assert_eq!(inflight, limit);
+                    inflight = 0;
+                    waits += 1;
+                }
+            }
+            assert!(attempt < 2);
+        }
+    }
+    assert_eq!((submits, waits), (2, 2));
+    assert!(array_staging_action(limit, 256, limit, limit, pending).is_err());
+    assert_eq!(
+        array_staging_action(limit - 256, 256, limit, 0, None).unwrap(),
+        StagingAction::Ready
+    );
+}
+
+fn submit_transfer_once(
+    submitted: &mut bool,
+    submit: impl FnOnce() -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    if !*submitted {
+        submit()?;
+        *submitted = true;
+    }
+    Ok(())
+}
+
+#[test]
+fn terrain_retry_never_signals_the_same_transfer_semaphore_twice() {
+    let mut submitted = false;
+    let mut calls = 0;
+    let mut graphics = 0;
+    let mut attempt = || {
+        submit_transfer_once(&mut submitted, || {
+            calls += 1;
+            Ok(())
+        })?;
+        graphics += 1;
+        if graphics == 1 {
+            Err(RenderError::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(attempt().is_err());
+    attempt().unwrap();
+    assert_eq!((calls, graphics), (1, 2));
+}
+
 pub(crate) fn completed_upload_count<E>(
     statuses: impl IntoIterator<Item = Result<bool, E>>,
 ) -> Result<usize, E> {
@@ -468,7 +722,17 @@ pub(crate) fn completed_upload_count<E>(
     Ok(count)
 }
 
+impl MeshBuffers {
+    pub(crate) fn index_range(&self, level: u8) -> (u64, u32) {
+        self.lod_ranges
+            .get(usize::from(level).wrapping_sub(1))
+            .copied()
+            .unwrap_or((0, self.index_count))
+    }
+}
+
 pub(crate) struct MeshBuffers {
+    pub(crate) lod_ranges: Vec<(u64, u32)>,
     pub(crate) vertex_buffer: DeviceBuffer,
     pub(crate) index_buffer: DeviceBuffer,
     pub(crate) index_count: u32,
@@ -476,6 +740,9 @@ pub(crate) struct MeshBuffers {
     pub(crate) upload_serial: u64,
     /// Веса костей; `Some` только у мешей, созданных через `create_skinned_mesh`.
     pub(crate) skin: Option<skin::SkinnedMesh>,
+    /// Данные ветра [`TreeVertex`]; `Some` только у мешей, созданных через `create_tree_mesh`.
+    pub(crate) tree: Option<DeviceBuffer>,
+    pub(crate) leaves: Option<Box<crate::leaves::Source>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -561,6 +828,12 @@ pub(crate) fn upload_flush_required(
         || upload_data_layout(cursor, data_len, alignment).is_none_or(|(_, end)| end > capacity)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MipSource {
+    BaseLevel,
+    AllLevels,
+}
+
 /// Способ записи mip-уровней текстуры из staging.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MipUploadPlan {
@@ -570,16 +843,45 @@ pub(crate) enum MipUploadPlan {
     Copies(Vec<(u32, usize, vk::Extent2D)>),
 }
 
+fn block_plan(width: u32, height: u32, mut offset: usize, block: usize) -> MipUploadPlan {
+    MipUploadPlan::Copies(
+        (0..mip_level_count(width, height))
+            .map(|n| {
+                let w = (width >> n).max(1);
+                let h = (height >> n).max(1);
+                let start = offset;
+                offset += w.div_ceil(4) as usize * h.div_ceil(4) as usize * block;
+                (
+                    n,
+                    start,
+                    vk::Extent2D {
+                        width: w,
+                        height: h,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn block_offsets_include_partial_edges() {
+    let MipUploadPlan::Copies(c) = block_plan(7, 9, 16, 8) else {
+        panic!()
+    };
+    assert_eq!(c.iter().map(|v| v.1).collect::<Vec<_>>(), [16, 64, 72, 80]);
+}
+
 pub(crate) fn mip_upload_plan(
-    role: TextureRole,
+    source: MipSource,
     base_offset: usize,
     width: u32,
     height: u32,
     mip_levels: u32,
 ) -> MipUploadPlan {
-    match role {
-        TextureRole::Color => MipUploadPlan::Blit,
-        TextureRole::Normal => MipUploadPlan::Copies(
+    match source {
+        MipSource::BaseLevel => MipUploadPlan::Blit,
+        MipSource::AllLevels => MipUploadPlan::Copies(
             mip_chain_layout(width, height, mip_levels)
                 .into_iter()
                 .map(|(level, offset, extent)| (level, base_offset + offset, extent))
@@ -734,7 +1036,7 @@ pub(crate) struct ImageUploadBarriers {
 pub(crate) fn image_upload_barriers(
     image: vk::Image,
     mip_levels: u32,
-    role: TextureRole,
+    source: MipSource,
     ownership: Option<OwnershipTransfer>,
 ) -> ImageUploadBarriers {
     let range = color_mip_subresource_range(0, mip_levels);
@@ -745,12 +1047,12 @@ pub(crate) fn image_upload_barriers(
         before_copy = before_copy.dst_stage_mask(vk::PipelineStageFlags2::COPY);
         published = published.src_stage_mask(vk::PipelineStageFlags2::COPY);
     }
-    let (release, acquire) = match role {
-        TextureRole::Normal => {
+    let (release, acquire) = match source {
+        MipSource::AllLevels => {
             let (release, acquire) = split_image_barrier(published, ownership);
             (release, Some(acquire))
         }
-        TextureRole::Color if ownership.is_some() => {
+        MipSource::BaseLevel if ownership.is_some() => {
             // Уровень 0 скопирован, остальные заполнят blit-ы graphics queue: layout не меняется.
             let keep = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
@@ -764,7 +1066,7 @@ pub(crate) fn image_upload_barriers(
             let (release, acquire) = split_image_barrier(keep, ownership);
             (release, Some(acquire))
         }
-        TextureRole::Color => (None, None),
+        MipSource::BaseLevel => (None, None),
     };
     ImageUploadBarriers {
         before_copy,
@@ -790,6 +1092,7 @@ pub(crate) struct TransferCommands {
 /// Fence сигналит graphics-часть, которая ждёт семафор transfer-части, поэтому одного
 /// fence достаточно для освобождения staging и обоих command pool.
 pub(crate) struct UploadBatch {
+    arrays: Vec<Arc<DeviceImage>>,
     pub(crate) device: ash::Device,
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
@@ -856,6 +1159,7 @@ impl UploadBatch {
         let (command_pool, command_buffer) = begin_upload_commands(device, queues.graphics_family)?;
         // Дальше частично созданная пачка освобождается своим Drop.
         let mut batch = Self {
+            arrays: Vec::new(),
             device: device.clone(),
             command_pool,
             command_buffer,
@@ -896,6 +1200,8 @@ impl UploadBatch {
             .map_or(self.command_buffer, |transfer| transfer.command_buffer)
     }
 
+    /// `tree` — буфер данных ветра и его размер; в staging они лежат сразу за вершинами.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_mesh_copies(
         &self,
         vertex_buffer: &DeviceBuffer,
@@ -904,6 +1210,7 @@ impl UploadBatch {
         vertex_size: usize,
         index_size: usize,
         skinned: bool,
+        tree: Option<(&DeviceBuffer, usize)>,
     ) {
         let copy_buffer = self.copy_command_buffer();
         let vertex_regions = [vk::BufferCopy2::default()
@@ -926,15 +1233,32 @@ impl UploadBatch {
             .regions(&index_regions);
         // SAFETY: source and destination ranges were allocated for these exact byte counts.
         unsafe { self.device.cmd_copy_buffer2(copy_buffer, &index_copy) };
-        let mut releases = Vec::with_capacity(2);
-        let mut acquires = Vec::with_capacity(2);
-        for barrier in mesh_upload_barriers(
+        let barriers = mesh_upload_barriers(
             vertex_buffer.buffer,
             vertex_size,
             index_buffer.buffer,
             index_size,
             skinned,
-        ) {
+        );
+        let tree_barrier = tree.map(|(buffer, size)| {
+            let regions = [vk::BufferCopy2::default()
+                .src_offset((layout.vertex_offset + vertex_size) as vk::DeviceSize)
+                .dst_offset(0)
+                .size(size as vk::DeviceSize)];
+            let copy = vk::CopyBufferInfo2::default()
+                .src_buffer(self.staging.buffer)
+                .dst_buffer(buffer.buffer)
+                .regions(&regions);
+            // SAFETY: source and destination ranges were allocated for these exact byte counts.
+            unsafe { self.device.cmd_copy_buffer2(copy_buffer, &copy) };
+            // Второй вершинный поток читает та же стадия, что и вершины.
+            barriers[0]
+                .buffer(buffer.buffer)
+                .size(size as vk::DeviceSize)
+        });
+        let mut releases = Vec::with_capacity(3);
+        let mut acquires = Vec::with_capacity(3);
+        for barrier in barriers.into_iter().chain(tree_barrier) {
             let (release, acquire) = split_buffer_barrier(barrier, self.ownership);
             releases.extend(release);
             acquires.push(acquire);
@@ -957,18 +1281,23 @@ impl UploadBatch {
         &self,
         image: vk::Image,
         level: u32,
+        layer: u32,
         buffer_offset: usize,
         extent: vk::Extent2D,
     ) {
         let region = [vk::BufferImageCopy::default()
             .buffer_offset(buffer_offset as vk::DeviceSize)
-            .image_subresource(color_subresource_layers().mip_level(level))
+            .image_subresource(
+                color_subresource_layers()
+                    .mip_level(level)
+                    .base_array_layer(layer),
+            )
             .image_extent(vk::Extent3D {
                 width: extent.width,
                 height: extent.height,
                 depth: 1,
             })];
-        // SAFETY: the staging range holds exactly this level's RGBA8 texels at an aligned offset.
+        // SAFETY: the staging range holds exactly this level's texels or compressed blocks at an aligned offset.
         unsafe {
             self.device.cmd_copy_buffer_to_image(
                 self.copy_command_buffer(),
@@ -986,22 +1315,26 @@ impl UploadBatch {
         width: u32,
         height: u32,
         mip_levels: u32,
-        buffer_offset: usize,
-        role: TextureRole,
+        (plan, buffer_offset, layer): (MipUploadPlan, usize, u32),
+        source: MipSource,
     ) {
         let copy_buffer = self.copy_command_buffer();
-        let barriers = image_upload_barriers(image, mip_levels, role, self.ownership);
+        let mut barriers = image_upload_barriers(image, mip_levels, source, self.ownership);
+        barriers.before_copy.subresource_range.base_array_layer = layer;
+        for barrier in barriers.release.iter_mut().chain(&mut barriers.acquire) {
+            barrier.subresource_range.base_array_layer = layer;
+        }
         pipeline_barrier(&self.device, copy_buffer, barriers.before_copy);
-        let plan = mip_upload_plan(role, buffer_offset, width, height, mip_levels);
+
         let blit = match plan {
             MipUploadPlan::Copies(levels) => {
                 for (level, offset, extent) in levels {
-                    self.record_level_copy(image, level, offset, extent);
+                    self.record_level_copy(image, level, layer, offset, extent);
                 }
                 false
             }
             MipUploadPlan::Blit => {
-                self.record_level_copy(image, 0, buffer_offset, vk::Extent2D { width, height });
+                self.record_level_copy(image, 0, 0, buffer_offset, vk::Extent2D { width, height });
                 true
             }
         };
@@ -1089,6 +1422,11 @@ pub(crate) fn overlay_vertex_bytes(vertices: &[OverlayVertex]) -> &[u8] {
 
 pub(crate) fn vertex_bytes(vertices: &[Vertex]) -> &[u8] {
     // SAFETY: Vertex is repr(C) and consists only of f32 fields without padding.
+    unsafe { std::slice::from_raw_parts(vertices.as_ptr().cast(), size_of_val(vertices)) }
+}
+
+pub(crate) fn tree_vertex_bytes(vertices: &[TreeVertex]) -> &[u8] {
+    // SAFETY: TreeVertex is repr(C) and consists only of f32 fields without padding.
     unsafe { std::slice::from_raw_parts(vertices.as_ptr().cast(), size_of_val(vertices)) }
 }
 

@@ -3,14 +3,16 @@
 //! ABI-хост, поэтому обе ветки дают одинаковый результат.
 
 use super::{
-    ActiveCall, method_argument, object_alive, object_table, read_vector, vector_table,
-    with_active_call,
+    ActiveCall, method_argument, object_alive, object_handle_of, object_table, read_vector,
+    vector_table, with_active_call,
 };
+use crate::lifecycle::ObjectState;
 use crate::physics::ColliderValues;
 use crate::transaction::{ScriptQueryFilter, ScriptTransaction};
-use engine_physics::{Pose, QueryHit, Ray, Shape};
+use engine_physics::{ExactPose, QueryHit, Shape};
 use engine_scene::{
-    CharacterControllerComponent, ColliderShape, ObjectHandle, RigidBodyComponent, RigidBodyKind,
+    CharacterControllerComponent, ColliderShape, JointComponent, JointType, ObjectHandle,
+    RigidBodyComponent, RigidBodyKind,
 };
 use glam::{Quat, Vec3};
 use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
@@ -18,7 +20,7 @@ use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
 /// Скин по умолчанию для касов; совпадает с `skin` контроллера по умолчанию.
 const DEFAULT_CAST_SKIN: f32 = 0.02;
 
-/// Методы компонентов объекта: `get_*`/`set_*`, `simple_move`, `jump`, `vertical_velocity` и
+/// Методы компонентов объекта: `get_*`/`set_*`, `remove_joint`, `simple_move`, `jump`, `vertical_velocity` и
 /// `get_overlaps`.
 pub(super) fn add_component_methods(
     lua: &Lua,
@@ -143,6 +145,84 @@ pub(super) fn add_component_methods(
         })?,
     )?;
 
+    let get_joint = active_call.clone();
+    object.set(
+        "get_joint",
+        lua.create_function(move |lua, _arguments: MultiValue| {
+            let joint = with_active_call(&get_joint, |transaction| {
+                if transaction.object_access(handle) == ObjectState::Dead {
+                    return Ok(None);
+                }
+                let Some((joint, connected)) = transaction.joint_component(handle) else {
+                    return Ok(None);
+                };
+                let connected = connected.and_then(|other| {
+                    let (id, name) = transaction.object_identity(other)?;
+                    Some((other, id, name))
+                });
+                Ok(Some((joint, connected)))
+            })?;
+            let Some((joint, connected)) = joint else {
+                return Ok(Value::Nil);
+            };
+            let table = joint_table(lua, &joint)?;
+            if let Some((other, id, name)) = connected {
+                table.set(
+                    "connected",
+                    object_table(lua, other, id, name, get_joint.clone())?,
+                )?;
+            }
+            Ok(Value::Table(table))
+        })?,
+    )?;
+
+    let set_joint = active_call.clone();
+    object.set(
+        "set_joint",
+        lua.create_function(move |lua, arguments: MultiValue| {
+            let table = table_argument(arguments, "object.set_joint")?;
+            let joint = joint_from_table(&table)?;
+            let connected = match table.get::<Value>("connected")? {
+                Value::Nil => None,
+                Value::Table(other) => Some(object_handle_of(lua, &other)?.ok_or_else(|| {
+                    LuaError::runtime("joint connected must be an object or nil")
+                })?),
+                _ => {
+                    return Err(LuaError::runtime(
+                        "joint connected must be an object or nil",
+                    ));
+                }
+            };
+            with_active_call(&set_joint, |transaction| {
+                for object in [Some(handle), connected].into_iter().flatten() {
+                    if transaction.object_access(object) == ObjectState::Dead {
+                        return Ok(false);
+                    }
+                }
+                transaction
+                    .set_joint_component(handle, connected, joint)
+                    .map_err(LuaError::runtime)?;
+                Ok(true)
+            })
+        })?,
+    )?;
+
+    let remove_joint = active_call.clone();
+    object.set(
+        "remove_joint",
+        lua.create_function(move |_, _arguments: MultiValue| {
+            with_active_call(&remove_joint, |transaction| {
+                if transaction.object_access(handle) == ObjectState::Dead {
+                    return Ok(false);
+                }
+                transaction
+                    .remove_joint_component(handle)
+                    .map_err(LuaError::runtime)?;
+                Ok(true)
+            })
+        })?,
+    )?;
+
     let simple_move = active_call.clone();
     object.set(
         "simple_move",
@@ -215,121 +295,160 @@ pub(super) fn add_query_functions(
     physics: &Table,
     active_call: ActiveCall,
 ) -> mlua::Result<()> {
-    let sphere = active_call.clone();
-    physics.set(
-        "overlap_sphere",
-        lua.create_function(
-            move |lua, (center, radius, options): (Table, f64, Option<Table>)| {
-                let shape = Shape::sphere(finite_f32(radius, "radius")?)
-                    .map_err(|error| LuaError::runtime(error.to_string()))?;
-                overlap_objects(lua, &sphere, &shape, center, options)
-            },
-        )?,
-    )?;
+    for precise in [false, true] {
+        let suffix = if precise { "64" } else { "" };
+        let sphere = active_call.clone();
+        physics.set(
+            format!("overlap_sphere{suffix}"),
+            lua.create_function(
+                move |lua, (center, radius, options): (Table, f64, Option<Table>)| {
+                    let shape = Shape::sphere(finite_f32(radius, "radius")?)
+                        .map_err(|error| LuaError::runtime(error.to_string()))?;
+                    overlap_objects(lua, &sphere, &shape, center, options, precise)
+                },
+            )?,
+        )?;
 
-    let box_active = active_call.clone();
-    physics.set(
-        "overlap_box",
-        lua.create_function(
-            move |lua, (center, size, options): (Table, Table, Option<Table>)| {
-                let shape = box_shape(&size)?;
-                overlap_objects(lua, &box_active, &shape, center, options)
-            },
-        )?,
-    )?;
+        let box_active = active_call.clone();
+        physics.set(
+            format!("overlap_box{suffix}"),
+            lua.create_function(
+                move |lua, (center, size, options): (Table, Table, Option<Table>)| {
+                    let shape = box_shape(&size)?;
+                    overlap_objects(lua, &box_active, &shape, center, options, precise)
+                },
+            )?,
+        )?;
 
-    let capsule_active = active_call.clone();
-    physics.set(
-        "overlap_capsule",
-        lua.create_function(
-            move |lua, (center, radius, height, options): (Table, f64, f64, Option<Table>)| {
-                let shape = capsule_shape(radius, height)?;
-                overlap_objects(lua, &capsule_active, &shape, center, options)
-            },
-        )?,
-    )?;
+        let capsule_active = active_call.clone();
+        physics.set(
+            format!("overlap_capsule{suffix}"),
+            lua.create_function(
+                move |lua, (center, radius, height, options): (Table, f64, f64, Option<Table>)| {
+                    let shape = capsule_shape(radius, height)?;
+                    overlap_objects(lua, &capsule_active, &shape, center, options, precise)
+                },
+            )?,
+        )?;
 
-    let sphere_cast = active_call.clone();
-    physics.set(
-        "sphere_cast",
-        lua.create_function(
-            move |lua, (center, radius, displacement, options): (Table, f64, Table, Option<Table>)| {
-                let shape = Shape::sphere(finite_f32(radius, "radius")?)
-                    .map_err(|error| LuaError::runtime(error.to_string()))?;
-                cast_hit(lua, &sphere_cast, &shape, center, displacement, options)
-            },
-        )?,
-    )?;
+        let sphere_cast = active_call.clone();
+        physics.set(
+            format!("sphere_cast{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (center, radius, displacement, options): (
+                    Table,
+                    f64,
+                    Table,
+                    Option<Table>,
+                )| {
+                    let shape = Shape::sphere(finite_f32(radius, "radius")?)
+                        .map_err(|error| LuaError::runtime(error.to_string()))?;
+                    cast_hit(
+                        lua,
+                        &sphere_cast,
+                        &shape,
+                        center,
+                        displacement,
+                        options,
+                        precise,
+                    )
+                },
+            )?,
+        )?;
 
-    let box_cast_active = active_call.clone();
-    physics.set(
-        "box_cast",
-        lua.create_function(
-            move |lua, (center, size, displacement, options): (Table, Table, Table, Option<Table>)| {
-                let shape = box_shape(&size)?;
-                cast_hit(lua, &box_cast_active, &shape, center, displacement, options)
-            },
-        )?,
-    )?;
+        let box_cast_active = active_call.clone();
+        physics.set(
+            format!("box_cast{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (center, size, displacement, options): (
+                    Table,
+                    Table,
+                    Table,
+                    Option<Table>,
+                )| {
+                    let shape = box_shape(&size)?;
+                    cast_hit(
+                        lua,
+                        &box_cast_active,
+                        &shape,
+                        center,
+                        displacement,
+                        options,
+                        precise,
+                    )
+                },
+            )?,
+        )?;
 
-    let capsule_cast = active_call.clone();
-    physics.set(
-        "capsule_cast",
-        lua.create_function(
-            move |lua,
-                  (center, radius, height, displacement, options): (
-                Table,
-                f64,
-                f64,
-                Table,
-                Option<Table>,
-            )| {
-                let shape = capsule_shape(radius, height)?;
-                cast_hit(lua, &capsule_cast, &shape, center, displacement, options)
-            },
-        )?,
-    )?;
+        let capsule_cast = active_call.clone();
+        physics.set(
+            format!("capsule_cast{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (center, radius, height, displacement, options): (
+                    Table,
+                    f64,
+                    f64,
+                    Table,
+                    Option<Table>,
+                )| {
+                    let shape = capsule_shape(radius, height)?;
+                    cast_hit(
+                        lua,
+                        &capsule_cast,
+                        &shape,
+                        center,
+                        displacement,
+                        options,
+                        precise,
+                    )
+                },
+            )?,
+        )?;
 
-    let raycast_all = active_call;
-    physics.set(
-        "raycast_all",
-        lua.create_function(
-            move |lua,
-                  (origin, direction, max_distance, options): (
-                Table,
-                Table,
-                f64,
-                Option<Table>,
-            )| {
-                let max_distance = finite_f32(max_distance, "max_distance")?;
-                if max_distance < 0.0 {
-                    return Err(LuaError::runtime(
-                        "raycast_all max_distance must be nonnegative",
-                    ));
-                }
-                let ray = Ray::new(
-                    Vec3::from_array(read_vector(&origin, "origin")?),
-                    Vec3::from_array(read_vector(&direction, "direction")?),
-                    max_distance,
-                )
-                .map_err(|error| LuaError::runtime(error.to_string()))?;
-                let options = query_options(options)?;
-                let hits = with_active_call(&raycast_all, |transaction| {
-                    let filter = resolve_filter(transaction, &options);
-                    transaction
-                        .raycast_all(ray, &filter)
-                        .map_err(LuaError::runtime)
-                })?;
-                let result = lua.create_table()?;
-                for hit in &hits {
-                    if let Some(table) = hit_table(lua, &raycast_all, hit)? {
-                        result.push(table)?;
+        let raycast_all = active_call.clone();
+        physics.set(
+            format!("raycast_all{suffix}"),
+            lua.create_function(
+                move |lua,
+                      (origin, direction, max_distance, options): (
+                    Table,
+                    Table,
+                    f64,
+                    Option<Table>,
+                )| {
+                    let max_distance = finite_f32(max_distance, "max_distance")?;
+                    if max_distance < 0.0 {
+                        return Err(LuaError::runtime(
+                            "raycast_all max_distance must be nonnegative",
+                        ));
                     }
-                }
-                Ok(result)
-            },
-        )?,
-    )?;
+                    let ray = super::query_ray(
+                        super::query_origin(&origin, "origin", precise)?,
+                        Vec3::from_array(read_vector(&direction, "direction")?),
+                        max_distance,
+                    )
+                    .map_err(|error| LuaError::runtime(error.to_string()))?;
+                    let options = query_options(options)?;
+                    let hits = with_active_call(&raycast_all, |transaction| {
+                        let filter = resolve_filter(transaction, &options);
+                        transaction
+                            .raycast_all(ray, &filter)
+                            .map_err(LuaError::runtime)
+                    })?;
+                    let result = lua.create_table()?;
+                    for hit in &hits {
+                        if let Some(table) = hit_table(lua, &raycast_all, hit, precise)? {
+                            result.push(table)?;
+                        }
+                    }
+                    Ok(result)
+                },
+            )?,
+        )?;
+    }
     Ok(())
 }
 
@@ -339,8 +458,9 @@ fn overlap_objects(
     shape: &Shape,
     center: Table,
     options: Option<Table>,
+    precise: bool,
 ) -> mlua::Result<Table> {
-    let pose = center_pose(&center)?;
+    let pose = center_pose(&center, precise)?;
     let options = query_options(options)?;
     let handles = with_active_call(active_call, |transaction| {
         let filter = resolve_filter(transaction, &options);
@@ -358,8 +478,9 @@ fn cast_hit(
     center: Table,
     displacement: Table,
     options: Option<Table>,
+    precise: bool,
 ) -> mlua::Result<Option<Table>> {
-    let pose = center_pose(&center)?;
+    let pose = center_pose(&center, precise)?;
     let displacement = Vec3::from_array(read_vector(&displacement, "displacement")?);
     let skin = cast_skin(options.as_ref())?;
     let options = query_options(options)?;
@@ -370,7 +491,7 @@ fn cast_hit(
             .map_err(LuaError::runtime)
     })?;
     match hit {
-        Some(hit) => hit_table(lua, active_call, &hit),
+        Some(hit) => hit_table(lua, active_call, &hit, precise),
         None => Ok(None),
     }
 }
@@ -385,9 +506,9 @@ fn capsule_shape(radius: f64, height: f64) -> mlua::Result<Shape> {
         .map_err(|error| LuaError::runtime(error.to_string()))
 }
 
-fn center_pose(center: &Table) -> mlua::Result<Pose> {
-    Pose::new(
-        Vec3::from_array(read_vector(center, "center")?),
+fn center_pose(center: &Table, precise: bool) -> mlua::Result<ExactPose> {
+    ExactPose::new(
+        super::query_origin(center, "center", precise)?,
         Quat::IDENTITY,
     )
     .map_err(|error| LuaError::runtime(error.to_string()))
@@ -501,7 +622,12 @@ fn resolve_filter(transaction: &ScriptTransaction, options: &LuaQueryOptions) ->
     }
 }
 
-fn hit_table(lua: &Lua, active_call: &ActiveCall, hit: &QueryHit) -> mlua::Result<Option<Table>> {
+fn hit_table(
+    lua: &Lua,
+    active_call: &ActiveCall,
+    hit: &QueryHit,
+    precise: bool,
+) -> mlua::Result<Option<Table>> {
     let identity = with_active_call(active_call, |transaction| {
         let Some(handle) = transaction.physics_object(hit.body) else {
             return Ok(None);
@@ -518,7 +644,7 @@ fn hit_table(lua: &Lua, active_call: &ActiveCall, hit: &QueryHit) -> mlua::Resul
         "object",
         object_table(lua, handle, id, name, active_call.clone())?,
     )?;
-    result.set("point", vector_table(lua, hit.point.to_array())?)?;
+    result.set("point", super::hit_point(lua, hit.point, precise)?)?;
     result.set("normal", vector_table(lua, hit.normal.to_array())?)?;
     result.set("distance", f64::from(hit.distance))?;
     Ok(Some(result))
@@ -667,12 +793,22 @@ fn rigid_body_from_table(
             "mass",
             "linear_damping",
             "angular_damping",
+            "ccd",
             "gravity_scale",
             "lock_rotation",
         ],
         "rigid_body",
     )?;
     let mut body = current;
+    use engine_scene::CcdMode;
+    if let Some(mode) = string_field(table, "ccd")? {
+        body.ccd = match mode.as_str() {
+            "auto" => CcdMode::Auto,
+            "off" => CcdMode::Off,
+            "on" => CcdMode::On,
+            _ => return Err(LuaError::runtime("ccd must be auto, off or on")),
+        };
+    }
     if let Some(kind) = string_field(table, "kind")? {
         body.kind = match kind.as_str() {
             "static" => RigidBodyKind::Static,
@@ -716,8 +852,106 @@ fn rigid_body_table(lua: &Lua, body: RigidBodyComponent) -> mlua::Result<Table> 
     table.set("mass", f64::from(body.mass))?;
     table.set("linear_damping", f64::from(body.linear_damping))?;
     table.set("angular_damping", f64::from(body.angular_damping))?;
+    use engine_scene::CcdMode;
+    table.set(
+        "ccd",
+        match body.ccd {
+            CcdMode::Auto => "auto",
+            CcdMode::Off => "off",
+            CcdMode::On => "on",
+        },
+    )?;
     table.set("gravity_scale", f64::from(body.gravity_scale))?;
     table.set("lock_rotation", body.lock_rotation)?;
+    Ok(table)
+}
+
+/// Полное описание соединения: `set_joint` заменяет его целиком, поэтому пропущенные поля получают
+/// значения по умолчанию. `connected` читает вызывающий код.
+fn joint_from_table(table: &Table) -> mlua::Result<JointComponent> {
+    reject_unknown_fields(
+        table,
+        &[
+            "kind",
+            "connected",
+            "anchor",
+            "connected_anchor",
+            "axis",
+            "limits_deg",
+            "motor_speed_deg",
+            "motor_max_torque",
+            "min_distance",
+            "max_distance",
+            "rest_length",
+            "stiffness",
+            "damping",
+            "collide_connected",
+            "break_force",
+            "break_torque",
+        ],
+        "joint",
+    )?;
+    let mut joint = JointComponent::default();
+    if let Some(kind) = string_field(table, "kind")? {
+        joint.kind = JointType::parse(&kind).ok_or_else(|| {
+            LuaError::runtime("joint kind must be fixed, ball_socket, hinge, distance or spring")
+        })?;
+    }
+    joint.anchor = vector_field(table, "anchor")?.unwrap_or(joint.anchor);
+    joint.connected_anchor = vector_field(table, "connected_anchor")?;
+    joint.axis = vector_field(table, "axis")?.unwrap_or(joint.axis);
+    joint.limits_deg = match table.get::<Value>("limits_deg")? {
+        Value::Nil => None,
+        Value::Table(limits) if limits.raw_len() == 2 => {
+            let limit = |index: i64| finite_f32(limits.get::<f64>(index)?, "limits_deg");
+            Some([limit(1)?, limit(2)?])
+        }
+        _ => {
+            return Err(LuaError::runtime(
+                "limits_deg must be a list of two finite numbers",
+            ));
+        }
+    };
+    for (key, value) in [
+        ("motor_speed_deg", &mut joint.motor_speed_deg),
+        ("motor_max_torque", &mut joint.motor_max_torque),
+        ("min_distance", &mut joint.min_distance),
+        ("max_distance", &mut joint.max_distance),
+        ("rest_length", &mut joint.rest_length),
+        ("stiffness", &mut joint.stiffness),
+        ("damping", &mut joint.damping),
+    ] {
+        if let Some(number) = number_field(table, key)? {
+            *value = number;
+        }
+    }
+    joint.collide_connected = bool_field(table, "collide_connected")?.unwrap_or(false);
+    joint.break_force = number_field(table, "break_force")?;
+    joint.break_torque = number_field(table, "break_torque")?;
+    Ok(joint)
+}
+
+fn joint_table(lua: &Lua, joint: &JointComponent) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("kind", joint.kind.name())?;
+    table.set("anchor", vector_table(lua, joint.anchor)?)?;
+    if let Some(anchor) = joint.connected_anchor {
+        table.set("connected_anchor", vector_table(lua, anchor)?)?;
+    }
+    table.set("axis", vector_table(lua, joint.axis)?)?;
+    if let Some(limits) = joint.limits_deg {
+        table.set("limits_deg", limits.map(f64::from).to_vec())?;
+    }
+    table.set("motor_speed_deg", f64::from(joint.motor_speed_deg))?;
+    table.set("motor_max_torque", f64::from(joint.motor_max_torque))?;
+    table.set("min_distance", f64::from(joint.min_distance))?;
+    table.set("max_distance", f64::from(joint.max_distance))?;
+    table.set("rest_length", f64::from(joint.rest_length))?;
+    table.set("stiffness", f64::from(joint.stiffness))?;
+    table.set("damping", f64::from(joint.damping))?;
+    table.set("collide_connected", joint.collide_connected)?;
+    table.set("break_force", joint.break_force.map(f64::from))?;
+    table.set("break_torque", joint.break_torque.map(f64::from))?;
     Ok(table)
 }
 

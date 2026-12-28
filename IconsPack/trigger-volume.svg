@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Trigger Volume">
   <g fill="none" stroke="#718d56" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m12 3.8 8.3 4.4v7.6L12 20.3l-8.3-4.5V8.2Z" fill="#3a5038"/>
-    <path d="m8.2 12.3 4.1-3-1 3.8 4-1.2-4.4 4.2" stroke="#d9eac9"/>
+    <path d="M12 2 20.66 7v10L12 22 3.34 17V7Z" fill="#3a5038"/>
+    <path d="M13.5 5.8 7.5 13h3.8l-.8 5.2 6-7.2h-3.8Z" fill="#d9eac9" stroke="none"/>
   </g>
 </svg>

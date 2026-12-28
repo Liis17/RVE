@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use glam::{Mat3, Vec3};
 
 use crate::island::Island;
+use crate::joint::{Joint, JointConstraint, JointHandle};
 use crate::material::combine_materials;
 use crate::narrow::{ManifoldCache, PairKey};
 use crate::world::{
@@ -24,7 +25,9 @@ struct ContactConstraint {
     second_body: usize,
     pair: usize,
     contact: usize,
-    point: Vec3,
+    /// Плечи точки контакта от центров масс тел.
+    first_arm: Vec3,
+    second_arm: Vec3,
     normal: Vec3,
     tangent_1: Vec3,
     tangent_2: Vec3,
@@ -32,45 +35,67 @@ struct ContactConstraint {
     restitution_bias: f32,
 }
 
-struct SolverBody {
+pub(crate) struct SolverBody {
     handle: BodyHandle,
     kind: BodyKind,
-    center_of_mass: Vec3,
     inverse_mass: f32,
     inverse_inertia: Mat3,
     linear_velocity: Vec3,
-    angular_velocity: Vec3,
+    pub(crate) angular_velocity: Vec3,
     character_controller: bool,
 }
 
 impl SolverBody {
     fn from_body(body: &Body) -> Self {
+        let own = |value: Vec3| if body.held { Vec3::ZERO } else { value };
         Self {
             handle: body.handle,
-            kind: body.kind,
-            center_of_mass: body.center_of_mass_world(),
-            inverse_mass: body.inverse_mass,
-            inverse_inertia: body.inverse_inertia_world(),
-            linear_velocity: body.linear_velocity,
-            angular_velocity: body.angular_velocity,
+            kind: if body.held {
+                BodyKind::Static
+            } else {
+                body.kind
+            },
+            inverse_mass: body.solver_inverse_mass(),
+            inverse_inertia: body.solver_inverse_inertia_world(),
+            linear_velocity: own(body.linear_velocity),
+            angular_velocity: own(body.angular_velocity),
             character_controller: body.character_controller,
         }
     }
 
-    fn velocity_at(&self, point: Vec3) -> Vec3 {
+    /// Неподвижный участник для соединений с миром; `write_back` его не записывает.
+    fn world() -> Self {
+        Self {
+            handle: BodyHandle(0),
+            kind: BodyKind::Static,
+            inverse_mass: 0.0,
+            inverse_inertia: Mat3::ZERO,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            character_controller: false,
+        }
+    }
+
+    /// Скорость точки тела с плечом `arm` от центра масс.
+    pub(crate) fn velocity_at(&self, arm: Vec3) -> Vec3 {
         if self.character_controller {
             return Vec3::ZERO;
         }
-        self.linear_velocity + self.angular_velocity.cross(point - self.center_of_mass)
+        self.linear_velocity + self.angular_velocity.cross(arm)
     }
 
-    fn apply_impulse(&mut self, point: Vec3, impulse: Vec3) {
+    pub(crate) fn apply_impulse(&mut self, arm: Vec3, impulse: Vec3) {
         if self.kind != BodyKind::Dynamic {
             return;
         }
         self.linear_velocity += impulse * self.inverse_mass;
-        self.angular_velocity +=
-            self.inverse_inertia * (point - self.center_of_mass).cross(impulse);
+        self.angular_velocity += self.inverse_inertia * arm.cross(impulse);
+    }
+
+    pub(crate) fn apply_angular_impulse(&mut self, impulse: Vec3) {
+        if self.kind == BodyKind::Dynamic {
+            self.angular_velocity += self.inverse_inertia * impulse;
+        }
     }
 }
 
@@ -81,6 +106,7 @@ struct SolverContact {
 }
 
 struct SolverPair {
+    index: usize,
     key: PairKey,
     contacts: Vec<SolverContact>,
 }
@@ -90,9 +116,11 @@ struct IslandSolver {
     body_indices: BTreeMap<BodyHandle, usize>,
     pairs: Vec<SolverPair>,
     constraints: Vec<ContactConstraint>,
+    joints: Vec<JointConstraint>,
 }
 
 struct IslandWork {
+    warm: bool,
     order: usize,
     constraint_count: usize,
     solver: IslandSolver,
@@ -103,12 +131,15 @@ impl IslandSolver {
         island: &Island,
         bodies: &BTreeMap<BodyHandle, Body>,
         pairs: &BTreeMap<PairKey, ActivePair>,
+        joints: &BTreeMap<JointHandle, Joint>,
+        dt: f32,
     ) -> Self {
         let mut solver = Self {
             bodies: Vec::new(),
             body_indices: BTreeMap::new(),
             pairs: Vec::new(),
             constraints: Vec::new(),
+            joints: Vec::new(),
         };
 
         for key in &island.pairs {
@@ -133,53 +164,99 @@ impl IslandSolver {
 
             let first_body = solver.body_index(body_a);
             let second_body = solver.body_index(body_b);
+            let first_center = body_a.center_of_mass_world().local(pair.origin);
+            let second_center = body_b.center_of_mass_world().local(pair.origin);
             let material = combine_materials(&body_a.collider.material, &body_b.collider.material);
-            let (tangent_1, tangent_2) = tangent_basis(manifold.normal);
-            let pair_index = solver.pairs.len();
-            let contact_states = manifold
-                .contacts
-                .iter()
-                .map(|contact| SolverContact {
-                    normal_impulse: contact.normal_impulse,
-                    tangent_impulse: contact.tangent_impulse,
-                    sliding: contact.sliding,
-                })
-                .collect();
-            solver.pairs.push(SolverPair {
-                key: *key,
-                contacts: contact_states,
-            });
-
-            for (contact_index, contact) in manifold.contacts.iter().enumerate() {
-                let relative_velocity = solver.bodies[second_body].velocity_at(contact.position)
-                    - solver.bodies[first_body].velocity_at(contact.position);
-                let normal_speed = relative_velocity.dot(manifold.normal);
-                let restitution_bias = if normal_speed < -RESTITUTION_THRESHOLD {
-                    material.bounciness * normal_speed
-                } else {
-                    0.0
-                };
-                // Режим трения фиксируется на весь solve по флагу скольжения прошлого шага.
-                let friction = if contact.sliding {
-                    material.dynamic_friction
-                } else {
-                    material.static_friction
-                };
-                solver.constraints.push(ContactConstraint {
-                    first_body,
-                    second_body,
-                    pair: pair_index,
-                    contact: contact_index,
-                    point: contact.position,
-                    normal: manifold.normal,
-                    tangent_1,
-                    tangent_2,
-                    friction,
-                    restitution_bias,
+            for (index, manifold) in std::iter::once(manifold)
+                .chain(&pair.additional)
+                .enumerate()
+            {
+                let (tangent_1, tangent_2) = tangent_basis(manifold.normal);
+                let pair_index = solver.pairs.len();
+                let contact_states = manifold
+                    .contacts
+                    .iter()
+                    .map(|contact| SolverContact {
+                        normal_impulse: contact.normal_impulse,
+                        tangent_impulse: contact.tangent_impulse,
+                        sliding: contact.sliding,
+                    })
+                    .collect();
+                solver.pairs.push(SolverPair {
+                    index,
+                    key: *key,
+                    contacts: contact_states,
                 });
+
+                for (contact_index, contact) in manifold.contacts.iter().enumerate() {
+                    let first_arm = contact.position - first_center;
+                    let second_arm = contact.position - second_center;
+                    let relative_velocity = solver.bodies[second_body].velocity_at(second_arm)
+                        - solver.bodies[first_body].velocity_at(first_arm);
+                    let normal_speed = relative_velocity.dot(manifold.normal);
+                    let restitution_bias = if normal_speed < -RESTITUTION_THRESHOLD {
+                        material.bounciness * normal_speed
+                    } else {
+                        0.0
+                    };
+                    // Режим трения фиксируется на весь solve по флагу скольжения прошлого шага.
+                    let friction = if contact.sliding {
+                        material.dynamic_friction
+                    } else {
+                        material.static_friction
+                    };
+                    solver.constraints.push(ContactConstraint {
+                        first_body,
+                        second_body,
+                        pair: pair_index,
+                        contact: contact_index,
+                        first_arm,
+                        second_arm,
+                        normal: manifold.normal,
+                        tangent_1,
+                        tangent_2,
+                        friction,
+                        restitution_bias,
+                    });
+                }
             }
         }
+        solver.add_joints(island, bodies, joints, dt);
         solver
+    }
+
+    fn add_joints(
+        &mut self,
+        island: &Island,
+        bodies: &BTreeMap<BodyHandle, Body>,
+        joints: &BTreeMap<JointHandle, Joint>,
+        dt: f32,
+    ) {
+        let mut world = None;
+        for handle in &island.joints {
+            let Some(joint) = joints.get(handle) else {
+                continue;
+            };
+            let Some(first) = bodies.get(&joint.desc.body) else {
+                continue;
+            };
+            let second = joint.desc.connected.and_then(|body| bodies.get(&body));
+            let first_index = self.body_index(first);
+            let second_index = match second {
+                Some(body) => self.body_index(body),
+                None => *world.get_or_insert_with(|| {
+                    self.bodies.push(SolverBody::world());
+                    self.bodies.len() - 1
+                }),
+            };
+            self.joints.push(JointConstraint::new(
+                *handle,
+                joint,
+                (first_index, first),
+                (second_index, second),
+                dt,
+            ));
+        }
     }
 
     fn body_index(&mut self, body: &Body) -> usize {
@@ -192,9 +269,15 @@ impl IslandSolver {
         index
     }
 
-    fn solve(&mut self) {
-        self.warm_start();
+    fn solve(&mut self, warm: bool) {
+        if warm {
+            self.warm_start();
+        }
         for _ in 0..SOLVER_ITERATIONS {
+            // Контакты решаются последними: соединение не должно оставить скорость сквозь опору.
+            for joint in &mut self.joints {
+                joint.solve(&mut self.bodies);
+            }
             for index in 0..self.constraints.len() {
                 self.solve_normal(index);
                 self.solve_friction(index);
@@ -208,6 +291,9 @@ impl IslandSolver {
     }
 
     fn warm_start(&mut self) {
+        for joint in &mut self.joints {
+            joint.warm_start(&mut self.bodies);
+        }
         for index in 0..self.constraints.len() {
             let constraint = &self.constraints[index];
             let contact = &mut self.pairs[constraint.pair].contacts[constraint.contact];
@@ -227,14 +313,15 @@ impl IslandSolver {
         let effective_mass = inverse_effective_mass(
             &self.bodies[constraint.first_body],
             &self.bodies[constraint.second_body],
-            constraint.point,
+            constraint,
             constraint.normal,
         );
         if effective_mass <= f32::MIN_POSITIVE {
             return;
         }
-        let relative_velocity = self.bodies[constraint.second_body].velocity_at(constraint.point)
-            - self.bodies[constraint.first_body].velocity_at(constraint.point);
+        let relative_velocity = self.bodies[constraint.second_body]
+            .velocity_at(constraint.second_arm)
+            - self.bodies[constraint.first_body].velocity_at(constraint.first_arm);
         let delta = -(relative_velocity.dot(constraint.normal) + constraint.restitution_bias)
             / effective_mass;
         let contact = &mut self.pairs[constraint.pair].contacts[constraint.contact];
@@ -253,15 +340,15 @@ impl IslandSolver {
             let effective_mass = inverse_effective_mass(
                 &self.bodies[constraint.first_body],
                 &self.bodies[constraint.second_body],
-                constraint.point,
+                constraint,
                 tangent,
             );
             if effective_mass <= f32::MIN_POSITIVE {
                 continue;
             }
             let relative_velocity = self.bodies[constraint.second_body]
-                .velocity_at(constraint.point)
-                - self.bodies[constraint.first_body].velocity_at(constraint.point);
+                .velocity_at(constraint.second_arm)
+                - self.bodies[constraint.first_body].velocity_at(constraint.first_arm);
             let delta = -relative_velocity.dot(tangent) / effective_mass;
             let contact = &mut self.pairs[constraint.pair].contacts[constraint.contact];
             let old_impulse = contact.tangent_impulse;
@@ -277,8 +364,9 @@ impl IslandSolver {
 
     fn slides_after_solve(&self, index: usize) -> bool {
         let constraint = &self.constraints[index];
-        let relative_velocity = self.bodies[constraint.second_body].velocity_at(constraint.point)
-            - self.bodies[constraint.first_body].velocity_at(constraint.point);
+        let relative_velocity = self.bodies[constraint.second_body]
+            .velocity_at(constraint.second_arm)
+            - self.bodies[constraint.first_body].velocity_at(constraint.first_arm);
         let tangent_speed = (relative_velocity
             - constraint.normal * relative_velocity.dot(constraint.normal))
         .length();
@@ -293,15 +381,21 @@ impl IslandSolver {
 
     fn apply_pair_impulse(&mut self, constraint_index: usize, impulse: Vec3) {
         let constraint = &self.constraints[constraint_index];
-        self.bodies[constraint.first_body].apply_impulse(constraint.point, -impulse);
-        self.bodies[constraint.second_body].apply_impulse(constraint.point, impulse);
+        self.bodies[constraint.first_body].apply_impulse(constraint.first_arm, -impulse);
+        self.bodies[constraint.second_body].apply_impulse(constraint.second_arm, impulse);
     }
 
     fn write_back(
         self,
         bodies: &mut BTreeMap<BodyHandle, Body>,
         pairs: &mut BTreeMap<PairKey, ActivePair>,
+        joints: &mut BTreeMap<JointHandle, Joint>,
     ) {
+        for constraint in self.joints {
+            if let Some(joint) = joints.get_mut(&constraint.handle) {
+                joint.impulses = constraint.impulses;
+            }
+        }
         for solver_body in self.bodies {
             if solver_body.kind == BodyKind::Dynamic
                 && let Some(body) = bodies.get_mut(&solver_body.handle)
@@ -311,10 +405,13 @@ impl IslandSolver {
             }
         }
         for solver_pair in self.pairs {
-            let Some(manifold) = pairs
-                .get_mut(&solver_pair.key)
-                .and_then(|pair| pair.manifold.as_mut())
-            else {
+            let Some(manifold) = pairs.get_mut(&solver_pair.key).and_then(|pair| {
+                if solver_pair.index == 0 {
+                    pair.manifold.as_mut()
+                } else {
+                    pair.additional.get_mut(solver_pair.index - 1)
+                }
+            }) else {
                 continue;
             };
             for (contact, state) in manifold.contacts.iter_mut().zip(solver_pair.contacts) {
@@ -326,27 +423,42 @@ impl IslandSolver {
     }
 }
 
+/// Изменяемое состояние мира, которое решает [`solve`].
+pub(crate) struct SolverState<'a> {
+    pub(crate) bodies: &'a mut BTreeMap<BodyHandle, Body>,
+    pub(crate) pairs: &'a mut BTreeMap<PairKey, ActivePair>,
+    pub(crate) manifolds: &'a mut ManifoldCache,
+    pub(crate) joints: &'a mut BTreeMap<JointHandle, Joint>,
+}
+
 pub(crate) fn solve(
-    bodies: &mut BTreeMap<BodyHandle, Body>,
-    pairs: &mut BTreeMap<PairKey, ActivePair>,
-    manifolds: &mut ManifoldCache,
+    state: SolverState<'_>,
+    dt: f32,
     islands: &[Island],
     threads: NonZeroUsize,
     parallel_min_constraints: usize,
+    warm: bool,
 ) -> bool {
+    let SolverState {
+        bodies,
+        pairs,
+        manifolds,
+        joints,
+    } = state;
     let mut work = Vec::new();
     let mut total_constraints = 0;
     for (order, island) in islands.iter().enumerate() {
         if !island.has_awake_body(|handle| bodies.get(&handle).is_some_and(is_awake_dynamic)) {
             continue;
         }
-        let solver = IslandSolver::build(island, bodies, pairs);
-        let constraint_count = solver.constraints.len();
+        let solver = IslandSolver::build(island, bodies, pairs, joints, dt);
+        let constraint_count = solver.constraints.len() + solver.joints.len();
         if constraint_count == 0 {
             continue;
         }
         total_constraints += constraint_count;
         work.push(IslandWork {
+            warm,
             order,
             constraint_count,
             solver,
@@ -394,14 +506,14 @@ pub(crate) fn solve(
         current_result.extend(worker_results.into_iter().flatten());
         current_result.sort_unstable_by_key(|work| work.order);
         for work in current_result {
-            work.solver.write_back(bodies, pairs);
+            work.solver.write_back(bodies, pairs, joints);
         }
     } else {
         for work in &mut work {
-            work.solver.solve();
+            work.solver.solve(work.warm);
         }
         for work in work {
-            work.solver.write_back(bodies, pairs);
+            work.solver.write_back(bodies, pairs, joints);
         }
     }
     for (key, pair) in pairs.iter() {
@@ -416,7 +528,7 @@ pub(crate) fn solve(
 
 fn solve_worker(mut work: Vec<IslandWork>) -> Vec<IslandWork> {
     for task in &mut work {
-        task.solver.solve();
+        task.solver.solve(task.warm);
     }
     work
 }
@@ -452,7 +564,9 @@ pub(crate) fn correct_positions(
         if !is_awake_dynamic(body_a) && !is_awake_dynamic(body_b) {
             continue;
         }
-        let inverse_mass_sum = body_a.inverse_mass + body_b.inverse_mass;
+        let (inverse_mass_a, inverse_mass_b) =
+            (body_a.solver_inverse_mass(), body_b.solver_inverse_mass());
+        let inverse_mass_sum = inverse_mass_a + inverse_mass_b;
         if inverse_mass_sum <= f32::MIN_POSITIVE {
             continue;
         }
@@ -464,8 +578,8 @@ pub(crate) fn correct_positions(
             / manifold.contacts.len().max(1) as f32;
         let correction =
             ((penetration - POSITIONAL_SLOP).max(0.0) * POSITIONAL_CORRECTION) / inverse_mass_sum;
-        let translation_a = -manifold.normal * (correction * body_a.inverse_mass);
-        let translation_b = manifold.normal * (correction * body_b.inverse_mass);
+        let translation_a = -manifold.normal * (correction * inverse_mass_a);
+        let translation_b = manifold.normal * (correction * inverse_mass_b);
         if let Some(body) = bodies.get_mut(&BodyHandle(key.first))
             && translation_a != Vec3::ZERO
         {
@@ -484,11 +598,11 @@ pub(crate) fn correct_positions(
 fn inverse_effective_mass(
     body_a: &SolverBody,
     body_b: &SolverBody,
-    point: Vec3,
+    constraint: ContactConstraint,
     axis: Vec3,
 ) -> f32 {
-    let radius_a = point - body_a.center_of_mass;
-    let radius_b = point - body_b.center_of_mass;
+    let radius_a = constraint.first_arm;
+    let radius_b = constraint.second_arm;
     let angular_a = body_a.inverse_inertia * radius_a.cross(axis);
     let angular_b = body_b.inverse_inertia * radius_b.cross(axis);
     body_a.inverse_mass
@@ -510,5 +624,5 @@ fn tangent_basis(normal: Vec3) -> (Vec3, Vec3) {
 }
 
 fn is_awake_dynamic(body: &Body) -> bool {
-    body.kind == BodyKind::Dynamic && !body.sleeping
+    body.is_movable() && !body.sleeping
 }

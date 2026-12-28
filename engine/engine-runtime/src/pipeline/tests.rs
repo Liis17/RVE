@@ -41,12 +41,13 @@ use engine_animation::AnimationBridge;
 #[cfg(feature = "dev-console")]
 use engine_console::CommandLine;
 use engine_console::{ConsoleBuffer, ConsoleLevel, ConsoleLogger};
+use engine_core::position::WorldPosition;
 use engine_core::profile::{ProfileBoard, ProfileValue};
 use engine_physics::{BodyChange, BodyKind};
 use engine_physics::{
     PhysicsClient, PhysicsCommand, PhysicsEvent, PhysicsInitialization, PhysicsReply,
     PhysicsRequest, PhysicsSceneDesc, PhysicsSceneSync, PhysicsServer, PhysicsStepResult,
-    PhysicsWorld, Pose,
+    PhysicsWorld,
 };
 use engine_project::{InputAction, InputSettings};
 use engine_render::{
@@ -57,7 +58,10 @@ use engine_scene::CameraSettings;
 use engine_scene::camera::Camera;
 use engine_scene::world::LightState;
 use engine_scene::world::MeshMaterialParams;
-use engine_scene::{LocalLightState, ObjectHandle, SceneDocument, SpawnOptions, World};
+use engine_scene::{
+    LocalLightState, ObjectHandle, SceneDocument, SpawnOptions, ViewOrigin, World, WorldPoint,
+};
+use engine_scene_render::{ParticleCommandQueue, PlacedModel};
 use engine_script::ScriptLoadOptions;
 use engine_script::{
     Key, ScriptEvent, ScriptEventLevel, ScriptHost, ScriptInterruptHandle, ScriptTime,
@@ -127,6 +131,7 @@ return Input
             ui_text_focus: Default::default(),
             scene_name: "input.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -231,6 +236,7 @@ return Input
             ui_text_focus: Default::default(),
             scene_name: "input.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -337,6 +343,7 @@ return Input
             ui_text_focus: Default::default(),
             scene_name: "input.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -448,19 +455,37 @@ fn motion_history_tracks_submitted_models_by_object_handle() {
     let mut snapshot = motion_snapshot(camera_a, &[(first, first_model), (second, second_model)]);
 
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
-    assert_eq!(history.previous_models.get(&first), Some(&first_model));
-    assert_eq!(history.previous_models.get(&second), Some(&second_model));
-    assert_eq!(history.previous_model(first, false), Some(first_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
+    assert_eq!(
+        history.previous_model(second, false, ViewOrigin::Absolute),
+        Some(second_model)
+    );
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
 
     let mut snapshot = motion_snapshot(camera_a, &[(first, next_model)]);
-    assert_eq!(history.previous_model(first, false), Some(first_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
     assert_eq!(history.previous_models.len(), 1);
-    assert_eq!(history.previous_models.get(&first), Some(&next_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(next_model)
+    );
     assert!(!history.previous_models.contains_key(&second));
 
     // Re-rendering the same latest snapshot uses its already-submitted transform.
-    assert_eq!(history.previous_model(first, false), Some(next_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(next_model)
+    );
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
     assert_eq!(backend.renders, 3);
     assert!(!snapshot.reset_history);
@@ -502,7 +527,332 @@ fn motion_history_advances_only_after_a_successful_queue_submission() {
         submitted: true,
     });
     render_test_snapshot(&mut backend, &mut snapshot, &mut history, false).unwrap();
-    assert_eq!(history.previous_models.get(&first), Some(&model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(model)
+    );
+}
+
+#[test]
+fn motion_history_survives_a_sector_change_without_false_velocity() {
+    let (camera, _, first, _) = motion_test_handles();
+    let point = |x: f64| WorldPoint::Exact(WorldPosition::from_meters([x, 0.25, 0.0]).unwrap());
+    let placed = |x: f64, origin: ViewOrigin| {
+        let mut model = glam::Mat4::IDENTITY.to_cols_array_2d();
+        model[3][..3].copy_from_slice(&point(x).in_view(origin).unwrap());
+        PlacedModel {
+            position: point(x),
+            model,
+        }
+    };
+    for base in [0.0, 9_999_360.0, -10_000_384.0] {
+        let origin = |x: f64| ViewOrigin::around(point(base + x).exact().unwrap());
+        let (before, after) = (origin(511.9), origin(512.1));
+        assert_ne!(before, after);
+        let mut history = MotionHistory {
+            active_camera: Some(camera),
+            ..Default::default()
+        };
+        history
+            .previous_models
+            .insert(first, placed(base + 500.37, before));
+        // Неподвижный объект: матрицы двух видов совпадают до бита, скорость нулевая.
+        assert_eq!(
+            history.previous_model(first, false, after),
+            Some(placed(base + 500.37, after).model)
+        );
+        // Сдвинутый на 1 см объект сохраняет ровно этот сдвиг.
+        let previous = history.previous_model(first, false, after).unwrap();
+        let current = placed(base + 500.38, after).model;
+        assert!((current[3][0] - previous[3][0] - 0.01).abs() < 1e-4);
+        assert_eq!(history.previous_model(first, true, after), None);
+    }
+}
+
+fn exact_snapshot(camera: [f64; 3], gpu_scene: &mut GpuSceneTable, shift: f64) -> FrameSnapshot {
+    let place = |[x, y, z]: [f64; 3]| {
+        let x = x + shift;
+        let sector = ((x + 512.0) / 1024.0).floor();
+        format!(
+            "[objects.transform]\nposition_parts={{sector=[{sector},0,0],offset=[{:?},{y:?},{z:?}]}}\n",
+            x - sector * 1024.0,
+        )
+    };
+    let text = format!(
+        "[[assets]]\npath='/mark.rvemat'\n[[objects]]\nid='camera'\n{}[objects.camera]\n[[objects]]\nid='mark'\nstatic=true\n{}[objects.decal]\nsize=[1.0,1.0,1.0]\nmaterial='/mark.rvemat'\n[[objects]]\nid='lamp'\n{}[objects.point_light]\n[[objects]]\nid='probe'\n{}[objects.reflection_probe]\nshape='box'\nsize=[8.0,8.0,8.0]\n",
+        place(camera),
+        place([500.37, 0.25, -3.0]),
+        place([530.12, 4.0, 2.0]),
+        place([505.5, 1.0, 0.0]),
+    );
+    let document = SceneDocument::parse("exact.rvescene", &text).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let mark = world.handle("mark").unwrap();
+    gpu_scene.decals = HashMap::from([(
+        mark,
+        engine_scene_render::DecalMaterial {
+            base_color: [1.0; 3],
+            texture: None,
+            texture_scale: 1.0,
+        },
+    )]);
+    let (frame, _) = world.build_frame();
+    let origin = frame.world_camera.origin();
+    make_snapshot(
+        frame.into_view(origin),
+        &world,
+        gpu_scene,
+        &AnimationBridge::default(),
+        &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn snapshots_shifted_by_whole_sectors_are_equal_to_the_bit() {
+    let mut gpu_scene = GpuSceneTable::default();
+    let near = exact_snapshot([511.0, 2.0, 5.0], &mut gpu_scene, 0.0);
+    for sectors in [9_765.0, -9_766.0] {
+        let far = exact_snapshot([511.0, 2.0, 5.0], &mut gpu_scene, sectors * 1024.0);
+        assert_ne!(near.origin, far.origin);
+        assert_eq!(near.camera, far.camera);
+        assert_eq!(near.decals[0].model, far.decals[0].model);
+        assert_eq!(near.local_lights, far.local_lights);
+    }
+}
+
+/// Один кадр цикла `scripts_thread`: сбор входов зондов, снимок, отметка изменений.
+fn probe_cycle(
+    inputs: &mut super::snapshot::ProbeInputs,
+    lod: &mut engine_scene::LodSelector,
+    world: &mut World,
+    gpu_scene: &GpuSceneTable,
+) -> FrameSnapshot {
+    let (frame, _) = world.build_frame();
+    let origin = frame.world_camera.origin();
+    let frame = frame.into_view(origin);
+    let draws = inputs.collect(&frame, world, gpu_scene);
+    let fog = engine_scene::FogQuality::default();
+    let mut snapshot = make_snapshot(
+        frame,
+        world,
+        gpu_scene,
+        &AnimationBridge::default(),
+        lod,
+        fog,
+    )
+    .unwrap();
+    lod.finish_frame();
+    snapshot.probe_draws = draws;
+    inputs.finish(&mut snapshot);
+    snapshot
+}
+
+/// Камера, статический меш с отсечением по дальности, статический проектор и зонд.
+fn probe_world(mark_x: f64) -> (World, GpuSceneTable) {
+    let sector = ((mark_x + 512.0) / 1024.0).floor();
+    let text = format!(
+        "[[assets]]\npath='/mark.rvemat'\n[[assets]]\npath='/wall.fbx'\n\
+         [[objects]]\nid='camera'\n[objects.transform]\nposition=[509.0,2.0,5.0]\n[objects.camera]\n\
+         [[objects]]\nid='wall'\nstatic=true\n[objects.transform]\nposition=[500.0,0.0,0.0]\n\
+         [objects.mesh_renderer]\nmodel='/wall.fbx'\n[objects.lod_group]\ncull_distance=17.0\n\
+         [[objects.lod_group.levels]]\nmodel='/wall.fbx'\ndistance=16.0\n\
+         [[objects]]\nid='mark'\nstatic=true\n[objects.transform]\n\
+         position_parts={{sector=[{sector},0,0],offset=[{:?},0.25,-3.0]}}\n\
+         [objects.decal]\nsize=[1.0,1.0,1.0]\nmaterial='/mark.rvemat'\n\
+         [[objects]]\nid='probe'\n[objects.transform]\nposition=[505.0,1.0,0.0]\n\
+         [objects.reflection_probe]\nshape='box'\nsize=[8.0,8.0,8.0]\n",
+        mark_x - sector * 1024.0,
+    );
+    let document = SceneDocument::parse("probes.rvescene", &text).unwrap();
+    let world = World::from_document(&document).unwrap();
+    let gpu_scene = GpuSceneTable {
+        decals: HashMap::from([(
+            world.handle("mark").unwrap(),
+            engine_scene_render::DecalMaterial {
+                base_color: [1.0; 3],
+                texture: None,
+                texture_scale: 1.0,
+            },
+        )]),
+        by_object: HashMap::from([(world.handle("wall").unwrap(), material_levels(1))]),
+        ..Default::default()
+    };
+    (world, gpu_scene)
+}
+
+fn move_camera(world: &mut World, x: f64) {
+    let camera = world.handle("camera").unwrap();
+    let position = WorldPosition::from_meters([x, 2.0, 5.0]).unwrap();
+    world.set_exact_world_position(camera, position).unwrap();
+}
+
+#[test]
+fn crossing_a_sector_does_not_rebake_probes() {
+    let mut inputs = super::snapshot::ProbeInputs::default();
+    let mut lod = engine_scene::LodSelector::default();
+    let (mut world, gpu_scene) = probe_world(500.37);
+    let mut frame = |world: &mut World, gpu_scene: &GpuSceneTable| {
+        let snapshot = probe_cycle(&mut inputs, &mut lod, world, gpu_scene);
+        let draws = snapshot.probe_draws.as_ref().map(Vec::len);
+        (draws, snapshot.probe_revision, snapshot)
+    };
+    // Изменение находит первый кадр, меши и новую ревизию несёт следующий.
+    let (draws, revision, _) = frame(&mut world, &gpu_scene);
+    assert_eq!((draws, revision), (None, 0));
+    let (draws, first, before) = frame(&mut world, &gpu_scene);
+    assert!(draws.is_some_and(|count| count > 0));
+    assert_ne!(first, 0);
+    assert!(!before.draws.is_empty());
+
+    // Камера уходит в другой сектор и за дальность отсечения стены.
+    move_camera(&mut world, 513.5);
+    for _ in 0..3 {
+        let (draws, revision, after) = frame(&mut world, &gpu_scene);
+        assert_ne!(after.origin, before.origin);
+        assert!(after.draws.is_empty(), "стена отсечена камерой игры");
+        assert_eq!((draws, revision), (None, first));
+    }
+
+    // Настоящая смена слоя приёмника, невидимого камере.
+    let wall = world.handle("wall").unwrap();
+    world.set_layer(wall, 3).unwrap();
+    assert_eq!(frame(&mut world, &gpu_scene).0, None);
+    let (draws, second, _) = frame(&mut world, &gpu_scene);
+    assert!(draws.is_some() && second != first);
+    let (draws, revision, _) = frame(&mut world, &gpu_scene);
+    assert_eq!((draws, revision), (None, second));
+
+    // Перенос проектора на целый сектор. Статический объект на месте не двигается, поэтому мир
+    // собирается заново; тот же мир без переноса запекания не просит.
+    let rebuilt = |mark_x: f64| {
+        let (mut world, gpu_scene) = probe_world(mark_x);
+        move_camera(&mut world, 513.5);
+        let wall = world.handle("wall").unwrap();
+        world.set_layer(wall, 3).unwrap();
+        (world, gpu_scene)
+    };
+    let (mut same, same_scene) = rebuilt(500.37);
+    for _ in 0..2 {
+        let (draws, revision, _) = frame(&mut same, &same_scene);
+        assert_eq!((draws, revision), (None, second));
+    }
+    let (mut moved, moved_scene) = rebuilt(500.37 + 1024.0);
+    assert_eq!(frame(&mut moved, &moved_scene).0, None);
+    let (draws, third, _) = frame(&mut moved, &moved_scene);
+    assert!(draws.is_some() && third != second);
+    let (draws, revision, _) = frame(&mut moved, &moved_scene);
+    assert_eq!((draws, revision), (None, third));
+}
+
+#[test]
+fn a_lost_probe_snapshot_is_requested_again_for_each_view() {
+    use super::backend::plan_probe_frame;
+    let mut inputs = super::snapshot::ProbeInputs::default();
+    let mut lod = engine_scene::LodSelector::default();
+    let (mut world, gpu_scene) = probe_world(500.37);
+    let mut next = || probe_cycle(&mut inputs, &mut lod, &mut world, &gpu_scene);
+    let (mut window, mut console) = (0, 0);
+
+    next();
+    // Снимок с мешами не дошёл до render thread: следующий несёт ревизию без мешей.
+    assert!(next().probe_draws.is_some());
+    let snapshot = next();
+    assert!(snapshot.probe_draws.is_none());
+    let (probes, draws, rebake) = plan_probe_frame(false, &mut window, &snapshot);
+    assert_eq!(
+        (probes.len(), draws.is_some(), rebake, window),
+        (1, false, false, 0)
+    );
+    // Окно просит меши и получает их один раз.
+    let snapshot = next();
+    let (_, draws, rebake) = plan_probe_frame(false, &mut window, &snapshot);
+    assert!(draws.is_some() && rebake);
+    assert_eq!(window, snapshot.probe_revision);
+    let snapshot = next();
+    assert!(snapshot.probe_draws.is_none());
+    let (_, draws, rebake) = plan_probe_frame(false, &mut window, &snapshot);
+    assert!(draws.is_none() && !rebake);
+
+    // Консоль открылась позже: её запрос не сбивает и не повторяет запекание окна.
+    let (_, draws, _) = plan_probe_frame(true, &mut console, &snapshot);
+    assert!(draws.is_none());
+    let snapshot = next();
+    let (_, draws, rebake) = plan_probe_frame(false, &mut window, &snapshot);
+    assert!(draws.is_none() && !rebake);
+    let (_, draws, rebake) = plan_probe_frame(true, &mut console, &snapshot);
+    assert!(draws.is_some() && rebake);
+    assert_eq!(console, window);
+    assert!(next().probe_draws.is_none());
+}
+
+/// Настоящий поток скриптов: на кадр приходится один шаг физики и одно обновление скрипта, в каком бы
+/// секторе ни стояла камера.
+#[test]
+fn crossing_a_sector_adds_no_updates_steps_or_uploads() {
+    const WALK: &str = r#"
+local Walk = {}
+function Walk:on_update(dt)
+  local position = self.object:get_world_position()
+  position.x = position.x + 0.25
+  self.object:set_world_position(position)
+end
+return Walk
+"#;
+    let run = |start: f32| {
+        let text = format!(
+            "[[assets]]\npath='walk.lua'\n[[objects]]\nid='camera'\n[objects.transform]\nposition=[{start:?},0.0,0.0]\n[objects.camera]\n[[objects.lite_scripts]]\npath='walk.lua'\n[[objects]]\nid='crate'\n[objects.collider]\nshape='sphere'\nradius=0.25\n[objects.rigid_body]\nkind='dynamic'\n"
+        );
+        let world =
+            World::from_document(&SceneDocument::parse("walk.rvescene", &text).unwrap()).unwrap();
+        let (client, initialization, steps, worker) = fake_physics(&world);
+        let (render_tx, uploads) = flume::unbounded();
+        let scripts = start_test_scripts_wired(
+            world,
+            &[("walk.lua", WALK)],
+            PreparedPrefabs::default(),
+            Some((client, initialization)),
+            Arc::new(FakeClock::default()),
+            Some(16),
+            false,
+            SceneWiring {
+                render_resources: Some(render_tx),
+                ..Default::default()
+            },
+        );
+        scripts.thread.ready.recv().unwrap().unwrap();
+        scripts
+            .control
+            .send(ScriptControl::Go(Box::default()))
+            .unwrap();
+        let frames = (0..16)
+            .map(|_| scripts.frames.recv_timeout(SIGNAL_TIMEOUT).unwrap())
+            .collect::<Vec<_>>();
+        stop_test_scripts(scripts, worker);
+        let changes = steps.try_iter().map(|step| step.changes.len());
+        let moves = frames.windows(2).map(|pair| {
+            (
+                pair[1].sequence - pair[0].sequence,
+                pair[1].camera.position.x - pair[0].camera.position.x,
+            )
+        });
+        let crossings = moves.clone().filter(|(_, x)| *x < 0.0).count();
+        let moves = moves
+            .map(|(sequence, x)| (sequence, x.rem_euclid(1024.0)))
+            .collect::<Vec<_>>();
+        (crossings, moves, changes.collect::<Vec<_>>(), uploads.len())
+    };
+    let (still, moves, steps, uploads) = run(100.0);
+    let (crossed, far_moves, far_steps, far_uploads) = run(510.0);
+    assert_eq!((still, crossed), (0, 1));
+    assert_eq!(steps.len(), 16);
+    assert_eq!(
+        (far_moves, far_steps, far_uploads),
+        (moves.clone(), steps, uploads)
+    );
+    assert!(moves.iter().all(|step| *step == (1, 0.25)), "{moves:?}");
+    assert_eq!(uploads, 0);
 }
 
 #[test]
@@ -523,7 +873,10 @@ fn camera_reset_persists_until_submission_then_is_consumed_once() {
     render_test_snapshot(&mut backend, &mut switched_frame, &mut history, false).unwrap();
     assert!(switched_frame.reset_history);
     assert_eq!(history.active_camera, Some(camera_a));
-    assert_eq!(history.previous_models.get(&first), Some(&first_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(first_model)
+    );
 
     backend.outcome = Some(FrameOutcome {
         status: FrameStatus::Presented,
@@ -532,7 +885,10 @@ fn camera_reset_persists_until_submission_then_is_consumed_once() {
     render_test_snapshot(&mut backend, &mut switched_frame, &mut history, false).unwrap();
     assert!(switched_frame.reset_history);
     assert_eq!(history.active_camera, Some(camera_b));
-    assert_eq!(history.previous_models.get(&first), Some(&second_model));
+    assert_eq!(
+        history.previous_model(first, false, ViewOrigin::Absolute),
+        Some(second_model)
+    );
 
     render_test_snapshot(&mut backend, &mut switched_frame, &mut history, false).unwrap();
     assert!(!switched_frame.reset_history);
@@ -571,7 +927,8 @@ distance=2.0
             &mut lod,
             &world,
             object,
-            eye,
+            None,
+            eye.into(),
             engine_scene::LOD_REFERENCE_FOV,
             &level_meshes,
         )
@@ -605,7 +962,7 @@ struct FakeBackend {
     #[cfg(feature = "dev-console")]
     debug_views: Option<mpsc::Sender<engine_render::DebugView>>,
     /// Пачки команд частиц, принятые `apply_particle_commands`: тест считает применения.
-    applied_particles: Option<mpsc::Sender<Vec<engine_scene::world::ParticleCommand>>>,
+    applied_particles: Option<mpsc::Sender<ParticleCommandQueue>>,
 }
 
 impl RenderBackend for FakeBackend {
@@ -631,6 +988,8 @@ impl RenderBackend for FakeBackend {
                     token: prefab.token,
                     gpu: Vec::new(),
                     particles: Vec::new(),
+                    decals: Vec::new(),
+                    ribbons: Vec::new(),
                     cpu: prefab.cpu,
                 }))
             })
@@ -653,9 +1012,9 @@ impl RenderBackend for FakeBackend {
         }
     }
 
-    fn apply_particle_commands(&mut self, commands: &[engine_scene::world::ParticleCommand]) {
+    fn apply_particle_commands(&mut self, commands: &ParticleCommandQueue) {
         if let Some(applied) = &self.applied_particles {
-            let _ = applied.send(commands.to_vec());
+            let _ = applied.send(commands.clone());
         }
     }
 
@@ -718,7 +1077,7 @@ fn render_test_snapshot(
         backend,
         snapshot,
         history,
-        &mut Vec::new(),
+        &mut ParticleCommandQueue::default(),
         paused,
         640,
         480,
@@ -868,13 +1227,23 @@ fn empty_snapshot() -> FrameSnapshot {
     FrameSnapshot {
         color_lut: None,
         ui: crate::game_ui::empty_paint(),
+        ribbons: Arc::default(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        decals: Vec::new(),
+        reflection_probes: Vec::new(),
+        leaf_obstacles: Vec::new(),
+        terrain_output: None,
         terrains: Vec::new(),
-        particle_commands: Vec::new(),
+        particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
+        origin: ViewOrigin::Absolute,
+        local_light_positions: Vec::new(),
+        probe_draws: None,
+        probe_revision: 0,
+        probe_wanted: Arc::default(),
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
             target: Vec3::ZERO,
@@ -895,6 +1264,14 @@ fn empty_snapshot() -> FrameSnapshot {
         draws: Vec::<DrawCommand>::new(),
         joint_palettes: Vec::new(),
         object_motion: HashMap::new(),
+    }
+}
+
+fn placed(model: [[f32; 4]; 4]) -> PlacedModel {
+    let [x, y, z, _] = model[3];
+    PlacedModel {
+        position: WorldPoint::from_meters([x, y, z]),
+        model,
     }
 }
 
@@ -920,13 +1297,23 @@ fn motion_snapshot(
     FrameSnapshot {
         color_lut: None,
         ui: crate::game_ui::empty_paint(),
+        ribbons: Arc::default(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        decals: Vec::new(),
+        reflection_probes: Vec::new(),
+        leaf_obstacles: Vec::new(),
+        terrain_output: None,
         terrains: Vec::new(),
-        particle_commands: Vec::new(),
+        particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
+        origin: ViewOrigin::Absolute,
+        local_light_positions: Vec::new(),
+        probe_draws: None,
+        probe_revision: 0,
+        probe_wanted: Arc::default(),
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
             target: Vec3::ZERO,
@@ -952,7 +1339,7 @@ fn motion_snapshot(
                 (
                     *object,
                     super::ObjectMotion {
-                        model: *model,
+                        placed: placed(*model),
                         draw_range: 0..0,
                     },
                 )
@@ -1147,6 +1534,328 @@ fn frame_snapshot_preserves_active_camera_view_settings() {
     )
     .unwrap();
     assert_eq!(snapshot.view, settings);
+}
+
+#[test]
+fn snapshots_take_probes_only_from_the_current_scene() {
+    let snapshot = |extra: &str| {
+        let text = format!("[[objects]]\nid='camera'\n[objects.camera]\n{extra}");
+        let mut world =
+            engine_scene::World::from_document(&SceneDocument::parse("test", &text).unwrap())
+                .unwrap();
+        make_snapshot(
+            world.build_frame().0,
+            &world,
+            &GpuSceneTable::default(),
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::Off,
+        )
+        .unwrap()
+    };
+    let first = snapshot(
+        "[[objects]]\nid='room'\n[objects.transform]\nposition=[1.0,2.0,3.0]\nscale=[2.0,3.0,4.0]\n[objects.reflection_probe]\nshape='box'\nsize=[2.0,2.0,2.0]\nblend_distance=0.25",
+    );
+    let probe = first.reflection_probes[0];
+    assert_eq!(probe.center, WorldPoint::from_meters([1., 2., 3.]));
+    assert_eq!(probe.half_extents, [2., 3., 4.]);
+    assert_eq!(probe.blend_distance, 0.25);
+    assert!(!probe.sphere);
+    assert!(snapshot("").reflection_probes.is_empty());
+    assert!(empty_snapshot().reflection_probes.is_empty());
+}
+
+#[test]
+fn player_probe_bake_tracks_static_decals_and_receiver_layers_only() {
+    let mut state = super::backend::ProbeDecals::default();
+    let mut snapshot = empty_snapshot();
+    let model = glam::Mat4::IDENTITY.to_cols_array_2d();
+    let mut receivers = vec![(motion_test_handles().2, 0)];
+    snapshot.decals.push(engine_render::Decal {
+        model,
+        position: WorldPoint::default(),
+        size: [1.; 3],
+        base_color: [1.; 3],
+        texture: None,
+        texture_scale: 1.,
+        layer_mask: 1,
+        is_static: false,
+    });
+    assert!(!state.changed(&snapshot, &receivers));
+    snapshot.decals[0].is_static = true;
+    assert!(state.changed(&snapshot, &receivers));
+    assert!(!state.changed(&snapshot, &receivers));
+    receivers[0].1 = 1;
+    assert!(state.changed(&snapshot, &receivers));
+    let mut moving = snapshot.decals[0];
+    moving.is_static = false;
+    snapshot.decals.push(moving);
+    assert!(!state.changed(&snapshot, &receivers));
+    // Смена сектора камеры меняет только запись матрицы в координатах вида, а не место.
+    snapshot.decals[0].model[3][0] -= 1024.0;
+    assert!(!state.changed(&snapshot, &receivers));
+    snapshot.decals[0].position = WorldPoint::from_meters([0.01, 0.0, 0.0]);
+    assert!(state.changed(&snapshot, &receivers));
+    snapshot.decals.remove(0);
+    assert!(state.changed(&snapshot, &receivers));
+    assert!(!state.changed(&snapshot, &receivers));
+}
+
+#[test]
+fn spawned_decals_use_template_indices_but_keep_scene_order_until_despawn() {
+    let document = SceneDocument::parse(
+        "scene.rvescene",
+        r#"
+        [[assets]]
+        path = "paint.rvemat"
+        [[objects]]
+        id = "camera"
+        [objects.camera]
+        [[objects]]
+        id = "top"
+        [objects.decal]
+        size = [3.0, 4.0, 5.0]
+        material = "paint.rvemat"
+        order = 1
+        layer_mask = 2147483648
+        [[objects]]
+        id = "bottom"
+        [objects.transform]
+        position = [3.0, 1.0, 4.0]
+        [objects.decal]
+        size = [1.0, 2.0, 3.0]
+        material = "paint.rvemat"
+        order = -1
+    "#,
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let top = world.handle("top").unwrap();
+    let bottom = world.handle("bottom").unwrap();
+    let spawned = SpawnedObject {
+        handle: top,
+        objects: vec![top, bottom],
+        prefab: "paint.rveprefab".into(),
+        template_index: 0,
+        initial_velocity: None,
+    };
+    let paint = |base_color| engine_scene_render::DecalMaterial {
+        base_color,
+        texture: None,
+        texture_scale: 2.0,
+    };
+    let mut gpu = GpuSceneTable::default();
+    gpu.decal_templates.insert(
+        spawned.prefab.clone(),
+        vec![(0, paint([1., 0., 0.])), (1, paint([0., 1., 0.]))],
+    );
+    attach_prefab_material_sources(&mut gpu, &spawned);
+    let mut snapshot = |gpu: &GpuSceneTable| {
+        make_snapshot(
+            world.build_frame().0,
+            &world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::Off,
+        )
+        .unwrap()
+        .decals
+    };
+    let decals = snapshot(&gpu);
+    assert_eq!(decals.len(), 2);
+    assert_eq!(decals[0].base_color, [0., 1., 0.]);
+    assert_eq!(decals[0].model[3], [3., 1., 4., 1.]);
+    assert_eq!(decals[1].layer_mask, 1 << 31);
+    assert_eq!(decals[1].size, [3., 4., 5.]);
+    assert_eq!(decals[1].texture_scale, 2.0);
+    detach_object_render_data(&mut gpu, &[top]);
+    assert_eq!(snapshot(&gpu), decals[..1]);
+    detach_object_render_data(&mut gpu, &[bottom]);
+    assert!(snapshot(&gpu).is_empty());
+}
+
+#[test]
+fn mesh_emitter_snapshot_follows_the_objects_gpu_parts() {
+    let document = SceneDocument::parse(
+        "scene.rvescene",
+        "[[assets]]\npath=\"rock.fbx\"\n[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"debris\"\n[objects.mesh_renderer]\nmodel=\"rock.fbx\"\n[objects.particle_emitter]\nrender_mode=\"mesh\"\n",
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let debris = world.handle("debris").unwrap();
+    let mut gpu = GpuSceneTable::default();
+    let parts = |world: &mut World, gpu: &GpuSceneTable| {
+        let (frame, _) = world.build_frame();
+        let snapshot = make_snapshot(
+            frame,
+            world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::default(),
+        )
+        .unwrap();
+        assert!(snapshot.draws.is_empty(), "саму модель объект не рисует");
+        let mesh = snapshot.particles[0].mesh.clone().unwrap();
+        (
+            mesh.visible,
+            mesh.parts
+                .iter()
+                .map(|part| (part.mesh, part.material.unwrap()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // Ресурсы тяжёлого префаба ещё грузятся: эмиттер есть, рисовать нечего.
+    assert_eq!(parts(&mut world, &gpu), (true, Vec::new()));
+    let model = vec![
+        (fake_mesh_id(1), fake_material_id(2)),
+        (fake_mesh_id(3), fake_material_id(4)),
+    ];
+    gpu.by_object.insert(debris, vec![model.clone()]);
+    assert_eq!(parts(&mut world, &gpu), (true, model));
+    // set_material и set_material_params заменяют материалы в той же таблице.
+    let replaced = vec![
+        (fake_mesh_id(1), fake_material_id(9)),
+        (fake_mesh_id(3), fake_material_id(9)),
+    ];
+    gpu.by_object.insert(debris, vec![replaced.clone()]);
+    world.set_mesh_visible(debris, false).unwrap();
+    assert_eq!(parts(&mut world, &gpu), (false, replaced));
+}
+
+#[test]
+fn background_burst_keeps_the_place_of_its_tick() {
+    let world = World::from_document(
+        &SceneDocument::parse(
+            "particles.rvescene",
+            "[[assets]]\npath=\"/fx.lua\"\n[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"fx\"\n[objects.particle_emitter]\n[[objects.lite_scripts]]\npath=\"/fx.lua\"\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let waiting = clock.observe_waits();
+    let scripts = start_test_scripts_with_clock(
+        world,
+        &[(
+            "fx.lua",
+            "local S = {}\nfunction S:on_update()\n  self.x = (self.x or 0) + 1\n  self.object:set_world_position({x = self.x, y = 0, z = 0})\n  if self.x <= 2 then self.object:particles_emit(3) end\nend\nreturn S\n",
+        )],
+        PreparedPrefabs::default(),
+        None,
+        Arc::clone(&clock),
+    );
+    scripts
+        .control
+        .send(ScriptControl::Background(true))
+        .unwrap();
+    scripts
+        .control
+        .send(ScriptControl::Go(Box::default()))
+        .unwrap();
+    for _ in 0..2 {
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("фоновое ожидание тика");
+        clock.advance(Duration::from_secs(1));
+        scripts
+            .control
+            .send(ScriptControl::Go(Box::default()))
+            .unwrap();
+    }
+    waiting
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ожидание после двух фоновых тиков");
+    scripts
+        .control
+        .send(ScriptControl::Background(false))
+        .unwrap();
+    let frame = scripts
+        .frames
+        .recv_timeout(Duration::from_secs(2))
+        .expect("кадр после выхода из фона");
+    assert_eq!(frame.particles[0].transform[3][0], 3.0);
+    let places = frame
+        .particle_commands
+        .iter()
+        .map(|placed| placed.transform[3][0])
+        .collect::<Vec<_>>();
+    assert_eq!(places, [1.0, 2.0]);
+    shutdown_test_scripts(scripts);
+}
+
+#[test]
+fn background_ticks_collect_trail_points_and_age_them_without_snapshots() {
+    // Долгий след хранит точки фоновых тиков, короткий теряет их в тех же тиках без снимков.
+    for (lifetime, visible) in [(100.0, true), (0.01, false)] {
+        let world = World::from_document(
+            &SceneDocument::parse(
+                "trail.rvescene",
+                &format!("[[assets]]\npath=\"/groove.lua\"\n[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"groove\"\n[objects.trail_renderer]\nlifetime={lifetime:?}\nfade_time=0.0\n[[objects.lite_scripts]]\npath=\"/groove.lua\"\n"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let waiting = clock.observe_waits();
+        let scripts = start_test_scripts_with_clock(
+            world,
+            &[(
+                "groove.lua",
+                "local S = {}\nfunction S:on_update()\n  self.x = (self.x or 0) + 1\n  if self.x <= 3 then\n    self.object:trail_add_point({x = self.x, y = 0, z = 0}, {x = 0, y = 1, z = 0})\n  end\nend\nreturn S\n",
+            )],
+            PreparedPrefabs::default(),
+            None,
+            Arc::clone(&clock),
+        );
+        scripts
+            .control
+            .send(ScriptControl::Background(true))
+            .unwrap();
+        scripts
+            .control
+            .send(ScriptControl::Go(Box::default()))
+            .unwrap();
+        for _ in 0..5 {
+            waiting
+                .recv_timeout(Duration::from_secs(2))
+                .expect("фоновое ожидание тика");
+            clock.advance(Duration::from_secs(1));
+            scripts
+                .control
+                .send(ScriptControl::Go(Box::default()))
+                .unwrap();
+        }
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ожидание после фоновых тиков");
+        scripts
+            .control
+            .send(ScriptControl::Background(false))
+            .unwrap();
+        let frame = scripts
+            .frames
+            .recv_timeout(Duration::from_secs(2))
+            .expect("кадр после выхода из фона");
+        assert_eq!(frame.ribbons.draws.len(), usize::from(visible));
+        if visible {
+            let xs = frame
+                .ribbons
+                .draws
+                .iter()
+                .flat_map(|draw| {
+                    let first = draw.first_vertex as usize;
+                    let anchor = draw.position.to_meters()[0] as f32;
+                    frame.ribbons.vertices[first..first + draw.vertex_count as usize]
+                        .iter()
+                        .map(move |vertex| anchor + vertex.position[0])
+                })
+                .collect::<Vec<_>>();
+            assert!(xs.contains(&1.0) && xs.contains(&3.0), "{xs:?}");
+        }
+        shutdown_test_scripts(scripts);
+    }
 }
 
 #[test]
@@ -1434,6 +2143,7 @@ return Script
             ui_text_focus: Default::default(),
             scene_name: "scene.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -1676,12 +2386,31 @@ fn paused_render_notifies_scripts_to_tick_in_background() {
     let _ = frame_tx;
 }
 
-fn snapshot_with_particle_commands(
-    commands: Vec<engine_scene::world::ParticleCommand>,
-) -> Arc<FrameSnapshot> {
+fn snapshot_with_particle_commands(commands: ParticleCommandQueue) -> Arc<FrameSnapshot> {
     let mut snapshot = empty_snapshot();
     snapshot.particle_commands = commands;
     Arc::new(snapshot)
+}
+
+/// Команды одного тика, в котором объект `first` стоит в точке `x`.
+fn particle_tick(
+    x: f32,
+    command: impl FnOnce(ObjectHandle) -> engine_scene::world::ParticleCommand,
+) -> ParticleCommandQueue {
+    let document = SceneDocument::parse(
+        "particles.rvescene",
+        "[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"first\"\n[objects.particle_emitter]\n",
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let object = world.handle("first").unwrap();
+    world
+        .set_world_position(object, Vec3::new(x, 0.0, 0.0))
+        .unwrap();
+    world.recalculate_world_matrices();
+    let mut queue = ParticleCommandQueue::default();
+    queue.push_tick(&world, [command(object)]);
+    queue
 }
 
 #[test]
@@ -1694,8 +2423,11 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
         applied_particles: Some(applied_tx),
         ..Default::default()
     };
-    let command = engine_scene::world::ParticleCommand::Restart {
-        object: motion_test_handles().1,
+    let burst = |x| {
+        particle_tick(x, |object| engine_scene::world::ParticleCommand::Burst {
+            object,
+            count: 5,
+        })
     };
     let worker = std::thread::spawn(move || {
         render_loop(
@@ -1715,12 +2447,13 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
         script_rx.recv().unwrap(),
         ScriptControl::Background(true)
     ));
-    // Снимок с командой принят на паузе и заменён следующим: команда не должна пропасть.
+    // Снимок с командой принят на паузе и заменён следующим: выброс не должен пропасть и
+    // сохраняет место, где объект стоял в своём тике.
     frame_tx
-        .send(snapshot_with_particle_commands(vec![command]))
+        .send(snapshot_with_particle_commands(burst(1.0)))
         .unwrap();
     frame_tx
-        .send(snapshot_with_particle_commands(Vec::new()))
+        .send(snapshot_with_particle_commands(burst(8.0)))
         .unwrap();
     control_tx.send(RenderControl::Occluded(false)).unwrap();
     assert!(matches!(
@@ -1728,13 +2461,21 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
         ScriptControl::Background(false)
     ));
     frame_tx
-        .send(snapshot_with_particle_commands(Vec::new()))
+        .send(snapshot_with_particle_commands(
+            ParticleCommandQueue::default(),
+        ))
         .unwrap();
     control_tx.send(RenderControl::Shutdown).unwrap();
     assert!(worker.join().unwrap().is_ok());
     assert_eq!(
-        applied_rx.try_iter().collect::<Vec<_>>(),
-        vec![vec![command]]
+        applied_rx
+            .try_iter()
+            .map(|queue| queue
+                .iter()
+                .map(|placed| placed.transform[3][0])
+                .collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        vec![vec![1.0, 8.0]]
     );
 }
 
@@ -1749,9 +2490,9 @@ fn particle_commands_are_not_reapplied_when_the_latest_frame_is_redrawn() {
         applied_particles: Some(applied_tx),
         ..Default::default()
     };
-    let command = engine_scene::world::ParticleCommand::Restart {
-        object: motion_test_handles().1,
-    };
+    let command = particle_tick(0.0, |object| {
+        engine_scene::world::ParticleCommand::Restart { object }
+    });
     let worker = std::thread::spawn(move || {
         render_loop(
             &mut backend,
@@ -1766,11 +2507,11 @@ fn particle_commands_are_not_reapplied_when_the_latest_frame_is_redrawn() {
         )
     });
     frame_tx
-        .send(snapshot_with_particle_commands(vec![command]))
+        .send(snapshot_with_particle_commands(command.clone()))
         .unwrap();
     assert_eq!(
         applied_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        vec![command]
+        command
     );
     // Смена debug view перерисовывает последний снимок тем же набором команд.
     control_tx
@@ -1809,7 +2550,10 @@ fn next_material_request(requests: &Receiver<RenderResourceRequest>) -> Box<Mate
 
 fn material_source() -> ObjectModel {
     ObjectModel {
+        lod_thresholds: Vec::new(),
+        leaf_collision_levels: Vec::new(),
         levels: vec![("models/crate.fbx".to_owned(), None)],
+        sphere: None,
         material: None,
         material_slots: vec![None, None],
         animated: false,
@@ -2006,6 +2750,124 @@ fn set_material_path_reaches_the_request_and_a_refused_reply_keeps_the_levels() 
 }
 
 #[test]
+fn leaf_obstacles_require_a_colliding_level_in_camera_range() {
+    let scene = format!("{MATERIAL_SCENE}[objects.collider]\nshape='box'\n");
+    let document = SceneDocument::parse("leaf.rvescene", &scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let object = world.handle("crate").unwrap();
+    let mut gpu = GpuSceneTable::default();
+    gpu.by_object.insert(object, material_levels(0));
+    gpu.material_sources.insert(object, material_source());
+    let (frame, _) = world.build_frame();
+    let count = |gpu: &GpuSceneTable, eye: Vec3| {
+        let mut frame = frame.clone();
+        frame.camera.position = eye;
+        make_snapshot(
+            frame,
+            &world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::default(),
+        )
+        .unwrap()
+        .leaf_obstacles
+        .len()
+    };
+    assert_eq!(count(&gpu, Vec3::ZERO), 0);
+    gpu.material_sources
+        .get_mut(&object)
+        .unwrap()
+        .leaf_collision_levels = vec![1];
+    assert_eq!(count(&gpu, Vec3::ZERO), 0);
+    gpu.material_sources
+        .get_mut(&object)
+        .unwrap()
+        .leaf_collision_levels = vec![0];
+    assert_eq!(count(&gpu, Vec3::Z * 41.), 0);
+    assert_eq!(count(&gpu, Vec3::Z * 40.), 1);
+}
+
+#[test]
+fn embedded_stream_keeps_the_original_material_slots() {
+    let scene = MATERIAL_LOD_SCENE
+        .split("[objects.lod_group]")
+        .next()
+        .unwrap();
+    let document = SceneDocument::parse("embedded.rvescene", scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let handle = world.handle("crate").unwrap();
+    let mut gpu = GpuSceneTable::default();
+    let parts = material_levels(10).remove(0);
+    gpu.by_object.insert(handle, vec![parts.clone()]);
+    let mut source = material_source();
+    source.sphere = Some(engine_scene::LodSphere {
+        center: Vec3::new(0., 0., -10.),
+        radius: 0.01,
+    });
+    source.lod_thresholds = vec![0.2];
+    gpu.material_sources.insert(handle, source);
+    let (frame, _) = world.build_frame();
+    let snapshot = make_snapshot(
+        frame,
+        &world,
+        &gpu,
+        &AnimationBridge::default(),
+        &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
+    )
+    .unwrap();
+    assert_eq!(snapshot.draws.len(), parts.len());
+    for (draw, (mesh, material)) in snapshot.draws.iter().zip(parts) {
+        assert_eq!((draw.mesh_lod, draw.lod_level), (1, 1));
+        assert_eq!((draw.mesh, draw.material), (mesh, Some(material)));
+    }
+}
+
+#[test]
+fn snapshot_selects_screen_size_level_by_the_sphere_of_level_zero() {
+    let scene = MATERIAL_LOD_SCENE
+        .replace(
+            "[objects.lod_group]",
+            "[objects.lod_group]\nmode = \"screen_size\"",
+        )
+        .replace("distance = ", "screen_size = ");
+    let document = SceneDocument::parse("materials.rvescene", &scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let crate_handle = world.handle("crate").unwrap();
+    let mut gpu_scene = GpuSceneTable::default();
+    gpu_scene.by_object.insert(
+        crate_handle,
+        vec![material_levels(10).remove(0), material_levels(20).remove(0)],
+    );
+    let coarse = vec![fake_material_id(21), fake_material_id(23)];
+    let fine = vec![fake_material_id(11), fake_material_id(13)];
+
+    // Сфера неизвестна: уровень 0.
+    gpu_scene
+        .material_sources
+        .insert(crate_handle, material_source());
+    assert_eq!(
+        snapshot_materials(&mut world, &gpu_scene, crate_handle),
+        fine
+    );
+    for (radius, expected) in [(1e-4, &coarse), (1e6, &fine)] {
+        gpu_scene
+            .material_sources
+            .get_mut(&crate_handle)
+            .unwrap()
+            .sphere = Some(engine_scene::LodSphere {
+            center: Vec3::new(0.0, 0.0, -10.0),
+            radius,
+        });
+        assert_eq!(
+            &snapshot_materials(&mut world, &gpu_scene, crate_handle),
+            expected
+        );
+    }
+}
+
+#[test]
 fn set_material_path_covers_parts_from_every_lod_level() {
     let document = SceneDocument::parse("materials.rvescene", MATERIAL_LOD_SCENE).unwrap();
     let mut world = World::from_document(&document).unwrap();
@@ -2023,10 +2885,13 @@ fn set_material_path_covers_parts_from_every_lod_level() {
     gpu_scene.material_sources.insert(
         crate_handle,
         ObjectModel {
+            lod_thresholds: Vec::new(),
+            leaf_collision_levels: Vec::new(),
             levels: vec![
                 ("models/crate.fbx".to_owned(), None),
                 ("models/crate_lod.fbx".to_owned(), None),
             ],
+            sphere: None,
             material: None,
             material_slots: vec![None; 2],
             animated: false,
@@ -2339,7 +3204,7 @@ fn paused_snapshot_is_dropped_without_calling_the_renderer() {
             &mut backend,
             &mut snapshot,
             &mut history,
-            &mut Vec::new(),
+            &mut ParticleCommandQueue::default(),
             true,
             0,
             0,
@@ -2436,6 +3301,82 @@ fn headless_loop_stops_by_itself_after_frame_limit_ticks() {
     assert!(scripts.modules.shutdown().is_empty());
 }
 
+/// Скрипт ведёт объект по сплайну без GPU, окна и физики: два фоновых тика, как в `rve-server`,
+/// затем один обычный кадр, из которого видна позиция.
+#[test]
+fn scripts_move_an_object_along_a_spline_in_the_headless_loop() {
+    const SCENE: &str = r#"
+[[assets]]
+path = "/follow.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+[[objects.lite_scripts]]
+path = "/follow.lua"
+[[objects]]
+id = "track"
+[objects.transform]
+position = [1.0, 2.0, 3.0]
+rotation = [0.0, 30.0, 0.0]
+scale = [3.0, 1.0, 0.5]
+[objects.spline]
+[[objects.spline.points]]
+position = [0.0, 0.0, 0.0]
+[[objects.spline.points]]
+position = [1.0, 1.0, 0.0]
+[[objects.spline.points]]
+position = [2.0, 0.0, 4.0]
+"#;
+    const SCRIPT: &str = r#"
+local Follow = { distance = 0 }
+function Follow:on_update()
+  self.distance = self.distance + 1.25
+  local sample = rve.find("track"):spline_sample_distance(self.distance)
+  self.object:set_world_position(sample.position)
+end
+return Follow
+"#;
+    let world =
+        World::from_document(&SceneDocument::parse("track.rvescene", SCENE).unwrap()).unwrap();
+    let track = world.handle("track").unwrap();
+    let expected = world
+        .spline(track)
+        .unwrap()
+        .sample_distance(world.current_world_matrix(track).unwrap(), 3.0 * 1.25)
+        .unwrap()
+        .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let waits = clock.observe_waits();
+    let scripts = start_test_scripts_configured(
+        world,
+        &[("follow.lua", SCRIPT)],
+        PreparedPrefabs::default(),
+        None,
+        Arc::clone(&clock),
+        None,
+        true,
+    );
+    for background in [true, true, false] {
+        waits.recv_timeout(SIGNAL_TIMEOUT).expect("ожидание тика");
+        if background {
+            clock.advance(Duration::from_millis(100));
+        }
+        scripts
+            .control
+            .send(ScriptControl::Background(background))
+            .unwrap();
+    }
+    let snapshot = scripts.frames.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+    let position = snapshot.camera.position;
+    assert!(
+        (position - expected.position).length() < 1.0e-4,
+        "{position} is not {}",
+        expected.position
+    );
+    shutdown_test_scripts(scripts);
+}
+
 #[test]
 fn headless_reply_to_a_heavy_upload_materializes_the_spawn() {
     let mut harness = HeavyHarness::new(SPAWN_ON_START);
@@ -2454,6 +3395,7 @@ fn headless_reply_to_a_heavy_upload_materializes_the_spawn() {
         material_assets: Arc::new(PreparedMaterialAssets::default()),
         levels: Vec::new(),
         particles: Vec::new(),
+        decals: Vec::new(),
     };
     harness.reply(crate::headless::resource_reply(loaded));
     harness.update();
@@ -2662,6 +3604,7 @@ fn physics_step_sent_after_host_stopped_physics_is_not_a_failure() {
             substeps: 0,
             poses: Vec::new(),
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot,
@@ -2691,6 +3634,7 @@ fn physics_step_sent_after_host_stopped_physics_is_not_a_failure() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -2788,6 +3732,7 @@ return Clock
             substeps: 0,
             poses: Vec::new(),
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot: Arc::clone(&snapshot),
@@ -2813,6 +3758,7 @@ return Clock
                         substeps: 0,
                         poses: Vec::new(),
                         previous_poses: Vec::new(),
+                        lost: Vec::new(),
                         interpolation_alpha: 0.0,
                         events: Vec::<PhysicsEvent>::new(),
                         snapshot: Arc::clone(&snapshot),
@@ -2837,6 +3783,7 @@ return Clock
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -2960,6 +3907,7 @@ return Script
             ui_text_focus: Default::default(),
             scene_name: "physics-start.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3058,7 +4006,7 @@ return Move
                         matches!(
                             command,
                             PhysicsCommand::Teleport { body: target, pose }
-                                if *target == body && pose.position.x == 4.0
+                                if *target == body && pose.position.to_vec3().x == 4.0
                         )
                     });
                     step_tx.send((dt, has_teleport)).unwrap();
@@ -3070,6 +4018,7 @@ return Move
                         substeps: step.substeps,
                         poses: step.poses,
                         previous_poses: step.previous_poses,
+                        lost: step.lost,
                         interpolation_alpha: step.interpolation_alpha,
                         events: step.events,
                         snapshot,
@@ -3095,6 +4044,7 @@ return Move
             ui_text_focus: Default::default(),
             scene_name: "physics-teleport.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3182,9 +4132,11 @@ fn physics_pose_sync_remains_finite_after_runtime_scale_becomes_zero() {
             substeps: 0,
             poses: vec![(
                 bindings[0].body,
-                Pose::new(Vec3::new(0.0, 2.0, 0.0), glam::Quat::IDENTITY).unwrap(),
+                engine_physics::ExactPose::new(Vec3::new(0.0, 2.0, 0.0), glam::Quat::IDENTITY)
+                    .unwrap(),
             )],
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot: initialization.result.snapshot,
@@ -3255,6 +4207,7 @@ fn physics_reply_disconnect_sets_runtime_exit_code_one() {
             substeps: 0,
             poses: Vec::new(),
             previous_poses: Vec::new(),
+            lost: Vec::new(),
             interpolation_alpha: 0.0,
             events: Vec::new(),
             snapshot,
@@ -3288,6 +4241,7 @@ fn physics_reply_disconnect_sets_runtime_exit_code_one() {
             ui_text_focus: Default::default(),
             scene_name: "physics-failure.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3384,6 +4338,7 @@ fn scripts_input_edges_follow_background_transitions() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3715,6 +4670,7 @@ fn lua_load_error_is_reported_before_window_and_stops_modules() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3790,6 +4746,7 @@ fn script_library_load_error_is_reported_before_ready() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3861,6 +4818,7 @@ fn graceful_script_shutdown_runs_on_destroy_before_interrupt() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3942,6 +4900,7 @@ fn script_quit_stops_the_headless_pipeline_gracefully_with_success_status() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -4028,6 +4987,7 @@ fn script_thread_panic_after_ready_sets_failure_and_stops_render() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -4150,6 +5110,7 @@ fn fake_physics(
                         substeps: step.substeps,
                         poses: step.poses,
                         previous_poses: step.previous_poses,
+                        lost: step.lost,
                         interpolation_alpha: step.interpolation_alpha,
                         events: step.events,
                         snapshot,
@@ -4267,6 +5228,7 @@ fn start_test_scripts_wired(
             ui_text_focus: Default::default(),
             scene_name: "spawn.rvescene".to_owned(),
             enabled_scenes: wiring.enabled_scenes,
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -4517,6 +5479,8 @@ kind = \"dynamic\"
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
+                other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
         (inserted > 0).then_some(())
@@ -4526,6 +5490,105 @@ kind = \"dynamic\"
         "без render thread замена применяется на scripts thread"
     );
     assert_eq!(removed, 1, "тело старой сцены снято");
+    stop_test_scripts(scripts, worker);
+}
+
+/// Соединения сверяются после вставок и удалений тел: соединение исчезает вместе со старой сценой,
+/// а соединение новой сцены вставляется после её тела.
+#[test]
+fn joints_follow_the_bodies_of_a_scene_switch() {
+    const SWITCHER: &str = r#"
+local Switcher = {}
+function Switcher:on_update(dt)
+  self.frames = (self.frames or 0) + 1
+  if self.frames == 3 then
+    rve.scene.load("levels/b.rvescene")
+  end
+end
+return Switcher
+"#;
+    const START: &str = "[[assets]]
+path = \"switcher.lua\"
+[[objects]]
+id = \"camera\"
+[objects.camera]
+active = true
+[[objects]]
+id = \"player\"
+keep_on_load = true
+[objects.collider]
+[[objects.lite_scripts]]
+path = \"switcher.lua\"
+[[objects]]
+id = \"crate\"
+[objects.collider]
+[objects.rigid_body]
+kind = \"dynamic\"
+[objects.joint]
+kind = \"ball_socket\"
+connected = \"player\"
+";
+    const NEXT: &str = "[[objects]]
+id = \"camera_b\"
+[objects.camera]
+active = true
+[[objects]]
+id = \"boss\"
+[objects.collider]
+[objects.rigid_body]
+kind = \"dynamic\"
+[objects.joint]
+kind = \"hinge\"
+";
+
+    let dir = SceneDir::new("joint-switch");
+    dir.write("levels/b.rvescene", NEXT);
+    let (_resources, loader) = scene_loader(&dir);
+    let world =
+        World::from_document(&SceneDocument::parse("levels/a.rvescene", START).unwrap()).unwrap();
+    let (client, initialization, steps, worker) = fake_physics(&world);
+    let scripts = start_test_scripts_wired(
+        world,
+        &[("switcher.lua", SWITCHER)],
+        PreparedPrefabs::default(),
+        Some((client, initialization)),
+        Arc::new(FakeClock::default()),
+        None,
+        false,
+        SceneWiring {
+            prebuilt_physics: None,
+            loader: Some(loader),
+            render_resources: None,
+            enabled_scenes: vec!["levels/b.rvescene".to_owned()],
+        },
+    );
+    scripts.thread.ready.recv().unwrap().unwrap();
+    scripts
+        .control
+        .send(ScriptControl::Go(Box::default()))
+        .unwrap();
+
+    let first = step_until(&scripts, &steps, |step| {
+        (!step.changes.is_empty()).then(|| step.changes.clone())
+    });
+    let [BodyChange::InsertJoint { handle: old, .. }] = first.as_slice() else {
+        panic!("первый шаг создаёт соединение стартовой сцены: {first:?}");
+    };
+    let mut switched = Vec::new();
+    step_until(&scripts, &steps, |step| {
+        switched.extend(step.changes.iter().cloned());
+        switched
+            .iter()
+            .any(|change| matches!(change, BodyChange::InsertJoint { .. }))
+            .then_some(())
+    });
+    let position = |predicate: &dyn Fn(&BodyChange) -> bool| switched.iter().position(predicate);
+    let removed =
+        position(&|change| matches!(change, BodyChange::RemoveJoint { handle } if handle == old));
+    let body = position(&|change| matches!(change, BodyChange::Insert { .. }));
+    let joint = position(&|change| matches!(change, BodyChange::InsertJoint { .. }));
+    assert!(removed.is_some(), "{switched:?}");
+    assert!(body.is_some() && body < joint, "{switched:?}");
     stop_test_scripts(scripts, worker);
 }
 
@@ -4621,6 +5684,8 @@ return Switcher
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
+                other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
         (inserted > 0).then_some(())
@@ -4762,6 +5827,8 @@ fn scene_preparation_leaves_the_current_scene_ticking_until_its_result_arrives()
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
+                other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
         (inserted > 0).then_some(())
@@ -5227,12 +6294,21 @@ fn motion_history_does_not_carry_over_to_a_recycled_handle() {
     let camera = motion_test_handles().0;
     let mut history = MotionHistory::default();
     history.submitted(&motion_snapshot(camera, &[(old, model)]));
-    assert_eq!(history.previous_model(old, false), Some(model));
-    assert_eq!(history.previous_model(recycled, false), None);
+    assert_eq!(
+        history.previous_model(old, false, ViewOrigin::Absolute),
+        Some(model)
+    );
+    assert_eq!(
+        history.previous_model(recycled, false, ViewOrigin::Absolute),
+        None
+    );
 
     // Удалённый объект выпадает из истории при следующей отправке кадра.
     history.submitted(&motion_snapshot(camera, &[]));
-    assert_eq!(history.previous_model(old, false), None);
+    assert_eq!(
+        history.previous_model(old, false, ViewOrigin::Absolute),
+        None
+    );
 }
 
 #[test]
@@ -5281,6 +6357,8 @@ fn heavy_ready(token: PrefabToken) -> PrefabReply {
         token,
         gpu: Vec::new(),
         particles: Vec::new(),
+        decals: Vec::new(),
+        ribbons: Vec::new(),
         cpu: PrefabCpu {
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
@@ -5475,6 +6553,28 @@ fn unload_then_respawn_uses_a_new_load_and_releases_only_the_old_token() {
     harness.reply(heavy_ready(second));
     harness.update();
     assert!(harness.ball_alive());
+}
+
+#[test]
+fn heavy_prefab_ribbon_materials_live_with_the_object_and_the_template() {
+    let mut harness = HeavyHarness::new(SPAWN_AND_RESPAWN);
+    harness.start();
+    let PrefabReply::Ready(mut ready) = heavy_ready(harness.next_load()) else {
+        unreachable!("heavy_ready отвечает готовым префабом");
+    };
+    ready.ribbons = vec![Some([None, Some(fake_material_id(9))])];
+    harness.reply(PrefabReply::Ready(ready));
+    harness.update();
+    let ball = harness.world.handle("ball").unwrap();
+    assert_eq!(harness.gpu.ribbons[&ball].trail, Some(fake_material_id(9)));
+    assert_eq!(harness.gpu.ribbons[&ball].spline_mesh, None);
+    assert_eq!(harness.gpu.ribbon_material_ids().count(), 2);
+
+    harness.update();
+    assert!(harness.gpu.ribbons.is_empty(), "объект удалён");
+    assert_eq!(harness.gpu.ribbon_material_ids().count(), 1);
+    harness.update();
+    assert!(harness.gpu.ribbon_templates.is_empty(), "префаб выгружен");
 }
 
 #[test]
@@ -5730,6 +6830,7 @@ fn prefab_upload_completes_while_the_render_is_paused() {
         material_assets: Arc::new(PreparedMaterialAssets::default()),
         levels: Vec::new(),
         particles: Vec::new(),
+        decals: Vec::new(),
     };
     render
         .resources
@@ -5804,21 +6905,15 @@ fn script_cursor_change_is_published_after_update_once() {
     assert_eq!(sink.0.lock().unwrap().len(), states.len());
 }
 
-#[test]
-fn skinned_object_whose_palette_has_another_joint_count_is_dropped_from_skinning() {
-    // Регрессия: палитра другой длины не должна доходить до renderer и валить кадр.
-    let text = "[[assets]]\npath = \"/models/hero.fbx\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"hero\"\n[objects.mesh_renderer]\nmodel = \"/models/hero.fbx\"\n[objects.animator]\n";
-    let world =
-        World::from_document(&engine_scene::SceneDocument::parse("scene.rvescene", text).unwrap())
-            .unwrap();
-    let hero = world.handle("hero").unwrap();
+fn single_bone_model() -> engine_assets::Model {
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let model = std::sync::Arc::new(engine_assets::Model {
+    engine_assets::Model {
+        lods: Vec::new(),
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: Some(engine_assets::ModelSkeleton {
@@ -5839,7 +6934,116 @@ fn skinned_object_whose_palette_has_another_joint_count_is_dropped_from_skinning
             }],
         }),
         animations: Vec::new(),
+    }
+}
+
+#[test]
+fn animation_markers_run_after_late_update_in_the_crossing_frame() {
+    let scene = r#"
+[[assets]]
+path = "/hero.lua"
+[[assets]]
+path = "/hero.fbx"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "hero"
+[objects.mesh_renderer]
+model = "/hero.fbx"
+[objects.animator]
+looping = false
+[[objects.lite_scripts]]
+path = "/hero.lua"
+"#;
+    let mut world =
+        World::from_document(&SceneDocument::parse("scene.rvescene", scene).unwrap()).unwrap();
+    let source = r#"
+local S = {}
+function S:on_update()
+  rve.log_info("update")
+  if rve.time.frame == 1 then
+    rve.start_coroutine(function()
+      rve.log_info("resume")
+    end)
+    rve.send("hero", "ordinary", true)
+    rve.timer.after(0.25, function() rve.log_info("timer") end)
+  end
+end
+function S:on_late_update()
+  if rve.time.frame == 1 then rve.find("hero"):play_animation("Walk", {loop=false}) end
+  rve.log_info("late")
+end
+function S:on_animation_marker(marker, motion, clip)
+  assert(motion == "Walk" and clip == "Walk")
+  rve.log_info(marker)
+  if rve.time.frame == 2 then
+    rve.send("hero", "reply", true)
+    local hero = rve.find("hero")
+    hero:play_animation("Walk", {loop=false})
+    hero:set_animation_speed(2)
+  end
+end
+function S:on_message(sender, name, value)
+  assert(sender == "hero")
+  if name == "animation_finished" then assert(value == "Walk") end
+  rve.log_info(name)
+end
+return S
+"#;
+    let sources = BTreeMap::from([("hero.lua".to_owned(), source.to_owned())]);
+    let mut scripts = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    let mut model = single_bone_model();
+    model.animations.push(engine_assets::ModelAnimation {
+        name: "Walk".into(),
+        duration: 0.5,
+        tracks: vec![],
+        markers: vec![engine_assets::ModelMarker {
+            name: "step".into(),
+            time: 0.5,
+        }],
+        file_marker_warnings: vec![],
+        marker_warnings: vec![],
     });
+    let mut animation = AnimationBridge::build(
+        &world,
+        |_| Ok(std::sync::Arc::new(model.clone())),
+        |_| Ok(std::sync::Arc::new(Vec::new())),
+    );
+    for frame in 1..=4 {
+        let time = engine_script::ScriptFrameTime::advance(
+            0.25,
+            1.0,
+            (frame - 1) as f64 * 0.25,
+            (frame - 1) as f64 * 0.25,
+            scripts.fixed_dt(),
+            frame,
+        );
+        super::update_scripts_and_animation(&mut scripts, &mut world, &mut animation, time);
+        let messages: Vec<_> = scripts
+            .drain_events()
+            .into_iter()
+            .map(|event| event.message)
+            .collect();
+        let expected = match frame {
+            2 => vec!["update", "resume", "ordinary", "timer", "late", "step"],
+            3 => vec!["update", "animation_finished", "reply", "late", "step"],
+            4 => vec!["update", "animation_finished", "late"],
+            _ => vec!["update", "late"],
+        };
+        assert_eq!(messages, expected, "frame {frame}");
+    }
+}
+
+#[test]
+fn skinned_object_whose_palette_has_another_joint_count_is_dropped_from_skinning() {
+    // Регрессия: палитра другой длины не должна доходить до renderer и валить кадр.
+    let text = "[[assets]]\npath = \"/models/hero.fbx\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"hero\"\n[objects.mesh_renderer]\nmodel = \"/models/hero.fbx\"\n[objects.animator]\n";
+    let world =
+        World::from_document(&engine_scene::SceneDocument::parse("scene.rvescene", text).unwrap())
+            .unwrap();
+    let hero = world.handle("hero").unwrap();
+    let model = std::sync::Arc::new(single_bone_model());
     // Палитра моста одна (одна кость), а меш объявлен с двумя костями.
     let animation = AnimationBridge::build(
         &world,

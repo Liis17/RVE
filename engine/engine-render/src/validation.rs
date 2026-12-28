@@ -20,6 +20,27 @@ pub(crate) fn validate_mesh(vertex_count: usize, indices: &[u32]) -> Result<(), 
     Ok(())
 }
 
+/// Проверяет данные ветра: по одной записи на вершину меша, смещения конечны и неотрицательны.
+pub(crate) fn validate_tree_vertices(
+    vertex_count: usize,
+    tree: &[TreeVertex],
+) -> Result<(), RenderError> {
+    if tree.len() != vertex_count {
+        return Err(RenderError::InvalidMesh(
+            "число записей ветра дерева должно совпадать с числом вершин",
+        ));
+    }
+    let valid_reach = |value: f32| value.is_finite() && value >= 0.0;
+    if !tree.iter().all(|vertex| {
+        valid_reach(vertex.bend) && valid_reach(vertex.flutter) && vertex.phase.is_finite()
+    }) {
+        return Err(RenderError::InvalidMesh(
+            "bend и flutter дерева должны быть конечными и >= 0, phase — конечной",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_draws<M, T>(
     draws: &[DrawCommand],
     meshes: &[Option<M>],
@@ -33,6 +54,32 @@ pub(crate) fn validate_draws<M, T>(
     }
     for draw in draws {
         let material = draw
+            .material
+            .map_or(DEFAULT_MATERIAL, |material| material.0);
+        if !materials.get(material).is_some_and(Option::is_some) {
+            return Err(RenderError::InvalidMaterial(
+                "MaterialId не принадлежит renderer".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Проверяет меши и материалы частиц кадра так же, как [`validate_draws`].
+pub(crate) fn validate_particle_meshes<M, T>(
+    emitters: &[ParticleEmitterFrame],
+    meshes: &[Option<M>],
+    materials: &[Option<T>],
+) -> Result<(), RenderError> {
+    for part in emitters
+        .iter()
+        .filter_map(|emitter| emitter.mesh.as_ref())
+        .flat_map(|mesh| &mesh.parts)
+    {
+        if !meshes.get(part.mesh.0).is_some_and(Option::is_some) {
+            return Err(RenderError::InvalidMesh("MeshId не принадлежит renderer"));
+        }
+        let material = part
             .material
             .map_or(DEFAULT_MATERIAL, |material| material.0);
         if !materials.get(material).is_some_and(Option::is_some) {
@@ -58,6 +105,14 @@ pub(crate) fn validate_material(
     {
         return Err(RenderError::InvalidMaterial(
             "факторы должны быть конечными; base_color/metallic/roughness/opacity/occlusion_strength — в [0, 1]".to_owned(),
+        ));
+    }
+    if material
+        .tree
+        .is_some_and(|tree| !valid_factor(tree.translucency))
+    {
+        return Err(RenderError::InvalidMaterial(
+            "tree.translucency должен быть конечным и находиться в диапазоне [0, 1]".to_owned(),
         ));
     }
     if !material.wetness.is_finite() {
@@ -330,6 +385,24 @@ pub(crate) fn validate_texture_extent(
     if width > max_size || height > max_size {
         return Err(RenderError::InvalidTexture(format!(
             "{width}x{height} больше предела GPU {max_size}x{max_size}"
+        )));
+    }
+    Ok(())
+}
+
+/// Byte count of a tightly packed RGBA8 mip chain down to one texel.
+pub(crate) fn validate_mip_chain(
+    width: u32,
+    height: u32,
+    byte_count: usize,
+) -> Result<(), RenderError> {
+    let expected: usize = mip_chain_layout(width, height, mip_level_count(width, height))
+        .iter()
+        .map(|(_, _, extent)| extent.width as usize * extent.height as usize * 4)
+        .sum();
+    if expected != byte_count {
+        return Err(RenderError::InvalidTexture(format!(
+            "the mip chain of {width}x{height} needs {expected} bytes, got {byte_count}"
         )));
     }
     Ok(())

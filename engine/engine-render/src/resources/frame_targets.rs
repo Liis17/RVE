@@ -28,6 +28,8 @@ pub(crate) struct FrameResources {
     pub(crate) skin_palettes: GrowingBuffer,
     /// Данные экземпляров mesh draw'ов слота ([`pack_instances`]).
     pub(crate) instances: GrowingBuffer,
+    pub(crate) ribbon_vertices: GrowingBuffer,
+    pub(crate) ribbon_indices: GrowingBuffer,
 }
 
 impl FrameResources {
@@ -54,6 +56,8 @@ impl FrameResources {
             completed_generation: 0,
             skin_palettes: GrowingBuffer::default(),
             instances: GrowingBuffer::default(),
+            ribbon_vertices: GrowingBuffer::default(),
+            ribbon_indices: GrowingBuffer::default(),
         };
         // SAFETY: creating an unsignaled binary semaphore uses a valid default create info.
         frame.image_available =
@@ -131,9 +135,12 @@ impl FrameResources {
         instance: &ash::Instance,
         device: &ash::Device,
         physical_device: vk::PhysicalDevice,
+        materials: &[Option<GpuMaterial>],
         views: impl IntoIterator<Item = &'a [DrawCommand]>,
     ) -> Result<(vk::Buffer, Vec<u32>), RenderError> {
-        let (bytes, bases) = pack_instances(views);
+        let (bytes, bases) = pack_instances(views, |draw| {
+            material_for_draw(materials, draw).map_or(0, GpuMaterial::index)
+        });
         if bytes.is_empty() {
             return Ok((vk::Buffer::null(), bases));
         }
@@ -242,6 +249,7 @@ pub(crate) struct OffscreenTarget {
     pub(crate) depth_set: vk::DescriptorSet,
     /// Экранный AO цели; создаётся, когда эффект запланирован, и живёт вместе с целью.
     pub(crate) ao: Option<AoTarget>,
+    pub(crate) ssr: Option<ssr::Target>,
     /// Hi-Z и indirect-аргументы occlusion culling; создаются для первого вида с тестом.
     pub(crate) occlusion: Option<OcclusionTarget>,
     /// Уменьшенная цель тумана; создаётся при первом видимом объёме.
@@ -256,13 +264,32 @@ impl OffscreenTarget {
         extent: vk::Extent2D,
         depth_set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, RenderError> {
+        Self::with_color_usage(
+            instance,
+            device,
+            physical_device,
+            extent,
+            depth_set_layout,
+            vk::ImageUsageFlags::empty(),
+        )
+    }
+    pub(crate) fn with_color_usage(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        extent: vk::Extent2D,
+        depth_set_layout: vk::DescriptorSetLayout,
+        additional: vk::ImageUsageFlags,
+    ) -> Result<Self, RenderError> {
         let depth = DeviceImage::new(
             instance,
             device,
             physical_device,
             extent,
             DEPTH_FORMAT,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
             depth_subresource_range(),
         )?;
         let (depth_pool, depth_set) = allocate_depth_set(device, depth_set_layout, depth.view)?;
@@ -273,7 +300,7 @@ impl OffscreenTarget {
                 physical_device,
                 extent,
                 OFFSCREEN_FORMAT,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | additional,
                 color_subresource_range(),
             )?,
             velocity: DeviceImage::new(
@@ -292,6 +319,7 @@ impl OffscreenTarget {
             _depth_pool: depth_pool,
             depth_set,
             ao: None,
+            ssr: None,
             occlusion: None,
             fog: None,
         })

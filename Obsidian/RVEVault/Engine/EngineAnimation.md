@@ -36,7 +36,7 @@ Parent: [[Index]]
 |---|---|---|
 | `engine/engine-animation/src/lib.rs` | `VERSION` | Публичные реэкспорты, версия крейта `0.6.0` |
 | `engine/engine-animation/src/skeleton.rs` | `Skeleton`, `SkeletonNode`, `Joint` | Узлы в порядке родитель-первым и палитры joints |
-| `engine/engine-animation/src/clip.rs` | `Clip`, `Track`, `Key` | Привязка треков FBX к узлам по имени и сэмплинг времени |
+| `engine/engine-animation/src/clip.rs` | `Clip`, `Track`, `Key` | Привязка треков FBX и glTF к узлам по имени и сэмплинг времени |
 | `engine/engine-animation/src/pose.rs` | `Pose`, `Transform`, `skin_matrices`, `world_matrices` | Локальные TRS, композиция world с inherit modes и `inverse_bind` |
 | `engine/engine-animation/src/blend.rs` | `blend`, `line_weights` | Смешивание поз и веса одномерного дерева по порогам |
 | `engine/engine-animation/src/animator.rs` | `Animator`, `Motion`, `MotionSource`, `PlayOptions`, `MotionEvent`, `AnimatorError` | Проигрывания, crossfade, one-shot, `seek` и параметры дерева |
@@ -81,7 +81,7 @@ Parent: [[Index]]
 
 События внутри аниматора идут по доле тика пересечения, округлённой до 1e-6; при равенстве — по порядку проигрывания, первой точке дерева для клипа и порядку маркера в клипе. Мост сохраняет порядок объектов сцены. Рабочий список пересечений переиспользуется; строки клонируются только для выданных событий. `SampleBuffers` и `sample_into` не менялись.
 
-`AnimationBridge::advance` возвращает события в порядке объектов сцены. Runtime и Play редактора ставят маркеры в очередь следующего update отдельным callback, а `Finished` по-прежнему уходит сообщением `animation_finished`; доставка маркеров предшествует этому сообщению ([[Engine/EngineScript]]).
+`AnimationBridge::advance` возвращает события в порядке объектов сцены. Runtime и Play редактора доставляют маркеры после `on_late_update` в кадре пересечения N. Окончание движения поступает сообщением `animation_finished` в N+1 ([[Engine/EngineScript]]).
 
 ## Модель проигрывания
 
@@ -94,7 +94,7 @@ Parent: [[Index]]
 
 ## Поток мостов
 
-- Runtime: мост создаётся на потоке скриптов из GPU-таблицы моделей и клипов. Каждый тик: `apply(drain_animation_requests)`, затем `advance(dt)`; маркеры идут в `queue_animation_markers`, окончания — в `queue_animation_events`, а кадры motion matching — в `set_animation_matches`. Скрипты получают оба вида событий в следующем `update`, маркеры до сообщения `animation_finished` (см. [[Engine/EngineScript]]).
+- Runtime: мост создаётся на потоке скриптов из GPU-таблицы моделей и клипов. После `apply(drain_animation_requests)` и `advance(dt)` мост передаёт окончания в `queue_animation_events`, кадры motion matching в `set_animation_matches` и возвращает маркеры для немедленной доставки. Запросы анимации из маркеров ждут следующего `apply` (см. [[Engine/EngineScript]]).
 - Play редактора: мост строится при старте сессии из проектных ассетов и живёт в `PlaySession`, порядок тот же, что у runtime.
 - Превью редактора: `project_preview_bridge` сразу останавливает все аниматоры, поэтому без выбора в инспекторе показывается поза покоя. Клип запускает только превью; документ и `play_on_start` не меняются. См. [[Engine/RveEditor]].
 - Смешивание кадра: мост держит один набор рабочих поз (`SampleBuffers`) на все объекты и передаёт его `Animator::sample_into` по очереди. Позы движений и детей дерева переиспользуются между кадрами и аниматорами, поэтому после прогрева кадр не выделяет память под смешивание. Палитра через `Pose::skin_matrices` по-прежнему строится с временными векторами.
@@ -118,7 +118,7 @@ Parent: [[Index]]
 
 - Отдельный крейт, а не часть `engine-scene` или `engine-assets`: математика (`glam`) и состояние проигрывания отделены от схемы сцены и от данных FBX. Решение пользователя (план, этап 2).
 - Состояние аниматора не хранится в `World`, как и состояние звука: сцена остаётся схемой, а запросы скриптов применяются мостом. Поэтому Undo/Redo сцены не откатывает проигрывание.
-- Клипы из модели и из отдельных FBX сопоставляются по имени узла. Так работает процесс Mixamo: клип в своём файле, скелет в модели. Непопавшие треки становятся предупреждением, а не ошибкой.
+- Клипы из модели и из отдельных FBX и glTF сопоставляются по имени узла. Так работает процесс Mixamo: клип в своём файле, скелет в модели. Непопавшие треки становятся предупреждением, а не ошибкой.
 - Палитра строится по joints, а не по узлам: один узел может быть joint с разными `inverse_bind` в разных частях меша.
 - LOD skinned-объекта: мост считает одну палитру по модели уровня 0, а `PaletteRemap` (`engine/engine-animation/src/remap.rs`) переводит её на скелет модели уровня по именам костей: `palette0[k] · inverse(inverse_bind0_k) · inverse_bind_lod_j`. Так уровни могут иметь меньше костей и другой их порядок, а поза считается один раз. Runtime и редактор создают экземпляры skinning для частей каждого уровня с переводом.
 - Оракул `ufbx::evaluate_scene` проверяет позы, skinned-вершины и inherit modes в нескольких моментах времени; ручная математика без него не считается проверенной.

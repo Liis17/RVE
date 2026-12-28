@@ -1,15 +1,15 @@
-//! Versioned, pointer-free representation of a prepared FBX model.
+//! Versioned, pointer-free representation of a prepared FBX or glTF model.
 
 use crate::{
-    ModelAnimation, ModelInheritMode, ModelJoint, ModelKey, ModelMarker, ModelNode, ModelSkin,
-    ModelTrack, ModelTransform, ModelVertex,
+    ModelAlphaMode, ModelAnimation, ModelInheritMode, ModelJoint, ModelKey, ModelMarker, ModelNode,
+    ModelSkin, ModelTrack, ModelTransform, ModelVertex,
 };
 #[cfg(feature = "fbx")]
 use std::collections::HashMap;
 use std::mem::size_of;
 
 pub(crate) const MAGIC: &[u8; 8] = b"RVEMODEL";
-pub const PREBUILT_MODEL_VERSION: u32 = 1;
+pub const PREBUILT_MODEL_VERSION: u32 = 3;
 pub const PREBUILT_MODEL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +24,21 @@ pub(crate) enum TextureReference {
         name: String,
         png: Vec<u8>,
     },
+    /// JPEG из glTF: существует только до записи, [`encode`] сохраняет его как `Embedded` PNG.
+    #[cfg(feature = "gltf")]
+    Jpeg {
+        name: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Режим альфы материала до загрузки его текстур.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AlphaRecipe {
+    /// FBX не хранит режим: он выводится из opacity и прозрачных пикселей base color.
+    Auto,
+    /// Режим, явно записанный в файле glTF.
+    Explicit(ModelAlphaMode),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +64,8 @@ pub(crate) struct MaterialRecipe {
     pub(crate) emissive_source: Option<usize>,
     pub(crate) occlusion_source: Option<usize>,
     pub(crate) opacity_source: Option<OpacityRecipe>,
+    pub(crate) normal_scale: f32,
+    pub(crate) alpha: AlphaRecipe,
 }
 
 impl MaterialRecipe {
@@ -77,8 +94,9 @@ pub(crate) struct PreparedMesh {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreparedModel {
+    pub(crate) lods: Vec<crate::ModelLod>,
     pub(crate) texture_references: Vec<TextureReference>,
-    /// `None` is a clip-only FBX. `Some` contains all model parts in load order.
+    /// `None` is a clip-only file. `Some` contains all model parts in load order.
     pub(crate) meshes: Option<Vec<PreparedMesh>>,
     pub(crate) skeleton: Option<crate::ModelSkeleton>,
     pub(crate) model_animations: Vec<ModelAnimation>,
@@ -125,13 +143,14 @@ pub fn is_prebuilt_model(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 pub(crate) fn encode(model: &PreparedModel) -> Result<Vec<u8>, String> {
     encode_with_limit(model, PREBUILT_MODEL_MAX_BYTES)
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_with_limit(model: &PreparedModel, limit: usize) -> Result<Vec<u8>, String> {
+    validate_lods(model)?;
     let mut writer = Writer::new(limit);
     writer.bytes(MAGIC)?;
     writer.u32(PREBUILT_MODEL_VERSION)?;
@@ -162,6 +181,15 @@ fn encode_with_limit(model: &PreparedModel, limit: usize) -> Result<Vec<u8>, Str
                 writer.string(name)?;
                 writer.count(png.len())?;
                 writer.bytes(png)?;
+            }
+            #[cfg(feature = "gltf")]
+            TextureReference::Jpeg { name, bytes } => {
+                let png = crate::gltf_model::jpeg_to_png(bytes)
+                    .map_err(|message| format!("текстура {name:?}: {message}"))?;
+                writer.u8(1)?;
+                writer.string(name)?;
+                writer.count(png.len())?;
+                writer.bytes(&png)?;
             }
         }
     }
@@ -230,6 +258,16 @@ fn encode_with_limit(model: &PreparedModel, limit: usize) -> Result<Vec<u8>, Str
     }
     writer.bool(model.has_animation_stacks)?;
     encode_animations(&mut writer, &model.clips)?;
+    writer.count(model.lods.len())?;
+    for lod in &model.lods {
+        writer.f32(lod.screen_size)?;
+        for part in &lod.parts {
+            writer.count(part.len())?;
+            for &i in part {
+                writer.u32(i)?;
+            }
+        }
+    }
     Ok(writer.into_inner())
 }
 
@@ -389,11 +427,31 @@ fn decode_with_limits(
     };
     let has_animation_stacks = reader.bool()?;
     let clips = decode_animations(&mut reader)?;
+    let count = reader.count(4, "LOD")?;
+    if count > 8 {
+        return Err("слишком много уровней LOD".into());
+    }
+    let mut lods = reader.vector::<crate::ModelLod>(count)?;
+    for _ in 0..count {
+        let screen_size = reader.f32()?;
+        let n = meshes.as_ref().map_or(0, Vec::len);
+        let mut parts = reader.vector::<Vec<u32>>(n)?;
+        for _ in 0..n {
+            let len = reader.count(4, "индексов LOD")?;
+            let mut indices = reader.vector::<u32>(len)?;
+            for _ in 0..len {
+                indices.push(reader.u32()?);
+            }
+            parts.push(indices);
+        }
+        lods.push(crate::ModelLod { screen_size, parts });
+    }
     if reader.remaining() != 0 {
         return Err("готовая модель содержит лишние байты в конце".to_owned());
     }
 
     let model = PreparedModel {
+        lods,
         texture_references,
         meshes,
         skeleton,
@@ -409,7 +467,7 @@ fn decode_with_limits(
     Ok(model)
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_material(writer: &mut Writer, material: &MaterialRecipe) -> Result<(), String> {
     for value in material
         .base_color
@@ -438,7 +496,16 @@ fn encode_material(writer: &mut Writer, material: &MaterialRecipe) -> Result<(),
         writer.bool(opacity.invert)?;
         writer.f32(opacity.transparency_scale)?;
     }
-    Ok(())
+    writer.f32(material.normal_scale)?;
+    match material.alpha {
+        AlphaRecipe::Auto => writer.u8(0),
+        AlphaRecipe::Explicit(ModelAlphaMode::Opaque) => writer.u8(1),
+        AlphaRecipe::Explicit(ModelAlphaMode::Blend) => writer.u8(2),
+        AlphaRecipe::Explicit(ModelAlphaMode::Mask { cutoff }) => {
+            writer.u8(3)?;
+            writer.f32(cutoff)
+        }
+    }
 }
 
 fn decode_material(reader: &mut Reader<'_>) -> Result<MaterialRecipe, String> {
@@ -464,6 +531,16 @@ fn decode_material(reader: &mut Reader<'_>) -> Result<MaterialRecipe, String> {
     } else {
         None
     };
+    let normal_scale = reader.f32()?;
+    let alpha = match reader.u8()? {
+        0 => AlphaRecipe::Auto,
+        1 => AlphaRecipe::Explicit(ModelAlphaMode::Opaque),
+        2 => AlphaRecipe::Explicit(ModelAlphaMode::Blend),
+        3 => AlphaRecipe::Explicit(ModelAlphaMode::Mask {
+            cutoff: reader.f32()?,
+        }),
+        value => return Err(format!("неизвестный режим альфы материала {value}")),
+    };
     Ok(MaterialRecipe {
         base_color,
         metallic,
@@ -479,10 +556,12 @@ fn decode_material(reader: &mut Reader<'_>) -> Result<MaterialRecipe, String> {
         emissive_source,
         occlusion_source,
         opacity_source,
+        normal_scale,
+        alpha,
     })
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_transform(writer: &mut Writer, transform: ModelTransform) -> Result<(), String> {
     for value in transform
         .translation
@@ -503,7 +582,7 @@ fn decode_transform(reader: &mut Reader<'_>) -> Result<ModelTransform, String> {
     })
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_animations(writer: &mut Writer, animations: &[ModelAnimation]) -> Result<(), String> {
     writer.count(animations.len())?;
     for animation in animations {
@@ -527,7 +606,7 @@ fn encode_animations(writer: &mut Writer, animations: &[ModelAnimation]) -> Resu
     Ok(())
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_strings(writer: &mut Writer, values: &[String]) -> Result<(), String> {
     writer.count(values.len())?;
     for value in values {
@@ -536,7 +615,7 @@ fn encode_strings(writer: &mut Writer, values: &[String]) -> Result<(), String> 
     Ok(())
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_keys<const N: usize>(
     writer: &mut Writer,
     keys: &[ModelKey<[f32; N]>],
@@ -614,7 +693,33 @@ fn decode_keys<const N: usize>(reader: &mut Reader<'_>) -> Result<Vec<ModelKey<[
     Ok(keys)
 }
 
+fn validate_lods(model: &PreparedModel) -> Result<(), String> {
+    let base = model.meshes.as_deref().unwrap_or_default();
+    let mut previous = base.iter().map(|m| m.indices.len()).sum::<usize>();
+    let mut threshold = f32::INFINITY;
+    for lod in &model.lods {
+        let size = lod.parts.iter().map(Vec::len).sum::<usize>();
+        if model.lods.len() > 8
+            || !(lod.screen_size > 0. && lod.screen_size < threshold)
+            || size >= previous
+            || lod.parts.len() != base.len()
+            || lod.parts.iter().zip(base).any(|(p, m)| {
+                p.is_empty()
+                    || !p.len().is_multiple_of(3)
+                    || p.len() > m.indices.len()
+                    || p.iter().any(|&i| i as usize >= m.vertices.len())
+            })
+        {
+            return Err("некорректный уровень LOD".into());
+        }
+        threshold = lod.screen_size;
+        previous = size;
+    }
+    Ok(())
+}
+
 fn validate(model: &PreparedModel) -> Result<(), String> {
+    validate_lods(model)?;
     if let Some(meshes) = &model.meshes {
         if meshes.is_empty() {
             return Err("готовая модель не содержит частей".to_owned());
@@ -726,13 +831,13 @@ fn same_bounds(
     }
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 struct Writer {
     bytes: Vec<u8>,
     limit: usize,
 }
 
-#[cfg(any(feature = "fbx", test))]
+#[cfg(any(feature = "fbx", feature = "gltf", test))]
 impl Writer {
     fn new(limit: usize) -> Self {
         Self {
@@ -938,10 +1043,11 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MaterialRecipe, PREBUILT_MODEL_MAX_BYTES, PreparedMesh, PreparedModel, TextureReference,
-        decode, decode_with_limits, encode, encode_with_limit, is_prebuilt_model,
+        AlphaRecipe, MaterialRecipe, PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION,
+        PreparedMesh, PreparedModel, TextureReference, decode, decode_with_limits, encode,
+        encode_with_limit, is_prebuilt_model,
     };
-    use crate::{ModelMarker, ModelVertex};
+    use crate::{ModelAlphaMode, ModelMarker, ModelVertex};
 
     fn skeleton_node(
         name: &str,
@@ -963,6 +1069,7 @@ mod tests {
 
     fn model() -> PreparedModel {
         PreparedModel {
+            lods: Vec::new(),
             texture_references: vec![TextureReference::Embedded {
                 name: "texture.png".to_owned(),
                 png: vec![1, 2, 3],
@@ -991,6 +1098,8 @@ mod tests {
                     emissive_source: None,
                     occlusion_source: None,
                     opacity_source: None,
+                    normal_scale: 1.0,
+                    alpha: AlphaRecipe::Auto,
                 },
             }]),
             skeleton: None,
@@ -1061,14 +1170,64 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_normal_scale_and_every_alpha_mode() {
+        for alpha in [
+            AlphaRecipe::Auto,
+            AlphaRecipe::Explicit(ModelAlphaMode::Opaque),
+            AlphaRecipe::Explicit(ModelAlphaMode::Blend),
+            AlphaRecipe::Explicit(ModelAlphaMode::Mask { cutoff: 0.25 }),
+        ] {
+            let mut input = model();
+            let material = &mut input.meshes.as_mut().unwrap()[0].material;
+            material.normal_scale = -0.75;
+            material.alpha = alpha;
+            assert_eq!(decode(&encode(&input).unwrap()).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn embedded_parts_round_trip_and_invalid_streams_fail() {
+        let mut input = model_with_skeleton_skin_and_clips();
+        let mesh = &mut input.meshes.as_mut().unwrap()[0];
+        mesh.indices.extend([0, 0, 0]);
+        input.lods.push(crate::ModelLod {
+            screen_size: 0.3,
+            parts: vec![vec![0, 0, 0]],
+        });
+        let mut bytes = encode(&input).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), input);
+        let last = bytes.len() - 4;
+        bytes[last..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode(&bytes).is_err());
+        input.lods[0].parts[0][2] = u32::MAX;
+        assert!(encode(&input).is_err());
+        input.lods[0].parts.clear();
+        assert!(encode(&input).is_err());
+    }
+
+    #[test]
+    fn rejects_an_unknown_alpha_mode() {
+        let mut bytes = encode(&model()).unwrap();
+        // After the material: skeleton flag, animation count, stack flag, clip count and LOD count.
+        let alpha = bytes.len() - (1 + 4 + 1 + 4 + 4) - 1;
+        assert_eq!(bytes[alpha], 0);
+        bytes[alpha] = 9;
+        assert!(decode(&bytes).unwrap_err().contains("режим альфы"));
+    }
+
+    #[test]
     fn rejects_wrong_magic_stale_version_truncation_and_trailing_bytes() {
         let bytes = encode(&model()).unwrap();
         let mut foreign = bytes.clone();
         foreign[0] = b'X';
         assert!(decode(&foreign).unwrap_err().contains("сигнатура"));
-        let mut stale = bytes.clone();
-        stale[8..12].copy_from_slice(&0_u32.to_le_bytes());
-        assert!(decode(&stale).unwrap_err().contains("формата v0"));
+        for version in [0, PREBUILT_MODEL_VERSION - 1, PREBUILT_MODEL_VERSION + 1] {
+            let mut other = bytes.clone();
+            other[8..12].copy_from_slice(&version.to_le_bytes());
+            let error = decode(&other).unwrap_err();
+            assert!(error.contains(&format!("формата v{version}")), "{error}");
+            assert!(error.contains("пересоберите релиз"), "{error}");
+        }
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
         let mut trailing = bytes;
         trailing.push(0);

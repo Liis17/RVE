@@ -1,4 +1,5 @@
-use super::AntiAliasing;
+use super::{AntiAliasing, multiply_4x4};
+use engine_core::position::ViewOrigin;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Extent {
@@ -17,7 +18,10 @@ pub(super) struct TemporalKey {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct TemporalPlan {
     pub key: TemporalKey,
+    /// Точка отсчёта текущего кадра.
+    pub origin: ViewOrigin,
     pub current_view_projection: [[f32; 4]; 4],
+    /// Матрица прошлого кадра для позиций, заданных от `origin`.
     pub previous_view_projection: [[f32; 4]; 4],
     pub jitter_pixels: [f32; 2],
     pub jitter_ndc: [f32; 2],
@@ -34,7 +38,8 @@ pub(super) struct TemporalPlan {
 #[derive(Default)]
 pub(super) struct TemporalState {
     key: Option<TemporalKey>,
-    previous_view_projection: Option<[[f32; 4]; 4]>,
+    /// Матрица отправленного кадра без поправок и её точка отсчёта.
+    previous_view_projection: Option<(ViewOrigin, [[f32; 4]; 4])>,
     history_valid: bool,
     missed: bool,
     phase_index: u32,
@@ -45,16 +50,21 @@ impl TemporalState {
     pub fn plan(
         &self,
         key: TemporalKey,
+        origin: ViewOrigin,
         current_view_projection: [[f32; 4]; 4],
         explicit_reset: bool,
     ) -> TemporalPlan {
+        // Абсолютный и точный режимы несравнимы, смена сектора — обычное движение камеры.
+        let previous = self
+            .previous_view_projection
+            .and_then(|(previous, matrix)| rebase_view_projection(matrix, previous, origin));
         let temporal = key.anti_aliasing.is_temporal();
         let phase_count = phase_count(key.render_extent, key.output_extent);
         let reset_history = explicit_reset
             || self.missed
             || !self.history_valid
             || self.key != Some(key)
-            || self.previous_view_projection.is_none();
+            || previous.is_none();
         let phase_index = if reset_history {
             0
         } else {
@@ -79,12 +89,12 @@ impl TemporalState {
 
         TemporalPlan {
             key,
+            origin,
             current_view_projection,
             previous_view_projection: if reset_history || !temporal {
                 current_view_projection
             } else {
-                self.previous_view_projection
-                    .unwrap_or(current_view_projection)
+                previous.unwrap_or(current_view_projection)
             },
             jitter_pixels,
             jitter_ndc,
@@ -102,7 +112,7 @@ impl TemporalState {
     /// Advances phase, view matrix, and history only after a successful queue submission.
     pub fn submitted(&mut self, plan: TemporalPlan) {
         self.key = Some(plan.key);
-        self.previous_view_projection = Some(plan.current_view_projection);
+        self.previous_view_projection = Some((plan.origin, plan.current_view_projection));
         self.missed = false;
         if plan.key.anti_aliasing.is_temporal() {
             self.history_valid = true;
@@ -122,6 +132,25 @@ impl TemporalState {
         self.phase_index = 0;
         self.next_history = 0;
     }
+}
+
+/// Матрица прошлого кадра для позиций от точки отсчёта `now`: `VP · T(now − previous)`.
+pub(super) fn rebase_view_projection(
+    matrix: [[f32; 4]; 4],
+    previous: ViewOrigin,
+    now: ViewOrigin,
+) -> Option<[[f32; 4]; 4]> {
+    let [x, y, z] = now.offset_from(previous)?.map(|meters| meters as f32);
+    if [x, y, z] == [0.0; 3] {
+        return Some(matrix);
+    }
+    let shift = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [x, y, z, 1.0],
+    ];
+    Some(multiply_4x4(matrix, shift))
 }
 
 pub(super) fn phase_count(render: Extent, output: Extent) -> u32 {
@@ -173,6 +202,7 @@ fn motion_vector(current_clip: [f32; 4], previous_clip: [f32; 4]) -> [f32; 2] {
 mod tests {
     use super::{Extent, TemporalKey, TemporalState, halton, jitter_pixels, phase_count};
     use crate::AntiAliasing;
+    use engine_core::position::ViewOrigin;
 
     const IDENTITY: [[f32; 4]; 4] = [
         [1.0, 0.0, 0.0, 0.0],
@@ -401,6 +431,7 @@ mod tests {
 
         let plan = TemporalState::default().plan(
             key([640, 360], [1280, 720], AntiAliasing::Taa),
+            ViewOrigin::Absolute,
             IDENTITY,
             false,
         );
@@ -438,7 +469,7 @@ mod tests {
     fn only_successfully_submitted_frames_advance_history_and_phase() {
         let key = key([640, 360], [1280, 720], AntiAliasing::Taa);
         let mut state = TemporalState::default();
-        let first = state.plan(key, IDENTITY, false);
+        let first = state.plan(key, ViewOrigin::Absolute, IDENTITY, false);
         assert!(first.reset_history);
         assert!(!first.history_valid);
         assert_eq!(first.phase_index, 0);
@@ -447,14 +478,14 @@ mod tests {
 
         let mut moved = IDENTITY;
         moved[3][0] = 2.0;
-        let second = state.plan(key, moved, false);
+        let second = state.plan(key, ViewOrigin::Absolute, moved, false);
         assert!(second.history_valid);
         assert_eq!(second.previous_view_projection, IDENTITY);
         assert_eq!(second.phase_index, 1);
         assert_eq!((second.read_history, second.write_history), (0, 1));
         // A failed submission does not commit the current VP or advance the phase.
         state.missed();
-        let retry = state.plan(key, moved, false);
+        let retry = state.plan(key, ViewOrigin::Absolute, moved, false);
         assert!(retry.reset_history);
         assert!(!retry.history_valid);
         assert_eq!(retry.phase_index, 0);
@@ -465,20 +496,40 @@ mod tests {
     fn extent_antialiasing_debug_and_explicit_changes_reset_history() {
         let mut state = TemporalState::default();
         let original = key([640, 360], [1280, 720], AntiAliasing::Taa);
-        state.submitted(state.plan(original, IDENTITY, false));
-        assert!(!state.plan(original, IDENTITY, false).reset_history);
+        state.submitted(state.plan(original, ViewOrigin::Absolute, IDENTITY, false));
+        assert!(
+            !state
+                .plan(original, ViewOrigin::Absolute, IDENTITY, false)
+                .reset_history
+        );
 
         let changed_extent = key([800, 450], [1280, 720], AntiAliasing::Taa);
-        assert!(state.plan(changed_extent, IDENTITY, false).reset_history);
+        assert!(
+            state
+                .plan(changed_extent, ViewOrigin::Absolute, IDENTITY, false)
+                .reset_history
+        );
         let changed_aa = key([640, 360], [1280, 720], AntiAliasing::Fxaa);
-        assert!(state.plan(changed_aa, IDENTITY, false).reset_history);
+        assert!(
+            state
+                .plan(changed_aa, ViewOrigin::Absolute, IDENTITY, false)
+                .reset_history
+        );
         let mut changed_debug = original;
         changed_debug.debug_view = 2;
-        assert!(state.plan(changed_debug, IDENTITY, false).reset_history);
-        assert!(state.plan(original, IDENTITY, true).reset_history);
+        assert!(
+            state
+                .plan(changed_debug, ViewOrigin::Absolute, IDENTITY, false)
+                .reset_history
+        );
+        assert!(
+            state
+                .plan(original, ViewOrigin::Absolute, IDENTITY, true)
+                .reset_history
+        );
 
-        state.submitted(state.plan(changed_aa, IDENTITY, false));
-        let next = state.plan(changed_aa, IDENTITY, false);
+        state.submitted(state.plan(changed_aa, ViewOrigin::Absolute, IDENTITY, false));
+        let next = state.plan(changed_aa, ViewOrigin::Absolute, IDENTITY, false);
         assert!(!next.history_valid);
         assert_eq!(next.jitter_pixels, [0.0; 2]);
         assert_eq!(next.lod_bias, 0.0);
@@ -488,12 +539,12 @@ mod tests {
     fn missed_view_invalidates_history_without_advancing_previous_camera() {
         let mut state = TemporalState::default();
         let key = key([640, 360], [1280, 720], AntiAliasing::Taa);
-        state.submitted(state.plan(key, IDENTITY, false));
-        let before_miss = state.plan(key, IDENTITY, false);
+        state.submitted(state.plan(key, ViewOrigin::Absolute, IDENTITY, false));
+        let before_miss = state.plan(key, ViewOrigin::Absolute, IDENTITY, false);
         let mut new_camera = IDENTITY;
         new_camera[3][1] = 5.0;
         state.missed();
-        let after_miss = state.plan(key, new_camera, false);
+        let after_miss = state.plan(key, ViewOrigin::Absolute, new_camera, false);
         assert!(after_miss.reset_history);
         assert_eq!(after_miss.previous_view_projection, new_camera);
         assert_eq!(before_miss.phase_index, 1);

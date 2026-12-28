@@ -1,0 +1,184 @@
+[[assets]]
+path = "/models/shared-cube.fbx"
+
+[[assets]]
+path = "/cameras/default.camerasettings"
+
+[[assets]]
+path = "/scripts/joint_break.lua"
+
+# Модель shared-cube.fbx занимает диапазон [-1, 1], поэтому якоря и half_extents заданы в долях
+# полуразмера, который задаёт scale. Расстояния distance и spring — метры мира.
+
+[[objects]]
+id = "camera"
+name = "Camera"
+[objects.transform]
+position = [0.0, 3.0, 13.0]
+[objects.camera]
+settings = "/cameras/default.camerasettings"
+
+[[objects]]
+id = "sun"
+name = "Directional Light"
+[objects.transform]
+rotation = [-35.0, 30.0, 0.0]
+[objects.directional_light]
+color = [1.0, 0.95, 0.82]
+ambient = [0.18, 0.18, 0.2]
+shadows = true
+shadow_distance = 40.0
+shadow_cascades = 3
+
+[[objects]]
+id = "floor"
+name = "Floor"
+[objects.transform]
+position = [0.0, -0.25, 0.0]
+scale = [10.0, 0.25, 5.0]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+# Маятник: якорь в мире на 2 м выше и на 1 м левее груза.
+[[objects]]
+id = "pendulum"
+name = "Ball Socket Pendulum"
+[objects.transform]
+position = [-5.0, 2.5, 0.0]
+scale = [0.25, 0.25, 0.25]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.mesh_renderer.material]
+base_color = [0.85, 0.45, 0.2]
+roughness = 0.7
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+angular_damping = 0.0
+[objects.joint]
+kind = "ball_socket"
+anchor = [-4.0, 8.0, 0.0]
+
+# Дверь с мотором, который доводит её до предела.
+[[objects]]
+id = "door-post"
+name = "Door Post"
+[objects.transform]
+position = [-2.9, 1.0, 0.0]
+scale = [0.1, 1.0, 0.1]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+
+[[objects]]
+id = "door"
+name = "Hinge Door"
+[objects.transform]
+position = [-2.0, 1.05, 0.0]
+scale = [0.75, 0.9, 0.05]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.mesh_renderer.material]
+base_color = [0.45, 0.3, 0.18]
+roughness = 0.7
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 5.0
+[objects.joint]
+kind = "hinge"
+connected = "door-post"
+anchor = [-1.0, 0.0, 0.0]
+axis = [0.0, 1.0, 0.0]
+limits_deg = [0.0, 100.0]
+motor_speed_deg = 30.0
+motor_max_torque = 4.0
+
+# Груз на пружине.
+[[objects]]
+id = "spring-weight"
+name = "Spring Weight"
+[objects.transform]
+position = [0.5, 2.0, 0.0]
+scale = [0.3, 0.3, 0.3]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.mesh_renderer.material]
+base_color = [0.3, 0.6, 0.85]
+roughness = 0.7
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+[objects.joint]
+kind = "spring"
+anchor = [0.0, 1.0, 0.0]
+connected_anchor = [0.5, 4.0, 0.0]
+rest_length = 1.0
+stiffness = 40.0
+damping = 0.5
+
+# Фонарь на тросе: distance ограничивает только наибольшую длину.
+[[objects]]
+id = "lantern"
+name = "Distance Lantern"
+[objects.transform]
+position = [2.5, 3.0, 0.0]
+scale = [0.2, 0.3, 0.2]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.mesh_renderer.material]
+base_color = [0.95, 0.85, 0.35]
+roughness = 0.7
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+[objects.joint]
+kind = "distance"
+anchor = [0.0, 1.0, 0.0]
+connected_anchor = [3.5, 4.5, 0.0]
+min_distance = 0.0
+max_distance = 2.0
+
+# Полка держит свой вес (около 20 Н), но рвёт соединение под упавшим ящиком.
+[[objects]]
+id = "shelf"
+name = "Breakable Shelf"
+[objects.transform]
+position = [6.0, 2.0, 0.0]
+scale = [1.0, 0.1, 0.5]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.mesh_renderer.material]
+base_color = [0.6, 0.25, 0.25]
+roughness = 0.7
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 2.0
+[objects.joint]
+kind = "fixed"
+break_force = 80.0
+[[objects.lite_scripts]]
+path = "/scripts/joint_break.lua"
+
+[[objects]]
+id = "heavy-crate"
+name = "Heavy Crate"
+[objects.transform]
+position = [6.0, 4.5, 0.0]
+scale = [0.3, 0.3, 0.3]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 10.0

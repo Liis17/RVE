@@ -324,7 +324,7 @@ pub(crate) fn record_scene(
         .and(target.occlusion.as_ref())
         .and_then(OcclusionTarget::visible_buffer);
     if scene.depth_prepass {
-        if let (Some(pipelines), Some(occlusion)) = (occlusion_pipelines, target.occlusion.as_ref())
+        if let (Some(pipelines), Some(occlusion)) = (occlusion_pipelines, target.occlusion.as_mut())
         {
             occlusion::record_early(
                 device,
@@ -470,13 +470,31 @@ pub(crate) fn record_scene(
                 stencil: 0,
             },
         });
+    let mrt;
+    let attachments = if scene.ssr.is_some() {
+        let [normal, factor, fallback] = target
+            .ssr
+            .as_ref()
+            .unwrap()
+            .attachments(device, command_buffer);
+        mrt = [
+            color_attachment[0],
+            color_attachment[1],
+            normal,
+            factor,
+            fallback,
+        ];
+        &mrt[..]
+    } else {
+        &color_attachment[..]
+    };
     let rendering_info = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: render_extent,
         })
         .layer_count(1)
-        .color_attachments(&color_attachment)
+        .color_attachments(attachments)
         .depth_attachment(&depth_attachment);
     // SAFETY: the dynamic-rendering attachment view covers the configured render extent.
     unsafe { device.cmd_begin_rendering(command_buffer, &rendering_info) };
@@ -505,7 +523,21 @@ pub(crate) fn record_scene(
             GpuPass::FoliageDraw
         },
     );
-    if scene.skybox && scene.debug_view != DebugView::Overdraw {
+    // SSR ignores background depth. Resolve before mesh particles overwrite depth
+    // without writing the material attachments, preserving the GPU timestamp order.
+    if let Some(view) = scene.ssr {
+        view.record(
+            device,
+            command_buffer,
+            target,
+            render_extent,
+            scene.temporal_plan.jitter_ndc,
+        );
+    }
+    record_mesh_particles(device, command_buffer, target, render_extent, scene);
+    if let Some(skybox) = scene.skybox
+        && scene.debug_view != DebugView::Overdraw
+    {
         pipeline_barrier(
             device,
             command_buffer,
@@ -576,11 +608,17 @@ pub(crate) fn record_scene(
             .depth_attachment(&depth_attachment);
         // SAFETY: skybox loads the preceding scene attachments and does not write depth.
         unsafe { device.cmd_begin_rendering(command_buffer, &rendering_info) };
-        record_skybox(device, command_buffer, render_extent, scene);
+        record_skybox(device, command_buffer, render_extent, scene, skybox);
         // SAFETY: this matches the preceding dynamic-rendering begin call.
         unsafe { device.cmd_end_rendering(command_buffer) };
         mark_pass(device, command_buffer, scene.timestamps, GpuPass::Skybox);
     }
+    // Цвет и velocity остаются в attachment layout между тремя проходами прозрачного блока.
+    let ribbons = |group| {
+        scene.debug_view != DebugView::Overdraw
+            && record_ribbons(device, command_buffer, target, render_extent, scene, group)
+    };
+    let mut transparent = ribbons(RibbonGroup::Surface);
     if scene.debug_view != DebugView::Overdraw && has_transparent_draws(scene) {
         let color_to_blend = vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
@@ -666,6 +704,10 @@ pub(crate) fn record_scene(
         );
         // SAFETY: this matches the preceding transparent cmd_begin_rendering call.
         unsafe { device.cmd_end_rendering(command_buffer) };
+        transparent = true;
+    }
+    transparent |= ribbons(RibbonGroup::Blade);
+    if transparent {
         mark_pass(
             device,
             command_buffer,
@@ -899,6 +941,7 @@ pub(crate) fn record_skybox(
     command_buffer: vk::CommandBuffer,
     render_extent: vk::Extent2D,
     scene: &ScenePass<'_>,
+    skybox: vk::DescriptorSet,
 ) {
     let viewport = [scene_viewport(render_extent)];
     let scissor = [vk::Rect2D {
@@ -927,7 +970,7 @@ pub(crate) fn record_skybox(
             vk::PipelineBindPoint::GRAPHICS,
             scene.pipeline_layout,
             2,
-            &[scene.environment_set],
+            &[skybox],
             &[],
         );
         device.cmd_draw(command_buffer, 3, 1, 0, 0);
@@ -983,6 +1026,6 @@ pub(crate) fn prepare_occlusion(
         meshes
             .get(draw.mesh.0)?
             .as_ref()
-            .map(|mesh| (mesh.index_count, mesh.bounds))
+            .map(|mesh| (mesh.index_range(draw.mesh_lod).1, mesh.bounds))
     })
 }

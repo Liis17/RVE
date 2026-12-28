@@ -26,9 +26,9 @@ fn setup(shared: bool) -> (World, PhysicsSceneSync) {
     (w, sync)
 }
 
-fn p(x: f32) -> Pose {
-    Pose {
-        position: Vec3::new(x, -x, x * 0.5),
+fn p(x: f32) -> ExactPose {
+    ExactPose {
+        position: Vec3::new(x, -x, x * 0.5).into(),
         rotation: Quat::from_euler(EulerRot::YXZ, 0.734 * x, 0.9, 0.2) * 2.0,
     }
 }
@@ -50,9 +50,9 @@ fn compare_caches(a: &World, b: &World) {
 
 #[test]
 fn batch_matches_scalar_including_failure_prefix_aliases_and_next_commands() {
-    let bad = Pose {
+    let bad = ExactPose {
         rotation: Quat::from_xyzw(0., 0., 0., 0.),
-        ..Pose::IDENTITY
+        ..ExactPose::IDENTITY
     };
     for shared in [false, true] {
         for input in [
@@ -85,7 +85,7 @@ fn batch_matches_scalar_including_failure_prefix_aliases_and_next_commands() {
                 };
                 let bind = sb.bindings[i];
                 if bind.kind == BodyKind::Dynamic {
-                    b.set_root_pose(bind.object, p.position, p.rotation)
+                    b.set_root_pose(bind.object, p.position.to_vec3(), p.rotation)
                         .map_err(|_| PhysicsSceneSyncError::MissingObject(bind.object))?;
                     sb.last_synced[i] = world_pose(&b, bind.object)?;
                 }
@@ -104,9 +104,9 @@ fn batch_matches_scalar_including_failure_prefix_aliases_and_next_commands() {
 
 #[test]
 fn each_call_rotates_removed_bodies_once_even_if_no_pose_is_accepted() {
-    let bad = Pose {
-        position: Vec3::NAN,
-        ..Pose::IDENTITY
+    let bad = ExactPose {
+        position: Vec3::NAN.into(),
+        ..ExactPose::IDENTITY
     };
     for input in [
         vec![],
@@ -141,7 +141,10 @@ fn stale_bound_handle_stops_updates_after_the_valid_prefix() {
         Err(PhysicsSceneSyncError::MissingObject(stale))
     );
     let h = w.handle("a").unwrap();
-    assert_eq!(w.world_matrix(h).unwrap().w_axis.truncate(), p(1.).position);
+    assert_eq!(
+        w.world_matrix(h).unwrap().w_axis.truncate(),
+        p(1.).position.to_vec3()
+    );
     assert_eq!(sync.last_synced[0], world_pose(&w, h).unwrap());
 }
 
@@ -153,10 +156,10 @@ fn simulation_and_interpolated_frames_match_the_scalar_path_then_restore() {
         let v = p(x);
         (
             BodyHandle(x as u64),
-            Pose::new(v.position, v.rotation).unwrap(),
+            ExactPose::new(v.position, v.rotation).unwrap(),
         )
     });
-    let prev = [Pose::IDENTITY; 2];
+    let prev = [ExactPose::IDENTITY; 2];
     for &entry in &poses {
         reference
             .apply_physics_poses(&mut scalar, &[entry])
@@ -178,14 +181,14 @@ fn simulation_and_interpolated_frames_match_the_scalar_path_then_restore() {
     let a = w.handle("a").unwrap();
     assert_eq!(
         w.world_matrix(a).unwrap().w_axis.truncate(),
-        poses[0].1.position * 0.5
+        poses[0].1.position.to_vec3() * 0.5
     );
     reference.restore_physics_poses(&mut scalar);
     sync.restore_physics_poses(&mut w);
     compare_caches(&w, &scalar);
     assert_eq!(
         w.world_matrix(a).unwrap().w_axis.truncate(),
-        poses[0].1.position
+        poses[0].1.position.to_vec3()
     );
     assert!(sync.sync_world_commands(&mut w).unwrap().is_empty());
 }

@@ -4,7 +4,7 @@ The player integrates dynamic bodies at a fixed frequency. A static collider can
 
 ## Concepts
 
-Distances are in metres, time in seconds and Y points up. The simulation accumulates elapsed time and takes up to the configured number of steps per update. Rendering interpolates dynamic poses between steps. Fast dynamic bodies automatically use continuous collision detection for translation. Resting groups of bodies can sleep together.
+Distances are in metres, time in seconds and Y points up. The simulation accumulates elapsed time and takes up to the configured number of steps per update. Rendering interpolates dynamic poses between steps. Dynamic bodies default to automatic continuous collision detection. Resting groups of bodies connected by contacts or [joints](joints.md) can sleep together.
 
 ## Reference
 
@@ -77,6 +77,10 @@ In `[objects.collider]` choose `shape` from the following table. Dimensions are 
 | `lock_rotation` | boolean | false | Prevent rotation |
 
 A collider alone is static. Adding `[objects.rigid_body]` requires a collider. Its `kind` defaults to `dynamic` (simulation owns motion, no parent allowed). Use `static` for fixed scenery or `kinematic` for a moving platform driven by transforms. `mass` defaults to 1 and must be positive. Nonnegative `linear_damping` and `angular_damping` default to 0 and 0.05. `gravity_scale` multiplies acceleration (default 1). `lock_rotation` defaults to false.
+
+### Joint
+
+Use `[objects.joint]` to tie the body to another object or to the world. See [Joints](joints.md) for all fields, scripts and events.
 
 ### Character controller
 
@@ -242,6 +246,35 @@ Nonuniform scaling uses the largest absolute axis for a sphere and the larger ab
 
 A prefab collider override replaces the whole component. Include the material again if it should survive the override. For a hollow or concave environment use a static triangle mesh. A convex hull fills recesses.
 
+## Large worlds
+
+Bodies, joints, characters, contacts and queries keep centimetres up to 10,000 km from the origin. Place objects there with [precise positions](../scenes/scene-files.md#precise-positions). Several distant areas can be simulated at once, independently of the camera. Script functions still take and return 32-bit coordinates, about 1 metre apart at that distance: use relative calls such as character movement, velocities and impulses there.
+
+A dynamic body that leaves the supported coordinate range, about 2.2 × 10¹² metres from the origin, is switched off together with its joints and a warning is written once. Its object stays at the last valid position. Moving the object back creates the body again at rest. Joints broken earlier stay broken.
+
 ## See also
 
 [Movement, queries and contacts](scripting.md)
+
+## Continuous collision detection
+
+Only a dynamic body can request a sweep. With `auto`, the relative linear travel plus the two angular travel bounds must exceed half the smallest local half-extent of the requesting collider. This is the default for existing scenes, which can now get additional collisions and trigger events. With `on`, any relative motion qualifies. With `off`, the body still participates in discrete contacts and can be hit by another body's sweep. Static and kinematic bodies retain their setting when changing kind.
+
+For a projectile that must detect slow moving doors too, set the mode on its prefab.
+
+```toml
+[[objects]]
+id = "projectile"
+[objects.collider]
+shape = "sphere"
+radius = 0.05
+[objects.rigid_body]
+ccd = "on"
+gravity_scale = 0.0
+```
+
+The world advances to each earliest impact and solves the affected contact and joint islands within the same fixed step. The remaining motion uses the new velocities. Layer masks and connected-body exclusions still apply. Triggers report entry and exit along the travelled path without blocking it. Two triggers ignore each other.
+
+Simultaneous triangles of one mesh can contribute different contact normals to the same solver pass. Rotating triggers use adaptive distance and penetration checks to separate intervals, including exit and re-entry within a step. Very short grazing intervals within the numerical tolerance can merge.
+
+The solver handles up to eight impact groups per step. At that limit, on incomplete broadphase searches, or when a mesh or numerical limit prevents verification, potentially affected bodies and connected moving targets stay at the last verified pose. Only the eight-group limit stops all pending impacts. A local failure holds the affected trajectories for the rest of the step while independent impacts and trigger crossings still run. Repeated sweeps, impact updates and the final kinematic pair update share a comparison budget. Unchecked pairs retain their previous state until verified. Overlapping bounds may conservatively stop more bodies than the actual contacts would require. The fixed callback count and network packet layouts are unchanged. Apply runtime mode changes on the authority, as the mode has no separate replication field.

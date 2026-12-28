@@ -1,0 +1,11 @@
+id = "sword-effects"
+name = "RVE Sword Effects"
+version = "1.0.0"
+start_scene = "/scenes/main.rvescene"
+
+[[scenes]]
+path = "/scenes/main.rvescene"
+enabled = true
+
+[layers]
+names = ["Default", "UI", "Floor"]

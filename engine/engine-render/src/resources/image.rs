@@ -592,7 +592,7 @@ fn box_axis_weights(source: u32, destination: u32) -> Vec<Vec<(usize, f32)>> {
                     let cell_end = cell_start + destination;
                     let overlap = end.min(cell_end).saturating_sub(start.max(cell_start));
                     (overlap > 0)
-                        .then(|| (cell as usize, (overlap as f64 / destination as f64) as f32))
+                        .then_some((cell as usize, (overlap as f64 / destination as f64) as f32))
                 })
                 .collect()
         })

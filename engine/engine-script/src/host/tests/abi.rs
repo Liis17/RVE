@@ -99,8 +99,11 @@ fn animation_marker_probe_factory(_: &Params) -> Result<Box<dyn Script>, String>
 impl Script for AnimationMarkerProbe {
     fn on_animation_marker(&mut self, ctx: &mut Context<'_>, marker: &rve_sdk::AnimationMarker) {
         ctx.log_info(format!(
-            "marker {} {} {}",
-            marker.marker, marker.motion, marker.clip
+            "marker {} {} {} at {}",
+            marker.marker,
+            marker.motion,
+            marker.clip,
+            ctx.time().frame
         ));
     }
 
@@ -708,6 +711,8 @@ impl Script for Probe {
         contact: CollisionContact,
     ) {
         let id = other.id(ctx).expect("physics event object is readable");
+        let point = ctx.physics().contact_point64().unwrap();
+        assert!((point[0] - 10_000_000.01).abs() < 0.00002);
         ctx.log_info(format!(
             "abi collision:{id}:{}:{}",
             contact.point[0], contact.normal[0]
@@ -926,6 +931,7 @@ impl Script for SpawnDriver {
             0 => {
                 let options = rve_sdk::SpawnOptions::new()
                     .position([1.0, 0.0, 0.0])
+                    .position64([10_000_000.01, -10_000_000.01, 512.01])
                     .id("bolt")
                     .name("Bolt");
                 let bolt = ctx.spawn("prefabs/bolt.rveprefab", &options);
@@ -1365,19 +1371,20 @@ fn rust_guest_receives_animation_marker_fields() {
     let library = library();
     let mut host = load_host(&world, &library);
     let camera = world.handle("camera").unwrap();
-    host.queue_animation_markers(
-        &world,
-        [(
-            camera,
-            "walk".to_owned(),
-            "walk.fbx".to_owned(),
-            "footstep".to_owned(),
-        )],
+    host.update_frame_with_animation(
+        &mut world,
+        crate::ScriptFrameTime {
+            frame: 7,
+            ..Default::default()
+        },
+        |_, _| vec![(camera, "walk".into(), "walk.fbx".into(), "footstep".into())],
     );
-
-    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
-
-    assert_eq!(message_list(&mut host), ["marker footstep walk walk.fbx"]);
+    assert_eq!(
+        message_list(&mut host),
+        ["marker footstep walk walk.fbx at 7"]
+    );
+    host.update(&mut world, 0.0, ScriptTime::default());
+    assert!(message_list(&mut host).is_empty());
 }
 
 #[test]
@@ -1574,7 +1581,9 @@ id = "second"
     host.queue_physics_events([engine_physics::PhysicsEvent::CollisionEnter {
         first: engine_physics::BodyHandle(101),
         second: engine_physics::BodyHandle(102),
-        point: glam::Vec3::X,
+        point: engine_scene::WorldPosition::from_meters([10_000_000.01, 0., 0.])
+            .unwrap()
+            .into(),
         normal: glam::Vec3::X,
     }]);
 
@@ -1590,7 +1599,7 @@ id = "second"
     assert!(
         message_list(&mut host)
             .iter()
-            .any(|message| message == "abi collision:second:1:1")
+            .any(|message| message == "abi collision:second:10000000:1")
     );
 }
 
@@ -1836,7 +1845,7 @@ name = "AudioProbe"
             ..
         } => {
             assert_eq!(path.as_str(), "audio/hum.wav");
-            assert_eq!(params.position, Some([1.0, 0.0, 0.0]));
+            assert_eq!(params.position, Some([1.0, 0.0, 0.0].into()));
             *voice
         }
         other => panic!("ожидался PlayClip: {other:?}"),
@@ -3209,6 +3218,7 @@ fn null_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3239,6 +3249,7 @@ fn null_name_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3270,6 +3281,7 @@ fn invalid_utf8_name_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3681,6 +3693,7 @@ fn error_message_module() -> &'static RveModule {
             on_timer: None,
             set_property: None,
             animation_marker: None,
+            joint_break: None,
         },
         RveScriptDesc {
             name: RveStr::from_static("ErrorObserver"),
@@ -3703,6 +3716,7 @@ fn error_message_module() -> &'static RveModule {
             on_timer: None,
             set_property: None,
             animation_marker: None,
+            joint_break: None,
         },
     ];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
@@ -3741,6 +3755,7 @@ fn set_local_during_create_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3768,6 +3783,7 @@ fn poisoned_create_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -4424,6 +4440,7 @@ fn module_with_params(params: &'static [rve_sdk::abi::RveParamDesc]) -> RveModul
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }]));
     RveModule::new(scripts)
 }
@@ -4511,6 +4528,7 @@ fn malformed_parameter_tables_are_rejected() {
             on_timer: None,
             set_property: None,
             animation_marker: None,
+            joint_break: None,
         }]));
         module.scripts = scripts.as_ptr();
         module
@@ -4597,6 +4615,10 @@ fn abi_spawn_is_pending_then_applied_and_starts_before_messages() {
     assert!(
         world.handle("bolt").is_some(),
         "applied at the end of the phase"
+    );
+    assert_eq!(
+        world.exact_local_position(world.handle("bolt").unwrap()),
+        engine_scene::WorldPosition::from_meters([10_000_000.01, -10_000_000.01, 512.01])
     );
     assert_eq!(
         info_messages(&mut host),
@@ -4755,6 +4777,7 @@ fn raw_module(create: RveCreateFn, update: RveUpdateFn) -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }]));
     Box::leak(Box::new(RveModule::new(scripts)))
 }
@@ -7181,7 +7204,7 @@ impl Script for WindProbe {
 #[test]
 fn abi34_wind_read_partial_update_and_atomic_validation() {
     let _guard = test_lock();
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     let mut world = world("[[objects]]\nid='wind'\n[[objects.heavy_scripts]]\nname='WindProbe'");
     let library = library();
     let mut host = load_host(&world, &library);

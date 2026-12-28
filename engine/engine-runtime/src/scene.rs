@@ -1,12 +1,14 @@
+mod decals;
 mod foliage;
 use crate::game_ui::{PreparedUi, UiImageData, load_ui};
 use crate::pipeline::{GpuSceneTable, SkinLevel, TerrainResourceKey};
 use crate::prefabs::LoadError;
+pub(crate) use decals::DecalSource;
 use engine_animation::PaletteRemap;
-use engine_assets::{
-    Assets, Model, ModelAlphaMode, ModelAnimation, ModelMaterial, ModelSkin, TextureData,
-};
+use engine_assets::lit::{LitMap, LitTexture, SLOTS};
+use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
+use engine_nav::NavMap;
 use engine_physics::{
     ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsSceneDesc, PhysicsSceneSync, ShapeCache,
     StepDriver,
@@ -14,23 +16,26 @@ use engine_physics::{
 use engine_project::PhysicsSettings;
 use engine_render::{
     AlphaMode, EnvironmentSource, Material, MaterialId, MeshId, NormalMipChain,
-    ParticleEmitterDesc, RenderError, Renderer, ShaderId, SkinVertex, SurfaceLighting,
-    SurfaceProperty, SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TerrainId,
-    TextureColorSpace, TextureId, TextureRole, Vertex,
+    ParticleEmitterDesc, RenderError, Renderer, ShaderId, SurfaceLighting, SurfaceProperty,
+    SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TerrainId, TextureColorSpace,
+    TextureId, TextureRole, TreeSurface,
 };
-use engine_resources::{ResourceErrorKind, ResourceHandle};
+use engine_resources::{ResourceErrorKind, ResourceHandle, SourceMode};
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, MIX_SNAPSHOT_EXTENSION,
-    MaterialAlphaMode, MaterialAsset, MaterialOverride, MeshRenderer, ObjectHandle,
-    ParticleEmitterComponent, PrefabTemplate, SceneDocument, SceneError, ShaderAsset,
+    AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, LodMode, LodSphere,
+    MIX_SNAPSHOT_EXTENSION, MaterialAlphaMode, MaterialAsset, MaterialOverride, MeshRenderer,
+    ObjectHandle, ParticleEmitterComponent, PrefabTemplate, SceneDocument, SceneError, ShaderAsset,
     ShaderColorSpace, ShaderLighting, ShaderPropertyKind, SoundEventCatalog, TextureFallback,
-    World, expand,
+    World, expand, precision_warnings,
 };
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
+use engine_scene_render::billboard::Billboard;
 use engine_scene_render::particle_emitter_desc;
+use engine_scene_render::ribbon::RibbonMaterials;
 use engine_scene_render::{
-    TerrainImage, TerrainLayerImages, TerrainLayerMaps, terrain_chunk_data, terrain_layer_maps,
+    TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh, create_scene_part,
+    model_alpha_mode, model_tree_surface, terrain_chunk_data, terrain_layer_maps,
     terrain_publish_group, terrain_render_desc,
 };
 use engine_script::{PrefabCatalog, PrefabKind, PrefabSpec};
@@ -47,7 +52,12 @@ const MAX_TERRAIN_CHUNKS: usize = 1024;
 /// Ресурсы одного объекта с мешом: уровни LOD (модель и текстура) и замена материала.
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectModel {
+    pub lod_thresholds: Vec<f32>,
     pub levels: Vec<(String, Option<String>)>,
+    pub leaf_collision_levels: Vec<usize>,
+    /// Сфера модели уровня 0 для выбора LOD по экранному размеру; `None` — группа не использует
+    /// этот режим или у модели нет вершин.
+    pub sphere: Option<LodSphere>,
     pub material: Option<MaterialOverride>,
     /// Per-FBX-part `.rvemat` paths; `None` retains the FBX material.
     pub material_slots: Vec<Option<String>>,
@@ -72,6 +82,12 @@ pub(crate) struct PreparedRenderAssets {
     pub particles: Vec<(ObjectHandle, ParticleSource)>,
     /// Эмиттеры быстрых префабов по пути. Элемент `i` относится к объекту шаблона `i`.
     pub prefab_particles: BTreeMap<String, Vec<Option<ParticleSource>>>,
+    pub decals: Vec<(ObjectHandle, DecalSource)>,
+    pub prefab_decals: BTreeMap<String, Vec<(usize, DecalSource)>>,
+    /// Материалы лент объектов сцены.
+    pub ribbons: Vec<(ObjectHandle, RibbonPaths)>,
+    /// Материалы лент быстрых префабов по пути, см. [`template_ribbon_paths`].
+    pub prefab_ribbons: BTreeMap<String, Vec<Option<RibbonPaths>>>,
     /// Картинки UI сцены (включая быстрые префабы) для загрузки в GPU при старте.
     pub ui_images: BTreeMap<String, Arc<UiImageData>>,
     /// Исходники `.glsl` экранных шейдеров камер по пути. Заполняются только для игрового клиента:
@@ -86,10 +102,72 @@ pub(crate) struct PreparedRenderAssets {
     pub normal_chains: NormalChains,
 }
 
+impl PreparedRenderAssets {
+    pub(crate) fn full_terrains(&self) -> HashMap<String, engine_script::TerrainSnapshot> {
+        self.terrains
+            .iter()
+            .filter_map(|(path, prepared)| {
+                let Ground::Full(terrain) = &prepared.terrain else {
+                    return None;
+                };
+                Some((
+                    path.clone(),
+                    engine_script::TerrainSnapshot::Full(terrain.clone()),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Пути `.rvemat` лент объекта: `[spline_mesh, trail_renderer]`.
+pub(crate) type RibbonPaths = [Option<String>; 2];
+
+/// `None`, если ни у одной ленты объекта нет своего материала.
+fn ribbon_paths(
+    spline_mesh: Option<&engine_scene::SplineMeshComponent>,
+    trail: Option<&engine_scene::TrailRendererComponent>,
+) -> Option<RibbonPaths> {
+    let paths = [
+        spline_mesh.and_then(|mesh| mesh.material.as_ref()),
+        trail.and_then(|trail| trail.material.as_ref()),
+    ]
+    .map(|path| path.map(|path| path.as_str().to_owned()));
+    paths.iter().any(Option::is_some).then_some(paths)
+}
+
+/// Материалы лент по объектам шаблона; пустой список, если лент с материалами нет.
+pub(crate) fn template_ribbon_paths(template: &PrefabTemplate) -> Vec<Option<RibbonPaths>> {
+    let paths = template
+        .objects()
+        .iter()
+        .map(|object| ribbon_paths(object.spline_mesh.as_ref(), object.trail_renderer.as_ref()))
+        .collect::<Vec<_>>();
+    if paths.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    paths
+}
+
+pub(crate) enum Ground {
+    Full(Arc<Terrain>),
+    Streaming(Box<crate::terrain_stream::Initial>),
+}
+
+impl Ground {
+    fn desc(&self) -> &TerrainDesc {
+        match self {
+            Self::Full(terrain) => terrain.desc(),
+            Self::Streaming(initial) => &initial.source.desc,
+        }
+    }
+}
+
 pub(crate) struct PreparedTerrain {
-    pub terrain: Terrain,
+    pub terrain: Ground,
     pub layer_maps: TerrainLayerMaps,
     pub disabled_foliage: HashSet<u8>,
+    /// Far billboards by foliage type id.
+    pub billboards: HashMap<u8, Billboard>,
 }
 
 #[derive(Default)]
@@ -111,6 +189,7 @@ pub(crate) struct PreparedMaterialAssets {
 /// идёт по inline-пути.
 #[derive(Default)]
 pub(crate) struct NormalChains {
+    pub(crate) cooked: Cooked,
     slots: Mutex<NormalChainSlots>,
 }
 
@@ -129,6 +208,7 @@ impl NormalChains {
     ) -> Option<NormalMipChain> {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         match source {
+            MaterialTextureSource::Cooked(_) => None,
             MaterialTextureSource::Model(index) => slots.models.get_mut(model_path)?.remove(index),
             MaterialTextureSource::Scene(path) => slots.scene.remove(path),
         }
@@ -185,6 +265,7 @@ impl NormalChains {
         }
         Some(Self {
             slots: Mutex::new(chains),
+            ..Self::default()
         })
     }
 }
@@ -295,6 +376,8 @@ pub(crate) struct PreparedScene {
     pub sources: BTreeMap<String, String>,
     pub render_assets: PreparedRenderAssets,
     pub physics_shapes: ShapeCache,
+    /// Навигационная сетка; `None`, если сцена её не использует или файл непригоден.
+    pub navigation: Option<Arc<NavMap>>,
     pub prefabs: PreparedPrefabs,
     /// Документы `.rveui` сцены и быстрых префабов с их ассетами.
     pub ui: PreparedUi,
@@ -378,6 +461,13 @@ pub(crate) fn load_scene_interruptible(
         load_fast_prefabs(resources, &mut expanded, &instanced),
         interrupted,
     )?;
+    let templates = prefabs
+        .templates
+        .iter()
+        .map(|(path, template)| (path.as_str(), template.as_ref()));
+    for warning in precision_warnings(&expanded, templates, &instanced) {
+        log::warn!("[scene] {warning}");
+    }
     check_scene_interrupted(interrupted)?;
     let ui = classify_scene_load(
         load_ui(
@@ -470,6 +560,8 @@ pub(crate) fn load_scene_interruptible(
         &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
     )?;
     prepared.sound_events = sound_events;
+    check_scene_interrupted(interrupted)?;
+    prepared.navigation = load_navigation(resources, scene_path, &prepared);
     check_scene_interrupted(interrupted)?;
     prepared.render_assets.ui_images = ui.images.clone();
     prepared.ui = ui;
@@ -571,6 +663,8 @@ fn load_prefab(
 /// общие: объект сцены и префаб с одним FBX загружают его один раз.
 #[derive(Default)]
 struct RenderAssetSet {
+    graphical: bool,
+    cooked: Cooked,
     models: HashMap<String, Model>,
     textures: HashMap<String, TextureData>,
     material_paths: BTreeSet<String>,
@@ -683,7 +777,7 @@ fn prepare_scene_with_loaders_interruptible(
     for (handle, settings_path, _) in &cameras {
         if let Some(path) = settings_path {
             world
-                .set_camera_settings(*handle, loaded_settings[path])
+                .set_camera_asset_settings(*handle, loaded_settings[path])
                 .map_err(|error| LoadError::Failed(error.to_string()))?;
         }
     }
@@ -696,7 +790,10 @@ fn prepare_scene_with_loaders_interruptible(
             .map_err(|error| LoadError::Failed(error.to_string()))?;
     }
 
-    let mut set = RenderAssetSet::default();
+    let mut set = RenderAssetSet {
+        graphical,
+        ..Default::default()
+    };
     let mut objects = Vec::new();
     let mut particles = Vec::new();
     for object in world.objects() {
@@ -727,8 +824,17 @@ fn prepare_scene_with_loaders_interruptible(
             particles.push((object.handle, source));
         }
     }
+    let ribbons = world
+        .objects()
+        .iter()
+        .filter_map(|object| {
+            let paths = ribbon_paths(object.spline_mesh.as_ref(), object.trail_renderer.as_ref());
+            Some((object.handle, paths?))
+        })
+        .collect();
     let mut prefab_objects = BTreeMap::new();
     let mut prefab_particles = BTreeMap::new();
+    let mut prefab_ribbons = BTreeMap::new();
     for (path, template) in &prefabs.templates {
         warn_unsupported_prefab_animators(path, template);
         let mut levels = Vec::with_capacity(template.objects().len());
@@ -759,6 +865,10 @@ fn prepare_scene_with_loaders_interruptible(
         }
         prefab_objects.insert(path.clone(), levels);
         prefab_particles.insert(path.clone(), emitters);
+        let ribbons = template_ribbon_paths(template);
+        if !ribbons.is_empty() {
+            prefab_ribbons.insert(path.clone(), ribbons);
+        }
     }
 
     // Все объявленные `.rvemat` готовятся, а не только слоты: скрипт назначает их через set_material.
@@ -767,10 +877,37 @@ fn prepare_scene_with_loaders_interruptible(
             set.material_paths.insert(path.as_str().to_owned());
         }
     }
-    set.load_surface_assets_interruptible(resources, scene_path, interrupted, &mut load_texture)?;
-    let terrains = prepare_terrain_assets(
+    set.load_surface_assets_interruptible(
+        assets,
         resources,
-        &world,
+        scene_path,
+        interrupted,
+        &mut load_texture,
+    )?;
+    let mut decals = Vec::new();
+    if graphical {
+        for object in world.objects() {
+            if let Some(decal) = &object.decal {
+                check_scene_interrupted(interrupted)?;
+                decals.push((
+                    object.handle,
+                    set.decal_source(&object.id, decal)
+                        .map_err(LoadError::Failed)?,
+                ));
+            }
+        }
+    }
+    let mut prefab_decals = BTreeMap::new();
+    for (path, template) in &prefabs.templates {
+        check_scene_interrupted(interrupted)?;
+        prefab_decals.insert(
+            path.clone(),
+            set.template_decals(template).map_err(LoadError::Failed)?,
+        );
+    }
+    let mut terrains = prepare_terrain_assets(
+        resources,
+        &mut world,
         &mut set,
         &mut load_model,
         &mut load_texture,
@@ -778,7 +915,12 @@ fn prepare_scene_with_loaders_interruptible(
         graphical,
     )?;
     check_scene_interrupted(interrupted)?;
-    let normal_chains = NormalChains::build(
+    set.normal_scene_paths.retain(|path| {
+        !set.cooked
+            .scene
+            .contains_key(&(path.clone(), LitMap::Normal))
+    });
+    let mut normal_chains = NormalChains::build(
         graphical,
         &set.models,
         &set.textures,
@@ -788,7 +930,11 @@ fn prepare_scene_with_loaders_interruptible(
     .ok_or(LoadError::Interrupted)?;
     check_scene_interrupted(interrupted)?;
 
+    normal_chains.cooked = set.cooked;
+
     let RenderAssetSet {
+        graphical: _,
+        cooked: _,
         models,
         textures,
         material_assets,
@@ -809,7 +955,7 @@ fn prepare_scene_with_loaders_interruptible(
     }
 
     let mut physics_shapes = ShapeCache::default();
-    for (path, terrain) in &terrains {
+    for (path, terrain) in &mut terrains {
         check_scene_interrupted(interrupted)?;
         if !world.objects().iter().any(|object| {
             object
@@ -819,13 +965,20 @@ fn prepare_scene_with_loaders_interruptible(
         }) {
             continue;
         }
-        physics_shapes
-            .insert_terrain(path, &terrain.terrain)
-            .map_err(|error| LoadError::Failed(error.to_string()))?;
+        match &mut terrain.terrain {
+            Ground::Full(full) => physics_shapes
+                .insert_terrain(path, full)
+                .map_err(|error| LoadError::Failed(error.to_string()))?,
+            Ground::Streaming(initial) => {
+                physics_shapes.insert_streamed_terrain(path, &initial.far);
+                physics_shapes.set_streamed_chunks(path, std::mem::take(&mut initial.shapes));
+            }
+        }
     }
 
     Ok(PreparedScene {
         physics_shapes,
+        navigation: None,
         world,
         sound_events: SoundEventCatalog::default(),
         name: scene_path.to_owned(),
@@ -846,6 +999,10 @@ fn prepare_scene_with_loaders_interruptible(
             prefabs: prefab_objects,
             particles,
             prefab_particles,
+            decals,
+            prefab_decals,
+            ribbons,
+            prefab_ribbons,
             ui_images: BTreeMap::new(),
             normal_chains,
         },
@@ -853,10 +1010,62 @@ fn prepare_scene_with_loaders_interruptible(
     })
 }
 
+/// Открывает `.rvenav` рядом со сценой: малую сетку читает целиком, плитки большой подгружаются по
+/// запросам. Непригодная сетка не мешает загрузке: в лог идёт
+/// предупреждение, а запросы пути возвращают ошибку. Хеш входов сверяется только с исходными
+/// файлами проекта; в релизной сборке его гарантирует `rve-build`.
+fn load_navigation(
+    resources: &ResourceHandle,
+    scene_path: &str,
+    prepared: &PreparedScene,
+) -> Option<Arc<NavMap>> {
+    prepared.world.navigation()?;
+    let sidecar = engine_nav_scene::sidecar_path(Path::new(scene_path))?;
+    let sidecar = sidecar.to_string_lossy();
+    let load = || -> Result<NavMap, String> {
+        let expected = if *resources.source_mode() == SourceMode::Registry {
+            None
+        } else {
+            let assets = &prepared.render_assets;
+            let models = engine_nav_scene::collider_models(&prepared.world)
+                .iter()
+                .filter_map(|path| Some(model_geometry(path, assets.models.get(path)?)))
+                .collect::<Vec<_>>();
+            let hash = engine_nav_scene::input_hash_with_far(
+                engine_nav_scene::NavInputs {
+                    world: &prepared.world,
+                    models: &models,
+                    terrain: &|path| match &assets.terrains.get(path)?.terrain {
+                        Ground::Full(full) => Some(full),
+                        Ground::Streaming(_) => None,
+                    },
+                },
+                &|path| match &assets.terrains.get(path)?.terrain {
+                    Ground::Streaming(initial) => Some(initial.far.as_ref()),
+                    Ground::Full(_) => None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            Some(hash)
+        };
+        engine_nav_scene::open_resource(resources, &sidecar, expected)
+            .map_err(|error| error.to_string())
+    };
+    match load() {
+        Ok(map) => Some(Arc::new(map)),
+        Err(error) => {
+            log::warn!(
+                "[navigation] {sidecar}: {error}; bake the scene in the editor to use path queries"
+            );
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_terrain_assets(
     resources: &ResourceHandle,
-    world: &World,
+    world: &mut World,
     set: &mut RenderAssetSet,
     load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
@@ -872,6 +1081,8 @@ fn prepare_terrain_assets(
         }
     }
 
+    // Headless validates each terrain PNG once per scene, without retaining its pixels.
+    let mut headless_sizes = HashMap::new();
     let mut prepared = BTreeMap::new();
     for (path, manifest_path) in manifests {
         check_scene_interrupted(interrupted)?;
@@ -904,85 +1115,101 @@ fn prepare_terrain_assets(
             )));
         }
 
-        let mut chunks = Vec::with_capacity(desc.chunks.len());
-        for &coord in &desc.chunks {
-            check_scene_interrupted(interrupted)?;
-            let chunk_path = TerrainDesc::chunk_path(&manifest_path, coord)
-                .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
-            let chunk_label = format!("/{}", chunk_path.as_str());
-            let bytes = resources
-                .read_all(&chunk_label)
-                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?
-                .wait()
-                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
-            let chunk = TerrainChunk::decode(&bytes, coord)
-                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
-            chunks.push(chunk);
-        }
-        let terrain = Terrain::from_parts(desc, chunks)
-            .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
-
-        let layer_paths = terrain
-            .desc()
-            .layers
-            .iter()
-            .flat_map(|layer| {
-                [
-                    Some(layer.albedo.as_str()),
-                    layer.normal.as_deref(),
-                    layer.height.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-            })
-            .collect::<BTreeSet<_>>();
-        for texture_path in layer_paths {
-            check_scene_interrupted(interrupted)?;
-            if !set.textures.contains_key(texture_path) {
-                let texture = classify_scene_load(load_texture(texture_path), interrupted)
-                    .map_err(|error| match error {
-                        LoadError::Interrupted => LoadError::Interrupted,
-                        LoadError::Failed(message) => {
-                            LoadError::Failed(format!("{texture_path}: {message}"))
-                        }
-                    })?;
-                set.textures.insert(texture_path.to_owned(), texture);
-            }
-        }
-
-        let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
-            let texture = set.textures.get(texture_path).ok_or_else(|| {
-                LoadError::Failed(format!(
-                    "{label}: terrain texture {texture_path} was not loaded"
-                ))
-            })?;
-            Ok(TerrainImage {
-                size: [texture.width, texture.height],
-                rgba: &texture.rgba,
-            })
+        let prepared_maps = if graphical {
+            set.cooked.terrain(
+                &Assets::with_resources(resources.clone()),
+                &path,
+                &desc,
+                load_texture,
+                interrupted,
+            )?
+        } else {
+            None
         };
-        let layers = terrain
-            .desc()
-            .layers
-            .iter()
-            .map(|layer| {
-                Ok(TerrainLayerImages {
-                    albedo: image(&layer.albedo)?,
-                    normal: layer.normal.as_deref().map(image).transpose()?,
-                    height: layer.height.as_deref().map(image).transpose()?,
+        let layer_maps = if let Some(maps) = prepared_maps {
+            maps
+        } else {
+            let layer_paths = desc
+                .layers
+                .iter()
+                .flat_map(|layer| {
+                    [
+                        Some(layer.albedo.as_str()),
+                        layer.normal.as_deref(),
+                        layer.height.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
                 })
-            })
-            .collect::<Result<Vec<_>, LoadError>>()?;
-        let layer_maps = terrain_layer_maps(&layers)
-            .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+                .collect::<BTreeSet<_>>();
+            let mut size = [0; 2];
+            for texture_path in layer_paths {
+                check_scene_interrupted(interrupted)?;
+                let [w, h] = if let Some(texture) = set.textures.get(texture_path) {
+                    [texture.width, texture.height]
+                } else if let Some(&dimensions) = headless_sizes.get(texture_path) {
+                    dimensions
+                } else {
+                    let texture = classify_scene_load(
+                        load_texture(texture_path).map_err(|e| format!("{texture_path}: {e}")),
+                        interrupted,
+                    )?;
+                    let dimensions = [texture.width, texture.height];
+                    if graphical {
+                        set.textures.insert(texture_path.to_owned(), texture);
+                    } else {
+                        headless_sizes.insert(texture_path.to_owned(), dimensions);
+                    }
+                    dimensions
+                };
+                size = [size[0].max(w), size[1].max(h)];
+                if graphical {
+                    engine_assets::lit::terrain_map_bytes(size, desc.layers.len(), [false; 3])
+                        .map_err(|e| LoadError::Failed(format!("{label}: {e}")))?;
+                }
+            }
+
+            if !graphical {
+                TerrainLayerMaps {
+                    size,
+                    layers: Vec::new(),
+                    warnings: Vec::new(),
+                }
+            } else {
+                let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
+                    let texture = set.textures.get(texture_path).ok_or_else(|| {
+                        LoadError::Failed(format!(
+                            "{label}: terrain texture {texture_path} was not loaded"
+                        ))
+                    })?;
+                    Ok(TerrainImage {
+                        size: [texture.width, texture.height],
+                        rgba: &texture.rgba,
+                    })
+                };
+                let layers = desc
+                    .layers
+                    .iter()
+                    .map(|layer| {
+                        Ok(TerrainLayerImages {
+                            albedo: image(&layer.albedo)?,
+                            normal: layer.normal.as_deref().map(image).transpose()?,
+                            height: layer.height.as_deref().map(image).transpose()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, LoadError>>()?;
+                terrain_layer_maps(&layers)
+                    .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?
+            }
+        };
         check_scene_interrupted(interrupted)?;
         for warning in &layer_maps.warnings {
             log::warn!("[terrain] {label}: {warning}");
         }
-        let disabled_foliage = if graphical && !terrain.desc().chunks.is_empty() {
+        let (disabled_foliage, billboards) = if graphical && !desc.chunks.is_empty() {
             foliage::prepare(
                 resources,
-                &terrain,
+                &desc,
                 &mut |ty, error| {
                     log::warn!(
                         "[terrain] {label}: foliage type {} ({}): {error}; skipped",
@@ -996,7 +1223,69 @@ fn prepare_terrain_assets(
                 interrupted,
             )?
         } else {
-            HashSet::new()
+            Default::default()
+        };
+        let terrain = if graphical && !desc.chunks.is_empty() {
+            let frame = world.build_frame().0;
+            let components = world
+                .objects()
+                .iter()
+                .filter_map(|o| o.terrain.as_ref())
+                .filter(|t| t.terrain.as_str() == path)
+                .collect::<Vec<_>>();
+            let collides = components.iter().any(|t| t.collides);
+            let moving = if collides {
+                let geometry = set
+                    .models
+                    .iter()
+                    .map(|(path, model)| model_geometry(path, model))
+                    .collect::<Vec<_>>();
+                PhysicsSceneDesc::from_world(world, &geometry, Vec3::ZERO, 60, 1)
+                    .map_err(|e| LoadError::Failed(e.to_string()))?
+                    .moving_bounds()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let instances = || frame.terrains.iter().filter(|t| t.path.as_str() == path);
+            let camera = frame.world_camera.position;
+            let start = crate::terrain_stream::Start {
+                cameras: instances()
+                    .map(|t| crate::terrain_stream::camera_in_terrain(camera, t.position))
+                    .collect(),
+                origins: instances().map(|t| t.position.to_meters()).collect(),
+                distances: components.iter().map(|t| t.stream_distance).collect(),
+                moving: &moving,
+                collides,
+                disabled: &disabled_foliage,
+            };
+            Ground::Streaming(Box::new(crate::terrain_stream::Initial::load(
+                resources,
+                &manifest_path,
+                desc,
+                start,
+                interrupted,
+            )?))
+        } else {
+            let mut chunks = Vec::with_capacity(desc.chunks.len());
+            for &coord in &desc.chunks {
+                check_scene_interrupted(interrupted)?;
+                let chunk_path = TerrainDesc::chunk_path(&manifest_path, coord)
+                    .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+                let chunk_label = format!("/{}", chunk_path.as_str());
+                let bytes = resources
+                    .read_all(&chunk_label)
+                    .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?
+                    .wait()
+                    .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
+                let chunk = TerrainChunk::decode(&bytes, coord)
+                    .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
+                chunks.push(chunk);
+            }
+            let terrain = Terrain::from_parts(desc, chunks)
+                .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+
+            Ground::Full(Arc::new(terrain))
         };
         prepared.insert(
             path,
@@ -1004,33 +1293,213 @@ fn prepare_terrain_assets(
                 terrain,
                 layer_maps,
                 disabled_foliage,
+                billboards,
             },
         );
     }
     Ok(prepared)
 }
 
-impl RenderAssetSet {
-    /// Готовит ресурсы одного объекта: HDR-окружение, модели уровней LOD, текстуры материалов и
-    /// Lua-исходники. Возвращает модель только для объекта с мешом.
-    fn add_object(
-        &mut self,
-        assets: &Assets,
-        scene_path: &str,
-        parts: ObjectParts<'_>,
-        load_model: &mut impl FnMut(&str) -> Result<Model, String>,
-    ) -> Result<Option<ObjectModel>, String> {
-        self.add_object_interruptible(
-            assets,
-            scene_path,
-            parts,
-            load_model,
-            &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
-            &|| false,
-        )
-        .map_err(load_error_text)
+#[derive(Default)]
+pub(crate) struct Cooked {
+    checked: HashSet<String>,
+    verified: HashSet<(String, [u8; 32])>,
+    bytes: usize,
+    entries: usize,
+    scene: HashMap<(String, LitMap), [u8; 32]>,
+    model: HashMap<(String, usize), [u8; 32]>,
+    payloads: HashMap<[u8; 32], LitTexture>,
+}
+impl Cooked {
+    #[cfg(test)]
+    pub(crate) fn insert_test_model(&mut self, path: &str, index: usize, t: LitTexture) {
+        let hash = [index as u8; 32];
+        self.model.insert((path.to_owned(), index), hash);
+        self.payloads.insert(hash, t);
     }
 
+    pub(crate) fn get(
+        &self,
+        path: &str,
+        source: &MaterialTextureSource,
+        map: Option<LitMap>,
+    ) -> Option<([u8; 32], &LitTexture)> {
+        let map = map?;
+        let id = match source {
+            MaterialTextureSource::Model(_) => None,
+            MaterialTextureSource::Cooked(i) => self.model.get(&(path.to_owned(), *i)),
+            MaterialTextureSource::Scene(s) => self.scene.get(&(s.clone(), map)),
+        }?;
+        Some((*id, self.payloads.get(id)?))
+    }
+
+    fn terrain(
+        &mut self,
+        assets: &Assets,
+        path: &str,
+        desc: &TerrainDesc,
+        load: &mut impl FnMut(&str) -> Result<TextureData, String>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<TerrainLayerMaps>, LoadError> {
+        use engine_scene_render::TerrainLayerMap;
+        check_scene_interrupted(stop)?;
+        let Some(table) = classify_scene_load(
+            assets.lit_manifest(path, engine_assets::lit::MAX_LIT_ENTRIES - self.entries),
+            stop,
+        )?
+        else {
+            return Ok(None);
+        };
+        let invalid =
+            || LoadError::Failed(format!("/{path}: terrain map table does not match layers"));
+        let meta = table.terrain.ok_or_else(invalid)?;
+        if !meta
+            .layers
+            .iter()
+            .map(|(id, h, _)| (*id, *h))
+            .eq(desc.layers.iter().map(|l| (l.id, l.height.is_some())))
+        {
+            return Err(invalid());
+        }
+        self.entries += table.entries.len();
+        let mut records = table.entries.iter();
+        let mut layers = Vec::new();
+        for (layer, (_, has_height, mean)) in desc.layers.iter().zip(meta.layers) {
+            let mut next = || {
+                check_scene_interrupted(stop)?;
+                let entry = records.next().ok_or_else(invalid)?;
+                classify_scene_load(
+                    self.verify(&table.owner, entry, |limit| {
+                        assets.lit_payload(&table.owner, entry, limit)
+                    })
+                    .map_err(|e| format!("/{path} layer {} {:?}: {e}", layer.id, entry.map)),
+                    stop,
+                )?;
+                let t = &self.payloads[&entry.hash];
+                if [t.width(), t.height()] != meta.size {
+                    return Err(invalid());
+                }
+                Ok(t.clone())
+            };
+            let cooked = engine_render::CookedLayer {
+                albedo: next()?,
+                normal: meta.bc5.then(&mut next).transpose()?,
+                height: next()?,
+                has_height,
+                mean,
+            };
+            check_scene_interrupted(stop)?;
+            layers.push(classify_scene_load(
+                TerrainLayerMap::from_cooked(cooked, layer.normal.as_deref(), |source| {
+                    load(source).map_err(|e| format!("/{path} {source}: {e}"))
+                }),
+                stop,
+            )?);
+        }
+        Ok(Some(TerrainLayerMaps {
+            size: meta.size,
+            layers,
+            warnings: vec![],
+        }))
+    }
+
+    fn verify(
+        &mut self,
+        owner: &str,
+        entry: &engine_assets::lit::Entry,
+        read: impl FnOnce(usize) -> Result<LitTexture, String>,
+    ) -> Result<(), String> {
+        use engine_assets::lit::MAX_LIT_BYTES as MAX_BYTES;
+        let key = (owner.to_owned(), entry.hash);
+        let existing = self.payloads.get(&entry.hash);
+        if existing.is_some_and(|t| t.map().vk_format() != entry.map.vk_format()) {
+            return Err(format!("{owner}: incompatible {:?} Lit payload", entry.map));
+        }
+        if !self.verified.contains(&key) {
+            let t = read(if existing.is_some() {
+                MAX_BYTES
+            } else {
+                MAX_BYTES - self.bytes
+            })?;
+            if existing.is_none() {
+                self.bytes += t.blocks().len();
+                self.payloads.insert(entry.hash, t);
+            }
+            self.verified.insert(key);
+        }
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        assets: &Assets,
+        path: &str,
+        stop: &dyn Fn() -> bool,
+        model: bool,
+    ) -> Result<Option<Model>, LoadError> {
+        // An optional foliage type can fail after loading its model. Another type may
+        // retry that same immutable table, without consuming the entry budget twice.
+        let first = self.checked.insert(path.to_owned());
+        if !first && !model {
+            return Ok(None);
+        }
+        check_scene_interrupted(stop)?;
+        let remaining = engine_assets::lit::MAX_LIT_ENTRIES - if first { self.entries } else { 0 };
+        let Some(table) = classify_scene_load(assets.lit_manifest(path, remaining), stop)? else {
+            return Ok(None);
+        };
+        if first {
+            self.entries += table.entries.len();
+        }
+        let loaded = if model {
+            Some(classify_scene_load(
+                assets
+                    .lit_model(path, &table.entries, stop)
+                    .map_err(|e| e.to_string()),
+                stop,
+            )?)
+        } else {
+            None
+        };
+        for (i, entry) in table.entries.iter().enumerate() {
+            check_scene_interrupted(stop)?;
+            if !model && entry.part != 0 {
+                return Err(LoadError::Failed(format!("{path}: invalid Lit scene slot")));
+            }
+            classify_scene_load(
+                self.verify(&table.owner, entry, |limit| {
+                    assets.lit_payload(&table.owner, entry, limit)
+                }),
+                stop,
+            )?;
+            if loaded.is_some() {
+                self.model.insert((path.to_owned(), i), entry.hash);
+            } else {
+                self.scene.insert((path.to_owned(), entry.map), entry.hash);
+            }
+        }
+        Ok(loaded)
+    }
+}
+
+impl RenderAssetSet {
+    fn covered(
+        &mut self,
+        assets: &Assets,
+        path: &str,
+        map: Option<LitMap>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, LoadError> {
+        if !self.graphical {
+            return Ok(false);
+        }
+        let Some(map) = map else { return Ok(false) };
+        self.cooked.read(assets, path, stop, false)?;
+        Ok(self.cooked.scene.contains_key(&(path.to_owned(), map)))
+    }
+
+    /// Готовит ресурсы одного объекта: HDR-окружение, модели уровней LOD, текстуры материалов и
+    /// Lua-исходники. Возвращает модель только для объекта с мешом.
     fn add_object_interruptible(
         &mut self,
         assets: &Assets,
@@ -1116,8 +1585,14 @@ impl RenderAssetSet {
                     return Err(LoadError::Interrupted);
                 }
                 if !self.models.contains_key(model_path) {
-                    let model = load_model(model_path)
-                        .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
+                    let model = if self.graphical
+                        && let Some(m) = self.cooked.read(assets, model_path, interrupted, true)?
+                    {
+                        m
+                    } else {
+                        load_model(model_path)
+                            .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?
+                    };
                     if interrupted() {
                         return Err(LoadError::Interrupted);
                     }
@@ -1126,7 +1601,7 @@ impl RenderAssetSet {
             }
             let scene_texture_paths = levels
                 .iter()
-                .filter_map(|(_, texture)| texture.clone())
+                .filter_map(|(_, texture)| texture.clone().map(|p| (p, LitMap::Base)))
                 .chain(material.iter().flat_map(|material| {
                     [
                         material.metallic_roughness_texture.as_ref(),
@@ -1135,11 +1610,14 @@ impl RenderAssetSet {
                         material.occlusion_texture.as_ref(),
                     ]
                     .into_iter()
-                    .flatten()
-                    .map(|path| path.as_str().to_owned())
+                    .zip(&SLOTS[1..])
+                    .filter_map(|(p, m)| p.map(|p| (p.as_str().to_owned(), *m)))
                 }))
                 .collect::<Vec<_>>();
-            for path in scene_texture_paths {
+            for (path, map) in scene_texture_paths {
+                if self.covered(assets, &path, Some(map), interrupted)? {
+                    continue;
+                }
                 if interrupted() {
                     return Err(LoadError::Interrupted);
                 }
@@ -1153,8 +1631,40 @@ impl RenderAssetSet {
                     entry.insert(texture);
                 }
             }
+            let base = &self.models[mesh.model.as_str()];
+            let lod_thresholds: Vec<_> = base
+                .lods
+                .iter()
+                .filter(|_| parts.lod_group.is_none())
+                .map(|lod| lod.screen_size)
+                .collect();
+            let sphere = (!lod_thresholds.is_empty()
+                || parts
+                    .lod_group
+                    .is_some_and(|group| group.mode == LodMode::ScreenSize))
+            .then(|| base.bounds())
+            .flatten()
+            .map(|(min, max)| LodSphere::from_bounds(min, max));
             model_object = Some(ObjectModel {
+                lod_thresholds,
+                leaf_collision_levels: levels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (path, _))| {
+                        self.models[path]
+                            .meshes
+                            .iter()
+                            .any(|m| {
+                                m.material
+                                    .tree
+                                    .and_then(|t| t.fall)
+                                    .is_some_and(|fall| fall.collisions)
+                            })
+                            .then_some(index)
+                    })
+                    .collect(),
                 levels,
+                sphere,
                 material,
                 material_slots: mesh
                     .materials
@@ -1171,21 +1681,6 @@ impl RenderAssetSet {
     }
 
     /// Загружает текстуру эмиттера частиц объекта, если он есть.
-    fn add_particle(
-        &mut self,
-        assets: &Assets,
-        scene_path: &str,
-        emitter: Option<&ParticleEmitterComponent>,
-    ) -> Result<Option<ParticleSource>, String> {
-        self.add_particle_interruptible(
-            scene_path,
-            emitter,
-            &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
-            &|| false,
-        )
-        .map_err(load_error_text)
-    }
-
     fn add_particle_interruptible(
         &mut self,
         scene_path: &str,
@@ -1220,15 +1715,9 @@ impl RenderAssetSet {
         }))
     }
 
-    fn load_surface_assets(&mut self, resources: &ResourceHandle, assets: &Assets, owner: &str) {
-        self.load_surface_assets_interruptible(resources, owner, &|| false, &mut |path: &str| {
-            assets.load_texture(path).map_err(|error| error.to_string())
-        })
-        .expect("uninterruptible scene asset preparation cannot stop");
-    }
-
     fn load_surface_assets_interruptible(
         &mut self,
+        assets: &Assets,
         resources: &ResourceHandle,
         owner: &str,
         interrupted: &dyn Fn() -> bool,
@@ -1298,11 +1787,25 @@ impl RenderAssetSet {
                 resolved
                     .textures
                     .into_iter()
-                    .flatten()
-                    .map(|(path, _)| path.as_str().to_owned()),
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        v.map(|(path, _)| {
+                            (
+                                path.as_str().to_owned(),
+                                if material.shader.is_none() {
+                                    SLOTS.get(i).copied()
+                                } else {
+                                    None
+                                },
+                            )
+                        })
+                    }),
             );
         }
-        for path in texture_paths {
+        for (path, map) in texture_paths {
+            if self.covered(assets, &path, map, interrupted)? {
+                continue;
+            }
             if interrupted() {
                 return Err(LoadError::Interrupted);
             }
@@ -1339,6 +1842,7 @@ pub(crate) fn available_height(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MaterialTextureSource {
+    Cooked(usize),
     Model(usize),
     Scene(String),
 }
@@ -1371,6 +1875,8 @@ pub(crate) struct ResolvedMaterial {
     pub(crate) user_values: [[f32; 4]; 16],
     pub(crate) texture_scales: [f32; 8],
     pub(crate) user_texture_sources: [Option<ResolvedUserTexture>; 8],
+    /// Шейдер деревьев: свойство меша, поэтому назначенный Lit-материал его сохраняет.
+    pub(crate) tree: Option<TreeSurface>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1390,6 +1896,7 @@ pub(crate) struct MaterialUploadCaches {
 }
 
 pub(crate) struct GpuTextureCache<T> {
+    cooked: HashMap<[u8; 32], T>,
     model: HashMap<(String, usize, TextureColorSpace, TextureRole), T>,
     scene: HashMap<(String, TextureColorSpace, TextureRole), T>,
 }
@@ -1397,6 +1904,7 @@ pub(crate) struct GpuTextureCache<T> {
 impl<T> Default for GpuTextureCache<T> {
     fn default() -> Self {
         Self {
+            cooked: HashMap::new(),
             model: HashMap::new(),
             scene: HashMap::new(),
         }
@@ -1545,15 +2053,17 @@ impl<T> GpuTextureCache<T>
 where
     T: Copy + Eq + Hash,
 {
-    fn ids(&self) -> HashSet<T> {
+    pub(crate) fn ids(&self) -> HashSet<T> {
         self.model
             .values()
             .chain(self.scene.values())
+            .chain(self.cooked.values())
             .copied()
             .collect()
     }
 
     fn remove_id(&mut self, id: T) {
+        self.cooked.retain(|_, v| *v != id);
         self.model.retain(|_, cached| *cached != id);
         self.scene.retain(|_, cached| *cached != id);
     }
@@ -1720,17 +2230,19 @@ pub(crate) fn resolve_material(
                     .unwrap_or(0.5),
             },
             Some(MaterialAlphaMode::Blend) => AlphaMode::Blend,
-            None => match model.alpha_mode {
-                ModelAlphaMode::Opaque => AlphaMode::Opaque,
-                ModelAlphaMode::Blend => AlphaMode::Blend,
-            },
+            None => model_alpha_mode(model.alpha_mode),
         },
         double_sided: override_material
             .and_then(|material| material.double_sided)
             .unwrap_or(model.double_sided),
         base_color_texture: replacement_texture
             .map(|path| MaterialTextureSource::Scene(path.to_owned()))
-            .or_else(|| model.base_color_texture.map(MaterialTextureSource::Model)),
+            .or_else(|| {
+                model
+                    .base_color_texture
+                    .map(MaterialTextureSource::Model)
+                    .or_else(|| model.lit_slots[0].map(MaterialTextureSource::Cooked))
+            }),
         metallic_roughness_texture: override_texture(
             override_material.and_then(|material| material.metallic_roughness_texture.as_ref()),
         )
@@ -1738,19 +2250,35 @@ pub(crate) fn resolve_material(
             model
                 .metallic_roughness_texture
                 .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[1].map(MaterialTextureSource::Cooked))
         }),
         normal_texture: override_texture(
             override_material.and_then(|material| material.normal_texture.as_ref()),
         )
-        .or_else(|| model.normal_texture.map(MaterialTextureSource::Model)),
+        .or_else(|| {
+            model
+                .normal_texture
+                .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[2].map(MaterialTextureSource::Cooked))
+        }),
         emissive_texture: override_texture(
             override_material.and_then(|material| material.emissive_texture.as_ref()),
         )
-        .or_else(|| model.emissive_texture.map(MaterialTextureSource::Model)),
+        .or_else(|| {
+            model
+                .emissive_texture
+                .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[3].map(MaterialTextureSource::Cooked))
+        }),
         occlusion_texture: override_texture(
             override_material.and_then(|material| material.occlusion_texture.as_ref()),
         )
-        .or_else(|| model.occlusion_texture.map(MaterialTextureSource::Model)),
+        .or_else(|| {
+            model
+                .occlusion_texture
+                .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[4].map(MaterialTextureSource::Cooked))
+        }),
         roughness_texture: None,
         metallic_texture: None,
         height_texture: None,
@@ -1768,11 +2296,12 @@ pub(crate) fn resolve_material(
         user_values: [[0.0; 4]; 16],
         texture_scales: [1.0; 8],
         user_texture_sources: std::array::from_fn(|_| None),
+        tree: model_tree_surface(model),
     }
 }
 
 pub(crate) fn resolve_material_asset(
-    _model: &ModelMaterial,
+    model: &ModelMaterial,
     material_path: &str,
     material: &MaterialAsset,
     shader_asset: Option<&ShaderAsset>,
@@ -1803,6 +2332,7 @@ pub(crate) fn resolve_material_asset(
             .lit
             .ok_or_else(|| "встроенная Lit-схема не разрешила значения".to_owned())?;
         let mut result = resolve_material(&ModelMaterial::default(), None, None);
+        result.tree = model_tree_surface(model);
         result.base_color = lit.base_color;
         result.metallic = lit.metallic;
         result.roughness = lit.roughness;
@@ -1962,12 +2492,14 @@ pub(crate) fn read_utf8(resources: &ResourceHandle, path: &str) -> Result<String
 }
 
 /// Геометрия модели для коллайдеров мешей; одинакова для сцены и для тяжёлых префабов.
+/// Листва деревьев в неё не входит.
 pub(crate) fn model_geometry(path: &str, model: &Model) -> ModelGeometry {
     ModelGeometry {
         path: path.to_owned(),
         meshes: model
             .meshes
             .iter()
+            .filter(|mesh| mesh.is_solid())
             .map(|mesh| PhysicsModelMesh {
                 positions: mesh
                     .vertices
@@ -2008,6 +2540,7 @@ pub(crate) struct PreparedTemplate {
     pub levels: Vec<Option<ObjectModel>>,
     /// Эмиттеры объектов шаблона; элемент `i` относится к объекту `i`.
     pub particles: Vec<Option<ParticleSource>>,
+    pub decals: Vec<(usize, DecalSource)>,
     pub sources: BTreeMap<String, String>,
     /// `.rveui` шаблона и их ассеты: регистрируются в скриптах и загружаются в GPU при `PrefabReady`.
     pub ui: PreparedUi,
@@ -2040,9 +2573,18 @@ pub(crate) fn prepare_template(
 ) -> Result<PreparedTemplate, String> {
     const STOPPED: &str = "подготовка префаба прервана";
     warn_unsupported_prefab_animators(label, template);
-    let mut set = RenderAssetSet::default();
+    let mut set = RenderAssetSet {
+        graphical: build_normal_chains,
+        ..Default::default()
+    };
     let mut levels = Vec::with_capacity(template.objects().len());
     let mut particles = Vec::with_capacity(template.objects().len());
+    let mut load_texture =
+        |path: &str| assets.load_texture(path).map_err(|error| error.to_string());
+    let prefab_error = |error| match error {
+        LoadError::Interrupted => STOPPED.to_owned(),
+        LoadError::Failed(message) => message,
+    };
     for object in template.objects() {
         if stop() {
             return Err(STOPPED.to_owned());
@@ -2054,14 +2596,26 @@ pub(crate) fn prepare_template(
             animator: None,
             lite_scripts: &object.lite_scripts,
         };
-        let model = set.add_object(assets, label, parts, &mut |path: &str| {
-            if stop() {
-                return Err(STOPPED.to_owned());
-            }
-            assets.load_model(path).map_err(|error| error.to_string())
-        })?;
-        levels.push(model);
-        particles.push(set.add_particle(assets, label, object.particle_emitter.as_ref())?);
+        levels.push(
+            set.add_object_interruptible(
+                assets,
+                label,
+                parts,
+                &mut |path| assets.load_model(path).map_err(|error| error.to_string()),
+                &mut load_texture,
+                stop,
+            )
+            .map_err(prefab_error)?,
+        );
+        particles.push(
+            set.add_particle_interruptible(
+                label,
+                object.particle_emitter.as_ref(),
+                &mut load_texture,
+                stop,
+            )
+            .map_err(prefab_error)?,
+        );
     }
     if stop() {
         return Err(STOPPED.to_owned());
@@ -2076,8 +2630,15 @@ pub(crate) fn prepare_template(
             set.material_paths.insert(asset.path.as_str().to_owned());
         }
     }
-    set.load_surface_assets(resources, assets, label);
-    let normal_chains = NormalChains::build(
+    set.load_surface_assets_interruptible(assets, resources, label, stop, &mut load_texture)
+        .map_err(prefab_error)?;
+    let decals = set.template_decals(template)?;
+    set.normal_scene_paths.retain(|path| {
+        !set.cooked
+            .scene
+            .contains_key(&(path.clone(), LitMap::Normal))
+    });
+    let mut normal_chains = NormalChains::build(
         build_normal_chains,
         &set.models,
         &set.textures,
@@ -2085,7 +2646,11 @@ pub(crate) fn prepare_template(
         stop,
     )
     .ok_or_else(|| STOPPED.to_owned())?;
+    normal_chains.cooked = set.cooked;
+
     let RenderAssetSet {
+        graphical: _,
+        cooked: _,
         models,
         textures,
         material_assets,
@@ -2115,6 +2680,7 @@ pub(crate) fn prepare_template(
         shader_assets,
         levels,
         particles,
+        decals,
         sources,
         ui,
         normal_chains,
@@ -2496,7 +3062,7 @@ pub(crate) fn upload_scene(
     let mut error_material = caches.error_material.take();
     let mut created = SceneUploadResources::<Renderer>::default();
     let mut material_dependencies = MaterialDependencyMap::new();
-    let mut particle_texture_dependencies = HashSet::new();
+    let mut scene_texture_dependencies = HashSet::new();
     let material_assets = MaterialAssetView::from_scene(assets);
     // Модели уровней объектов с `animator` загружаются со скином; мосту нужны только модели уровня 0.
     let animated = animated_model_paths(assets);
@@ -2505,32 +3071,9 @@ pub(crate) fn upload_scene(
     let result = (|| -> Result<GpuSceneTable, RenderError> {
         for (path, model) in &assets.models {
             let skinned = skinned_paths.contains(path.as_str()) && model.skeleton.is_some();
-            let joint_count = model
-                .skeleton
-                .as_ref()
-                .map_or(0, |skeleton| skeleton.joints.len() as u32);
             let mut gpu_meshes = Vec::with_capacity(model.meshes.len());
-            for mesh in &model.meshes {
-                let vertices = mesh
-                    .vertices
-                    .iter()
-                    .map(|vertex| Vertex {
-                        position: vertex.position,
-                        normal: vertex.normal,
-                        uv: vertex.uv,
-                        color: [1.0; 3],
-                        tangent: vertex.tangent,
-                    })
-                    .collect::<Vec<_>>();
-                let mesh_id = match &mesh.skin {
-                    Some(skin) if skinned => renderer.create_skinned_mesh(
-                        &vertices,
-                        &skin_vertices(skin),
-                        &mesh.indices,
-                        joint_count,
-                    )?,
-                    _ => renderer.create_mesh(&vertices, &mesh.indices)?,
-                };
+            for (part, mesh) in model.meshes.iter().enumerate() {
+                let mesh_id = create_scene_part(renderer, model, part, skinned)?;
                 created.meshes.insert(mesh_id);
                 let resolved = resolve_material(&mesh.material, None, None);
                 let material_id = upload_resolved_material(
@@ -2550,6 +3093,7 @@ pub(crate) fn upload_scene(
         }
 
         let mut table = GpuSceneTable {
+            full_terrains: assets.full_terrains(),
             environments: assets.environments.clone(),
             animation_clips: assets.clips.clone(),
             ui_scene_owners: HashSet::from([0]),
@@ -2576,9 +3120,19 @@ pub(crate) fn upload_scene(
             &mut material_cache,
             &mut error_material,
             &mut material_dependencies,
+            &mut table.terrain_streams,
             &mut table.terrain_meshes,
-            &mut particle_texture_dependencies,
+            &mut scene_texture_dependencies,
         )?;
+        for (path, levels) in &table.terrain_meshes {
+            if levels.iter().flatten().any(|(mesh, _)| {
+                renderer
+                    .leaf_source(*mesh)
+                    .is_some_and(|s| s.settings.collisions)
+            }) {
+                table.leaf_collision_terrains.insert(table.terrains[path].1);
+            }
+        }
         for (path, image) in &assets.ui_images {
             let texture = renderer.create_ui_texture(image.size[0], image.size[1], &image.rgba)?;
             created.ui_textures.insert(texture);
@@ -2598,6 +3152,7 @@ pub(crate) fn upload_scene(
                 table.animation_models.insert(
                     (*path).to_owned(),
                     Arc::new(Model {
+                        lods: Vec::new(),
                         meshes: Vec::new(),
                         textures: Vec::new(),
                         skeleton: model.skeleton.clone(),
@@ -2684,11 +3239,33 @@ pub(crate) fn upload_scene(
             }
             table.prefabs.insert(path.clone(), templates);
         }
+        for (object, source) in &assets.decals {
+            let material = source.upload(renderer, material_assets, &mut texture_cache)?;
+            if let Some(texture) = material.texture {
+                scene_texture_dependencies.insert(texture);
+                table.texture_owners.insert(*object, cache_owner);
+            }
+            table.decals.insert(*object, material);
+        }
+        for (path, sources) in &assets.prefab_decals {
+            let mut decals = Vec::with_capacity(sources.len());
+            for (index, source) in sources {
+                let material = source.upload(renderer, material_assets, &mut texture_cache)?;
+                if let Some(texture) = material.texture {
+                    scene_texture_dependencies.insert(texture);
+                    table
+                        .template_texture_owners
+                        .insert(path.clone(), cache_owner);
+                }
+                decals.push((*index, material));
+            }
+            table.decal_templates.insert(path.clone(), decals);
+        }
         for (handle, source) in &assets.particles {
-            let desc = particle_desc(renderer, assets, &mut texture_cache, source)?;
+            let desc = particle_desc(renderer, material_assets, &mut texture_cache, source)?;
             if let Some(texture) = desc.texture {
-                particle_texture_dependencies.insert(texture);
-                table.particle_texture_owners.insert(*handle, cache_owner);
+                scene_texture_dependencies.insert(texture);
+                table.texture_owners.insert(*handle, cache_owner);
             }
             match particles {
                 SceneParticles::Emitters => {
@@ -2705,20 +3282,45 @@ pub(crate) fn upload_scene(
             let mut descs = Vec::with_capacity(sources.len());
             for source in sources {
                 let desc = match source {
-                    Some(source) => {
-                        Some(particle_desc(renderer, assets, &mut texture_cache, source)?)
-                    }
+                    Some(source) => Some(particle_desc(
+                        renderer,
+                        material_assets,
+                        &mut texture_cache,
+                        source,
+                    )?),
                     None => None,
                 };
                 if let Some(texture) = desc.as_ref().and_then(|desc| desc.texture) {
-                    particle_texture_dependencies.insert(texture);
+                    scene_texture_dependencies.insert(texture);
                     table
-                        .particle_template_owners
+                        .template_texture_owners
                         .insert(path.clone(), cache_owner);
                 }
                 descs.push(desc);
             }
             table.particle_templates.insert(path.clone(), descs);
+        }
+        let mut upload_ribbons = |paths: &RibbonPaths| {
+            upload_ribbon_materials(
+                renderer,
+                material_assets,
+                paths,
+                &mut texture_cache,
+                &mut shader_cache,
+                &mut material_cache,
+                &mut error_material,
+                &mut material_dependencies,
+            )
+        };
+        for (handle, paths) in &assets.ribbons {
+            table.ribbons.insert(*handle, upload_ribbons(paths)?);
+        }
+        for (path, objects) in &assets.prefab_ribbons {
+            let materials = objects
+                .iter()
+                .map(|paths| paths.as_ref().map(&mut upload_ribbons).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            table.ribbon_templates.insert(path.clone(), materials);
         }
         Ok(table)
     })();
@@ -2730,13 +3332,14 @@ pub(crate) fn upload_scene(
                 .chain(table.prefabs.values().flatten())
                 .chain(table.terrain_meshes.values())
                 .flat_map(|levels| levels.iter().flatten().map(|(_, material)| *material))
+                .chain(table.ribbon_material_ids())
                 .collect::<HashSet<_>>();
             material_dependencies.retain(|material, _| table_materials.contains(material));
             caches.textures = texture_cache;
             caches.shaders = shader_cache;
             caches.error_material = error_material;
             caches.retain_materials(material_dependencies);
-            caches.retain_scene_textures(cache_owner, particle_texture_dependencies);
+            caches.retain_scene_textures(cache_owner, scene_texture_dependencies);
             Ok(table)
         }
         Err(error) => {
@@ -2771,6 +3374,7 @@ fn upload_terrain_resources(
     material_cache: &mut HashMap<String, MaterialId>,
     error_material: &mut Option<MaterialId>,
     dependencies: &mut MaterialDependencyMap,
+    streams: &mut HashMap<TerrainResourceKey, crate::terrain_stream::Seed>,
     terrain_meshes: &mut HashMap<String, crate::pipeline::GpuLevels>,
     texture_dependencies: &mut HashSet<TextureId>,
 ) -> Result<HashMap<String, (TerrainResourceKey, TerrainId)>, RenderError> {
@@ -2785,13 +3389,21 @@ fn upload_terrain_resources(
         let mut render_desc = terrain_render_desc(
             desc,
             &prepared.layer_maps,
-            desc.chunks.len() as u32,
+            match &prepared.terrain {
+                Ground::Full(_) => desc.chunks.len() as u32,
+                Ground::Streaming(initial) => initial.slots(),
+            },
             &mut layer_descs,
         )
         .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
+        let key = TerrainResourceKey {
+            owner: cache_owner,
+            path: path.clone(),
+        };
         let levels = foliage::upload(
             renderer,
             assets,
+            &key,
             prepared,
             &mut render_desc.foliage_types,
             gpu_models,
@@ -2801,18 +3413,33 @@ fn upload_terrain_resources(
             error_material,
             dependencies,
             texture_dependencies,
+            created,
         )?;
         terrain_meshes.insert(path.clone(), levels);
+        let far;
+        if let Ground::Streaming(initial) = &prepared.terrain {
+            far = engine_scene_render::terrain_far_chunk_data(desc, &initial.far)
+                .map_err(RenderError::InvalidTerrain)?;
+            render_desc.far_chunks = &far;
+        }
         let id = renderer
             .create_terrain(&render_desc)
             .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
         created.terrains.insert(id);
 
-        let changed = terrain_publish_group(&prepared.terrain, &desc.chunks);
+        let full = match &prepared.terrain {
+            Ground::Streaming(initial) => {
+                streams.insert(key.clone(), initial.upload(renderer, id)?);
+                terrains.insert(path.clone(), (key, id));
+                continue;
+            }
+            Ground::Full(full) => full,
+        };
+        let changed = terrain_publish_group(full, &desc.chunks);
         let buffers = changed
             .iter()
             .map(|coord| {
-                terrain_chunk_data(&prepared.terrain, *coord)
+                terrain_chunk_data(full, *coord)
                     .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -2823,16 +3450,7 @@ fn upload_terrain_resources(
         renderer
             .set_terrain_chunks(id, &chunks)
             .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
-        terrains.insert(
-            path.clone(),
-            (
-                TerrainResourceKey {
-                    owner: cache_owner,
-                    path: path.clone(),
-                },
-                id,
-            ),
-        );
+        terrains.insert(path.clone(), (key, id));
     }
     Ok(terrains)
 }
@@ -2861,21 +3479,10 @@ fn animated_model_paths(assets: &PreparedRenderAssets) -> HashSet<&str> {
         .collect()
 }
 
-fn skin_vertices(skin: &ModelSkin) -> Vec<SkinVertex> {
-    skin.joints
-        .iter()
-        .zip(&skin.weights)
-        .map(|(joints, weights)| SkinVertex {
-            joints: *joints,
-            weights: *weights,
-        })
-        .collect()
-}
-
 /// Описание эмиттера с GPU-текстурой; текстура кэшируется вместе с текстурами сцены.
-fn particle_desc(
+pub(crate) fn particle_desc(
     renderer: &mut Renderer,
-    assets: &PreparedRenderAssets,
+    assets: MaterialAssetView<'_>,
     texture_cache: &mut GpuTextureCache<TextureId>,
     source: &ParticleSource,
 ) -> Result<ParticleEmitterDesc, RenderError> {
@@ -2985,6 +3592,58 @@ pub(crate) fn upload_object_levels(
     Ok(levels)
 }
 
+/// Модель без геометрии для материалов, которые не принадлежат модели.
+pub(crate) fn empty_model() -> Model {
+    Model {
+        lods: Vec::new(),
+        meshes: Vec::new(),
+        textures: Vec::new(),
+        skeleton: None,
+        animations: Vec::new(),
+    }
+}
+
+/// Материалы лент объекта. Ленты не принадлежат модели, поэтому база — белый Lit без текстур.
+#[allow(clippy::too_many_arguments)]
+fn upload_ribbon_materials(
+    renderer: &mut Renderer,
+    assets: MaterialAssetView<'_>,
+    paths: &RibbonPaths,
+    texture_cache: &mut GpuTextureCache<TextureId>,
+    shader_cache: &mut HashMap<String, Result<ShaderId, String>>,
+    material_cache: &mut HashMap<String, MaterialId>,
+    error_material: &mut Option<MaterialId>,
+    material_dependencies: &mut MaterialDependencyMap,
+) -> Result<RibbonMaterials, RenderError> {
+    let model = empty_model();
+    let mut upload = |path: &Option<String>| {
+        path.as_ref()
+            .map(|path| {
+                upload_material_slot(
+                    renderer,
+                    assets,
+                    path,
+                    &ModelMaterial::default(),
+                    None,
+                    None,
+                    "",
+                    &model,
+                    texture_cache,
+                    shader_cache,
+                    material_cache,
+                    error_material,
+                    Some(material_dependencies),
+                )
+            })
+            .transpose()
+    };
+    let [spline_mesh, trail] = paths;
+    Ok(RibbonMaterials {
+        spline_mesh: upload(spline_mesh)?,
+        trail: upload(trail)?,
+    })
+}
+
 /// Создаёт GPU-материал или возвращает уже созданный для тех же входных данных. Короткоживущие
 /// материалы записывают зависимости, чтобы вызывающий код мог освободить их вместе с материалом.
 #[allow(clippy::too_many_arguments)]
@@ -3005,6 +3664,7 @@ fn upload_resolved_material(
     }
     let base_color_texture = upload_material_texture(
         renderer,
+        Some(LitMap::Base),
         resolved.base_color_texture.as_ref(),
         TextureColorSpace::Srgb,
         TextureRole::Color,
@@ -3015,6 +3675,7 @@ fn upload_resolved_material(
     )?;
     let metallic_roughness_texture = upload_material_texture(
         renderer,
+        Some(LitMap::MetallicRoughness),
         resolved.metallic_roughness_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3025,6 +3686,7 @@ fn upload_resolved_material(
     )?;
     let normal_texture = upload_material_texture(
         renderer,
+        Some(LitMap::Normal),
         resolved.normal_texture.as_ref(),
         TextureColorSpace::Linear,
         normal_texture_role(resolved),
@@ -3035,6 +3697,7 @@ fn upload_resolved_material(
     )?;
     let emissive_texture = upload_material_texture(
         renderer,
+        Some(LitMap::Emissive),
         resolved.emissive_texture.as_ref(),
         TextureColorSpace::Srgb,
         TextureRole::Color,
@@ -3045,6 +3708,7 @@ fn upload_resolved_material(
     )?;
     let occlusion_texture = upload_material_texture(
         renderer,
+        Some(LitMap::Occlusion),
         resolved.occlusion_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3055,6 +3719,7 @@ fn upload_resolved_material(
     )?;
     let roughness_texture = upload_material_texture(
         renderer,
+        None,
         resolved.roughness_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3065,6 +3730,7 @@ fn upload_resolved_material(
     )?;
     let metallic_texture = upload_material_texture(
         renderer,
+        None,
         resolved.metallic_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3075,6 +3741,7 @@ fn upload_resolved_material(
     )?;
     let height_texture = upload_material_texture(
         renderer,
+        None,
         available_height(resolved.height_texture.as_ref(), |path| {
             assets.texture(path).is_some()
         }),
@@ -3129,6 +3796,7 @@ fn upload_resolved_material(
         ripple_strength: resolved.ripple_strength,
         normal_scale: resolved.normal_scale,
         occlusion_strength: resolved.occlusion_strength,
+        tree: resolved.tree,
     })?;
     if let Some(material_dependencies) = material_dependencies {
         let textures = [
@@ -3276,6 +3944,7 @@ pub(crate) fn normal_texture_role(resolved: &ResolvedMaterial) -> TextureRole {
 #[allow(clippy::too_many_arguments)]
 fn upload_material_texture(
     renderer: &mut Renderer,
+    map: Option<LitMap>,
     source: Option<&MaterialTextureSource>,
     color_space: TextureColorSpace,
     role: TextureRole,
@@ -3287,8 +3956,26 @@ fn upload_material_texture(
     let Some(source) = source else {
         return Ok(None);
     };
+    if let Some((key, t)) = assets
+        .normal_chains
+        .cooked
+        .get(model_path, source, map)
+        .or_else(|| {
+            assets
+                .fallback
+                .and_then(|a| a.normal_chains.cooked.get(model_path, source, map))
+        })
+    {
+        return get_or_insert_gpu(&mut texture_cache.cooked, key, || {
+            renderer.create_lit_texture(t)
+        })
+        .map(Some);
+    }
     // Цепочка забирается только при создании GPU-текстуры (промах кэша).
     let texture_id = match source {
+        MaterialTextureSource::Cooked(_) => {
+            return Err(RenderError::InvalidState("missing cooked Lit texture"));
+        }
         MaterialTextureSource::Model(index) => {
             let key = (model_path.to_owned(), *index, color_space, role);
             let texture = model.textures.get(*index).ok_or_else(|| {
@@ -3343,10 +4030,10 @@ fn create_material_texture(
 #[cfg(test)]
 mod tests {
     use super::{
-        ColorLutGpu, CubeLut, GpuTextureCache, LoadError, MaterialAssetView, MaterialTextureSource,
-        NormalChains, PreparedMaterialAssets, PreparedPrefabs, PreparedScene, ScreenShaderGpu,
-        color_lut_paths, get_or_insert_gpu, load_color_luts, load_scene,
-        load_screen_shader_sources, material_cache_key, normal_texture_role,
+        ColorLutGpu, CubeLut, GpuTextureCache, Ground, LoadError, MaterialAssetView,
+        MaterialTextureSource, NormalChains, PreparedMaterialAssets, PreparedPrefabs,
+        PreparedScene, ScreenShaderGpu, color_lut_paths, get_or_insert_gpu, load_color_luts,
+        load_scene, load_screen_shader_sources, material_cache_key, normal_texture_role,
         prepare_scene_with_loaders_interruptible, prepare_scene_with_model_loader,
         resolve_material, resolve_material_asset, screen_shader_paths, upload_color_luts,
         upload_screen_shaders,
@@ -3602,7 +4289,14 @@ id = "camera"
                         .count(),
                     5
                 );
-                let terrain = &prepared.render_assets.terrains["terrain/hills.rveterrain"].terrain;
+                let streamed = &prepared.render_assets.terrains["terrain/hills.rveterrain"].terrain;
+                let reference = load_scene(&handle, &resources.assets, scene, false).unwrap();
+                let Ground::Full(terrain) =
+                    &reference.render_assets.terrains["terrain/hills.rveterrain"].terrain
+                else {
+                    panic!("headless scene needs full terrain");
+                };
+                assert_eq!(streamed.desc(), terrain.desc());
                 assert_eq!(terrain.desc().foliage_types.len(), 2);
                 assert_eq!(terrain.desc().foliage_types[0].name, "Grass");
                 assert_eq!(terrain.desc().foliage_types[1].name, "Bush");
@@ -3637,12 +4331,28 @@ id = "camera"
                         .unwrap();
                     assert_eq!(sync.object_for_body(hit.body), Some(ground));
                     let height = terrain.height_at(f64::from(x) + 64.0, 63.0).unwrap();
-                    assert!((f64::from(hit.point.y) - height).abs() < 1e-4);
+                    assert!((hit.point.to_meters().y - height).abs() < 1e-4);
                 }
                 engine_script::ScriptHost::load(&prepared.world, scene, &prepared.sources, None)
                     .unwrap();
             }
         }
+
+        let prepared =
+            load_scene(&handle, &resources.assets, "/scenes/joints.rvescene", true).unwrap();
+        let geometry = prepared.physics_geometry();
+        let (_, mut sync) = prepared
+            .build_physics(&geometry, &PhysicsSettings::default())
+            .unwrap();
+        let joints = sync.sync_joints(&prepared.world, false);
+        assert_eq!(joints.len(), 5, "{joints:?}");
+        engine_script::ScriptHost::load(
+            &prepared.world,
+            "/scenes/joints.rvescene",
+            &prepared.sources,
+            None,
+        )
+        .unwrap();
 
         let prepared =
             load_scene(&handle, &resources.assets, "/scenes/physics.rvescene", true).unwrap();
@@ -4419,6 +5129,7 @@ id = "camera"
                 assert_eq!(path, "models/quad.fbx");
                 load_count.set(load_count.get() + 1);
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -4486,6 +5197,7 @@ distance = 10.0
 
     fn empty_model() -> Model {
         Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: None,
@@ -4587,10 +5299,12 @@ distance = 10.0
             true,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: vec![ModelMesh {
                         vertices: Vec::new(),
                         indices: Vec::new(),
                         skin: None,
+                        tree: None,
                         material: ModelMaterial {
                             base_color_texture: Some(0),
                             metallic_roughness_texture: Some(1),
@@ -4644,10 +5358,12 @@ distance = 10.0
             false,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: vec![ModelMesh {
                         vertices: Vec::new(),
                         indices: Vec::new(),
                         skin: None,
+                        tree: None,
                         material: ModelMaterial {
                             normal_texture: Some(2),
                             ..ModelMaterial::default()
@@ -4695,6 +5411,7 @@ distance = 10.0
             true,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -4703,6 +5420,43 @@ distance = 10.0
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn decal_without_mesh_prepares_the_lit_texture_and_uv_scale() {
+        let project = TempProject::new();
+        project.write(
+            "paint.rvemat",
+            br#"
+            [properties]
+            base_color = [0.25, 0.5, 1.0]
+            base_color_texture = "/paint.png"
+            [texture_scales]
+            base_color_texture = 2.0
+        "#,
+        );
+        project.write("paint.png", PNG_1X1);
+        let scene_text = format!(
+            r#"
+            [[assets]]
+            path = "/paint.rvemat"
+            {CAMERA_SCENE}
+            [[objects]]
+            id = "paint"
+            [objects.decal]
+            material = "/paint.rvemat"
+            size = [1.0, 2.0, 3.0]
+        "#
+        );
+        let prepared = prepare_candidate_scene(&project, &scene_text);
+        let [(handle, material)] = prepared.render_assets.decals.as_slice() else {
+            panic!("expected one decal");
+        };
+        assert_eq!(Some(*handle), prepared.world.handle("paint"));
+        assert_eq!(material.base_color, [0.25, 0.5, 1.0]);
+        assert_eq!(material.texture_scale, 2.0);
+        assert_eq!(material.texture.as_deref(), Some("paint.png"));
+        assert!(prepared.render_assets.textures.contains_key("paint.png"));
     }
 
     #[test]
@@ -4855,6 +5609,7 @@ distance = 10.0
             |path| {
                 loaded_paths.push(path.to_owned());
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -4880,8 +5635,65 @@ distance = 10.0
     }
 
     #[test]
+    fn screen_size_group_keeps_the_sphere_of_level_zero_and_other_objects_skip_it() {
+        let screen = INTERRUPTIBLE_ASSET_SCENE
+            .replace(
+                "[objects.lod_group]",
+                "[objects.lod_group]\nmode = \"screen_size\"",
+            )
+            .replace("distance = 10.0", "screen_size = 0.5");
+        for (scene, expected) in [
+            (screen.as_str(), Some((glam::Vec3::new(2.0, 0.0, 0.0), 1.0))),
+            (INTERRUPTIBLE_ASSET_SCENE, None),
+        ] {
+            let project = TempProject::new();
+            let resources = LooseResources::new(project.root());
+            let document = SceneDocument::parse("scene.rvescene", scene).unwrap();
+            let prepared = prepare_scene_with_loaders_interruptible(
+                &resources.system.handle(),
+                &resources.assets,
+                "scene.rvescene",
+                World::from_document(&document).unwrap(),
+                PreparedPrefabs::default(),
+                [0; 32],
+                false,
+                &|| false,
+                |path| {
+                    // У модели уровня другой размер: сфера берётся только из базовой.
+                    let far = if path == "models/base.fbx" { 3.0 } else { 9.0 };
+                    let vertices = [1.0, far].map(|x| engine_assets::ModelVertex {
+                        position: [x, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        tangent: [0.0; 4],
+                    });
+                    Ok(Model {
+                        lods: Vec::new(),
+                        meshes: vec![ModelMesh {
+                            vertices: vertices.to_vec(),
+                            indices: Vec::new(),
+                            skin: None,
+                            tree: None,
+                            material: ModelMaterial::default(),
+                        }],
+                        ..empty_model()
+                    })
+                },
+                |_| Ok(rgba_texture(4, 4)),
+            )
+            .unwrap();
+            let sphere = prepared.render_assets.objects[0].1.sphere;
+            assert_eq!(
+                sphere.map(|sphere| (sphere.center, sphere.radius)),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn material_resolution_keeps_fbx_defaults_and_applies_only_specified_overrides() {
         let model = ModelMaterial {
+            lit_slots: [None; 5],
             base_color: [0.2, 0.4, 0.6],
             metallic: 0.7,
             roughness: 0.3,
@@ -4896,6 +5708,7 @@ distance = 10.0
             normal_scale: 0.8,
             occlusion_strength: 0.6,
             double_sided: true,
+            tree: None,
         };
         let unchanged = resolve_material(&model, None, None);
         assert_eq!(unchanged.base_color, model.base_color);
@@ -5100,6 +5913,36 @@ distance = 10.0
                 .as_ref()
                 .map(|texture| texture.path.as_str()),
             Some("textures/custom.png")
+        );
+    }
+
+    #[test]
+    fn generated_tree_keeps_lit_wind_but_only_bark_collides() {
+        let project = TempProject::new();
+        project.write(
+            "oak.rvetree",
+            b"version = 1\nstyle = 'ps1'\n[[branches]]\ncount = 2",
+        );
+        let model = Assets::new(project.root())
+            .load_model("/oak.rvetree")
+            .unwrap();
+        let geometry = super::model_geometry("oak.rvetree", &model);
+        assert_eq!(geometry.meshes.len(), 1);
+        assert_eq!(geometry.meshes[0].indices, model.meshes[0].indices);
+        let leaves = &model.meshes[1].material;
+        let original = resolve_material(leaves, None, None);
+        assert!(matches!(
+            original.alpha_mode,
+            engine_render::AlphaMode::Mask { .. }
+        ));
+        let lit = MaterialAsset::parse("lit.rvemat", "").unwrap();
+        let replaced =
+            resolve_material_asset(leaves, "lit.rvemat", &lit, None, None, None).unwrap();
+        assert_eq!(replaced.tree, original.tree);
+        assert!(
+            replaced
+                .tree
+                .is_some_and(|tree| tree.leaves && tree.pixelated)
         );
     }
 
@@ -5499,6 +6342,78 @@ distance = 10.0
     }
 
     #[test]
+    fn prefab_decal_requires_its_texture_and_keeps_the_child_index() {
+        let project = TempProject::new();
+        project.write(
+            "mark.rvemat",
+            b"[properties]\nbase_color_texture = '/mark.png'\n",
+        );
+        let template =
+            PrefabTemplate::load(&VirtualPath::parse("mark.rveprefab").unwrap(), &mut |_| {
+                Ok(r#"
+                [[assets]]
+                path = "mark.rvemat"
+                [[objects]]
+                id = "root"
+                [[objects]]
+                id = "child"
+                parent = "root"
+                [objects.decal]
+                material = "mark.rvemat"
+                size = [1.0, 1.0, 1.0]
+            "#
+                .into())
+            })
+            .unwrap();
+        let prepare = |graphical| {
+            let resources = LooseResources::new(project.root());
+            super::prepare_template(
+                &resources.system.handle(),
+                &resources.assets,
+                "mark",
+                &template,
+                graphical,
+                &|| false,
+            )
+        };
+        let error = prepare(true).err().unwrap();
+        assert!(
+            error.contains("mark.png") && error.contains("mark.rvemat") && error.contains("child"),
+            "{error}"
+        );
+        assert!(prepare(false).unwrap().decals.is_empty());
+        project.write("mark.png", PNG_1X1);
+        let prepared = prepare(true).unwrap();
+        let [(index, source)] = prepared.decals.as_slice() else {
+            panic!("expected the child decal");
+        };
+        assert_eq!(*index, 1);
+        assert_eq!(source.texture.as_deref(), Some("mark.png"));
+    }
+
+    #[test]
+    fn template_cancels_before_reading_missing_mesh() {
+        let project = TempProject::new();
+        let resources = LooseResources::new(project.root());
+        let template = PrefabTemplate::load(&VirtualPath::parse("ball.rveprefab").unwrap(), &mut |_| {
+            Ok("[[assets]]\npath='/missing.fbx'\n[[objects]]\nid='root'\n[objects.mesh_renderer]\nmodel='/missing.fbx'".into())
+        }).unwrap();
+        let probes = std::cell::Cell::new(0);
+        let result = super::prepare_template(
+            &resources.system.handle(),
+            &resources.assets,
+            "ball",
+            &template,
+            true,
+            &|| {
+                probes.set(probes.get() + 1);
+                probes.get() >= 3
+            },
+        );
+        assert_eq!(result.err().as_deref(), Some("подготовка префаба прервана"));
+    }
+
+    #[test]
     fn prefab_templates_prepare_their_mesh_levels_with_the_scene_model_loader() {
         let prefab_path = "prefabs/ball.rveprefab";
         let template = PrefabTemplate::load(
@@ -5531,6 +6446,7 @@ distance = 10.0
             |path| {
                 loaded_paths.borrow_mut().push(path.to_owned());
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -5583,6 +6499,7 @@ distance = 10.0
             true,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -5638,7 +6555,17 @@ distance = 10.0
         let ground = prepared.world.handle("ground").unwrap();
         assert_eq!(sync.terrain_bindings()[&ground].len(), 2);
         let snapshot = driver.world().query_snapshot().unwrap();
-        let terrain = &prepared.render_assets.terrains["terrain/island.rveterrain"].terrain;
+        let Ground::Full(terrain) =
+            &prepared.render_assets.terrains["terrain/island.rveterrain"].terrain
+        else {
+            panic!("headless scene needs full terrain");
+        };
+        let weak = Arc::downgrade(terrain);
+        let mut table = super::GpuSceneTable {
+            full_terrains: prepared.render_assets.full_terrains(),
+            ..Default::default()
+        };
+        let views = table.script_terrains();
         for x in [0.25, 255.75, 256.25, 511.5] {
             let ray =
                 engine_physics::Ray::new(Vec3::new(x as f32 + 4., 500., 16.25), -Vec3::Y, 1000.)
@@ -5649,8 +6576,13 @@ distance = 10.0
                 .unwrap();
             assert_eq!(sync.object_for_body(hit.body), Some(ground));
             let expected = terrain.height_at(x, 10.25).unwrap() + 5.;
+            let sample = views["terrain/island.rveterrain"]
+                .sample([4., 5., 6.], x + 4., 16.25, true)
+                .unwrap();
+            assert!(!sample.approximate);
+            assert_eq!(sample.height, expected);
             assert!(
-                (f64::from(hit.point.y) - expected).abs() < 1e-3,
+                (hit.point.to_meters().y - expected).abs() < 1e-3,
                 "{hit:?} expected {expected}"
             );
         }
@@ -5692,6 +6624,12 @@ distance = 10.0
             desc.build_with_terrains(&prepared.world, &mut disabled.physics_shapes.clone())
                 .is_err()
         );
+        drop(prepared.render_assets);
+        table.full_terrains.clear();
+        assert!(weak.upgrade().is_some());
+        drop(views);
+        assert!(weak.upgrade().is_none());
+
         project.write("ground.rvephysmat", b"bounciness=-1\n");
         let bad = source.replace(
             "[objects.terrain]",
@@ -6209,6 +7147,103 @@ mod terrain_prepare_tests {
         World::from_document(&document).unwrap()
     }
 
+    #[test]
+    fn cooked_terrain_reads_only_declared_chains_and_rejects_damage_or_cancellation() {
+        use engine_assets::lit::{
+            Entry, LitMap, LitTexture, TerrainMaps, manifest_path, payload_path,
+        };
+        use engine_files::VirtualPath;
+        use engine_pak::{ArchiveSetRegistry, ArchiveWriter, WriterOptions};
+        let path = "/ground.rveterrain";
+        let desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/absent.png")]);
+        for corrupt in [false, true] {
+            let project = TempProject::new();
+            let mut files = std::collections::BTreeMap::new();
+            let mut table = b"base\0".to_vec();
+            TerrainMaps {
+                size: [1, 1],
+                bc5: true,
+                layers: vec![(0, false, [0.5; 4])],
+            }
+            .append(&mut table);
+            for map in [LitMap::Base, LitMap::Normal, LitMap::Occlusion] {
+                let n = if map == LitMap::Occlusion { 8 } else { 16 };
+                let mut bytes = LitTexture::new(map, 1, 1, vec![0; n]).unwrap().encode();
+                let hash = *blake3::hash(&bytes).as_bytes();
+                Entry {
+                    part: 0,
+                    map,
+                    blend: false,
+                    hash,
+                }
+                .append(&mut table);
+                if corrupt && map == LitMap::Normal {
+                    bytes[0] ^= 1;
+                }
+                files.insert(payload_path("base", &hash), bytes);
+            }
+            files.insert(manifest_path(path), table);
+            let registry = "/rve/assets.toml";
+            files.insert(registry.into(), Vec::new());
+            let assignments = files
+                .keys()
+                .map(|p| (VirtualPath::parse(p).unwrap(), "base".to_owned()))
+                .collect();
+            let index = ArchiveSetRegistry::new(vec!["base".into()], assignments)
+                .unwrap()
+                .to_toml()
+                .unwrap();
+            files.insert(registry.into(), index.into_bytes());
+            let mut writer =
+                ArchiveWriter::new(std::io::Cursor::new(Vec::new()), WriterOptions::default())
+                    .unwrap();
+            for (p, bytes) in files {
+                writer
+                    .add_local(VirtualPath::parse(&p).unwrap(), bytes.as_slice(), None)
+                    .unwrap();
+            }
+            project.write(
+                "base.rvepak",
+                &writer.finish().unwrap().into_inner().into_inner(),
+            );
+            let mut resources = ResourceSystem::start(ResourceConfig {
+                root: project.root().to_owned(),
+                source_mode: SourceMode::Registry,
+                worker_count: 1,
+                ..ResourceConfig::default()
+            })
+            .unwrap();
+            let assets = Assets::with_resources(resources.handle());
+            let run = |stop: &dyn Fn() -> bool| {
+                super::Cooked::default().terrain(
+                    &assets,
+                    path,
+                    &desc,
+                    &mut |_| panic!("unexpected PNG decode"),
+                    stop,
+                )
+            };
+            let polls = Cell::new(0);
+            assert!(matches!(
+                run(&|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= 4
+                }),
+                Err(LoadError::Interrupted)
+            ));
+            if corrupt {
+                assert!(
+                    matches!(run(&|| false), Err(LoadError::Failed(e)) if e.contains("layer 0 Normal") && e.contains("checksum"))
+                );
+            } else {
+                let maps = run(&|| false).unwrap().unwrap();
+                assert_eq!(maps.layers[0].cooked.as_ref().unwrap().mean, [0.5; 4]);
+                assert!(maps.layers[0].albedo.is_empty());
+            }
+            resources.shutdown().unwrap();
+        }
+    }
+
     fn manifest(chunks: Vec<ChunkCoord>) -> String {
         let mut desc =
             TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/textures/albedo.png")]);
@@ -6316,6 +7351,73 @@ mod terrain_prepare_tests {
     }
 
     #[test]
+    fn headless_validates_shared_pngs_once_without_allocating_render_arrays() {
+        let project = TempProject::new();
+        for (path, width, height) in [("wide.png", 4096, 1), ("tall.png", 1, 4096)] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, width, height);
+                encoder.set_color(png::ColorType::Grayscale);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&[128; 4096])
+                    .unwrap();
+            }
+            project.write(path, &bytes);
+        }
+        let desc = TerrainDesc::new(
+            (0..3)
+                .map(|id| {
+                    let mut layer = TerrainLayer::new(id, format!("Layer {id}"), "/wide.png");
+                    layer.normal = Some("/tall.png".into());
+                    layer
+                })
+                .collect(),
+        );
+        let source = desc.to_toml().unwrap();
+        project.write("one.rveterrain", source.as_bytes());
+        project.write("two.rveterrain", source.as_bytes());
+        let scene = r#"
+            [[assets]]
+            path = "/one.rveterrain"
+            [[assets]]
+            path = "/two.rveterrain"
+            [[objects]]
+            id = "camera"
+            [objects.camera]
+            active = true
+            [[objects]]
+            id = "one"
+            static = true
+            [objects.terrain]
+            terrain = "/one.rveterrain"
+            [[objects]]
+            id = "two"
+            static = true
+            [objects.terrain]
+            terrain = "/two.rveterrain"
+        "#;
+        let world =
+            World::from_document(&SceneDocument::parse("scene.rvescene", scene).unwrap()).unwrap();
+        let assets = Assets::new(project.root());
+        let mut loads = 0;
+        let prepared = prepare(&project, world, |path| {
+            loads += 1;
+            assets.load_texture(path).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(loads, 2);
+        let assets = prepared.render_assets;
+        assert!(assets.textures.is_empty());
+        assert_eq!(assets.full_terrains().len(), 2);
+        for terrain in assets.terrains.values() {
+            assert_eq!(terrain.layer_maps.size, [4096; 2]);
+            assert!(terrain.layer_maps.layers.is_empty());
+        }
+    }
+
+    #[test]
     fn headless_cpu_preparation_loads_a_terrain_with_uppercase_extension() {
         let project = TempProject::new();
         let coord = ChunkCoord::new(0, 0);
@@ -6420,4 +7522,29 @@ mod terrain_prepare_tests {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn cooked_verifies_each_archive_and_role_before_sharing() {
+    use engine_assets::lit::Entry;
+    let mut maps = Cooked::default();
+    let mut entry = Entry {
+        part: 0,
+        map: LitMap::Base,
+        blend: false,
+        hash: [3; 32],
+    };
+    let read = |_| LitTexture::new(LitMap::Base, 1, 1, vec![0; 16]);
+    maps.verify("first", &entry, read).unwrap();
+    entry.map = LitMap::Emissive;
+    maps.verify("first", &entry, |_| panic!("duplicate read"))
+        .unwrap();
+    assert!(
+        maps.verify("second", &entry, |_| Err("missing".into()))
+            .is_err()
+    );
+    maps.verify("second", &entry, read).unwrap();
+    assert_eq!(maps.bytes, 16);
+    entry.map = LitMap::Normal;
+    assert!(maps.verify("first", &entry, |_| unreachable!()).is_err());
 }

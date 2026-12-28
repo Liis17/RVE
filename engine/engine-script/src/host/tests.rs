@@ -1500,7 +1500,7 @@ return Script
     host.queue_physics_events([engine_physics::PhysicsEvent::CollisionEnter {
         first: player_body,
         second: other_body,
-        point: Vec3::X,
+        point: Vec3::X.into(),
         normal: Vec3::X,
     }]);
     host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
@@ -1665,7 +1665,8 @@ return Script
                     world.local_transform(player).unwrap().position,
                     Quat::IDENTITY,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
             });
             substep_count += driver.advance_step(delta, commands).unwrap().substeps;
         }
@@ -1815,7 +1816,8 @@ return Script
                     world.local_transform(player).unwrap().position,
                     Quat::IDENTITY,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
             });
             total_substeps += driver.advance_step(dt, commands).unwrap().substeps;
         }
@@ -2012,7 +2014,7 @@ return Script
         engine_physics::PhysicsEvent::CollisionEnter {
             first: BodyHandle(11),
             second: BodyHandle(12),
-            point: Vec3::X,
+            point: Vec3::X.into(),
             normal: Vec3::X,
         },
         engine_physics::PhysicsEvent::CollisionExit {

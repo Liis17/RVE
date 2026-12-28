@@ -55,7 +55,7 @@ void main() {
             // Explicit round matches the CPU reference, including negative ties.
             vec2 packed=sign(normal.xz)*floor(abs(normal.xz)*32767.0+vec2(0.5));
             uint normal_bits=(uint(int(packed.x)) & 65535u) | ((uint(int(packed.y)) & 65535u)<<16u);
-            vec2 xz=push.origin_cell.xz+(vec2(t.coord)*256.0+vec2(cell)+uv)*push.origin_cell.w;
+            vec2 xz=push.origin_cell.xz+(anchored_cell(t.coord,cell)+uv)*push.origin_cell.w;
             Instance instance;
             instance.position=vec3(xz.x,push.origin_cell.y+y,xz.y);
             instance.yaw=ty.flags.y!=0u ? unit_hash(stable ^ 3u)*6.283185307179586 : 0.0;

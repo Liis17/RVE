@@ -1,5 +1,6 @@
 //! Наблюдение за файлами ресурсов и объединение изменений.
 
+use crate::assets_fs::AssetKind;
 use engine_files::VirtualPath;
 use engine_window::WindowProxy;
 use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind};
@@ -42,12 +43,18 @@ impl AssetChanges {
         })
     }
 
-    pub fn fbx_paths(&self) -> impl Iterator<Item = &VirtualPath> {
-        self.paths_with_extension("fbx")
+    /// Изменённые модели: FBX, glTF и деревья `.rvetree`.
+    pub fn model_paths(&self) -> impl Iterator<Item = &VirtualPath> {
+        self.paths
+            .iter()
+            .filter(|path| AssetKind::of(path.as_str()) == AssetKind::Model)
     }
 
-    pub fn png_paths(&self) -> impl Iterator<Item = &VirtualPath> {
-        self.paths_with_extension("png")
+    /// Типичные зависимости моделей. У буферов glTF расширение может быть произвольным.
+    pub fn model_dependency_paths(&self) -> impl Iterator<Item = &VirtualPath> {
+        ["png", "jpg", "jpeg", "bin"]
+            .into_iter()
+            .flat_map(|extension| self.paths_with_extension(extension))
     }
 
     pub fn hdr_paths(&self) -> impl Iterator<Item = &VirtualPath> {
@@ -91,7 +98,7 @@ impl AssetChanges {
         })
     }
 
-    fn extend(&mut self, mut other: Self) {
+    pub(crate) fn extend(&mut self, mut other: Self) {
         self.paths.extend(other.paths.drain());
         self.directory_paths.extend(other.directory_paths.drain());
         self.tree_changed |= other.tree_changed;
@@ -251,6 +258,7 @@ fn classify(
         event.kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
     );
+    let content_event = matches!(event.kind, EventKind::Modify(_)) && !tree_event;
     let mut paths = HashSet::new();
     let mut directory_paths = HashSet::new();
     let mut inside_assets = false;
@@ -271,6 +279,11 @@ fn classify(
         let Some(components) = components else {
             continue;
         };
+        // Windows сообщает об изменении папки при записи любого файла в ней. Само изменение придёт
+        // отдельным событием файла, а путь папки задел бы все ресурсы внутри неё.
+        if content_event && path_is_directory(path) == Some(true) {
+            continue;
+        }
         if let Ok(virtual_path) = VirtualPath::parse(&components.join("/")) {
             inside_assets = true;
             let is_directory = match event.kind {
@@ -308,7 +321,9 @@ fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, Flag, ModifyKind, RemoveKind, RenameMode};
+    use notify::event::{
+        CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -383,6 +398,22 @@ mod tests {
             &root.roots(),
         );
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn buffer_creation_preserves_paths_with_arbitrary_or_no_extension() {
+        let root = TempRoot::new();
+        for file in ["buffers/mesh.dat", "buffers/mesh"] {
+            let result = changes(
+                event(EventKind::Create(CreateKind::File), &[&root.0.join(file)]),
+                &root.roots(),
+            );
+            assert_eq!(
+                result.paths,
+                HashSet::from([VirtualPath::parse(file).unwrap()])
+            );
+            assert!(result.directory_paths.is_empty());
+        }
     }
 
     #[test]
@@ -495,6 +526,42 @@ mod tests {
     }
 
     #[test]
+    fn modified_directories_are_ignored_but_their_files_and_renames_are_not() {
+        let root = TempRoot::new();
+        let roots = root.roots();
+        let directory = root.0.join("terrain");
+        let file = directory.join("area.rvegeo");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&file, "area").unwrap();
+        for kind in [
+            ModifyKind::Any,
+            ModifyKind::Data(DataChange::Any),
+            ModifyKind::Metadata(MetadataKind::WriteTime),
+        ] {
+            assert!(changes(event(EventKind::Modify(kind), &[&directory]), &roots).is_empty());
+            let result = changes(event(EventKind::Modify(kind), &[&directory, &file]), &roots);
+            assert_eq!(
+                result.paths,
+                HashSet::from([VirtualPath::parse("terrain/area.rvegeo").unwrap()])
+            );
+            assert!(!result.tree_changed);
+        }
+        let renamed = changes(
+            event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                &[&directory],
+            ),
+            &roots,
+        );
+        assert!(
+            renamed.tree_changed
+                && renamed
+                    .directory_paths
+                    .contains(&VirtualPath::parse("terrain").unwrap())
+        );
+    }
+
+    #[test]
     fn any_create_and_remove_events_classify_directories_and_files() {
         let root = TempRoot::new();
         let roots = root.roots();
@@ -553,8 +620,14 @@ mod tests {
         result
             .paths
             .insert(VirtualPath::parse("terrain/Upper-Island.RVETERRAIN").unwrap());
-        assert_eq!(result.fbx_paths().count(), 1);
-        assert_eq!(result.png_paths().count(), 1);
+        result
+            .paths
+            .insert(VirtualPath::parse("oak.RVETREE").unwrap());
+        for path in ["hero.GLTF", "hero.glb", "hero.BIN", "wall.jpg", "wall.JPEG"] {
+            result.paths.insert(VirtualPath::parse(path).unwrap());
+        }
+        assert_eq!(result.model_paths().count(), 4);
+        assert_eq!(result.model_dependency_paths().count(), 4);
         assert_eq!(result.camera_settings_paths().count(), 1);
         assert_eq!(result.post_process_paths().count(), 1);
         assert_eq!(result.paths_with_extension("rveterrain").count(), 1);

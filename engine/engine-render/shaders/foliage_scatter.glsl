@@ -24,8 +24,12 @@ layout(set=0,binding=7,std430) buffer Counters { uvec4 value; } counters;
 layout(push_constant) uniform Push {
     vec4 origin_cell;
     vec4 eye_step;
-    uvec4 counts;
+    uvec4 counts; // x: tiles; yzw: bits of the signed anchor (cell x, height step, cell z)
 } push;
+// Position of a cell relative to the terrain anchor, reduced as integers before rounding.
+vec2 anchored_cell(ivec2 coord, uvec2 cell) {
+    return vec2(coord * 256 + ivec2(cell) - ivec2(push.counts.yw));
+}
 uint tile_index() { return gl_WorkGroupID.y * FOLIAGE_DISPATCH_ROW + gl_WorkGroupID.x; }
 uint hash_word(uint x) {
     x ^= x >> 16u; x *= 0x7feb352du;
@@ -48,7 +52,7 @@ uint count_cell(Tile t, uvec2 cell, uvec2 entry) {
     if (entry.x == 255u || entry.y == 0u) return 0u;
     FoliageType ty = types.values[entry.x];
     if (ty.flags.x == 0u) return 0u;
-    vec2 lo = push.origin_cell.xz + (vec2(t.coord) * 256.0 + vec2(cell)) * push.origin_cell.w;
+    vec2 lo = push.origin_cell.xz + anchored_cell(t.coord, cell) * push.origin_cell.w;
     vec2 delta = push.eye_step.xz - clamp(push.eye_step.xz, lo, lo + vec2(push.origin_cell.w));
     if (dot(delta, delta) > ty.density_scale_distance.w * ty.density_scale_distance.w) return 0u;
     float expected = float(entry.y) / 255.0 * ty.density_scale_distance.x * (push.origin_cell.w * push.origin_cell.w);
@@ -57,5 +61,7 @@ uint count_cell(Tile t, uvec2 cell, uvec2 entry) {
 }
 float height_at(Tile t, uvec2 cell) {
     uint stored = texelFetch(usampler2DArray(heights, nearest_sampler), ivec3(ivec2(cell), int(t.layer)), 0).r;
-    return float(t.base + int(stored)) * push.eye_step.w;
+    // q - anchor as in terrain.vert: the anchor is a multiple of 1024, their difference may not fit i32.
+    int q = t.base + int(stored);
+    return (float((q >> 10) - (int(push.counts.z) >> 10)) * 1024.0 + float(q & 1023)) * push.eye_step.w;
 }

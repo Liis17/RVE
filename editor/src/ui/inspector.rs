@@ -3,23 +3,27 @@
 use crate::assets_fs::AssetKind;
 use crate::icons;
 use crate::scene_edit::{
-    Component, ComponentKind, OverrideField, default_environment, default_light,
+    Component, ComponentKind, OverrideField, default_environment, default_light, default_spline,
 };
 use crate::state::{Action, AssetDrag, EditorState, ObjectDrag};
+use crate::ui::scene_view;
 use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
+use engine_scene::ParticleRenderMode;
 use engine_scene::{
     AcousticMaterialPreset, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
     AcousticShapeRole, AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff,
     AudioSourceComponent, AudioZoneComponent, AudioZoneRule, AudioZoneShape, CameraComponent,
     CharacterControllerComponent, ColliderComponent, ColliderShape, EnvironmentComponent,
-    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_ACOUSTIC_PROBE_COUNT,
-    MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING,
-    MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT,
-    MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS,
-    NetAuthority, NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema,
-    ParamSpec, ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent,
-    RigidBodyKind, SceneObject, SceneTransform, SpotLightComponent, acoustic_probes_problem,
+    HeavyScript, JointComponent, JointType, LAYER_COUNT, LodGroup, LodLevel, LodMode,
+    MAX_ACOUSTIC_PROBE_COUNT, MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT,
+    MAX_ACOUSTIC_PROBE_SPACING, MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST,
+    MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN,
+    MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
+    NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
+    ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
+    SceneObject, ScenePosition, SceneTransform, SplineComponent, SplineKind, SplineMeshComponent,
+    SplinePoint, SpotLightComponent, TrailRendererComponent, TrailSource, acoustic_probes_problem,
     acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
@@ -27,7 +31,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
-    if let Some(path) = state.inspected_asset.clone() {
+    if state.viewer.is_none()
+        && let Some(path) = state.inspected_asset.clone()
+    {
         super::asset_inspector::show(ui, state, &path);
         return;
     }
@@ -38,6 +44,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .cloned()
     else {
         show_scene_wind(ui, state);
+        show_scene_navigation(ui, state);
         ui.label("Объект не выбран");
         return;
     };
@@ -103,6 +110,115 @@ fn show_scene_wind(ui: &mut egui::Ui, state: &mut EditorState) {
             scene.end_continuous_edit();
         }
     });
+}
+
+fn show_scene_navigation(ui: &mut egui::Ui, state: &mut EditorState) {
+    let Some(scene) = state.scene.as_ref() else {
+        return;
+    };
+    if scene.document().is_prefab() {
+        return;
+    }
+    let navigation = scene.document().navigation;
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        ui.heading("Scene → Navigation");
+        let Some(mut value) = navigation else {
+            if ui.button("Add Navigation").clicked() {
+                state.edit_scene(|scene| scene.set_navigation(Some(Default::default()), None));
+            }
+            return;
+        };
+        if ui.button("Remove Navigation").clicked() {
+            state.edit_scene(|scene| scene.set_navigation(None, None));
+            return;
+        }
+        let mut changed = false;
+        let mut finished = false;
+        egui::Grid::new("scene_navigation")
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (label, field, range) in [
+                    ("Agent Radius", &mut value.agent_radius, 0.0..=10.0),
+                    ("Agent Height", &mut value.agent_height, 0.1..=20.0),
+                    ("Max Climb", &mut value.max_climb, 0.0..=5.0),
+                    ("Max Slope", &mut value.max_slope, 0.0..=89.0),
+                    ("Cell Size", &mut value.cell_size, 0.05..=10.0),
+                    ("Cell Height", &mut value.cell_height, 0.01..=5.0),
+                ] {
+                    ui.label(label);
+                    let response = ui.add(egui::DragValue::new(field).range(range).speed(0.01));
+                    changed |= response.changed();
+                    finished |= response.drag_stopped() || response.lost_focus();
+                    ui.end_row();
+                }
+                ui.label("Layers");
+                let names = state
+                    .project
+                    .as_ref()
+                    .map(|project| project.settings.layers.names.as_slice())
+                    .unwrap_or_default();
+                let selected = match value.layer_mask {
+                    u32::MAX => "All".to_owned(),
+                    mask => format!("{} of 32", mask.count_ones()),
+                };
+                ui.menu_button(selected, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for layer in 0..32_u8 {
+                                let mut included = value.layer_mask & (1 << layer) != 0;
+                                if ui
+                                    .checkbox(&mut included, layer_label(layer, names))
+                                    .changed()
+                                {
+                                    value.layer_mask ^= 1 << layer;
+                                    changed = true;
+                                    finished = true;
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+            });
+        if changed {
+            state.edit_scene(|scene| scene.set_navigation(Some(value), Some("scene/navigation")));
+        }
+        if finished && let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+        show_navigation_bake(ui, state);
+    });
+}
+
+fn show_navigation_bake(ui: &mut egui::Ui, state: &mut EditorState) {
+    use crate::nav_bake::NavBakeStatus;
+    if state.nav_bake.is_running() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Baking navigation…");
+            if ui.button("Cancel").clicked() {
+                state.nav_bake.cancel();
+            }
+        });
+        return;
+    }
+    if ui.button("Bake Navigation").clicked()
+        && let Err(error) = crate::nav_bake::start(state)
+    {
+        state.log.error(format!("Navigation bake failed: {error}"));
+    }
+    match state.nav_bake.status() {
+        NavBakeStatus::Succeeded(polygons) => {
+            ui.label(format!("Navigation baked: {polygons} polygons"));
+        }
+        NavBakeStatus::Cancelled => {
+            ui.label("Navigation bake cancelled");
+        }
+        NavBakeStatus::Failed(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        NavBakeStatus::Idle | NavBakeStatus::Running => {}
+    }
 }
 
 /// Завершает непрерывную правку, когда пользователь отпустил значение.
@@ -285,6 +401,12 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if object.directional_light.is_some() {
         show_light(ui, state, object);
     }
+    if let Some(decal) = &object.decal {
+        show_decal(ui, state, id, decal.clone());
+    }
+    if let Some(probe) = object.reflection_probe {
+        show_reflection_probe(ui, state, id, probe);
+    }
     if let Some(light) = object.point_light {
         show_point_light(ui, state, id, light);
     }
@@ -312,6 +434,15 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if let Some(fog) = object.volumetric_fog {
         show_volumetric_fog(ui, state, id, fog);
     }
+    if let Some(spline) = &object.spline {
+        show_spline(ui, state, id, spline);
+    }
+    if let Some(mesh) = &object.spline_mesh {
+        show_spline_mesh(ui, state, id, mesh);
+    }
+    if let Some(trail) = &object.trail_renderer {
+        show_trail_renderer(ui, state, id, trail);
+    }
     if let Some(environment) = &object.environment {
         show_environment(ui, state, id, environment);
     }
@@ -323,6 +454,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(controller) = object.character_controller {
         show_character_controller(ui, state, id, controller);
+    }
+    if let Some(joint) = &object.joint {
+        show_joint(ui, state, id, joint);
     }
     if let Some(identity) = object.network_identity {
         show_network_identity(ui, state, id, identity);
@@ -344,6 +478,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
         show_add_component(ui, state, object);
     }
 }
+
+/// Value shown when a custom stream distance is turned on, in metres.
+const DEFAULT_STREAM_DISTANCE: f32 = 500.0;
 
 fn show_terrain_physics(
     ui: &mut egui::Ui,
@@ -386,6 +523,36 @@ fn show_terrain_physics(
                     }
                 }
                 ui.end_row();
+                ui.label("Custom Stream Distance")
+                    .on_hover_text("Off: rve-player derives it from the LOD and foliage distances");
+                let mut custom = terrain.stream_distance.is_some();
+                if ui.checkbox(&mut custom, "").changed() {
+                    state.edit_scene(|scene| {
+                        scene.edit_object(id, None, |object| {
+                            if let Some(terrain) = &mut object.terrain {
+                                terrain.stream_distance = custom.then_some(DEFAULT_STREAM_DISTANCE);
+                            }
+                            Ok(())
+                        })
+                    });
+                }
+                ui.end_row();
+                if let Some(mut distance) = terrain.stream_distance {
+                    ui.label("Stream Distance")
+                        .on_hover_text("Full chunks are loaded within this distance of the camera");
+                    let response = ui.add(
+                        egui::DragValue::new(&mut distance)
+                            .speed(1.0)
+                            .range(1.0..=f32::MAX)
+                            .suffix(" m"),
+                    );
+                    commit(state, id, "terrain_stream_distance", &response, |object| {
+                        if let Some(terrain) = &mut object.terrain {
+                            terrain.stream_distance = Some(distance);
+                        }
+                    });
+                    ui.end_row();
+                }
             });
     });
 }
@@ -587,7 +754,7 @@ fn show_prefab_bar(ui: &mut egui::Ui, state: &mut EditorState, id: &str) {
             state.edit_scene(|scene| scene.revert_override(id));
         }
         if ui.button("Open Prefab").clicked() {
-            state.action(Action::OpenScene(Some(prefab.clone())));
+            state.action(Action::OpenAsset(prefab.clone()));
         }
     });
     ui.separator();
@@ -638,6 +805,76 @@ fn vec3_row(
     let response = axis_fields(ui, value, speed, f32::MIN..=f32::MAX, suffix);
     ui.end_row();
     response
+}
+
+/// Строка локальной позиции в метрах. Каждое поле меняет только свою ось и только на новое
+/// значение, поэтому точные части остальных осей не проходят через округление.
+fn position_row(ui: &mut egui::Ui, position: &mut ScenePosition) -> egui::Response {
+    ui.label("Position");
+    let response = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let mut combined = None;
+            for (axis, color) in super::scene_view::AXIS_COLORS.into_iter().enumerate() {
+                ui.label(egui::RichText::new(AXES[axis]).strong().color(color));
+                let current = *position;
+                let shown = std::cell::RefCell::new(String::new());
+                let formatter = ui.style().number_formatter.clone();
+                let field = egui::DragValue::from_get_set(|value| {
+                    if let Some(value) = value.filter(|value| *value != position.to_meters()[axis])
+                    {
+                        *position = position.with_axis_meters(axis, value).unwrap_or(*position);
+                    }
+                    position.to_meters()[axis]
+                })
+                .speed(0.05)
+                .range(f32::MIN..=f32::MAX)
+                .custom_formatter(|value, decimals| {
+                    let text = if current.needs_parts() {
+                        precise_text(current, axis, value, *decimals.start())
+                    } else {
+                        formatter.format(value, decimals)
+                    };
+                    shown.borrow_mut().clone_from(&text);
+                    text
+                })
+                // Поле разбирает текст и при потере фокуса: нетронутый текст не меняет значение,
+                // хотя показывает его округлённо.
+                .custom_parser(|text| {
+                    if text == shown.borrow().as_str() {
+                        return Some(current.to_meters()[axis]);
+                    }
+                    parse_meters(text)
+                });
+                merge_response(&mut combined, ui.add(field));
+            }
+            combined.expect("вектор содержит три компонента")
+        })
+        .inner;
+    ui.end_row();
+    response
+}
+
+/// Кратчайшая запись метров, из которой восстанавливаются части оси.
+fn precise_text(position: ScenePosition, axis: usize, value: f64, decimals: usize) -> String {
+    let target = position.with_axis_meters(axis, value);
+    (decimals..=15)
+        .map(|decimals| format!("{value:.decimals$}"))
+        .find(|text| {
+            text.parse()
+                .is_ok_and(|meters| position.with_axis_meters(axis, meters) == target)
+        })
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Разбор числа по правилам egui: пробелы игнорируются, минус может быть типографским.
+fn parse_meters(text: &str) -> Option<f64> {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .map(|character| if character == '−' { '-' } else { character })
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 /// Числовые поля каналов цвета с подписями R, G, B (и A).
@@ -760,7 +997,7 @@ fn show_transform(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
         |ui| {
             egui::Grid::new("transform").num_columns(2).show(ui, |ui| {
                 let mut transform: SceneTransform = object.transform;
-                let position = vec3_row(ui, "Position", &mut transform.position, 0.05, "");
+                let position = position_row(ui, &mut transform.position);
                 let rotation = vec3_row(ui, "Rotation", &mut transform.rotation, 0.5, "°");
                 let scale = vec3_row(ui, "Scale", &mut transform.scale, 0.02, "");
                 let response = position | rotation | scale;
@@ -873,24 +1110,26 @@ fn component_header(
                 egui::Label::new(marked_text(title.text, mark.overridden))
                     .sense(egui::Sense::click()),
             );
-            if let Some(menu) = menu {
-                label.context_menu(|ui| {
-                    if ui
-                        .add_enabled(menu.reset, egui::Button::new("Reset"))
-                        .clicked()
-                    {
-                        action = HeaderAction::Reset;
-                    }
-                    if ui.button("Copy").clicked() {
-                        action = HeaderAction::Copy;
-                    }
-                    if ui
-                        .add_enabled(menu.paste, egui::Button::new("Paste"))
-                        .clicked()
-                    {
-                        action = HeaderAction::Paste;
-                    }
-                });
+            if let Some(menu) = menu
+                && let Some(chosen) = super::context_menu::show(&label, || {
+                    use super::context_menu::Entry::*;
+                    vec![
+                        if menu.reset {
+                            Item("Reset", HeaderAction::Reset)
+                        } else {
+                            Disabled("Reset", "Cannot reset this component")
+                        },
+                        Separator,
+                        Item("Copy", HeaderAction::Copy),
+                        if menu.paste {
+                            Item("Paste", HeaderAction::Paste)
+                        } else {
+                            Disabled("Paste", "Copy a compatible component first")
+                        },
+                    ]
+                })
+            {
+                action = chosen;
             }
             if removable {
                 let remove = ui
@@ -942,6 +1181,21 @@ fn show_camera(ui: &mut egui::Ui, state: &mut EditorState, id: &str, camera: &Ca
                         state.edit_scene(|scene| scene.set_camera_settings(id, settings));
                     }
                 }
+                ui.end_row();
+                ui.label("Far").on_hover_text("Far clipping plane. Reset to inherit Camera Settings.");
+                ui.horizontal(|ui| {
+                    let projection = state.camera_settings_for(id).unwrap_or_default().projection;
+                    let mut far = camera.far.unwrap_or(projection.far);
+                    let response = ui.add(egui::DragValue::new(&mut far).speed(0.5).range(projection.near.next_up()..=f32::MAX));
+                    let reset = camera.far.is_some() && ui.small_button("Reset").clicked();
+                    if response.changed() || reset {
+                        state.edit_scene(|scene| scene.edit_object(id, (!reset).then_some("camera/far"), |object| {
+                            object.camera.as_mut().ok_or("Missing camera")?.far = (!reset).then_some(far);
+                            Ok(())
+                        }));
+                    }
+                    finish_edit(state, &response);
+                });
                 ui.end_row();
                 ui.label("Post Process");
                 let mut post_options = vec!["Default".to_owned()];
@@ -1126,7 +1380,7 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
             ui.separator();
             ui.label("Materials");
             if slot_count == 0 {
-                ui.weak("FBX part slots appear after the model loads.");
+                ui.weak("Part slots appear after the model loads.");
             }
             for index in 0..slot_count {
                 ui.horizontal(|ui| {
@@ -1139,12 +1393,12 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
                     let mut next = current.clone();
                     egui::ComboBox::from_id_salt(("mesh-material-slot", id, index))
                         .selected_text(if current.is_empty() {
-                            "None (FBX)"
+                            "None (Model)"
                         } else {
                             &current
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut next, String::new(), "None (FBX)");
+                            ui.selectable_value(&mut next, String::new(), "None (Model)");
                             for path in &material_assets {
                                 ui.selectable_value(&mut next, path.clone(), path);
                             }
@@ -1229,7 +1483,7 @@ fn show_assigned_materials(
             });
     }
     if !any {
-        ui.weak("Assign a .rvemat above to edit a shared asset. Built-in FBX materials have no editable asset file.");
+        ui.weak("Assign a .rvemat above to edit a shared asset. Built-in model materials have no editable asset file.");
     }
 }
 
@@ -1238,6 +1492,74 @@ fn merge_response(combined: &mut Option<egui::Response>, response: egui::Respons
         Some(previous) => previous | response,
         None => response,
     });
+}
+
+/// Порог уровня `rank` (1.. и отсечение после последнего) по умолчанию: каждый следующий вдвое
+/// дальше прежнего.
+fn default_lod_threshold(mode: LodMode, rank: usize) -> f32 {
+    let step = (1 << (rank - 1)) as f32;
+    match mode {
+        LodMode::Distance => 10.0 * step,
+        LodMode::ScreenSize => 0.5 / step,
+    }
+}
+
+fn lod_mode_label(mode: LodMode) -> &'static str {
+    match mode {
+        LodMode::Distance => "Distance",
+        LodMode::ScreenSize => "Screen Size",
+    }
+}
+
+/// Порог уровня для режима `mode`.
+fn lod_threshold(level: &mut LodLevel, mode: LodMode) -> &mut Option<f32> {
+    match mode {
+        LodMode::Distance => &mut level.distance,
+        LodMode::ScreenSize => &mut level.screen_size,
+    }
+}
+
+/// Порог отсечения группы для её режима.
+fn lod_cull_threshold(group: &mut LodGroup) -> &mut Option<f32> {
+    match group.mode {
+        LodMode::Distance => &mut group.cull_distance,
+        LodMode::ScreenSize => &mut group.cull_screen_size,
+    }
+}
+
+/// Порог, вдвое более дальний, чем у последнего уровня.
+fn next_lod_threshold(group: &mut LodGroup) -> f32 {
+    let mode = group.mode;
+    let last = group
+        .levels
+        .last_mut()
+        .and_then(|level| *lod_threshold(level, mode));
+    match (last, mode) {
+        (Some(last), LodMode::Distance) => last * 2.0,
+        (Some(last), LodMode::ScreenSize) => last * 0.5,
+        (None, _) => default_lod_threshold(mode, 1),
+    }
+}
+
+/// Меняет режим группы. Пороги разных режимов не переводятся друг в друга без размера модели,
+/// поэтому уровни и включённое отсечение получают значения по умолчанию.
+fn set_lod_mode(group: &mut LodGroup, mode: LodMode) {
+    let culled = lod_cull_threshold(group).take().is_some();
+    let old = std::mem::replace(&mut group.mode, mode);
+    for (index, level) in group.levels.iter_mut().enumerate() {
+        *lod_threshold(level, old) = None;
+        *lod_threshold(level, mode) = Some(default_lod_threshold(mode, index + 1));
+    }
+    *lod_cull_threshold(group) =
+        culled.then(|| default_lod_threshold(mode, group.levels.len() + 1));
+}
+
+/// Поле порога LOD в единицах режима.
+fn lod_threshold_field(ui: &mut egui::Ui, mode: LodMode, value: &mut f32) -> egui::Response {
+    ui.add(match mode {
+        LodMode::Distance => egui::DragValue::new(value).speed(0.1).suffix(" m"),
+        LodMode::ScreenSize => egui::DragValue::new(value).speed(0.005).max_decimals(4),
+    })
 }
 
 fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
@@ -1279,6 +1601,21 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
         true,
         |ui| {
             ui.add_enabled_ui(!locked, |ui| {
+                let mut mode = group.mode;
+                ui.horizontal(|ui| {
+                    ui.label("Mode");
+                    egui::ComboBox::from_id_salt("lod_mode")
+                        .selected_text(lod_mode_label(mode))
+                        .show_ui(ui, |ui| {
+                            for option in [LodMode::Distance, LodMode::ScreenSize] {
+                                ui.selectable_value(&mut mode, option, lod_mode_label(option));
+                            }
+                        });
+                });
+                if mode != group.mode {
+                    set_lod_mode(&mut group, mode);
+                    structure_changed = true;
+                }
                 let can_remove_level = group.levels.len() > 1;
                 let mut remove_level = None;
                 for (index, level) in group.levels.iter_mut().enumerate() {
@@ -1319,14 +1656,12 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
                                 }
                                 ui.end_row();
 
-                                ui.label("Distance");
-                                let distance = ui.add(
-                                    egui::DragValue::new(&mut level.distance)
-                                        .speed(0.1)
-                                        .suffix(" m"),
-                                );
-                                merge_response(&mut response, distance);
-                                ui.end_row();
+                                if let Some(value) = lod_threshold(level, mode) {
+                                    ui.label(lod_mode_label(mode));
+                                    let field = lod_threshold_field(ui, mode, value);
+                                    merge_response(&mut response, field);
+                                    ui.end_row();
+                                }
                             });
                         let remove =
                             ui.add_enabled(can_remove_level, egui::Button::new("Remove Level"));
@@ -1346,34 +1681,37 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
                     egui::Button::new("Add Level"),
                 );
                 if add.clicked() {
-                    let distance = group.levels.last().unwrap().distance * 2.0;
-                    group.levels.push(LodLevel {
+                    let threshold = next_lod_threshold(&mut group);
+                    let mut level = LodLevel {
                         model: base_model.clone(),
-                        texture: None,
-                        distance,
-                    });
+                        ..LodLevel::default()
+                    };
+                    *lod_threshold(&mut level, mode) = Some(threshold);
+                    group.levels.push(level);
                     structure_changed = true;
                 }
 
                 ui.separator();
-                let last_distance = group.levels.last().unwrap().distance;
-                let mut cull_enabled = group.cull_distance.is_some();
+                let next_threshold = next_lod_threshold(&mut group);
+                let cull = lod_cull_threshold(&mut group);
+                let mut cull_enabled = cull.is_some();
                 egui::Grid::new("lod_cull_fields")
                     .num_columns(2)
                     .show(ui, |ui| {
-                        ui.label("Cull Distance");
-                        let cull = ui.checkbox(&mut cull_enabled, "");
-                        if cull.changed() {
-                            group.cull_distance = cull_enabled.then_some(last_distance * 2.0);
+                        ui.label(match mode {
+                            LodMode::Distance => "Cull Distance",
+                            LodMode::ScreenSize => "Cull Screen Size",
+                        });
+                        let toggle = ui.checkbox(&mut cull_enabled, "");
+                        if toggle.changed() {
+                            *cull = cull_enabled.then_some(next_threshold);
                         }
-                        merge_response(&mut response, cull);
+                        merge_response(&mut response, toggle);
                         ui.end_row();
-                        if let Some(mut distance) = group.cull_distance {
-                            ui.label("Distance");
-                            let value =
-                                ui.add(egui::DragValue::new(&mut distance).speed(0.1).suffix(" m"));
-                            group.cull_distance = Some(distance);
-                            merge_response(&mut response, value);
+                        if let Some(value) = cull {
+                            ui.label(lod_mode_label(mode));
+                            let field = lod_threshold_field(ui, mode, value);
+                            merge_response(&mut response, field);
                             ui.end_row();
                         }
                     });
@@ -1476,6 +1814,196 @@ fn show_light(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) 
     run_menu_action(state, id, ComponentKind::DirectionalLight, action);
 }
 
+fn show_decal(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    mut value: engine_scene::DecalComponent,
+) {
+    let kind = ComponentKind::Decal;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Decal",
+            icon: component_icon(state, kind),
+        },
+        id,
+        mark(state, id, OverrideField::Decal),
+        Some(component_menu(state, id, kind)),
+        true,
+        |ui| {
+            egui::Grid::new("decal").num_columns(2).show(ui, |ui| {
+                ui.label("Material");
+                let previous = value.material.clone();
+                egui::ComboBox::from_id_salt(("decal_material", id))
+                    .selected_text(previous.as_str())
+                    .show_ui(ui, |ui| {
+                        for path in state.materials.decal_paths() {
+                            let label = path.as_str().to_owned();
+                            ui.selectable_value(&mut value.material, path, label);
+                        }
+                    });
+                ui.end_row();
+                if previous != value.material {
+                    state.edit_scene(|scene| {
+                        scene.set_component(id, Component::Decal(value.clone()))
+                    });
+                }
+                let size = size_row(ui, "Size", &mut value.size);
+                commit(state, id, "decal_size", &size, |o| {
+                    o.decal = Some(value.clone())
+                });
+                ui.label("Order");
+                let order = ui.add(egui::DragValue::new(&mut value.order));
+                ui.end_row();
+                commit(state, id, "decal_order", &order, |o| {
+                    o.decal = Some(value.clone())
+                });
+                ui.label("Receiver layers");
+                let names = state
+                    .project
+                    .as_ref()
+                    .map(|p| p.settings.layers.names.as_slice())
+                    .unwrap_or_default();
+                let mask = value.layer_mask;
+                ui.menu_button(format!("{} of 32", mask.count_ones()), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("All").clicked() {
+                            value.layer_mask = u32::MAX;
+                        }
+                        if ui.button("None").clicked() {
+                            value.layer_mask = 0;
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for layer in 0..32_u8 {
+                                let mut included = value.layer_mask & (1 << layer) != 0;
+                                if ui
+                                    .checkbox(&mut included, layer_label(layer, names))
+                                    .changed()
+                                {
+                                    value.layer_mask ^= 1 << layer;
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+                if mask != value.layer_mask {
+                    state.edit_scene(|scene| scene.set_component(id, Component::Decal(value)));
+                }
+            });
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, OverrideField::Decal);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| {
+            scene.edit_object(id, None, |o| {
+                o.decal = None;
+                Ok(())
+            })
+        });
+    }
+    run_menu_action(state, id, kind, action);
+}
+
+fn show_reflection_probe(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    probe: engine_scene::ReflectionProbeComponent,
+) {
+    let field = OverrideField::ReflectionProbe;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Reflection Probe",
+            icon: component_icon(state, ComponentKind::ReflectionProbe),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::ReflectionProbe)),
+        true,
+        |ui| {
+            egui::Grid::new("reflection_probe")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    use engine_scene::ReflectionProbeComponent::{Box, Sphere};
+                    let sphere = matches!(probe, Sphere { .. });
+                    choice_row(
+                        ui,
+                        state,
+                        id,
+                        "Shape",
+                        sphere,
+                        &[(false, "Box"), (true, "Sphere")],
+                        |object, _| {
+                            object.reflection_probe = Some(match probe {
+                                Box {
+                                    size,
+                                    blend_distance,
+                                } => Sphere {
+                                    radius: size.into_iter().fold(f32::MAX, f32::min) * 0.5,
+                                    blend_distance,
+                                },
+                                Sphere {
+                                    radius,
+                                    blend_distance,
+                                } => Box {
+                                    size: [radius * 2.; 3],
+                                    blend_distance,
+                                },
+                            });
+                        },
+                    );
+                    let mut value = probe;
+                    let (size, blend) = match &mut value {
+                        Box {
+                            size,
+                            blend_distance,
+                        } => (size_row(ui, "Size", size), blend_distance),
+                        Sphere {
+                            radius,
+                            blend_distance,
+                        } => (
+                            drag_row(
+                                ui,
+                                "Radius",
+                                radius,
+                                0.02,
+                                f32::MIN_POSITIVE..=f32::MAX,
+                                " m",
+                            ),
+                            blend_distance,
+                        ),
+                    };
+                    let response =
+                        size | drag_row(ui, "Blend (world)", blend, 0.02, 0.0..=f32::MAX, " m");
+                    commit(state, id, "reflection_probe", &response, |object| {
+                        object.reflection_probe = Some(value)
+                    });
+                });
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| {
+            scene.edit_object(id, None, |object| {
+                object.reflection_probe = None;
+                Ok(())
+            })
+        });
+    }
+    run_menu_action(state, id, ComponentKind::ReflectionProbe, action);
+}
+
 fn show_point_light(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -1544,7 +2072,7 @@ fn show_point_light(
     run_menu_action(state, id, ComponentKind::PointLight, action);
 }
 
-/// Секция аниматора: поля компонента, клипы из FBX и одномерные blend tree.
+/// Секция аниматора: поля компонента, клипы из FBX и glTF и одномерные blend tree.
 ///
 /// Каждое изменение идёт через `commit`, поэтому правки попадают в историю и откатываются
 /// при ошибке валидации, как у остальных компонентов.
@@ -3123,6 +3651,11 @@ fn show_particle_emitter(
     emitter: &engine_scene::ParticleEmitterComponent,
 ) {
     let field = OverrideField::ParticleEmitter;
+    let mesh_problem = state
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.object(id))
+        .and_then(particle_mesh_problem);
     let textures = state.assets_of_kind(AssetKind::Texture);
     let mut texture_choice = None;
     let action = component_header(
@@ -3146,71 +3679,110 @@ fn show_particle_emitter(
                     let mut discrete = false;
                     let mut picked = false;
                     section_row(ui, "Rendering");
-                    ui.label("Blend");
+                    ui.label("Render mode");
                     responses.push(
-                        egui::ComboBox::from_id_salt("particle_blend")
-                            .selected_text(particle_blend_label(value.blend))
+                        egui::ComboBox::from_id_salt("particle_render_mode")
+                            .selected_text(particle_render_mode_label(value.render_mode))
                             .show_ui(ui, |ui| {
-                                for option in [
-                                    engine_scene::ParticleBlendMode::Additive,
-                                    engine_scene::ParticleBlendMode::Alpha,
-                                ] {
+                                ui.selectable_value(
+                                    &mut value.render_mode,
+                                    ParticleRenderMode::Billboard,
+                                    particle_render_mode_label(ParticleRenderMode::Billboard),
+                                );
+                                ui.add_enabled_ui(mesh_problem.is_none(), |ui| {
                                     ui.selectable_value(
-                                        &mut value.blend,
-                                        option,
-                                        particle_blend_label(option),
-                                    );
-                                }
+                                        &mut value.render_mode,
+                                        ParticleRenderMode::Mesh,
+                                        particle_render_mode_label(ParticleRenderMode::Mesh),
+                                    )
+                                    .on_hover_text("Частицы рисуют модель Mesh Renderer объекта, сам объект не рисуется")
+                                    .on_disabled_hover_text(mesh_problem.unwrap_or_default());
+                                });
                             })
                             .response,
                     );
                     ui.end_row();
-                    ui.label("Texture");
-                    texture_choice = asset_picker(
-                        ui,
-                        "particle_texture",
-                        value.texture.as_ref().map_or("", |path| path.as_str()),
-                        &textures,
-                    );
-                    ui.end_row();
-                    ui.label("Soft distance")
-                        .on_hover_text("Мягкое затухание у геометрии; 0 — выключено");
-                    responses.push(
-                        ui.add(
-                            egui::DragValue::new(&mut value.soft_distance)
-                                .speed(0.01)
-                                .range(0.0..=f32::MAX)
-                                .suffix(" m"),
-                        ),
-                    );
-                    ui.end_row();
-                    responses.push(slider_row(
-                        ui,
-                        "Flipbook columns",
-                        egui::Slider::new(&mut value.flipbook.columns, 1..=16),
-                    ));
-                    responses.push(slider_row(
-                        ui,
-                        "Flipbook rows",
-                        egui::Slider::new(&mut value.flipbook.rows, 1..=16),
-                    ));
-                    ui.label("Flipbook speed");
-                    responses.push(
-                        ui.add(
-                            egui::DragValue::new(&mut value.flipbook.frames_per_second)
-                                .speed(0.1)
-                                .range(0.0..=f32::MAX)
-                                .suffix(" fps"),
-                        ),
-                    );
-                    ui.end_row();
+                    let mesh = value.render_mode == ParticleRenderMode::Mesh;
+                    value.capacity = value.capacity.min(if mesh {
+                        engine_scene::MAX_MESH_PARTICLE_CAPACITY
+                    } else {
+                        u32::MAX
+                    });
+                    if mesh {
+                        ui.label("Casts shadow");
+                        responses.push(ui.checkbox(&mut value.casts_shadow, ""));
+                        ui.end_row();
+                    } else {
+                        ui.label("Blend");
+                        responses.push(
+                            egui::ComboBox::from_id_salt("particle_blend")
+                                .selected_text(particle_blend_label(value.blend))
+                                .show_ui(ui, |ui| {
+                                    for option in [
+                                        engine_scene::ParticleBlendMode::Additive,
+                                        engine_scene::ParticleBlendMode::Alpha,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut value.blend,
+                                            option,
+                                            particle_blend_label(option),
+                                        );
+                                    }
+                                })
+                                .response,
+                        );
+                        ui.end_row();
+                        ui.label("Texture");
+                        texture_choice = asset_picker(
+                            ui,
+                            "particle_texture",
+                            value.texture.as_ref().map_or("", |path| path.as_str()),
+                            &textures,
+                        );
+                        ui.end_row();
+                        ui.label("Soft distance")
+                            .on_hover_text("Мягкое затухание у геометрии; 0 — выключено");
+                        responses.push(
+                            ui.add(
+                                egui::DragValue::new(&mut value.soft_distance)
+                                    .speed(0.01)
+                                    .range(0.0..=f32::MAX)
+                                    .suffix(" m"),
+                            ),
+                        );
+                        ui.end_row();
+                        responses.push(slider_row(
+                            ui,
+                            "Flipbook columns",
+                            egui::Slider::new(&mut value.flipbook.columns, 1..=16),
+                        ));
+                        responses.push(slider_row(
+                            ui,
+                            "Flipbook rows",
+                            egui::Slider::new(&mut value.flipbook.rows, 1..=16),
+                        ));
+                        ui.label("Flipbook speed");
+                        responses.push(
+                            ui.add(
+                                egui::DragValue::new(&mut value.flipbook.frames_per_second)
+                                    .speed(0.1)
+                                    .range(0.0..=f32::MAX)
+                                    .suffix(" fps"),
+                            ),
+                        );
+                        ui.end_row();
+                    }
 
                     section_row(ui, "Emission");
                     ui.label("Capacity");
                     responses.push(
                         ui.add(
                             egui::DragValue::new(&mut value.capacity)
-                                .range(1..=engine_scene::MAX_ADDITIVE_PARTICLE_CAPACITY),
+                                .range(1..=if mesh {
+                                    engine_scene::MAX_MESH_PARTICLE_CAPACITY
+                                } else {
+                                    engine_scene::MAX_ADDITIVE_PARTICLE_CAPACITY
+                                }),
                         ),
                     );
                     ui.end_row();
@@ -3318,8 +3890,17 @@ fn show_particle_emitter(
                             );
                             // Палитра получает копию: она не показывает HDR-значения выше 1.
                             let mut shown = key.color;
-                            if ui
-                                .color_edit_button_rgba_unmultiplied(&mut shown)
+                            let palette = if mesh {
+                                // У мешей альфа не действует.
+                                let [red, green, blue, _] = &mut shown;
+                                let mut rgb = [*red, *green, *blue];
+                                let response = ui.color_edit_button_rgb(&mut rgb);
+                                [*red, *green, *blue] = rgb;
+                                response
+                            } else {
+                                ui.color_edit_button_rgba_unmultiplied(&mut shown)
+                            };
+                            if palette
                                 .on_hover_text("Значения выше 1 (HDR) задаются в полях R, G, B")
                                 .changed()
                             {
@@ -3341,17 +3922,75 @@ fn show_particle_emitter(
                             let (rgb, alpha) = key.color.split_at_mut(3);
                             let mut combined = None;
                             channel_fields(ui, rgb, 0.0..=f32::MAX, &mut combined);
-                            let alpha_field = egui::DragValue::new(&mut alpha[0])
-                                .speed(0.01)
-                                .range(0.0..=1.0)
-                                .prefix(CHANNELS[3]);
-                            merge_response(&mut combined, ui.add(alpha_field));
+                            if !mesh {
+                                let alpha_field = egui::DragValue::new(&mut alpha[0])
+                                    .speed(0.01)
+                                    .range(0.0..=1.0)
+                                    .prefix(CHANNELS[3]);
+                                merge_response(&mut combined, ui.add(alpha_field));
+                            }
                             responses.extend(combined);
                         });
                         ui.end_row();
                     }
                     if let Some(index) = removed_key {
                         value.color_over_life.remove(index);
+                        discrete = true;
+                    }
+                    ui.label("Size over life")
+                        .on_hover_text("Множитель размера; 0 — частица не видна");
+                    if ui
+                        .add_enabled(
+                            value.size_over_life.len() < engine_scene::MAX_PARTICLE_CURVE_KEYS,
+                            egui::Button::new("+").small(),
+                        )
+                        .on_hover_text("Add size key")
+                        .clicked()
+                    {
+                        add_particle_size_key(&mut value.size_over_life);
+                        discrete = true;
+                    }
+                    ui.end_row();
+                    let mut removed_key = None;
+                    for index in 0..value.size_over_life.len() {
+                        let time_range = particle_key_time_range(
+                            index
+                                .checked_sub(1)
+                                .map(|previous| value.size_over_life[previous].time),
+                            value.size_over_life.get(index + 1).map(|next| next.time),
+                        );
+                        let key = &mut value.size_over_life[index];
+                        ui.label(format!("  #{}", index + 1));
+                        ui.horizontal(|ui| {
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(&mut key.time)
+                                        .speed(0.01)
+                                        .range(time_range)
+                                        .prefix("t "),
+                                )
+                                .on_hover_text("Normalized lifetime, 0..1"),
+                            );
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(&mut key.size)
+                                        .speed(0.01)
+                                        .range(0.0..=f32::MAX)
+                                        .prefix("× "),
+                                ),
+                            );
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Remove size key")
+                                .clicked()
+                            {
+                                removed_key = Some(index);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if let Some(index) = removed_key {
+                        value.size_over_life.remove(index);
                         discrete = true;
                     }
                     section_row(ui, "Motion");
@@ -3433,6 +4072,32 @@ fn show_particle_emitter(
                             ui.label("Half extents");
                             responses.push(axis_fields(ui, half_extents, 0.01, 0.0..=f32::MAX, ""));
                             ui.end_row();
+                        }
+                        engine_scene::ParticleShapeComponent::Segment { length, angle } => {
+                            ui.label("Length").on_hover_text(
+                                "Отрезок вдоль локальной X с центром в объекте; масштаб X удлиняет его",
+                            );
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(length)
+                                        .speed(0.01)
+                                        .range(0.0..=f32::MAX)
+                                        .suffix(" m"),
+                                ),
+                            );
+                            ui.end_row();
+                            let mut degrees = angle.to_degrees();
+                            let response = slider_row(
+                                ui,
+                                "Angle",
+                                egui::Slider::new(&mut degrees, 0.0..=90.0)
+                                    .custom_formatter(decimals(1))
+                                    .suffix("°"),
+                            );
+                            if response.changed() {
+                                *angle = degrees.to_radians().min(std::f32::consts::FRAC_PI_2);
+                            }
+                            responses.push(response);
                         }
                     }
                     let mut collision_enabled = value.collision.is_some();
@@ -3726,6 +4391,446 @@ fn fog_quality_mode_label(
     }
 }
 
+const SPLINE_KINDS: [(SplineKind, &str); 3] = [
+    (SplineKind::Linear, "Linear"),
+    (SplineKind::CatmullRom, "Catmull-Rom"),
+    (SplineKind::Bezier, "Bezier"),
+];
+
+/// Высота видимой части списка точек; остальные строки не строятся.
+const SPLINE_LIST_HEIGHT: f32 = 220.0;
+
+fn show_spline(ui: &mut egui::Ui, state: &mut EditorState, id: &str, spline: &SplineComponent) {
+    let field = OverrideField::Spline;
+    let menu = component_menu(state, id, ComponentKind::Spline);
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Spline",
+            icon: component_icon(state, ComponentKind::Spline),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("spline").num_columns(2).show(ui, |ui| {
+                choice_row(
+                    ui,
+                    state,
+                    id,
+                    "Kind",
+                    spline.kind,
+                    &SPLINE_KINDS,
+                    |object, kind| {
+                        if let Some(spline) = &mut object.spline {
+                            spline.convert_kind(kind);
+                        }
+                    },
+                );
+                ui.label("Closed");
+                let mut closed = spline.closed;
+                if ui.checkbox(&mut closed, "").changed() {
+                    edit_spline(state, id, |spline| spline.closed = closed);
+                }
+                ui.end_row();
+                ui.label("Length");
+                let length = state.world_mut().and_then(|world| {
+                    let handle = world.object_by_id(id)?.handle;
+                    spline.length(world.world_matrix(handle)?).ok()?
+                });
+                ui.label(length.map_or_else(|| "—".to_owned(), |length| format!("{length:.3} m")))
+                    .on_hover_text("World length, with the scale of the object and its parents");
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                let editing = scene_view::spline_tools::active(state);
+                let button = egui::Button::new("Edit Points").selected(editing);
+                if ui
+                    .add(button)
+                    .on_hover_text("Move, insert and delete points in Scene. Needs a visible Scene tab. Esc leaves the mode")
+                    .clicked()
+                {
+                    scene_view::spline_tools::toggle(state);
+                }
+                if ui
+                    .button("Add")
+                    .on_hover_text("Add a point to the end")
+                    .clicked()
+                {
+                    edit_spline(state, id, |spline| {
+                        let point = next_spline_point(spline);
+                        spline.points.push(point);
+                    });
+                }
+                ui.weak(format!("{} points", spline.points.len()));
+            });
+            show_spline_points(ui, state, id, spline);
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_spline(id));
+    }
+    run_menu_action(state, id, ComponentKind::Spline, action);
+}
+
+/// Список точек. У Bézier точка занимает три строки: положение и две ручки.
+fn show_spline_points(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    spline: &SplineComponent,
+) {
+    let lines = if spline.kind == SplineKind::Bezier {
+        3
+    } else {
+        1
+    };
+    let height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .id_salt("spline_points")
+        .max_height(SPLINE_LIST_HEIGHT)
+        .auto_shrink([false, true])
+        .show_rows(ui, height, spline.points.len() * lines, |ui, rows| {
+            for row in rows {
+                let (index, line) = (row / lines, row % lines);
+                ui.push_id(row, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut point = spline.points[index];
+                        let (label, value) = match line {
+                            0 => (format!("{index}"), &mut point.position),
+                            1 => ("In".to_owned(), &mut point.in_tangent),
+                            _ => ("Out".to_owned(), &mut point.out_tangent),
+                        };
+                        ui.add_sized([24.0, height], egui::Label::new(label));
+                        let response = axis_fields(ui, value, 0.02, f32::MIN..=f32::MAX, "");
+                        commit(state, id, "spline", &response, |object| {
+                            if let Some(spline) = &mut object.spline {
+                                spline.points[index] = point;
+                            }
+                        });
+                        if line > 0 {
+                            return;
+                        }
+                        let insert = egui::Button::new("+").small();
+                        if ui
+                            .add_enabled(index < spline.segment_count(), insert)
+                            .on_hover_text("Insert a point after this one")
+                            .clicked()
+                        {
+                            edit_spline(state, id, |spline| {
+                                spline.split_segment(index, 0.5);
+                            });
+                        }
+                        if ui.small_button("×").on_hover_text("Delete point").clicked() {
+                            edit_spline(state, id, |spline| {
+                                spline.points.remove(index);
+                            });
+                        }
+                    });
+                });
+            }
+        });
+}
+
+/// Отдельная запись истории с правкой сплайна объекта.
+fn edit_spline(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SplineComponent)) {
+    commit_list_change(state, id, |object| {
+        if let Some(spline) = &mut object.spline {
+            change(spline);
+        }
+    });
+}
+
+/// Точка для кнопки Add: продолжает последний отрезок, у Bézier — с ручками вдоль него.
+fn next_spline_point(spline: &SplineComponent) -> SplinePoint {
+    let position = |index: usize| glam::Vec3::from_array(spline.points[index].position);
+    let count = spline.points.len();
+    if count == 0 {
+        return SplinePoint::default();
+    }
+    let step = if count > 1 {
+        position(count - 1) - position(count - 2)
+    } else {
+        glam::Vec3::X
+    };
+    let mut point = SplinePoint::new((position(count - 1) + step).to_array());
+    if spline.kind == SplineKind::Bezier {
+        point.in_tangent = (step / -3.0).to_array();
+        point.out_tangent = (step / 3.0).to_array();
+    }
+    point
+}
+
+/// Строка материала ленты. Пустой вариант убирает материал; `Some(None)` — выбран он.
+fn ribbon_material_row(
+    ui: &mut egui::Ui,
+    state: &EditorState,
+    salt: &str,
+    material: Option<&VirtualPath>,
+) -> Option<String> {
+    let mut options = vec![String::new()];
+    options.extend(state.assets_of_kind(AssetKind::Material));
+    ui.label("Material")
+        .on_hover_text("Lit .rvemat; ribbons ignore custom shaders. Empty: white Lit");
+    let choice = asset_picker(
+        ui,
+        salt,
+        material.map_or("", |path| path.as_str()),
+        &options,
+    );
+    ui.end_row();
+    choice
+}
+
+/// Строка цвета ленты с альфой. Возвращает признак выбора в палитре и ответ полей.
+fn ribbon_color_rows(ui: &mut egui::Ui, color: &mut [f32; 4]) -> (bool, egui::Response) {
+    let [red, green, blue, alpha] = color;
+    let mut rgb = [*red, *green, *blue];
+    let (picked, response) = color_row(ui, "Color", &mut rgb);
+    [*red, *green, *blue] = rgb;
+    let alpha = slider_row(ui, "Alpha", egui::Slider::new(alpha, 0.0..=1.0));
+    (picked, response | alpha)
+}
+
+fn show_spline_mesh(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    mesh: &SplineMeshComponent,
+) {
+    let field = OverrideField::SplineMesh;
+    let menu = component_menu(state, id, ComponentKind::SplineMesh);
+    let mut material = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Spline Mesh",
+            icon: component_icon(state, ComponentKind::SplineMesh),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("spline_mesh")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    let mut value = mesh.clone();
+                    material = ribbon_material_row(
+                        ui,
+                        state,
+                        "spline_mesh_material",
+                        mesh.material.as_ref(),
+                    );
+                    ui.label("Visible");
+                    let visible = ui.checkbox(&mut value.visible, "");
+                    ui.end_row();
+                    let size = drag_row(
+                        ui,
+                        "Width",
+                        &mut value.width,
+                        0.01,
+                        f32::MIN_POSITIVE..=f32::MAX,
+                        " m",
+                    ) | drag_row(
+                        ui,
+                        "Segment length",
+                        &mut value.segment_length,
+                        0.01,
+                        0.02..=10.0,
+                        " m",
+                    ) | drag_row(
+                        ui,
+                        "Tile length",
+                        &mut value.tile_length,
+                        0.01,
+                        0.0..=f32::MAX,
+                        " m",
+                    )
+                    .on_hover_text("Metres per texture repeat; 0 stretches it over the ribbon");
+                    let (picked, color) = ribbon_color_rows(ui, &mut value.color);
+                    let apply = |object: &mut SceneObject| object.spline_mesh = Some(value.clone());
+                    commit_picker(state, ui, id, "spline_mesh", picked, apply);
+                    commit(state, id, "spline_mesh", &(visible | size | color), apply);
+                });
+        },
+    );
+    if let Some(material) = material
+        && let Some(material) = chosen_material(state, &material)
+    {
+        let mesh = SplineMeshComponent {
+            material,
+            ..mesh.clone()
+        };
+        state.edit_scene(|scene| scene.set_component(id, Component::SplineMesh(mesh)));
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_spline_mesh(id));
+    }
+    run_menu_action(state, id, ComponentKind::SplineMesh, action);
+}
+
+/// Выбор материала: пустой путь убирает его; `None` — путь некорректен.
+fn chosen_material(state: &mut EditorState, path: &str) -> Option<Option<VirtualPath>> {
+    if path.is_empty() {
+        return Some(None);
+    }
+    parse_path(state, path).map(Some)
+}
+
+const TRAIL_SOURCES: [(TrailSource, &str); 2] = [
+    (TrailSource::Points, "Points"),
+    (TrailSource::Blade, "Blade"),
+];
+
+fn show_trail_renderer(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    trail: &TrailRendererComponent,
+) {
+    let field = OverrideField::TrailRenderer;
+    let menu = component_menu(state, id, ComponentKind::TrailRenderer);
+    let mut material = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Trail Renderer",
+            icon: component_icon(state, ComponentKind::TrailRenderer),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("trail_renderer")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    choice_row(
+                        ui,
+                        state,
+                        id,
+                        "Source",
+                        trail.source,
+                        &TRAIL_SOURCES,
+                        |object, source| {
+                            if let Some(trail) = &mut object.trail_renderer {
+                                trail.source = source;
+                            }
+                        },
+                    );
+                    let mut value = trail.clone();
+                    material =
+                        ribbon_material_row(ui, state, "trail_material", trail.material.as_ref());
+                    ui.label("Emitting");
+                    let mut response = ui.checkbox(&mut value.emitting, "");
+                    ui.end_row();
+                    if trail.source == TrailSource::Blade {
+                        response |= vec3_row(ui, "Blade start", &mut value.blade_start, 0.01, "");
+                        response |= vec3_row(ui, "Blade end", &mut value.blade_end, 0.01, "");
+                    } else {
+                        response |= drag_row(
+                            ui,
+                            "Width",
+                            &mut value.width,
+                            0.005,
+                            f32::MIN_POSITIVE..=f32::MAX,
+                            " m",
+                        );
+                        response |= drag_row(
+                            ui,
+                            "Surface offset",
+                            &mut value.surface_offset,
+                            0.001,
+                            0.0..=f32::MAX,
+                            " m",
+                        );
+                    }
+                    let farthest = value.break_distance.next_down().min(10.0);
+                    response |= drag_row(
+                        ui,
+                        "Min distance",
+                        &mut value.min_distance,
+                        0.005,
+                        0.001..=farthest,
+                        " m",
+                    );
+                    response |= drag_row(
+                        ui,
+                        "Break distance",
+                        &mut value.break_distance,
+                        0.05,
+                        value.min_distance.next_up()..=f32::MAX,
+                        " m",
+                    );
+                    response |= drag_row(
+                        ui,
+                        "Lifetime",
+                        &mut value.lifetime,
+                        0.05,
+                        f32::MIN_POSITIVE..=f32::MAX,
+                        " s",
+                    );
+                    response |= drag_row(
+                        ui,
+                        "Fade time",
+                        &mut value.fade_time,
+                        0.05,
+                        0.0..=value.lifetime,
+                        " s",
+                    );
+                    ui.label("Max points");
+                    response |= ui.add(
+                        egui::DragValue::new(&mut value.max_points)
+                            .range(2..=engine_scene::MAX_TRAIL_POINTS),
+                    );
+                    ui.end_row();
+                    response |= drag_row(
+                        ui,
+                        "Tile length",
+                        &mut value.tile_length,
+                        0.01,
+                        0.0..=f32::MAX,
+                        " m",
+                    )
+                    .on_hover_text("Metres per texture repeat; 0 stretches it over the section");
+                    let (picked, color) = ribbon_color_rows(ui, &mut value.color);
+                    response |= color;
+                    let apply =
+                        |object: &mut SceneObject| object.trail_renderer = Some(value.clone());
+                    commit_picker(state, ui, id, "trail_renderer", picked, apply);
+                    commit(state, id, "trail_renderer", &response, apply);
+                });
+        },
+    );
+    if let Some(material) = material
+        && let Some(material) = chosen_material(state, &material)
+    {
+        let trail = TrailRendererComponent {
+            material,
+            ..trail.clone()
+        };
+        state.edit_scene(|scene| scene.set_component(id, Component::TrailRenderer(trail)));
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_trail_renderer(id));
+    }
+    run_menu_action(state, id, ComponentKind::TrailRenderer, action);
+}
+
 /// Применяет добавление или удаление элемента отдельной записью истории: правка без ключа
 /// объединения не сливается с предыдущим перетаскиванием и завершает его.
 fn commit_list_change(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SceneObject)) {
@@ -3763,13 +4868,65 @@ fn particle_color_key_time_range(
     keys: &[engine_scene::ParticleColorKeyComponent],
     index: usize,
 ) -> std::ops::RangeInclusive<f32> {
-    let low = index
-        .checked_sub(1)
-        .map_or(0.0, |previous| keys[previous].time.next_up());
-    let high = keys
-        .get(index + 1)
-        .map_or(1.0, |next| next.time.next_down());
-    low..=high
+    particle_key_time_range(
+        index.checked_sub(1).map(|previous| keys[previous].time),
+        keys.get(index + 1).map(|next| next.time),
+    )
+}
+
+/// Допустимое время ключа кривой между временами его соседей.
+fn particle_key_time_range(
+    previous: Option<f32>,
+    next: Option<f32>,
+) -> std::ops::RangeInclusive<f32> {
+    previous.map_or(0.0, f32::next_up)..=next.map_or(1.0, f32::next_down)
+}
+
+/// Добавляет ключ размера, если их меньше [`engine_scene::MAX_PARTICLE_CURVE_KEYS`]: в самый
+/// широкий промежуток кривой, как [`add_particle_color_key`]. Размер берётся с кривой, поэтому
+/// новый ключ её не меняет; пустая кривая получает 1 в начале.
+fn add_particle_size_key(keys: &mut Vec<engine_scene::ParticleSizeKeyComponent>) {
+    if keys.len() >= engine_scene::MAX_PARTICLE_CURVE_KEYS {
+        return;
+    }
+    let (Some(first), Some(last)) = (keys.first().copied(), keys.last().copied()) else {
+        keys.push(engine_scene::ParticleSizeKeyComponent {
+            time: 0.0,
+            size: 1.0,
+        });
+        return;
+    };
+    // (ширина промежутка, позиция вставки, время, размер)
+    let mut best = (first.time, 0, 0.0, first.size);
+    for (index, pair) in keys.windows(2).enumerate() {
+        let width = pair[1].time - pair[0].time;
+        if width > best.0 {
+            best = (
+                width,
+                index + 1,
+                pair[0].time + width * 0.5,
+                (pair[0].size + pair[1].size) * 0.5,
+            );
+        }
+    }
+    if 1.0 - last.time > best.0 {
+        best = (1.0 - last.time, keys.len(), 1.0, last.size);
+    }
+    let (_, index, time, size) = best;
+    keys.insert(index, engine_scene::ParticleSizeKeyComponent { time, size });
+}
+
+/// Почему частицы объекта не могут рисовать его модель; `None` — могут.
+fn particle_mesh_problem(object: &SceneObject) -> Option<&'static str> {
+    if object.mesh_renderer.is_none() {
+        Some("Добавьте объекту Mesh Renderer: частицы рисуют его модель")
+    } else if object.animator.is_some() {
+        Some("Частицы-меши несовместимы с Animator")
+    } else if object.lod_group.is_some() {
+        Some("Частицы-меши несовместимы с LOD Group")
+    } else {
+        None
+    }
 }
 
 /// Добавляет ключ цвета в самый широкий промежуток кривой: на край [0, 1] с цветом
@@ -3878,7 +5035,14 @@ fn particle_blend_label(blend: engine_scene::ParticleBlendMode) -> &'static str 
     }
 }
 
-fn particle_shape_options() -> [engine_scene::ParticleShapeComponent; 4] {
+fn particle_render_mode_label(mode: ParticleRenderMode) -> &'static str {
+    match mode {
+        ParticleRenderMode::Billboard => "Billboard",
+        ParticleRenderMode::Mesh => "Mesh",
+    }
+}
+
+fn particle_shape_options() -> [engine_scene::ParticleShapeComponent; 5] {
     [
         engine_scene::ParticleShapeComponent::Point {},
         engine_scene::ParticleShapeComponent::Sphere { radius: 0.5 },
@@ -3889,6 +5053,10 @@ fn particle_shape_options() -> [engine_scene::ParticleShapeComponent; 4] {
         engine_scene::ParticleShapeComponent::Box {
             half_extents: [0.5; 3],
         },
+        engine_scene::ParticleShapeComponent::Segment {
+            length: 2.0,
+            angle: 0.3,
+        },
     ]
 }
 
@@ -3898,6 +5066,7 @@ fn particle_shape_label(shape: &engine_scene::ParticleShapeComponent) -> &'stati
         engine_scene::ParticleShapeComponent::Sphere { .. } => "Sphere",
         engine_scene::ParticleShapeComponent::Cone { .. } => "Cone",
         engine_scene::ParticleShapeComponent::Box { .. } => "Box",
+        engine_scene::ParticleShapeComponent::Segment { .. } => "Segment",
     }
 }
 
@@ -4256,6 +5425,20 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
                     &BODY_KINDS,
                     |object, kind| object.rigid_body = Some(RigidBodyComponent { kind, ..body }),
                 );
+                use engine_scene::CcdMode;
+                choice_row(
+                    ui,
+                    state,
+                    id,
+                    "CCD",
+                    body.ccd,
+                    &[
+                        (CcdMode::Auto, "Auto (fast motion)"),
+                        (CcdMode::Off, "Off (target only)"),
+                        (CcdMode::On, "On (any motion)"),
+                    ],
+                    |object, ccd| object.rigid_body = Some(RigidBodyComponent { ccd, ..body }),
+                );
                 let mut value = body;
                 let mut combined: Option<egui::Response> = None;
                 let mass = drag_row(
@@ -4314,6 +5497,221 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
         state.edit_scene(|scene| scene.remove_physics_component(id, ComponentKind::RigidBody));
     }
     run_menu_action(state, id, ComponentKind::RigidBody, action);
+}
+
+const JOINT_KINDS: [(JointType, &str); 5] = [
+    (JointType::Fixed, "Fixed"),
+    (JointType::BallSocket, "Ball Socket"),
+    (JointType::Hinge, "Hinge"),
+    (JointType::Distance, "Distance"),
+    (JointType::Spring, "Spring"),
+];
+
+/// Необязательное число больше нуля: флажок включает поле со значением `default`.
+fn optional_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<f32>,
+    default: f32,
+    suffix: &str,
+) -> egui::Response {
+    ui.label(label);
+    let response = ui
+        .horizontal(|ui| {
+            let mut enabled = value.is_some();
+            let mut response = ui.checkbox(&mut enabled, "");
+            if enabled != value.is_some() {
+                *value = enabled.then_some(default);
+            }
+            if let Some(value) = value {
+                response |= ui.add(
+                    egui::DragValue::new(value)
+                        .speed(1.0)
+                        .range(f32::MIN_POSITIVE..=f32::MAX)
+                        .suffix(suffix),
+                );
+            }
+            response
+        })
+        .inner;
+    ui.end_row();
+    response
+}
+
+fn show_joint(ui: &mut egui::Ui, state: &mut EditorState, id: &str, joint: &JointComponent) {
+    let field = OverrideField::Joint;
+    let menu = component_menu(state, id, ComponentKind::Joint);
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Joint",
+            icon: component_icon(state, ComponentKind::Joint),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("joint").num_columns(2).show(ui, |ui| {
+                choice_row(
+                    ui,
+                    state,
+                    id,
+                    "Kind",
+                    joint.kind,
+                    &JOINT_KINDS,
+                    |object, kind| {
+                        object.joint = Some(JointComponent {
+                            kind,
+                            ..joint.clone()
+                        })
+                    },
+                );
+                let mut value = joint.clone();
+                let mut combined: Option<egui::Response> = None;
+
+                ui.label("Connected").on_hover_text(
+                    "Second object with a Collider. None attaches the joint to the world.",
+                );
+                let spec = ParamSpec {
+                    name: "connected".to_owned(),
+                    kind: ParamKind::Component(ScriptComponentKind::Collider),
+                    default: ParamValue::Object(String::new()),
+                    min: None,
+                    max: None,
+                    label: None,
+                };
+                let mut target = ParamValue::Object(joint.connected.clone().unwrap_or_default());
+                let connected = ui
+                    .horizontal(|ui| ref_field(ui, state, id, &spec, &mut target))
+                    .inner;
+                ui.end_row();
+                if let ParamValue::Object(target) = target {
+                    value.connected = (!target.is_empty()).then_some(target);
+                }
+                merge_response(&mut combined, connected);
+
+                let anchor = vec3_row(ui, "Anchor", &mut value.anchor, 0.02, "");
+                merge_response(&mut combined, anchor);
+                ui.label("Connected Anchor").on_hover_text(
+                    "Local to the connected object, or a world position without one. Off: the point where Anchor is when the joint is created.",
+                );
+                ui.horizontal(|ui| {
+                    let mut enabled = value.connected_anchor.is_some();
+                    merge_response(&mut combined, ui.checkbox(&mut enabled, ""));
+                    if enabled != value.connected_anchor.is_some() {
+                        value.connected_anchor = enabled.then_some([0.0; 3]);
+                    }
+                    if let Some(point) = &mut value.connected_anchor {
+                        let response = axis_fields(ui, point, 0.02, f32::MIN..=f32::MAX, "");
+                        merge_response(&mut combined, response);
+                    }
+                });
+                ui.end_row();
+
+                match joint.kind {
+                    JointType::Fixed | JointType::BallSocket => {}
+                    JointType::Hinge => {
+                        let axis = vec3_row(ui, "Axis", &mut value.axis, 0.02, "");
+                        merge_response(&mut combined, axis);
+                        ui.label("Limits");
+                        ui.horizontal(|ui| {
+                            let mut enabled = value.limits_deg.is_some();
+                            merge_response(&mut combined, ui.checkbox(&mut enabled, ""));
+                            if enabled != value.limits_deg.is_some() {
+                                value.limits_deg = enabled.then_some([-45.0, 45.0]);
+                            }
+                            if let Some([min, max]) = &mut value.limits_deg {
+                                let lower = egui::DragValue::new(min)
+                                    .speed(0.5)
+                                    .range(-180.0..=*max)
+                                    .suffix("°");
+                                merge_response(&mut combined, ui.add(lower));
+                                let upper = egui::DragValue::new(max)
+                                    .speed(0.5)
+                                    .range(*min..=180.0)
+                                    .suffix("°");
+                                merge_response(&mut combined, ui.add(upper));
+                            }
+                        });
+                        ui.end_row();
+                        let speed = drag_row(
+                            ui,
+                            "Motor Speed",
+                            &mut value.motor_speed_deg,
+                            1.0,
+                            -f32::MAX..=f32::MAX,
+                            " °/s",
+                        );
+                        let torque = drag_row(
+                            ui,
+                            "Motor Max Torque",
+                            &mut value.motor_max_torque,
+                            0.1,
+                            0.0..=f32::MAX,
+                            " N·m",
+                        )
+                        .on_hover_text("0 turns the motor off");
+                        merge_response(&mut combined, speed | torque);
+                    }
+                    JointType::Distance => {
+                        let max = value.max_distance;
+                        let lower = drag_row(
+                            ui,
+                            "Min Distance",
+                            &mut value.min_distance,
+                            0.02,
+                            0.0..=max,
+                            " m",
+                        );
+                        let min = value.min_distance;
+                        let upper = drag_row(
+                            ui,
+                            "Max Distance",
+                            &mut value.max_distance,
+                            0.02,
+                            min..=f32::MAX,
+                            " m",
+                        );
+                        merge_response(&mut combined, lower | upper);
+                    }
+                    JointType::Spring => {
+                        for (label, number, speed, suffix) in [
+                            ("Rest Length", &mut value.rest_length, 0.02, " m"),
+                            ("Stiffness", &mut value.stiffness, 1.0, " N/m"),
+                            ("Damping", &mut value.damping, 0.1, " N·s/m"),
+                        ] {
+                            let response =
+                                drag_row(ui, label, number, speed, 0.0..=f32::MAX, suffix);
+                            merge_response(&mut combined, response);
+                        }
+                    }
+                }
+
+                ui.label("Collide Connected");
+                let collide = ui.checkbox(&mut value.collide_connected, "");
+                ui.end_row();
+                merge_response(&mut combined, collide);
+                let force = optional_row(ui, "Break Force", &mut value.break_force, 1000.0, " N");
+                let torque =
+                    optional_row(ui, "Break Torque", &mut value.break_torque, 1000.0, " N·m");
+                merge_response(&mut combined, force | torque);
+                if let Some(response) = combined {
+                    commit(state, id, "joint", &response, |object| {
+                        object.joint = Some(value);
+                    });
+                }
+            });
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_physics_component(id, ComponentKind::Joint));
+    }
+    run_menu_action(state, id, ComponentKind::Joint, action);
 }
 
 fn show_character_controller(
@@ -5340,6 +6738,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::Collider => object.collider.is_some(),
         ScriptComponentKind::RigidBody => object.rigid_body.is_some(),
         ScriptComponentKind::CharacterController => object.character_controller.is_some(),
+        ScriptComponentKind::Joint => object.joint.is_some(),
         ScriptComponentKind::AudioSource => object.audio_source.is_some(),
         ScriptComponentKind::AudioZone => object.audio_zone.is_some(),
         ScriptComponentKind::AcousticShape => object.acoustic_shape.is_some(),
@@ -5347,9 +6746,13 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::Animator => object.animator.is_some(),
         ScriptComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ScriptComponentKind::VolumetricFog => object.volumetric_fog.is_some(),
+        ScriptComponentKind::ReflectionProbe => object.reflection_probe.is_some(),
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ScriptComponentKind::NetworkTransform => object.network_transform.is_some(),
         ScriptComponentKind::UiCanvas => object.ui_canvas.is_some(),
+        ScriptComponentKind::Spline => object.spline.is_some(),
+        ScriptComponentKind::SplineMesh => object.spline_mesh.is_some(),
+        ScriptComponentKind::TrailRenderer => object.trail_renderer.is_some(),
         ScriptComponentKind::Script(script) => {
             object
                 .lite_scripts
@@ -5414,10 +6817,10 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                                 Some(LodGroup {
                                     levels: vec![LodLevel {
                                         model: path.as_str().to_owned(),
-                                        texture: None,
-                                        distance: 10.0,
+                                        distance: Some(default_lod_threshold(LodMode::Distance, 1)),
+                                        ..LodLevel::default()
                                     }],
-                                    cull_distance: None,
+                                    ..LodGroup::default()
                                 }),
                             )
                         });
@@ -5463,6 +6866,17 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                 )
             });
         }
+        // Новое соединение закрепляет объект в мире, поэтому тело должно быть dynamic.
+        if object
+            .rigid_body
+            .is_some_and(|body| body.kind == RigidBodyKind::Dynamic)
+            && object.joint.is_none()
+            && ui.button("Joint").clicked()
+        {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::Joint(JointComponent::default()))
+            });
+        }
         if object.particle_emitter.is_none() && ui.button("Particle Emitter").clicked() {
             state.edit_scene(|scene| {
                 scene.set_component(
@@ -5476,6 +6890,27 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                 scene.set_component(
                     id,
                     Component::VolumetricFog(engine_scene::VolumetricFogComponent::default()),
+                )
+            });
+        }
+        if object.spline.is_none() && ui.button("Spline").clicked() {
+            state.edit_scene(|scene| scene.set_component(id, Component::Spline(default_spline())));
+        }
+        if object.spline_mesh.is_none()
+            && ui
+                .button("Spline Mesh")
+                .on_hover_text("Ribbon along the spline. Adds a Spline when the object has none")
+                .clicked()
+        {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::SplineMesh(SplineMeshComponent::default()))
+            });
+        }
+        if object.trail_renderer.is_none() && ui.button("Trail Renderer").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::TrailRenderer(TrailRendererComponent::default()),
                 )
             });
         }
@@ -5582,6 +7017,28 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                 )
             });
         }
+        if object.decal.is_none() {
+            let material = state.materials.decal_paths().into_iter().next();
+            if ui
+                .add_enabled(material.is_some(), egui::Button::new("Decal"))
+                .on_disabled_hover_text("Requires a built-in Lit material")
+                .clicked()
+                && let Some(path) = material
+            {
+                state.edit_scene(|scene| {
+                    scene
+                        .set_component(id, Component::Decal(crate::scene_edit::default_decal(path)))
+                });
+            }
+        }
+        if object.reflection_probe.is_none() && ui.button("Reflection Probe").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::ReflectionProbe(crate::scene_edit::default_probe()),
+                )
+            });
+        }
         if object.point_light.is_none() && ui.button("Point Light").clicked() {
             state.edit_scene(|scene| {
                 scene.set_component(id, Component::PointLight(PointLightComponent::default()))
@@ -5677,6 +7134,50 @@ mod tests {
     }
 
     #[test]
+    fn pasted_decal_and_undo_history_follow_material_renames() {
+        let mut state = state();
+        let mut add = |path| {
+            state
+                .edit_scene(|scene| {
+                    scene.create_object(&NewObject::Decal(VirtualPath::parse(path).unwrap()), None)
+                })
+                .unwrap()
+        };
+        let source = add("a.rvemat");
+        let target = add("b.rvemat");
+        run_menu_action(
+            &mut state,
+            &source,
+            ComponentKind::Decal,
+            HeaderAction::Copy,
+        );
+        run_menu_action(
+            &mut state,
+            &target,
+            ComponentKind::Decal,
+            HeaderAction::Paste,
+        );
+        let scene = state.scene.as_mut().unwrap();
+        let remap = crate::asset_refs::PathRemap::new("a.rvemat", "stamp.rvemat");
+        assert!(scene.remap_asset_paths(&remap, false).unwrap());
+        let material = |scene: &EditorScene| {
+            scene
+                .object(&target)
+                .unwrap()
+                .decal
+                .as_ref()
+                .unwrap()
+                .material
+                .clone()
+        };
+        assert_eq!(material(scene).as_str(), "stamp.rvemat");
+        assert!(scene.undo());
+        assert_eq!(material(scene).as_str(), "b.rvemat");
+        assert!(scene.redo());
+        assert_eq!(material(scene).as_str(), "stamp.rvemat");
+    }
+
+    #[test]
     fn copied_component_pastes_only_into_the_same_kind_and_reset_restores_defaults() {
         let mut state = state();
         state.edit_scene(|scene| {
@@ -5761,6 +7262,39 @@ mod tests {
                 end: [1.0, 0.0, 0.0],
             }
         );
+    }
+
+    #[test]
+    fn switching_lod_mode_resets_thresholds_and_keeps_a_valid_group() {
+        let level = |distance| LodLevel {
+            model: "/lod.fbx".to_owned(),
+            distance: Some(distance),
+            ..LodLevel::default()
+        };
+        let original = LodGroup {
+            levels: vec![level(3.0), level(7.0)],
+            cull_distance: Some(9.0),
+            ..LodGroup::default()
+        };
+        let mut group = original.clone();
+        set_lod_mode(&mut group, LodMode::ScreenSize);
+        assert_eq!(group.threshold_problem(), None);
+        assert_eq!(group.levels[0].screen_size, Some(0.5));
+        assert_eq!(group.levels[1].screen_size, Some(0.25));
+        assert_eq!(group.cull_screen_size, Some(0.125));
+        assert_eq!(next_lod_threshold(&mut group), 0.125);
+
+        set_lod_mode(&mut group, LodMode::Distance);
+        assert_eq!(group.threshold_problem(), None);
+        assert_eq!(group.levels[1].distance, Some(20.0));
+        assert_eq!(group.cull_distance, Some(40.0));
+
+        let mut uncapped = LodGroup {
+            cull_distance: None,
+            ..original
+        };
+        set_lod_mode(&mut uncapped, LodMode::ScreenSize);
+        assert_eq!(uncapped.cull_screen_size, None);
     }
 
     #[test]
@@ -6035,6 +7569,41 @@ pub(super) fn post_process_sections(
     lut_options: &[String],
 ) {
     use engine_scene::{AmbientOcclusionQuality, ExposureMode, Tonemapper};
+    effect_section(
+        ui,
+        "Screen Space Reflections (SSR)",
+        "pp_ssr",
+        &mut post.ssr.enabled,
+        |ui| {
+            drag_row(
+                ui,
+                "Max distance",
+                &mut post.ssr.max_distance,
+                0.1,
+                f32::MIN_POSITIVE..=f32::MAX,
+                " m",
+            );
+            drag_row(
+                ui,
+                "Thickness",
+                &mut post.ssr.thickness,
+                0.001,
+                f32::MIN_POSITIVE..=f32::MAX,
+                " m",
+            );
+            ui.label("Max steps");
+            ui.add(egui::DragValue::new(&mut post.ssr.max_steps).range(1..=256));
+            ui.end_row();
+            drag_row(
+                ui,
+                "Roughness cutoff",
+                &mut post.ssr.roughness_cutoff,
+                0.01,
+                f32::MIN_POSITIVE..=1.0,
+                "",
+            );
+        },
+    );
     effect_section(
         ui,
         "Exposure",
@@ -6686,6 +8255,79 @@ mod particle_emitter_tests {
     }
 
     #[test]
+    fn size_keys_fill_the_widest_gap_without_changing_the_curve() {
+        let mut keys = Vec::new();
+        add_particle_size_key(&mut keys);
+        assert_eq!((keys[0].time, keys[0].size), (0.0, 1.0));
+        add_particle_size_key(&mut keys);
+        keys[1].size = 0.0;
+        add_particle_size_key(&mut keys);
+        assert_eq!((keys[1].time, keys[1].size), (0.5, 0.5));
+        for _ in 0..3 {
+            add_particle_size_key(&mut keys);
+        }
+        assert_eq!(keys.len(), MAX_PARTICLE_CURVE_KEYS);
+        assert!(keys.windows(2).all(|pair| pair[0].time < pair[1].time));
+    }
+
+    #[test]
+    fn mesh_emitter_inspector_and_segment_drag_are_one_undo_step() {
+        let (mut state, id) = state_with_emitter();
+        assert!(
+            state
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.object(&id))
+                .and_then(particle_mesh_problem)
+                .is_some()
+        );
+        state
+            .edit_scene(|scene| {
+                scene.set_component(
+                    &id,
+                    Component::MeshRenderer(engine_scene::MeshRenderer {
+                        model: VirtualPath::parse("rock.fbx").unwrap(),
+                        texture: None,
+                        material: None,
+                        materials: Vec::new(),
+                    }),
+                )?;
+                scene.edit_object(&id, None, |object| {
+                    let emitter = object.particle_emitter.as_mut().unwrap();
+                    emitter.render_mode = ParticleRenderMode::Mesh;
+                    emitter.shape = engine_scene::ParticleShapeComponent::Segment {
+                        length: 1.0,
+                        angle: 0.3,
+                    };
+                    add_particle_size_key(&mut emitter.size_over_life);
+                    add_particle_color_key(&mut emitter.color_over_life);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let before = emitter(&state, &id);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                show_particle_emitter(ui, &mut state, &id, &before);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(emitter(&state, &id), before);
+
+        let drag = format!("{id}/particle_emitter");
+        for length in [2.0, 3.0, 4.0] {
+            edit_emitter(&mut state, &id, Some(&drag), |value| {
+                value.shape = engine_scene::ParticleShapeComponent::Segment { length, angle: 0.3 };
+            })
+            .unwrap();
+        }
+        state.scene.as_mut().unwrap().end_continuous_edit();
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert_eq!(emitter(&state, &id), before);
+    }
+
+    #[test]
     fn burst_and_color_key_edits_undo_and_redo_one_step_each() {
         let (mut state, id) = state_with_emitter();
         let initial = emitter(&state, &id);
@@ -6906,7 +8548,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();
@@ -6946,7 +8591,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();
@@ -7012,7 +8660,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();

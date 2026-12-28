@@ -2,8 +2,10 @@
 
 pub(crate) mod appearance;
 pub mod asset_inspector;
+pub mod asset_viewer;
 pub mod console;
-mod debug_view;
+pub(crate) mod context_menu;
+pub(crate) mod debug_view;
 pub mod game_view;
 pub mod hierarchy;
 pub mod inspector;
@@ -19,7 +21,10 @@ mod project_splash;
 pub mod project_tags;
 pub mod scene_assets;
 pub mod scene_view;
+pub(crate) mod terrain_generator;
+mod terrain_geo_import;
 pub mod toolbar;
+pub mod tree_editor;
 pub(crate) mod workspace_chrome;
 
 #[cfg(test)]
@@ -35,6 +40,23 @@ use egui_dock::DockState;
 /// Editor scrollbars reserve room instead of intercepting clicks on the content's right edge.
 pub(crate) fn editor_context() -> egui::Context {
     let ctx = egui::Context::default();
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("WINDIR") {
+        let dir = std::path::PathBuf::from(dir).join("Fonts");
+        if let Ok(bytes) = std::fs::read(dir.join("SegoeIcons.ttf"))
+            .or_else(|_| std::fs::read(dir.join("segmdl2.ttf")))
+        {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("fluent".into(), egui::FontData::from_owned(bytes).into());
+            fonts.families.insert(
+                egui::FontFamily::Name("Menu icons".into()),
+                vec!["fluent".into()],
+            );
+            ctx.set_fonts(fonts);
+        }
+    }
     ctx.all_styles_mut(|style| style.spacing.scroll = egui::style::ScrollStyle::solid());
     ctx
 }
@@ -93,8 +115,7 @@ pub(super) fn scene_camera_input(
     state: &mut EditorState,
     dock: &mut DockState<Tab>,
 ) {
-    let blocked = state.player_build_modal_open()
-        || state.is_playing()
+    let blocked = state.editor_modal_open()
         || state.console_open
         || ctx.any_popup_open()
         || ctx.memory(|memory| memory.top_modal_layer().is_some())
@@ -116,7 +137,10 @@ pub(super) fn scene_camera_input(
                 memory.surrender_focus(id);
             }
         });
-        if let Some(path) = dock.find_tab(&Tab::Scene) {
+        if let Some(path) = dock
+            .find_tab(&Tab::AssetViewer)
+            .or_else(|| dock.find_tab(&Tab::Scene))
+        {
             dock.set_focused_node_and_surface(path.node_path());
         }
     }
@@ -159,7 +183,7 @@ pub fn show_with_mcp(
     mcp_settings: &crate::settings::McpSettings,
     mcp_status: &crate::mcp::McpStatus,
 ) {
-    if state.player_build_modal_open() {
+    if state.editor_modal_open() {
         // Many editor widgets handle raw keyboard events in addition to widget responses.
         // Leave this frame's input to the modal only (including its editable output path).
         let ctx = ui.ctx().clone();
@@ -169,6 +193,36 @@ pub fn show_with_mcp(
         });
         ctx.input_mut(|input| input.events = events);
         player_build::show(&ctx, state);
+        terrain_generator::modal(&ctx, state);
+        if state.preview_modal_open() {
+            let previews = &mut state.project_previews;
+            egui::Modal::new(egui::Id::new("project_previews")).show(&ctx, |ui| {
+                ui.set_width(360.0_f32.min((ctx.content_rect().width() - 48.0).max(120.0)));
+                ui.heading("Project previews");
+                let progress = &previews.progress;
+                let stage = if progress.rendering {
+                    "Rendering"
+                } else {
+                    "Checking assets"
+                };
+                ui.label(format!(
+                    "{stage}  ·  {} / {}",
+                    progress.done, progress.total
+                ));
+                ui.add(egui::ProgressBar::new(
+                    progress.done as f32 / progress.total.max(1) as f32,
+                ));
+                ui.add(egui::Label::new(&progress.file).truncate())
+                    .on_hover_text(&progress.file);
+                ui.add_space(6.0);
+                if ui
+                    .add(workspace_chrome::action("Continue in background"))
+                    .clicked()
+                {
+                    previews.background();
+                }
+            });
+        }
     } else {
         show_workspace(ui, state, dock, preferences, mcp_settings, mcp_status);
     }
@@ -195,7 +249,6 @@ fn show_workspace(
     state.scene_material_drag = None;
     state.placement_preview = None;
     state.game_view.visible = false;
-    state.game_view.hovered = false;
     state.game_view.rect = None;
     if state.ui_editor_rect.is_none() {
         state.ui_editor_active = false;
@@ -213,9 +266,16 @@ fn show_workspace(
             dock.push_to_first_leaf(Tab::MaterialPreview);
         }
     }
+    state.tree_editor_active = (state.viewing_tree() && !state.ui_authoring)
+        || dock
+            .find_active_focused()
+            .is_some_and(|(_, tab)| *tab == Tab::TreeEditor);
+    state.tree_preview.view.visible = false;
     if !state.scene_camera_flying {
         toolbar::handle_shortcuts(ui.ctx(), state);
     }
+    // Горячие клавиши выше ещё читают наведение прошлого кадра.
+    state.game_view.hovered = false;
     state.ui_editor_rect = None;
     if std::mem::take(&mut state.pad_preset_requested) {
         if let Some(path) = dock.find_tab(&Tab::PadPresets) {
@@ -223,6 +283,9 @@ fn show_workspace(
         } else {
             dock.push_to_first_leaf(Tab::PadPresets);
         }
+    }
+    if std::mem::take(&mut state.tree_editor_requested) {
+        crate::layout::open_tree_editor(dock, ui.ctx().content_rect());
     }
     if std::mem::take(&mut state.ui_editor_requested) {
         if !crate::layout::is_open(dock, Tab::UiEditor) {
@@ -238,17 +301,22 @@ fn show_workspace(
             let _ = dock.set_active_tab(path);
         }
     }
-    state.ui_authoring = dock.find_tab(&Tab::UiEditor).is_some_and(|path| {
-        dock.leaf(path.node_path())
-            .is_ok_and(|leaf| leaf.active == path.tab && !leaf.collapsed)
-    }) && state.ui_document.is_some();
+    let visible = |tab| {
+        dock.find_tab(&tab).is_some_and(|path| {
+            dock.leaf(path.node_path())
+                .is_ok_and(|leaf| leaf.active == path.tab && !leaf.collapsed)
+        })
+    };
+    state.ui_authoring = visible(Tab::UiEditor)
+        && state.ui_document.is_some()
+        && (!visible(Tab::AssetViewer) || state.ui_editor_active);
     toolbar::show_with_mcp(ui, state, dock, preferences, mcp_settings);
     show_status_bar(ui, state);
 
     state.backdrop_dock_gaps = preferences.shows_dock_gaps()
         && state.project.is_some()
         && dock.main_surface().iter().any(egui_dock::Node::is_parent)
-        && !state.player_build_modal_open();
+        && !state.editor_modal_open();
     if state.project.is_none() {
         egui::CentralPanel::default().show(ui, |ui| show_welcome(ui, state));
     } else {
@@ -257,10 +325,13 @@ fn show_workspace(
 
     if !state.scene_view.visible {
         scene_view::terrain_tools::hide(state);
+        scene_view::spline_tools::hide(state);
     }
-    if state.player_build_modal_open() {
+    if state.editor_modal_open() {
         return; // Other dialogs must not steal input or replace the build modal.
     }
+    terrain_generator::show(ui.ctx(), state);
+    terrain_geo_import::show(ui.ctx(), state);
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);
@@ -268,12 +339,14 @@ fn show_workspace(
     show_external_scene_prompt(ui.ctx(), state);
     project_panel::show_dialog(ui.ctx(), state);
     crate::ui_editor::pending_dialog(ui.ctx(), state);
+    tree_editor::pending_dialog(ui.ctx(), state);
     show_new_project_dialog(ui.ctx(), state);
     let context = preferences::PreferencesContext {
         project_root: state.project.as_ref().map(|project| project.root.clone()),
         cache_locked: state.is_playing() || state.scripts_job.is_some() || state.build.is_some(),
     };
     preferences::show(ui.ctx(), preferences, mcp_status, &context);
+    preferences.start_cache_clear(&mut state.project_previews);
     if state.project.is_some()
         && let Some((rect, _)) = dock.find_active_focused()
         && rect.is_positive()
@@ -686,10 +759,17 @@ fn show_unsaved_prompt(ctx: &egui::Context, state: &mut EditorState) {
         return;
     };
     let name = state
-        .scene
+        .viewer
         .as_ref()
-        .and_then(|scene| scene.path())
-        .map_or("untitled", |path| path.as_str())
+        .filter(|_| state.viewer_dirty())
+        .map(|v| v.path.as_str())
+        .or_else(|| {
+            state
+                .main_scene()
+                .and_then(|s| s.path())
+                .map(|p| p.as_str())
+        })
+        .unwrap_or("untitled")
         .to_owned();
     egui::Modal::new(egui::Id::new("unsaved_changes")).show(ctx, |ui| {
         ui.set_max_width(360.0);

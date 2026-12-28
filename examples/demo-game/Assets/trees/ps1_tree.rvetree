@@ -1,0 +1,50 @@
+version = 1
+style = "ps1"
+seed = 9
+
+[trunk]
+height = 4.0
+radius = 0.19
+taper = 0.6
+bend = 0.5
+flare = 0.25
+
+[[branches]]
+count = 5
+start = 0.38
+end = 0.86
+length = 0.44
+tip_length = 0.75
+radius = 0.55
+angle = 60.0
+upturn = 0.35
+bend = 0.3
+
+[foliage]
+layout = "clusters"
+cluster_radius = 0.85
+cluster_flatten = 0.08
+start = 0.2
+density = 2.6
+leaf_size = 0.85
+size_variation = 0.25
+tilt = 26.0
+
+[bark]
+color = [0.23, 0.17, 0.13]
+roughness = 0.9
+tile_size = 0.6
+
+[leaves]
+shape = "round"
+per_card = 16
+color_light = [0.25, 0.6, 0.085]
+color_dark = [0.035, 0.23, 0.075]
+color_variation = 0.35
+outline = 0.5
+translucency = 0.35
+alpha_cutoff = 0.5
+
+[wind]
+sway = 0.7
+flutter = 0.4

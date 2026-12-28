@@ -338,12 +338,16 @@ mod tests {
 
     fn draw(mesh: usize, model: [[f32; 4]; 4]) -> DrawCommand {
         DrawCommand {
+            position: None,
+            layer: 0,
+            is_static: false,
             wetness: None,
             ripple_strength: None,
             mesh: MeshId(mesh),
             material: None,
             model,
             previous_model: None,
+            mesh_lod: 0,
             lod_level: 0,
             casts_shadow: true,
             skin: None,

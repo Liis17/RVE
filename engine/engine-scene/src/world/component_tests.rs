@@ -291,7 +291,7 @@ fn lod_distances_replace_levels_and_must_match_their_count() {
     let tower = handle(&world, "tower");
     world.set_lod_distances(tower, &[20.0], Some(80.0)).unwrap();
     let group = world.object(tower).unwrap().lod_group.clone().unwrap();
-    assert_eq!(group.levels[0].distance, 20.0);
+    assert_eq!(group.levels[0].distance, Some(20.0));
     assert_eq!(group.cull_distance, Some(80.0));
 
     assert!(
@@ -309,6 +309,18 @@ fn lod_distances_replace_levels_and_must_match_their_count() {
             .cull_distance,
         Some(80.0)
     );
+}
+
+#[test]
+fn screen_size_lod_group_rejects_distance_edits() {
+    let scene = "[[assets]]\npath = \"/m.fbx\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"mesh\"\n[objects.mesh_renderer]\nmodel = \"/m.fbx\"\n[objects.lod_group]\nmode = \"screen_size\"\n[[objects.lod_group.levels]]\nmodel = \"/m.fbx\"\nscreen_size = 0.5\n";
+    let document = crate::SceneDocument::parse("screen.rvescene", scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let mesh = handle(&world, "mesh");
+    let before = world.object(mesh).unwrap().lod_group.clone();
+    let error = world.set_lod_distances(mesh, &[20.0], None).unwrap_err();
+    assert!(error.message.contains("screen_size"), "{error}");
+    assert_eq!(world.object(mesh).unwrap().lod_group, before);
 }
 
 #[test]
@@ -398,6 +410,8 @@ fn terrain_frame_contains_only_active_objects_and_uses_world_origins() {
     assert_eq!(frame.terrains[0].path.as_str(), "terrain/island.rveterrain");
     assert_eq!(frame.terrains[0].origin, [4.0, 0.0, -2.0]);
     assert!(!frame.terrains[0].casts_shadow);
+    world.set_layer(frame.terrains[0].object, 31).unwrap();
+    assert_eq!(world.build_frame().0.terrains[0].layer, 31);
 }
 
 const MATERIAL_SCENE: &str = "[[assets]]\npath = \"/models/crate.fbx\"\n[[assets]]\npath = \"/materials/gold.rvemat\"\n[[assets]]\npath = \"/materials/gold.toml\"\n\
@@ -472,4 +486,29 @@ fn material_params_and_path_need_a_mesh_renderer_and_bump_the_revision_per_chang
     assert_eq!(world.mesh_material_revision(crate_handle), Some(2));
     // Два изменения одного объекта дают одну запись: загрузка идёт по текущему состоянию.
     assert_eq!(world.take_mesh_material_changes(), vec![crate_handle]);
+}
+
+#[test]
+fn a_controller_of_a_jointed_object_is_rejected_on_both_sides() {
+    let text = "[[objects]]\nid = \"camera\"\n[objects.camera]\n\
+[[objects]]\nid = \"base\"\n[objects.collider]\n\
+[[objects]]\nid = \"arm\"\n[objects.collider]\n[objects.rigid_body]\n\
+[objects.joint]\nconnected = \"base\"\n\
+[[objects]]\nid = \"free\"\n[objects.character_controller]\n";
+    let document = SceneDocument::parse("controller.rvescene", text).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let controller = CharacterControllerComponent::default();
+    for id in ["base", "arm"] {
+        // Документ такую пару не пропускает, поэтому компонент ставится в обход проверок.
+        let handle = world.handle(id).unwrap();
+        let index = world.live_index_or_error(handle).unwrap();
+        world.objects[index].character_controller = Some(controller);
+        let error = world
+            .check_character_controller(handle, &controller)
+            .unwrap_err();
+        assert!(error.message.contains("joint"), "{error}");
+        assert!(world.set_character_controller(handle, controller).is_err());
+    }
+    let free = world.handle("free").unwrap();
+    world.set_character_controller(free, controller).unwrap();
 }

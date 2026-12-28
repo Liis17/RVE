@@ -640,6 +640,7 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: Some(ModelSkeleton {
@@ -988,6 +989,7 @@ model = \"/models/hero.fbx\"
     fn requests_to_an_animator_that_did_not_build_warn_once_per_object() {
         let world = world("");
         let model = Arc::new(Model {
+            lods: Vec::new(),
             skeleton: None,
             ..walk_model()
         });
@@ -1007,6 +1009,7 @@ model = \"/models/hero.fbx\"
     fn model_without_skeleton_keeps_the_object_static_with_a_warning() {
         let world = world("");
         let model = Arc::new(Model {
+            lods: Vec::new(),
             skeleton: None,
             ..walk_model()
         });

@@ -4,7 +4,7 @@ use crate::library::{ScriptLibrary, SharedLibrary};
 use crate::lifecycle::{
     Lifecycle, MAX_SPAWNED_OBJECTS_PER_FRAME, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSlot,
     PrefabSpec, PrefabStatus, SpawnArgs, SpawnRequest, SpawnedObject, WorldChanges,
-    check_spawn_request, prefab_display, prefab_key,
+    check_spawn_request, joint_state, prefab_display, prefab_key,
 };
 use crate::lite::{
     self, ActiveCall, ActiveOwner, ActiveSource, CommandGeneration, EventQueue, LitePhysicsEvent,
@@ -331,6 +331,7 @@ enum Phase {
     Coroutine,
     AnimationMarker,
     PhysicsEvent(ScriptPhysicsEvent),
+    JointBreak(ScriptJointBreak),
     /// Сетевое событие; его данные передаются в `call_instance` отдельно.
     Net,
     /// Событие UI; его данные передаются в `call_instance` отдельно.
@@ -342,8 +343,16 @@ enum Phase {
 struct ScriptPhysicsEvent {
     kind: ScriptPhysicsEventKind,
     other: ObjectHandle,
-    point: glam::Vec3,
+    point: engine_physics::ExactPosition,
     normal: glam::Vec3,
+}
+
+/// Разрыв соединения, в котором участвовал объект; `other = None` — якорь мира.
+#[derive(Clone, Copy)]
+struct ScriptJointBreak {
+    other: Option<ObjectHandle>,
+    force: f32,
+    torque: f32,
 }
 
 struct QueuedAnimationMarker {
@@ -1236,6 +1245,26 @@ impl ScriptHost {
         Ok(())
     }
 
+    /// Replaces the read-only CPU terrain view at a tick or scene boundary.
+    pub fn set_terrains(
+        &mut self,
+        terrains: std::collections::HashMap<String, crate::TerrainSnapshot>,
+    ) {
+        self.scene_state.borrow_mut().terrains = terrains;
+    }
+
+    /// Задаёт навигационную сетку текущей сцены для `rve.nav` и `ctx.navigation()`; `None` убирает
+    /// прежнюю. Вызывающий код меняет её сразу после создания хоста и после успешного
+    /// [`Self::replace_scene`]: старые `on_destroy` видят прежнюю сетку, новые `on_start` — новую.
+    pub fn set_navigation(&mut self, graph: Option<Arc<engine_nav::NavGraph>>) {
+        self.scene_state.borrow_mut().navigation = graph.map(crate::navigation::Navigation::Graph);
+    }
+
+    /// Как [`Self::set_navigation`], но для сетки с точными координатами, которая читается частями.
+    pub fn set_navigation_map(&mut self, map: Option<Arc<engine_nav::NavMap>>) {
+        self.scene_state.borrow_mut().navigation = map.map(crate::navigation::Navigation::Map);
+    }
+
     /// Имя текущей сцены: путь, с которым она загружена или на который заменена.
     pub fn current_scene(&self) -> String {
         self.scene_state.borrow().current.clone()
@@ -1365,6 +1394,7 @@ impl ScriptHost {
         self.rename_script_sources(&previous_name, scene_name);
         {
             let mut lifecycle = self.lifecycle.borrow_mut();
+            lifecycle.joint_targets_destroyed(&replacement.removed);
             lifecycle
                 .changes
                 .despawned
@@ -1405,6 +1435,7 @@ impl ScriptHost {
             lifecycle
                 .destroys
                 .retain(|request| !doomed.contains(&request.handle));
+            lifecycle.joints.retain(|request| !owned(&request.source));
             let cancelled = queued_cancelled
                 .into_iter()
                 .chain(waiting_cancelled)
@@ -1449,12 +1480,15 @@ impl ScriptHost {
 
     /// Изменения мира с прошлого вызова: созданные и удалённые объекты, запросы загрузки.
     pub fn drain_world_changes(&mut self) -> WorldChanges {
-        std::mem::take(&mut self.lifecycle.borrow_mut().changes)
+        self.lifecycle.borrow_mut().drain_changes()
     }
 
     /// Откатывает spawn, который хост уже применил, но мир или физика его отвергли. Поддерево
     /// `root` удаляется вместе с экземплярами: не стартовавшие экземпляры снимаются без
     /// `on_destroy` и `on_start`, стартовавшие получают `on_destroy` как при `destroy`.
+    ///
+    /// Соединение живого объекта, которое скрипт заменил соединением с этим поддеревом, возвращается,
+    /// если его не заменила более поздняя запись.
     ///
     /// Удаления не попадают в [`WorldChanges`]: вызывающий код уже получил `spawned` для этого
     /// корня из последнего `drain_world_changes` и сам снимает его ресурсы. Пишет Error с
@@ -1468,6 +1502,7 @@ impl ScriptHost {
             {
                 // Откат возвращает место в лимите кадра: отказавший spawn его не тратит.
                 self.frame_spawned = self.frame_spawned.saturating_sub(count);
+                self.lifecycle.borrow_mut().restore_joints(world);
             }
         }
         self.events.borrow_mut().push(ScriptEvent {
@@ -1577,6 +1612,17 @@ impl ScriptHost {
 
     /// Runs fixed, frame, message, timer/coroutine and late callbacks using one clock snapshot.
     pub fn update_frame(&mut self, world: &mut World, frame_time: ScriptFrameTime) {
+        self.update_frame_with_animation(world, frame_time, |_, _| Vec::new());
+    }
+
+    /// Advances animation once after late update. The bridge queues finished messages,
+    /// publishes matches and returns (object, motion, clip, marker) for this frame.
+    pub fn update_frame_with_animation(
+        &mut self,
+        world: &mut World,
+        frame_time: ScriptFrameTime,
+        advance: impl FnOnce(&mut Self, &World) -> Vec<(ObjectHandle, String, String, String)>,
+    ) {
         if self.destroyed {
             return;
         }
@@ -1603,16 +1649,8 @@ impl ScriptHost {
             &mut self.queued_animation_markers,
             &mut self.delivery_animation_markers,
         );
-        let dropped_animation_markers = std::mem::take(&mut self.dropped_animation_markers);
-        if dropped_animation_markers > 0 {
-            self.events.borrow_mut().push(ScriptEvent {
-                level: ScriptEventLevel::Warn,
-                source: self.scene_name.clone(),
-                message: format!(
-                    "dropped {dropped_animation_markers} animation marker event(s); limit is {MAX_ANIMATION_MARKERS_PER_FRAME} per frame"
-                ),
-            });
-        }
+        let remaining = MAX_ANIMATION_MARKERS_PER_FRAME - self.delivery_animation_markers.len();
+        let mut dropped_animation_markers = std::mem::take(&mut self.dropped_animation_markers);
         match self.fixed_step.advance(frame_time.dt) {
             Ok(substeps) => {
                 let fixed_dt = self.fixed_step.fixed_dt();
@@ -1637,6 +1675,27 @@ impl ScriptHost {
         self.fire_timers(world, time);
         self.sync_phase_boundary(world, time);
         self.run_phase(world, Phase::LateUpdate(frame_time.dt), time);
+        let markers = advance(self, world);
+        dropped_animation_markers += Self::collect_animation_markers(
+            &mut self.delivery_animation_markers,
+            world,
+            markers,
+            remaining,
+        );
+        if !self.delivery_animation_markers.is_empty() {
+            self.sync_after_run_phase(world, time);
+            self.deliver_animation_markers(world, time);
+            self.sync_phase_boundary(world, time);
+        }
+        if dropped_animation_markers > 0 {
+            self.events.borrow_mut().push(ScriptEvent {
+                level: ScriptEventLevel::Warn,
+                source: self.scene_name.clone(),
+                message: format!(
+                    "dropped {dropped_animation_markers} animation marker event(s); limit is {MAX_ANIMATION_MARKERS_PER_FRAME} per frame"
+                ),
+            });
+        }
         self.persist_save_changes();
     }
 
@@ -1881,6 +1940,11 @@ impl ScriptHost {
         }
     }
 
+    /// Network mode set by the last [`Self::set_network_state`]; offline before it.
+    pub fn network_mode(&self) -> NetMode {
+        self.net.borrow().mode()
+    }
+
     /// Creates the root of a prefab for the network bridge. The request passes the same checks and
     /// goes through the same application path as `rve.spawn`, but it is applied before this call
     /// returns. The root is in `World` afterwards, and its `on_start` runs in the next update. A heavy
@@ -1974,6 +2038,53 @@ impl ScriptHost {
             };
             self.process_spawn(world, &request);
         }
+        self.apply_joint_requests(world);
+    }
+
+    /// Создаёт и удаляет соединения, участники которых уже появились в мире. Заявка ждёт, пока
+    /// участник зарезервирован, и отменяется, когда его не стало: spawn отказан или объект удалён.
+    fn apply_joint_requests(&mut self, world: &mut World) {
+        let requests = std::mem::take(&mut self.lifecycle.borrow_mut().joints);
+        for mut request in requests {
+            let participants = [Some(request.owner), request.connected];
+            let mut participants = participants.into_iter().flatten();
+            if participants
+                .clone()
+                .any(|object| !world.is_alive(object) && !world.is_reserved(object))
+            {
+                if request.joint.is_none() {
+                    continue;
+                }
+                self.events.borrow_mut().push(ScriptEvent {
+                    level: ScriptEventLevel::Warn,
+                    source: request.source,
+                    message: "joint was not created: one of its objects does not exist".to_owned(),
+                });
+                continue;
+            }
+            if participants.any(|object| world.is_reserved(object)) {
+                self.lifecycle.borrow_mut().joints.push(request);
+                continue;
+            }
+            if let Some(joint) = &mut request.joint {
+                joint.connected = request
+                    .connected
+                    .and_then(|object| world.object(object))
+                    .map(|object| object.id.clone());
+            }
+            let previous = joint_state(world, request.owner);
+            match world.set_joint(request.owner, request.joint) {
+                Ok(()) => self
+                    .lifecycle
+                    .borrow_mut()
+                    .joint_written(world, request.owner, previous),
+                Err(error) => self.events.borrow_mut().push(ScriptEvent {
+                    level: ScriptEventLevel::Error,
+                    source: request.source,
+                    message: error.to_string(),
+                }),
+            }
+        }
     }
 
     /// Takes gamepad requests (rumble, lights, trigger effects, presets) committed by scripts
@@ -2016,21 +2127,37 @@ impl ScriptHost {
         world: &World,
         events: impl IntoIterator<Item = (ObjectHandle, String, String, String)>,
     ) {
+        self.dropped_animation_markers += Self::collect_animation_markers(
+            &mut self.queued_animation_markers,
+            world,
+            events,
+            MAX_ANIMATION_MARKERS_PER_FRAME,
+        );
+    }
+
+    fn collect_animation_markers(
+        batch: &mut Vec<QueuedAnimationMarker>,
+        world: &World,
+        events: impl IntoIterator<Item = (ObjectHandle, String, String, String)>,
+        limit: usize,
+    ) -> usize {
+        let mut dropped = 0;
         for (object, motion, clip, marker) in events {
             if world.object(object).is_none() {
                 continue;
             }
-            if self.queued_animation_markers.len() >= MAX_ANIMATION_MARKERS_PER_FRAME {
-                self.dropped_animation_markers = self.dropped_animation_markers.saturating_add(1);
+            if batch.len() >= limit {
+                dropped += 1;
                 continue;
             }
-            self.queued_animation_markers.push(QueuedAnimationMarker {
+            batch.push(QueuedAnimationMarker {
                 object,
                 marker,
                 motion,
                 clip,
             });
         }
+        dropped
     }
 
     pub fn command_catalog(&self) -> CommandCatalog {
@@ -2520,6 +2647,25 @@ impl ScriptHost {
         }
     }
 
+    fn pending_removal(&self, world: &World, object: ObjectHandle) -> bool {
+        let lifecycle = self.lifecycle.borrow();
+        if lifecycle.destroys.is_empty() {
+            return false;
+        }
+        let mut current = Some(object);
+        while let Some(handle) = current {
+            if lifecycle
+                .destroys
+                .iter()
+                .any(|request| request.handle == handle && request.due.is_none())
+            {
+                return true;
+            }
+            current = world.object(handle).and_then(|object| object.parent);
+        }
+        false
+    }
+
     fn deliver_animation_markers(&mut self, world: &mut World, time: ScriptTime) {
         if self.delivery_animation_markers.is_empty() {
             return;
@@ -2538,6 +2684,10 @@ impl ScriptHost {
                 };
                 if !instance.enabled || !instance.running || instance.handle != marker.object {
                     continue;
+                }
+                // An earlier callback can commit a subtree removal in the same batch.
+                if self.pending_removal(world, marker.object) {
+                    break;
                 }
                 match self.call_instance(
                     index,
@@ -2885,6 +3035,33 @@ impl ScriptHost {
         let events = self.physics.borrow_mut().take_events();
         for event in events {
             let endpoints = match event {
+                PhysicsEvent::JointBreak {
+                    body,
+                    connected,
+                    force,
+                    torque,
+                    ..
+                } => {
+                    let Some(owner) = self.body_object(world, body) else {
+                        continue;
+                    };
+                    let other = connected.and_then(|body| self.body_object(world, body));
+                    if connected.is_some() && other.is_none() {
+                        continue;
+                    }
+                    let phase = |other| {
+                        Phase::JointBreak(ScriptJointBreak {
+                            other,
+                            force,
+                            torque,
+                        })
+                    };
+                    self.deliver_physics_event(world, time, owner, phase(other));
+                    if let Some(other) = other {
+                        self.deliver_physics_event(world, time, other, phase(Some(owner)));
+                    }
+                    None
+                }
                 PhysicsEvent::CollisionEnter {
                     first,
                     second,
@@ -2901,21 +3078,21 @@ impl ScriptHost {
                     first,
                     second,
                     ScriptPhysicsEventKind::CollisionExit,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
                 PhysicsEvent::TriggerEnter { first, second } => Some((
                     first,
                     second,
                     ScriptPhysicsEventKind::TriggerEnter,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
                 PhysicsEvent::TriggerExit { first, second } => Some((
                     first,
                     second,
                     ScriptPhysicsEventKind::TriggerExit,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
             };
@@ -2932,23 +3109,23 @@ impl ScriptHost {
                 world,
                 time,
                 first_object,
-                ScriptPhysicsEvent {
+                Phase::PhysicsEvent(ScriptPhysicsEvent {
                     kind,
                     other: second_object,
                     point,
                     normal,
-                },
+                }),
             );
             self.deliver_physics_event(
                 world,
                 time,
                 second_object,
-                ScriptPhysicsEvent {
+                Phase::PhysicsEvent(ScriptPhysicsEvent {
                     kind,
                     other: first_object,
                     point,
                     normal: -normal,
-                },
+                }),
             );
         }
     }
@@ -2972,12 +3149,12 @@ impl ScriptHost {
                     world,
                     time,
                     object,
-                    ScriptPhysicsEvent {
+                    Phase::PhysicsEvent(ScriptPhysicsEvent {
                         kind: ScriptPhysicsEventKind::TriggerStay,
                         other,
-                        point: glam::Vec3::ZERO,
+                        point: engine_physics::ExactPosition::ZERO,
                         normal: glam::Vec3::ZERO,
-                    },
+                    }),
                 );
             }
         }
@@ -3012,7 +3189,7 @@ impl ScriptHost {
         world: &mut World,
         time: ScriptTime,
         object: ObjectHandle,
-        event: ScriptPhysicsEvent,
+        phase: Phase,
     ) {
         let indexes = self
             .instances
@@ -3025,24 +3202,19 @@ impl ScriptHost {
                         instance.enabled
                             && instance.running
                             && instance.handle == object
-                            && accepts_physics_event(&instance.kind, event.kind)
+                            && match phase {
+                                Phase::PhysicsEvent(event) => {
+                                    accepts_physics_event(&instance.kind, event.kind)
+                                }
+                                _ => true,
+                            }
                     })
                     .map(|_| index)
             })
             .collect::<Vec<_>>();
         for index in indexes {
             match self.call_instance(
-                index,
-                world,
-                Phase::PhysicsEvent(event),
-                time,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                index, world, phase, time, None, None, None, None, None, None, None,
             ) {
                 CallOutcome::Committed => {}
                 CallOutcome::Interrupted => self.disable_instance(index),
@@ -3142,6 +3314,14 @@ impl ScriptHost {
             instance_enabled: instance.user_enabled,
             cursor: *cursor,
         });
+        if let Phase::PhysicsEvent(ScriptPhysicsEvent {
+            kind: ScriptPhysicsEventKind::CollisionEnter,
+            point,
+            ..
+        }) = phase
+        {
+            transaction.contact_point64 = point.to_world().map(|_| point.to_meters().to_array());
+        }
         transaction.set_fixed_update_dt(match phase {
             Phase::FixedUpdate(dt) => Some(dt),
             _ => None,
@@ -3208,6 +3388,7 @@ impl ScriptHost {
                 let has_callback = match phase {
                     Phase::Message => lite_instance.has_message_callback(),
                     Phase::AnimationMarker => lite_instance.has_callback("on_animation_marker"),
+                    Phase::JointBreak(_) => lite_instance.has_callback("on_joint_break"),
                     Phase::Enable => lite_instance.has_callback("on_enable"),
                     Phase::Disable | Phase::TeardownDisable => {
                         lite_instance.has_callback("on_disable")
@@ -3256,6 +3437,14 @@ impl ScriptHost {
                                                 "missing animation marker data",
                                             )),
                                         },
+                                        Phase::JointBreak(event) => lite_instance
+                                            .invoke_joint_break(
+                                                lua,
+                                                active_call,
+                                                event.other,
+                                                event.force,
+                                                event.torque,
+                                            ),
                                         Phase::PhysicsEvent(event) => lite_instance
                                             .invoke_physics_event(
                                                 lua,
@@ -3263,7 +3452,7 @@ impl ScriptHost {
                                                 LitePhysicsEvent {
                                                     callback: event.kind.callback_name(),
                                                     other: event.other,
-                                                    point: event.point,
+                                                    point: event.point.to_vec3(),
                                                     normal: event.normal,
                                                     has_contact: matches!(
                                                         event.kind,
@@ -3541,6 +3730,19 @@ impl ScriptHost {
                     Phase::Update(dt) => script.invoke(AbiPhase::Update(dt), time, call),
                     Phase::FixedUpdate(dt) => script.invoke(AbiPhase::FixedUpdate(dt), time, call),
                     Phase::LateUpdate(dt) => script.invoke(AbiPhase::LateUpdate(dt), time, call),
+                    Phase::JointBreak(event) => {
+                        // SAFETY: only the handle conversion runs before the guest is called.
+                        let other = event
+                            .other
+                            .map(|other| unsafe { (*transaction_ptr).abi_handle(other) });
+                        let Some(other) = other.unwrap_or(Some(0)) else {
+                            return CallOutcome::Failed(
+                                "joint break object handle cannot be represented by the ABI"
+                                    .to_owned(),
+                            );
+                        };
+                        script.invoke_joint_break(time, other, event.force, event.torque, call)
+                    }
                     Phase::PhysicsEvent(event) => {
                         let Some(other) = (unsafe { (*transaction_ptr).abi_handle(event.other) })
                         else {
@@ -3553,7 +3755,7 @@ impl ScriptHost {
                             time,
                             event.kind.abi_kind(),
                             other,
-                            event.point.to_array(),
+                            event.point.to_vec3().to_array(),
                             event.normal.to_array(),
                             call,
                         )
@@ -3675,6 +3877,7 @@ impl ScriptHost {
             !lifecycle.enabled_writes.is_empty()
                 || !lifecycle.queued.is_empty()
                 || !lifecycle.destroys.is_empty()
+                || !lifecycle.joints.is_empty()
                 || lifecycle.scheduled.values().any(|due| *due <= time.elapsed)
         };
         if !has_work {
@@ -4123,11 +4326,9 @@ impl ScriptHost {
             return;
         }
         if let Some(removed) = self.remove_subtrees(world, &accepted, time) {
-            self.lifecycle
-                .borrow_mut()
-                .changes
-                .despawned
-                .extend(removed);
+            let mut lifecycle = self.lifecycle.borrow_mut();
+            lifecycle.joint_targets_destroyed(&removed);
+            lifecycle.changes.despawned.extend(removed);
         }
     }
 
@@ -4284,6 +4485,8 @@ impl ScriptHost {
         let (waiting, queued) = {
             let mut lifecycle = self.lifecycle.borrow_mut();
             lifecycle.destroys.clear();
+            lifecycle.joints.clear();
+            lifecycle.replaced_joints.clear();
             lifecycle.scheduled.clear();
             (
                 std::mem::take(&mut lifecycle.waiting),
@@ -4647,14 +4850,19 @@ fn has_component(object: &engine_scene::WorldObject, component: &ComponentKind) 
         ComponentKind::Environment => object.environment.is_some(),
         ComponentKind::Collider => object.collider.is_some(),
         ComponentKind::RigidBody => object.rigid_body.is_some(),
+        ComponentKind::Joint => object.joint.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
         ComponentKind::AudioZone => object.audio_zone.is_some(),
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
         ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
+        ComponentKind::Spline => object.spline.is_some(),
+        ComponentKind::SplineMesh => object.spline_mesh.is_some(),
+        ComponentKind::TrailRenderer => object.trail_renderer.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::VolumetricFog => object.volumetric_fog.is_some(),
+        ComponentKind::ReflectionProbe => object.reflection_probe.is_some(),
         ComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ComponentKind::NetworkTransform => object.network_transform.is_some(),
         ComponentKind::UiCanvas => object.ui_canvas.is_some(),
@@ -4748,10 +4956,16 @@ mod keep_on_load_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+#[path = "host/navigation_tests.rs"]
+mod navigation_tests;
+#[cfg(test)]
 mod net_tests;
 #[cfg(test)]
 #[path = "host/platform_tests.rs"]
 mod platform_tests;
+#[cfg(test)]
+#[path = "host/ribbon_tests.rs"]
+mod ribbon_tests;
 #[cfg(test)]
 #[path = "host/save_tests.rs"]
 mod save_tests;
@@ -4761,6 +4975,11 @@ mod scene_replace_tests;
 #[cfg(test)]
 #[path = "host/script_ref_tests.rs"]
 mod script_ref_tests;
+#[cfg(test)]
+#[path = "host/spline_tests.rs"]
+mod spline_tests;
+#[cfg(test)]
+mod terrain_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

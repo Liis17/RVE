@@ -29,7 +29,7 @@ void main() {
     vec2 current_ndc = in_ndc - frame.render_params.xy;
     vec4 world_far = frame.inverse_view_projection * vec4(current_ndc, 1.0, 1.0);
     vec3 world_position = world_far.xyz / max(abs(world_far.w), 1e-8) * sign(world_far.w);
-    vec3 world_direction = normalize(world_position - frame.camera_position.xyz);
+    vec3 world_direction = normalize(world_position - frame.local_light_params.yzw);
     vec3 local_direction = transpose(mat3(frame.environment_rotation)) * world_direction;
     vec3 radiance = textureLod(
         samplerCube(environment_map, environment_sampler), local_direction, 0.0

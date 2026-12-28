@@ -38,7 +38,7 @@ pub enum AssetData {
         draft: CameraSettings,
     },
     PostProcess {
-        saved: PostProcessSettings,
+        saved: Box<PostProcessSettings>,
         draft: Box<PostProcessSettings>,
     },
     /// Черновик .rveacoustic сохраняется явно, чтобы не менять материал во время редактирования.
@@ -91,7 +91,7 @@ impl AssetEdit {
             _ => PostProcessSettings::parse(path, &source)
                 .map(|saved| AssetData::PostProcess {
                     draft: Box::new(saved.clone()),
-                    saved,
+                    saved: Box::new(saved),
                 })
                 .map_err(|error| error.to_string()),
         });
@@ -201,6 +201,12 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
         return;
     };
 
+    let playing = state.is_playing();
+    let entries = state.scene.as_ref().unwrap().terrains();
+    let slot = entries.slot_for_path(path).unwrap();
+    state
+        .compression
+        .inspector(ui, (entries.registry_id, slot), playing);
     ui.horizontal(|ui| {
         ui.label(if dirty {
             "Unsaved terrain changes"
@@ -593,6 +599,7 @@ pub(super) fn set_foliage_kind(
     value.texture = None;
     value.model = None;
     value.materials.clear();
+    value.billboard_distance = 0.0;
     value.alpha_cutoff = 0.5;
     value.width = 1.0;
     value.height = 1.0;
@@ -609,6 +616,7 @@ fn foliage_fields(
     discrete: &mut bool,
 ) {
     use engine_terrain::TerrainFoliageKind::{Card, Mesh};
+    use engine_terrain::default_billboard_distance;
     let before = value.kind;
     egui::ComboBox::from_id_salt("kind")
         .selected_text(match value.kind {
@@ -695,13 +703,35 @@ fn foliage_fields(
             );
             note_terrain_response(&r, changed, finished);
             ui.end_row();
+            if value.kind == Some(Mesh) {
+                ui.label("Billboard Distance");
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut value.billboard_distance)
+                            .range(0.0..=2000.0)
+                            .speed(0.1),
+                    )
+                    .on_hover_text(
+                        "Farther instances are drawn as two crossed pictures of the model. \
+                         0 or a value from Max Distance on turns them off",
+                    );
+                note_terrain_response(&r, changed, finished);
+                ui.end_row();
+            }
             ui.label("Wind Bend");
             let range = 0.0..=4.0;
-            let r = ui.add(
-                egui::DragValue::new(&mut value.wind_bend)
-                    .range(range)
-                    .speed(0.01),
-            );
+            let tree = value
+                .model
+                .as_deref()
+                .is_some_and(crate::assets_fs::is_tree);
+            let r = ui
+                .add_enabled(
+                    !tree,
+                    egui::DragValue::new(&mut value.wind_bend)
+                        .range(range)
+                        .speed(0.01),
+                )
+                .on_disabled_hover_text("A .rvetree bends by its own wind data");
             note_terrain_response(&r, changed, finished);
             ui.end_row();
             ui.label("Random Yaw");
@@ -742,6 +772,7 @@ fn foliage_fields(
                 note_terrain_response(&r, changed, finished);
                 ui.end_row();
             }
+            let default_distance = default_billboard_distance(value.model.as_deref());
             let target = match value.kind {
                 Some(Card) => Some(("Texture", AssetKind::Texture, &mut value.texture)),
                 Some(Mesh) => Some(("Model", AssetKind::Model, &mut value.model)),
@@ -756,6 +787,10 @@ fn foliage_fields(
                     &state.assets_of_kind(kind),
                 ) {
                     *target = Some(selected);
+                    if value.kind == Some(Mesh) && value.billboard_distance == default_distance {
+                        value.billboard_distance =
+                            default_billboard_distance(value.model.as_deref());
+                    }
                     *changed = true;
                     *discrete = true;
                 }
@@ -828,6 +863,12 @@ fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetK
             ui.label("Type");
             ui.label(if is_acoustic_material_path(path) {
                 "Acoustic Material"
+            } else if crate::assets_fs::is_tree(path) {
+                "Tree"
+            } else if crate::asset_refs::is_generator(path) {
+                "Terrain Generator Settings"
+            } else if crate::assets_fs::is_geo_area(path) {
+                "Real World Area"
             } else {
                 kind_title(kind)
             });
@@ -898,12 +939,21 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
     match kind {
         AssetKind::Scene | AssetKind::Prefab => {
             if ui.button("Open").clicked() {
-                state.action(Action::OpenScene(Some(path.to_owned())));
+                state.action(if kind == AssetKind::Prefab {
+                    Action::OpenAsset(path.to_owned())
+                } else {
+                    Action::OpenScene(Some(path.to_owned()))
+                });
             }
         }
         AssetKind::Ui => {
             if ui.button("Open in UI Editor").clicked() {
                 crate::ui_editor::open(state, path);
+            }
+        }
+        AssetKind::Model if crate::assets_fs::is_tree(path) => {
+            if ui.button("Edit Tree").clicked() {
+                crate::tree_edit::open(state, path);
             }
         }
         AssetKind::Script | AssetKind::ScreenShader => {
@@ -963,12 +1013,36 @@ pub(crate) fn convert_image(
         .and_then(|source| Ok((source, project.assets_dir.resolve(target)?)));
     let result = files
         .map_err(|error| error.to_string())
-        .and_then(|(source, png)| crate::image_convert::convert_to_png(&source, &png));
-    if let Err(error) = result {
-        state
-            .log
-            .error(format!("Не удалось конвертировать {path}: {error}"));
-        return;
+        .and_then(|(source, png)| {
+            crate::image_convert::convert_to_png(&source, &png).map(|()| png)
+        });
+    let png = match result {
+        Ok(png) => png,
+        Err(error) => {
+            state
+                .log
+                .error(format!("Не удалось конвертировать {path}: {error}"));
+            return;
+        }
+    };
+    // Модели glTF ссылаются на JPEG напрямую: исходник удаляется, только когда ссылки переведены.
+    match crate::asset_refs::retarget_references(&project.root, &project.assets_dir, path, target) {
+        Ok(written) => {
+            for source in written {
+                state
+                    .log
+                    .info(format!("{source}: {path} заменён на {target}"));
+            }
+        }
+        Err(error) => {
+            let outcome = discard_unused_png(&error, &png);
+            state.log.error(format!(
+                "Не удалось конвертировать {path}: ссылки не обновлены: {}; {outcome}",
+                error.message
+            ));
+            state.action(Action::RefreshTree);
+            return;
+        }
     }
     state.log.info(format!("{path} конвертирован в {target}"));
     match project.assets_dir.trash_with(&[path.to_owned()], recycle) {
@@ -978,6 +1052,24 @@ pub(crate) fn convert_image(
     state.project_selection = Some(target.to_owned());
     state.inspected_asset = Some(target.to_owned());
     state.action(Action::RefreshTree);
+}
+
+/// Удаляет PNG, созданный неудавшейся конвертацией, чтобы её можно было повторить. Если откат
+/// ссылок неполный, на PNG может ссылаться модель, поэтому файл остаётся.
+pub(crate) fn discard_unused_png(
+    error: &crate::asset_refs::RetargetError,
+    png: &std::path::Path,
+) -> String {
+    if !error.restored {
+        return format!(
+            "{} оставлен: на него могут ссылаться невосстановленные файлы",
+            png.display()
+        );
+    }
+    match std::fs::remove_file(png) {
+        Ok(()) => "созданный PNG удалён".to_owned(),
+        Err(error) => format!("созданный PNG не удалён: {}: {error}", png.display()),
+    }
 }
 
 /// Поля `.rvephysmat`, `.camerasettings` и `.postprocess`; во время Play только для чтения.
@@ -1029,13 +1121,13 @@ fn show_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
             ui.add_enabled_ui(enabled, |ui| {
                 super::inspector::post_process_sections(ui, draft, &lut_options);
             });
-            if let Some(save) = save_revert(ui, enabled, **draft != *saved) {
+            if let Some(save) = save_revert(ui, enabled, draft != saved) {
                 if !save {
-                    **draft = saved.clone();
+                    draft.clone_from(saved);
                 } else if let Ok(virtual_path) = VirtualPath::parse(path)
                     && state.save_post_process(&virtual_path, (**draft).clone())
                 {
-                    *saved = (**draft).clone();
+                    saved.clone_from(draft);
                 }
             }
         }
@@ -1549,7 +1641,7 @@ fn material_fields(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
 const TEXTURE_TILE: f32 = 64.0;
 const TEXTURE_COLUMNS: usize = 4;
 
-fn texture_preview(state: &mut EditorState, path: &str) -> Option<egui::TextureId> {
+pub(super) fn texture_preview(state: &mut EditorState, path: &str) -> Option<egui::TextureId> {
     let project = state.project.as_ref();
     state
         .previews
@@ -1609,9 +1701,9 @@ fn texture_tile(
 }
 
 /// Поле текстуры: клик открывает сетку превью, текстуру можно перетащить из Project.
-fn texture_field(
+pub(super) fn texture_field(
     ui: &mut egui::Ui,
-    property: &ShaderProperty,
+    salt: &str,
     current: &str,
     state: &mut EditorState,
 ) -> Option<String> {
@@ -1647,7 +1739,7 @@ fn texture_field(
         next = Some(payload.0.clone());
     }
     egui::Popup::menu(&field)
-        .id(ui.make_persistent_id(("material-texture", &property.name)))
+        .id(ui.make_persistent_id(("material-texture", salt)))
         .show(|ui| {
             let mut textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
             textures.dedup();
@@ -1747,7 +1839,8 @@ fn property_widget(
         }
         ShaderPropertyKind::Texture => {
             let current = value.as_str().unwrap_or_default().to_owned();
-            let next = texture_field(ui, property, &current, state).unwrap_or(current.clone());
+            let next =
+                texture_field(ui, &property.name, &current, state).unwrap_or(current.clone());
             if next == current {
                 false
             } else if next.is_empty() {
@@ -1918,6 +2011,7 @@ pub(super) fn save_material(state: &mut EditorState, path: &str, material: Mater
     match project.save_material(&path_value, &material) {
         Ok(()) => {
             state.materials.mark_material_saved(path, material);
+            state.project_previews.saved(path);
         }
         Err(error) => state.log.error(error),
     }
@@ -1934,7 +2028,10 @@ pub(super) fn apply_material_history(state: &mut EditorState, path: &str, redo: 
         return;
     };
     match project.save_material(&virtual_path, &material) {
-        Ok(()) => state.materials.accept_history(path, material, redo),
+        Ok(()) => {
+            state.materials.accept_history(path, material, redo);
+            state.project_previews.saved(path);
+        }
         Err(error) => state.log.error(error),
     }
 }

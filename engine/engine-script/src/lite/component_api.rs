@@ -1030,6 +1030,7 @@ pub(super) fn read_clip_spatial_options(
 pub(super) fn audio_set_voice_position(
     lua: &Lua,
     active_call: &ActiveCall,
+    precise: bool,
 ) -> mlua::Result<mlua::Function> {
     let active_call = active_call.clone();
     lua.create_function(move |_, (id, position): (i64, Table)| {
@@ -1037,12 +1038,11 @@ pub(super) fn audio_set_voice_position(
             .ok()
             .and_then(engine_scene::VoiceId::from_raw)
             .ok_or_else(|| LuaError::runtime("rve.audio.set_voice_position expects a voice id"))?;
-        let position = read_vector(&position, "rve.audio.set_voice_position position")?;
-        if !position.iter().all(|value| value.is_finite()) {
-            return Err(LuaError::runtime(
-                "rve.audio.set_voice_position position must be finite",
-            ));
-        }
+        let position = if precise {
+            super::read_point64(&position)?.into()
+        } else {
+            read_vector(&position, "rve.audio.set_voice_position position")?.into()
+        };
         with_active_call(&active_call, |transaction| {
             transaction
                 .stage_audio(engine_scene::AudioRequest::SetVoicePosition { voice, position })

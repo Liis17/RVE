@@ -5,10 +5,18 @@
 
 pub mod abi;
 mod components;
+mod joint;
 mod math;
+/// Call-scoped path queries over the scene navigation mesh (ABI 36).
+pub mod navigation;
+mod physics64;
+pub use physics64::PhysicsRaycastHit64;
 mod platform;
+mod ribbon;
 /// Call-scoped runtime scene API (ABI 35).
 pub mod scene;
+mod spline;
+pub mod terrain;
 
 /// Version of this SDK crate, as declared in its `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -41,8 +49,11 @@ use abi::{
     RVE_UI_VALUE_TEXT, RveUiRect, RveUiValue,
 };
 pub use components::{ComponentError, FogQuality, LightKind, MAX_LOD_READ};
+pub use joint::{HingeMotor, Joint, JointBreak, JointKind};
 pub use math::{Quat, Vec3};
 pub use platform::{FileDialog, FileDialogFilter, FileDialogId, FileDialogKind, FileDialogPoll};
+pub use ribbon::{RibbonError, SplineMesh, Trail};
+pub use spline::{Spline, SplineError, SplineKind, SplinePoint, SplineSample, SplineSample64};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
@@ -436,6 +447,9 @@ pub trait Script: 'static {
     /// Called once per update frame while this object overlaps a trigger pair. Runs on every frame
     /// of an active pair, including the frame it begins, and not per physics substep.
     fn on_trigger_stay(&mut self, _ctx: &mut Context<'_>, _other: Object) {}
+    /// Called when a joint between this object and another body breaks. Runs on both objects; the
+    /// joint is already removed.
+    fn on_joint_break(&mut self, _ctx: &mut Context<'_>, _event: JointBreak) {}
     /// Called when this instance starts running: it was enabled and its object is active.
     /// Runs right before `on_start` on the first run.
     fn on_enable(&mut self, _ctx: &mut Context<'_>) {}
@@ -832,6 +846,16 @@ fn collider_from_abi(value: RveColliderValue) -> Result<Collider, PhysicsError> 
     })
 }
 
+/// Continuous collision detection policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CcdMode {
+    #[default]
+    Auto = 0,
+    Off = 1,
+    On = 2,
+}
+
 fn rigid_body_to_abi(value: RigidBody) -> RveRigidBodyValue {
     RveRigidBodyValue {
         kind: match value.kind {
@@ -1067,6 +1091,27 @@ pub struct ClipOptions {
 }
 
 impl Default for ClipOptions {
+    fn default() -> Self {
+        Self {
+            group: AudioGroup::Effects,
+            volume: 1.0,
+            looping: false,
+            position: None,
+        }
+    }
+}
+
+/// Options for [`Context::play_clip`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipOptions64 {
+    pub group: AudioGroup,
+    pub volume: f32,
+    pub looping: bool,
+    /// Makes the clip spatial around this point; `None` plays it without position.
+    pub position: Option<[f64; 3]>,
+}
+
+impl Default for ClipOptions64 {
     fn default() -> Self {
         Self {
             group: AudioGroup::Effects,
@@ -1347,11 +1392,83 @@ impl Context<'_> {
         })?;
         Ok(voice)
     }
+
+    /// Plays a clip at an optional world point in metres.
+    pub fn play_clip64(&mut self, path: &str, options: ClipOptions64) -> Result<u64, AudioError> {
+        self.play_clip_spatial64(
+            path,
+            &abi::RveAudioPlayExParams64 {
+                group: options.group.code(),
+                volume: audio_volume(options.volume)?,
+                looping: options.looping,
+                has_position: options.position.is_some(),
+                position: options.position.unwrap_or_default(),
+                spatial_blend: 1.,
+                min_distance: 1.,
+                max_distance: 30.,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn play_clip_spatial64(
+        &mut self,
+        path: &str,
+        params: &abi::RveAudioPlayExParams64,
+    ) -> Result<u64, AudioError> {
+        self.play_clip_playback64(path, params, &Default::default())
+    }
+
+    pub fn play_clip_playback64(
+        &mut self,
+        path: &str,
+        params: &abi::RveAudioPlayExParams64,
+        playback: &abi::RveAudioPlayback,
+    ) -> Result<u64, AudioError> {
+        self.play_clip_with_params64(path, params, playback, &BTreeMap::new())
+    }
+    pub fn play_clip_with_params64(
+        &mut self,
+        path: &str,
+        params: &abi::RveAudioPlayExParams64,
+        playback: &abi::RveAudioPlayback,
+        event_params: &BTreeMap<String, f32>,
+    ) -> Result<u64, AudioError> {
+        if (params.has_position
+            && (params.follow != 0 || !params.position.into_iter().all(f64::is_finite)))
+            || event_params.values().any(|value| !value.is_finite())
+        {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self.host.audio_play_clip64.ok_or(AudioError::Unavailable)?;
+        let event_params = event_params
+            .iter()
+            .map(|(name, value)| abi::RveAudioEventParam {
+                name: abi::RveStr::from_str_ref(name),
+                value: *value,
+            })
+            .collect::<Vec<_>>();
+        let mut voice = 0;
+        // SAFETY: path, options, params and output storage remain valid during this callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                abi::RveStr::from_str_ref(path),
+                params,
+                playback,
+                event_params.as_ptr(),
+                event_params.len(),
+                &mut voice,
+            )
+        })?;
+        Ok(voice)
+    }
 }
 
 /// Optional settings for [`Context::spawn`]. Unset fields keep the prefab's own values.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpawnOptions {
+    position64: Option<[f64; 3]>,
     position: Option<[f32; 3]>,
     rotation_deg: Option<[f32; 3]>,
     scale: Option<[f32; 3]>,
@@ -1370,6 +1487,14 @@ impl SpawnOptions {
     /// Sets the new root's local position.
     pub fn position(mut self, value: [f32; 3]) -> Self {
         self.position = Some(value);
+        self.position64 = None;
+        self
+    }
+
+    /// Sets the local position in metres, replacing any earlier position.
+    pub fn position64(mut self, value: [f64; 3]) -> Self {
+        self.position = None;
+        self.position64 = Some(value);
         self
     }
 
@@ -1535,7 +1660,6 @@ impl Context<'_> {
     /// update, before messages. `None` means the host refused the request (the reason is in the
     /// script events), an option is not finite, or the host predates ABI v9.
     pub fn spawn(&mut self, prefab: &str, options: &SpawnOptions) -> Option<Object> {
-        let callback = self.host.spawn?;
         let finite = [
             options.position,
             options.rotation_deg,
@@ -1548,6 +1672,26 @@ impl Context<'_> {
         if !finite {
             return None;
         }
+        if let Some(position) = options.position64 {
+            let callback = self.host.spawn64?;
+            if !position.into_iter().all(f64::is_finite) {
+                return None;
+            }
+            let options = abi::RveSpawnOptions64 {
+                options: options.to_abi(),
+                position,
+            };
+            // SAFETY: the options and borrowed strings outlive the call.
+            let handle = unsafe {
+                callback(
+                    self.host.call_ctx(),
+                    abi::RveStr::from_str_ref(prefab),
+                    &options,
+                )
+            };
+            return (handle != 0).then_some(Object { handle });
+        }
+        let callback = self.host.spawn?;
         let options = options.to_abi();
         // SAFETY: the prefab path and the options, with their borrowed strings, outlive this call.
         let handle = unsafe {
@@ -2150,6 +2294,16 @@ impl<'a> Context<'a> {
     /// Returns call-scoped runtime scene access (ABI 35).
     pub fn scene(&self) -> scene::Scene<'_> {
         scene::Scene { host: self.host }
+    }
+
+    /// Returns read-only world-space terrain queries (ABI 40).
+    pub fn terrain(&self) -> terrain::Terrain<'_> {
+        terrain::Terrain { host: self.host }
+    }
+
+    /// Returns call-scoped access to the navigation mesh of the current scene (ABI 36).
+    pub fn navigation(&self) -> navigation::Navigation<'_> {
+        navigation::Navigation { host: self.host }
     }
 
     /// Returns the name of the current scene, or `None` if the host does not report one.
@@ -2965,6 +3119,14 @@ impl Object {
 }
 
 impl Physics<'_> {
+    /// Precise contact in metres, available only during collision enter.
+    pub fn contact_point64(&self) -> Option<[f64; 3]> {
+        let callback = self.host.contact_point64?;
+        let mut point = [0.; 3];
+        // SAFETY: the point and context live for this call.
+        unsafe { callback(self.host.call_ctx(), &mut point) }.then_some(point)
+    }
+
     /// Casts a ray without including triggers or ignoring an object.
     pub fn raycast(
         &self,
@@ -3081,6 +3243,31 @@ impl Object {
         rigid_body_from_abi(value)
     }
 
+    /// Reads the current CCD policy (ABI 38).
+    pub fn get_ccd(&self, ctx: &Context<'_>) -> Result<CcdMode, PhysicsError> {
+        let callback = ctx.host.physics_get_ccd.ok_or(PhysicsError::Unavailable)?;
+        let mut code = 0;
+        // SAFETY: output storage remains live throughout the call.
+        if !unsafe { callback(ctx.host.call_ctx(), self.handle, &mut code) } {
+            return Err(PhysicsError::Rejected);
+        }
+        match code {
+            0 => Ok(CcdMode::Auto),
+            1 => Ok(CcdMode::Off),
+            2 => Ok(CcdMode::On),
+            _ => Err(PhysicsError::InvalidInput),
+        }
+    }
+    /// Stages a change to the CCD policy (ABI 38).
+    pub fn set_ccd(&self, ctx: &mut Context<'_>, mode: CcdMode) -> Result<(), PhysicsError> {
+        let callback = ctx.host.physics_set_ccd.ok_or(PhysicsError::Unavailable)?;
+        // SAFETY: the context is valid during this callback.
+        if unsafe { callback(ctx.host.call_ctx(), self.handle, mode as u32) } {
+            Ok(())
+        } else {
+            Err(PhysicsError::Rejected)
+        }
+    }
     /// Reads the rigid body component. This name mirrors Lua's `get_rigid_body` method.
     pub fn get_rigid_body(&self, ctx: &Context<'_>) -> Result<RigidBody, PhysicsError> {
         self.rigid_body(ctx)
@@ -3879,6 +4066,42 @@ impl Object {
         .then_some(ScriptRef { handle })
     }
 
+    /// Returns the precise local position in metres when available.
+    pub fn local_position64(&self, ctx: &Context<'_>) -> Option<[f64; 3]> {
+        let callback = ctx.host.object_local_position64?;
+        let mut out = [0.; 3];
+        // SAFETY: the result and context live for this call.
+        unsafe { callback(ctx.host.call_ctx(), self.handle, &mut out) }.then_some(out)
+    }
+
+    /// Replaces all three local axes in metres.
+    pub fn set_local_position64(&self, ctx: &mut Context<'_>, position: [f64; 3]) -> bool {
+        let Some(callback) = ctx.host.object_set_local_position64 else {
+            return false;
+        };
+        // SAFETY: the vector and context live for this call.
+        position.into_iter().all(f64::is_finite)
+            && unsafe { callback(ctx.host.call_ctx(), self.handle, &position) }
+    }
+
+    /// Returns the precise world position in metres when available.
+    pub fn world_position64(&self, ctx: &Context<'_>) -> Option<[f64; 3]> {
+        let callback = ctx.host.object_world_position64?;
+        let mut out = [0.; 3];
+        // SAFETY: the result and context live for this call.
+        unsafe { callback(ctx.host.call_ctx(), self.handle, &mut out) }.then_some(out)
+    }
+
+    /// Replaces all three world axes in metres.
+    pub fn set_world_position64(&self, ctx: &mut Context<'_>, position: [f64; 3]) -> bool {
+        let Some(callback) = ctx.host.object_set_world_position64 else {
+            return false;
+        };
+        // SAFETY: the vector and context live for this call.
+        position.into_iter().all(f64::is_finite)
+            && unsafe { callback(ctx.host.call_ctx(), self.handle, &position) }
+    }
+
     /// Returns the world position.
     pub fn world_position(&self, ctx: &mut Context<'_>) -> Option<[f32; 3]> {
         vec3_query(ctx.host.object_world_position, ctx, self.handle)
@@ -4575,17 +4798,17 @@ impl Ui<'_> {
 #[doc(hidden)]
 pub mod __private {
     use super::{
-        AnimationMarker, Canvas, CollisionContact, Context, Element, Object, Params, Script,
-        UiEvent, ValueError, ui_event_kind, ui_value_from_abi,
+        AnimationMarker, Canvas, CollisionContact, Context, Element, JointBreak, Object, Params,
+        Script, UiEvent, ValueError, ui_event_kind, ui_value_from_abi,
     };
     use crate::abi::{
         RVE_COLLISION_ENTER, RVE_COLLISION_EXIT, RVE_NET_EVENT_MESSAGE,
         RVE_NET_EVENT_PEER_CONNECTED, RVE_NET_EVENT_PEER_DISCONNECTED, RVE_PARAM_HAS_MAX,
         RVE_PARAM_HAS_MIN, RVE_TRIGGER_ENTER, RVE_TRIGGER_EXIT, RVE_TRIGGER_STAY,
         RveAnimationMarker, RveAnimationMarkerFn, RveCollisionEvent, RveCollisionFn, RveCommandFn,
-        RveCreateFn, RveDropFn, RveHost, RveMessageFn, RveNetEvent, RveNetEventFn, RveParamDesc,
-        RveParams, RveSetPropertyFn, RveStartFn, RveStatus, RveStr, RveTimerFn, RveUiEvent,
-        RveUiEventFn, RveUpdateFn, RveValue,
+        RveCreateFn, RveDropFn, RveHost, RveJointBreakEvent, RveJointBreakFn, RveMessageFn,
+        RveNetEvent, RveNetEventFn, RveParamDesc, RveParams, RveSetPropertyFn, RveStartFn,
+        RveStatus, RveStr, RveTimerFn, RveUiEvent, RveUiEventFn, RveUpdateFn, RveValue,
     };
     use std::any::Any;
     use std::ffi::c_void;
@@ -4620,6 +4843,7 @@ pub mod __private {
         disable: RveStartFn,
         set_property: RveSetPropertyFn,
         animation_marker: RveAnimationMarkerFn,
+        joint_break: RveJointBreakFn,
         params: &'static [RveParamDesc],
     ) -> crate::abi::RveScriptDesc {
         crate::abi::RveScriptDesc {
@@ -4643,6 +4867,7 @@ pub mod __private {
             on_timer: Some(timer),
             set_property: Some(set_property),
             animation_marker: Some(animation_marker),
+            joint_break: Some(joint_break),
         }
     }
 
@@ -4854,6 +5079,31 @@ pub mod __private {
                 &instance.declared_properties,
             )?;
             instance.script.on_animation_marker(&mut context, &event);
+            context.sync_script_properties(instance.script.as_ref())?;
+            context.commit()
+        }));
+        status_from_result(host, result)
+    }
+
+    pub unsafe fn joint_break(
+        instance: *mut c_void,
+        host: *const RveHost,
+        event: *const RveJointBreakEvent,
+    ) -> RveStatus {
+        if instance.is_null() || host.is_null() || event.is_null() {
+            return report(host, "null joint-break callback argument", RveStatus::Error);
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the event pointer is valid for this ABI callback.
+            let event = JointBreak::from_abi(unsafe { *event });
+            // SAFETY: instance and host are valid for this synchronous ABI callback.
+            let instance = unsafe { &mut *instance.cast::<GuestInstance>() };
+            let mut context = Context::new_with_declared_properties(
+                unsafe { &*host },
+                &mut instance.properties,
+                &instance.declared_properties,
+            )?;
+            instance.script.on_joint_break(&mut context, event);
             context.sync_script_properties(instance.script.as_ref())?;
             context.commit()
         }));
@@ -5644,6 +5894,14 @@ macro_rules! __rve_script_descriptor {
             // SAFETY: host ABI owns the instance and call-scoped event pointer.
             unsafe { $crate::__private::animation_marker(instance, host, event) }
         }
+        unsafe extern "C" fn __rve_joint_break(
+            instance: *mut ::std::ffi::c_void,
+            host: *const $crate::abi::RveHost,
+            event: *const $crate::abi::RveJointBreakEvent,
+        ) -> $crate::abi::RveStatus {
+            // SAFETY: host ABI owns the instance and call-scoped event pointer.
+            unsafe { $crate::__private::joint_break(instance, host, event) }
+        }
         unsafe extern "C" fn __rve_drop_instance(
             instance: *mut ::std::ffi::c_void,
         ) -> $crate::abi::RveStatus {
@@ -5669,6 +5927,7 @@ macro_rules! __rve_script_descriptor {
             __rve_disable,
             __rve_set_property,
             __rve_animation_marker,
+            __rve_joint_break,
             __RVE_PARAMS,
         )
     }};

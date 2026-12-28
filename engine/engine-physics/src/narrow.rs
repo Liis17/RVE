@@ -155,6 +155,12 @@ pub struct ManifoldCache {
 }
 
 impl ManifoldCache {
+    /// Забывает накопленные импульсы всех пар тела.
+    pub(crate) fn remove_body(&mut self, id: u64) {
+        self.entries
+            .retain(|key, _| key.first != id && key.second != id);
+    }
+
     pub fn update(
         &mut self,
         key: PairKey,
@@ -379,6 +385,24 @@ pub(crate) fn convex_triangle_distance(
 ) -> Result<DistanceResult, NarrowphaseError> {
     let convex = WorldShape::new(shape, Pose::new(pose.position, pose.rotation)?)?;
     Ok(gjk(&convex, &TriangleProxy { vertices })?.distance)
+}
+
+pub(crate) fn triangle_depth(
+    shape: &Shape,
+    pose: Pose,
+    vertices: [Vec3; 3],
+) -> Result<f32, NarrowphaseError> {
+    let contact = match shape {
+        Shape::Sphere { radius } => {
+            sphere_triangle_contact(pose.position, *radius, vertices, 0, false)?
+        }
+        _ => generic_contact(
+            &WorldShape::new(shape, pose)?,
+            &TriangleProxy { vertices },
+            0,
+        )?,
+    };
+    Ok(contact.map_or(0., |(_, point)| point.penetration))
 }
 
 fn sphere_sphere(
@@ -1209,7 +1233,7 @@ fn invert_manifold(mut manifold: ContactManifold) -> ContactManifold {
     manifold
 }
 
-fn single_contact(
+pub(crate) fn single_contact(
     normal: Vec3,
     point_a: Vec3,
     point_b: Vec3,

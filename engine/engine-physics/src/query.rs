@@ -2,13 +2,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 
 use crate::broad::MAX_BROADPHASE_ITEMS;
 use crate::narrow::{MAX_MESH_CANDIDATES, collide, convex_triangle_distance};
+use crate::pending::PendingRegions;
+use crate::position::{ExactPose, ExactPosition, WorldBounds};
 use crate::ray::{Ray, RayHit, raycast};
 use crate::triangles::Triangles;
-use crate::world::{BodyHandle, BodyKind, PHYSICS_LAYER_COUNT, layers_collide};
+use crate::world::{BodyHandle, BodyKind, PHYSICS_LAYER_COUNT, collider_bounds, layers_collide};
 use crate::{Aabb, DistanceResult, GeometryError, NarrowphaseError, Pose, Shape};
 
 pub const MAX_QUERY_CANDIDATES: usize = MAX_BROADPHASE_ITEMS;
@@ -51,7 +53,7 @@ pub struct QueryOverrides<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QueryHit {
     pub body: BodyHandle,
-    pub point: Vec3,
+    pub point: ExactPosition,
     /// For raycasts this is the outward surface normal; for shape casts it points from the cast shape to the obstacle.
     pub normal: Vec3,
     /// Ray distance or cast travel distance in world units.
@@ -69,7 +71,7 @@ pub struct QueryHit {
 /// Immutable body metadata captured with a query snapshot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QueryBodyState {
-    pub pose: Pose,
+    pub pose: ExactPose,
     pub enabled: bool,
     pub trigger: bool,
     pub body_kind: BodyKind,
@@ -136,6 +138,8 @@ pub struct QuerySnapshot {
     trigger_pairs: Vec<(BodyHandle, BodyHandle)>,
     gravity: Vec3,
     collision_matrix: [u32; PHYSICS_LAYER_COUNT],
+    /// Чанки тирейна, которых в снимке ещё нет.
+    pending_regions: PendingRegions,
     /// Эталон для тестов: кандидаты прежним линейным проходом по X-порядку.
     #[cfg(test)]
     linear_reference: bool,
@@ -145,8 +149,8 @@ pub struct QuerySnapshot {
 pub(crate) struct QueryCollider {
     pub(crate) body: BodyHandle,
     pub(crate) shape: Shape,
-    pub(crate) pose: Pose,
-    bounds: Aabb,
+    pub(crate) pose: ExactPose,
+    bounds: WorldBounds,
     pub(crate) enabled: bool,
     pub(crate) trigger: bool,
     pub(crate) body_kind: BodyKind,
@@ -158,7 +162,7 @@ pub(crate) struct QueryCollider {
 pub(crate) struct QueryColliderDesc {
     pub(crate) body: BodyHandle,
     pub(crate) shape: Shape,
-    pub(crate) pose: Pose,
+    pub(crate) pose: ExactPose,
     pub(crate) enabled: bool,
     pub(crate) trigger: bool,
     pub(crate) body_kind: BodyKind,
@@ -171,7 +175,7 @@ impl QueryCollider {
     pub(crate) fn new(desc: QueryColliderDesc) -> Result<Self, GeometryError> {
         Ok(Self {
             body: desc.body,
-            bounds: desc.shape.aabb(desc.pose)?,
+            bounds: collider_bounds(&desc.shape, desc.pose)?,
             shape: desc.shape,
             pose: desc.pose,
             enabled: desc.enabled,
@@ -183,7 +187,7 @@ impl QueryCollider {
         })
     }
 
-    fn ray_hit(&self, ray: &Ray, hit: RayHit) -> QueryHit {
+    fn ray_hit(&self, ray: &Ray, hit: RayHit, origin: ExactPosition) -> QueryHit {
         let fraction = if ray.max_distance > 0.0 {
             hit.distance / ray.max_distance
         } else {
@@ -191,7 +195,7 @@ impl QueryCollider {
         };
         QueryHit {
             body: self.body,
-            point: hit.point,
+            point: origin + hit.point,
             normal: hit.normal,
             distance: hit.distance,
             fraction,
@@ -204,21 +208,48 @@ impl QueryCollider {
     }
 }
 
-fn validate_ray(ray: &Ray) -> Result<(), QueryError> {
-    if !ray.origin.is_finite()
-        || !ray.direction.is_finite()
-        || !ray.max_distance.is_finite()
-        || ray.max_distance < 0.0
-        || (ray.direction.length_squared() - 1.0).abs() > 1.0e-4
-    {
-        return Err(GeometryError::InvalidRay.into());
-    }
-    Ok(())
+/// Луч с точным началом в мире. [`Ray`] в метрах `f32` преобразуется в него без потерь.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExactRay {
+    pub origin: ExactPosition,
+    pub direction: Vec3,
+    pub max_distance: f32,
 }
 
-fn ray_bounds(ray: &Ray) -> Result<Aabb, QueryError> {
-    let end = ray.point_at(ray.max_distance);
-    Ok(Aabb::from_points(&[ray.origin, end])?)
+impl ExactRay {
+    /// Луч относительно собственного начала и его мировые границы.
+    fn local(&self) -> Result<(Ray, WorldBounds), QueryError> {
+        if !self.origin.is_finite()
+            || !self.direction.is_finite()
+            || !self.max_distance.is_finite()
+            || self.max_distance < 0.0
+            || (self.direction.length_squared() - 1.0).abs() > 1.0e-4
+        {
+            return Err(GeometryError::InvalidRay.into());
+        }
+        let ray = Ray {
+            origin: Vec3::ZERO,
+            direction: self.direction,
+            max_distance: self.max_distance,
+        };
+        let bounds = Aabb::from_points(&[ray.origin, ray.point_at(ray.max_distance)])?;
+        Ok((ray, WorldBounds::new(self.origin, bounds)))
+    }
+}
+
+impl From<&Ray> for ExactRay {
+    fn from(ray: &Ray) -> Self {
+        Self {
+            origin: ray.origin.into(),
+            direction: ray.direction,
+            max_distance: ray.max_distance,
+        }
+    }
+}
+
+/// Нормирует поворот; точка вне мира или не конечная — ошибка запроса.
+fn normalized(pose: ExactPose) -> Result<ExactPose, GeometryError> {
+    ExactPose::new(pose.position, pose.rotation)
 }
 
 impl QuerySnapshot {
@@ -229,6 +260,7 @@ impl QuerySnapshot {
         trigger_pairs: Vec<(BodyHandle, BodyHandle)>,
         gravity: Vec3,
         collision_matrix: [u32; PHYSICS_LAYER_COUNT],
+        pending_regions: PendingRegions,
         cached_static: Option<&Arc<ColliderTree>>,
     ) -> Result<Self, QueryError> {
         if colliders.len() > MAX_QUERY_CANDIDATES {
@@ -268,6 +300,7 @@ impl QuerySnapshot {
             trigger_pairs,
             gravity,
             collision_matrix,
+            pending_regions,
             #[cfg(test)]
             linear_reference: false,
         })
@@ -293,6 +326,19 @@ impl QuerySnapshot {
             .fold(0, |mask, other| mask | (1 << other))
     }
 
+    /// Области тирейна, чьи тела ещё не загружены: запросы не находят в них землю.
+    pub fn pending_regions(&self) -> &PendingRegions {
+        &self.pending_regions
+    }
+
+    /// AABB и линейная скорость включённых dynamic- и kinematic-коллайдеров, включая персонажей.
+    pub fn moving_bounds(&self) -> impl Iterator<Item = (WorldBounds, Vec3)> + '_ {
+        self.colliders
+            .iter()
+            .filter(|collider| collider.enabled && collider.body_kind != BodyKind::Static)
+            .map(|collider| (collider.bounds, collider.body_velocity))
+    }
+
     /// Активные trigger-пары на момент снимка, по возрастанию ключа пары.
     pub fn trigger_pairs(&self) -> &[(BodyHandle, BodyHandle)] {
         &self.trigger_pairs
@@ -303,14 +349,18 @@ impl QuerySnapshot {
         self.gravity
     }
 
-    pub fn raycast(&self, ray: &Ray, filter: QueryFilter) -> Result<Option<QueryHit>, QueryError> {
+    pub fn raycast(
+        &self,
+        ray: impl Into<ExactRay>,
+        filter: QueryFilter,
+    ) -> Result<Option<QueryHit>, QueryError> {
         self.raycast_excluding(ray, filter, &[])
     }
 
     /// Raycasts while excluding additional bodies, for transactional collider toggles.
     pub fn raycast_excluding(
         &self,
-        ray: &Ray,
+        ray: impl Into<ExactRay>,
         filter: QueryFilter,
         excluded: &[BodyHandle],
     ) -> Result<Option<QueryHit>, QueryError> {
@@ -320,13 +370,14 @@ impl QuerySnapshot {
     /// Raycasts with script-staged collider enabled states applied over the snapshot.
     pub fn raycast_with_enabled_overrides(
         &self,
-        ray: &Ray,
+        ray: impl Into<ExactRay>,
         filter: QueryFilter,
         excluded: &[BodyHandle],
         enabled_overrides: &[(BodyHandle, bool)],
     ) -> Result<Option<QueryHit>, QueryError> {
-        validate_ray(ray)?;
-        let broad_bounds = ray_bounds(ray)?;
+        let ray = ray.into();
+        let origin = ray.origin;
+        let (ray, broad_bounds) = ray.local()?;
         let mut closest = None;
         let overrides = QueryOverrides {
             excluded,
@@ -334,10 +385,10 @@ impl QuerySnapshot {
         };
         for index in self.candidates(broad_bounds, filter, overrides)? {
             let collider = &self.colliders[index];
-            let Some(hit) = raycast(ray, &collider.shape, collider.pose)? else {
+            let Some(hit) = raycast(&ray, &collider.shape, collider.pose.local(origin))? else {
                 continue;
             };
-            let candidate = collider.ray_hit(ray, hit);
+            let candidate = collider.ray_hit(&ray, hit, origin);
             if closest.is_none_or(|old: QueryHit| query_hit_precedes(candidate, old)) {
                 closest = Some(candidate);
             }
@@ -348,17 +399,18 @@ impl QuerySnapshot {
     /// Первые попадания луча по всем подходящим коллайдерам, по возрастанию расстояния.
     pub fn raycast_all(
         &self,
-        ray: &Ray,
+        ray: impl Into<ExactRay>,
         filter: QueryFilter,
         overrides: QueryOverrides<'_>,
     ) -> Result<Vec<QueryHit>, QueryError> {
-        validate_ray(ray)?;
-        let broad_bounds = ray_bounds(ray)?;
+        let ray = ray.into();
+        let origin = ray.origin;
+        let (ray, broad_bounds) = ray.local()?;
         let mut hits = Vec::new();
         for index in self.candidates(broad_bounds, filter, overrides)? {
             let collider = &self.colliders[index];
-            if let Some(hit) = raycast(ray, &collider.shape, collider.pose)? {
-                hits.push(collider.ray_hit(ray, hit));
+            if let Some(hit) = raycast(&ray, &collider.shape, collider.pose.local(origin))? {
+                hits.push(collider.ray_hit(&ray, hit, origin));
             }
         }
         hits.sort_by(|left, right| {
@@ -374,19 +426,21 @@ impl QuerySnapshot {
     pub fn overlap(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: impl Into<ExactPose>,
         filter: QueryFilter,
         overrides: QueryOverrides<'_>,
     ) -> Result<Vec<BodyHandle>, QueryError> {
         if matches!(shape, Shape::TriMesh(_) | Shape::HeightField(_)) {
             return Err(QueryError::NonConvexShape);
         }
-        let pose = Pose::new(pose.position, pose.rotation)?;
-        let bounds = shape.aabb(pose)?;
+        let pose = normalized(pose.into())?;
+        let origin = pose.position;
+        let bounds = collider_bounds(shape, pose)?;
+        let pose = pose.local(origin);
         let mut bodies = Vec::new();
         for index in self.candidates(bounds, filter, overrides)? {
             let collider = &self.colliders[index];
-            if collide(shape, pose, &collider.shape, collider.pose)?.is_some() {
+            if collide(shape, pose, &collider.shape, collider.pose.local(origin))?.is_some() {
                 bodies.push(collider.body);
             }
         }
@@ -399,18 +453,23 @@ impl QuerySnapshot {
     pub(crate) fn deepest_static_penetration(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: impl Into<ExactPose>,
         filter: QueryFilter,
         overrides: QueryOverrides<'_>,
     ) -> Result<Option<(Vec3, f32)>, QueryError> {
-        let bounds = shape.aabb(pose)?;
+        let pose = pose.into();
+        let origin = pose.position;
+        let bounds = collider_bounds(shape, pose)?;
+        let pose = pose.local(origin);
         let mut deepest: Option<(Vec3, f32)> = None;
         for index in self.candidates(bounds, filter, overrides)? {
             let collider = &self.colliders[index];
             if collider.body_kind == BodyKind::Dynamic {
                 continue;
             }
-            let Some(manifold) = collide(shape, pose, &collider.shape, collider.pose)? else {
+            let Some(manifold) =
+                collide(shape, pose, &collider.shape, collider.pose.local(origin))?
+            else {
                 continue;
             };
             let depth = manifold
@@ -427,7 +486,7 @@ impl QuerySnapshot {
     pub fn shape_cast(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: impl Into<ExactPose>,
         displacement: Vec3,
         skin: f32,
         filter: QueryFilter,
@@ -439,7 +498,7 @@ impl QuerySnapshot {
     pub fn shape_cast_excluding(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: impl Into<ExactPose>,
         displacement: Vec3,
         skin: f32,
         filter: QueryFilter,
@@ -462,7 +521,7 @@ impl QuerySnapshot {
     pub fn shape_cast_with_overrides(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: impl Into<ExactPose>,
         displacement: Vec3,
         skin: f32,
         filter: QueryFilter,
@@ -474,14 +533,16 @@ impl QuerySnapshot {
         if matches!(shape, Shape::TriMesh(_) | Shape::HeightField(_)) {
             return Err(QueryError::NonConvexCast);
         }
-        let pose = Pose::new(pose.position, pose.rotation)?;
+        let pose = normalized(pose.into())?;
+        let origin = pose.position;
+        let pose = pose.local(origin);
         let start_bounds = shape.aabb(pose)?;
         let end_pose = Pose::new(pose.position + displacement, pose.rotation)?;
         let end_bounds = shape.aabb(end_pose)?;
         let sweep_bounds = expand_aabb(start_bounds.union(end_bounds), skin)?;
         let mut closest = None;
 
-        for index in self.candidates(sweep_bounds, filter, overrides)? {
+        for index in self.candidates(WorldBounds::new(origin, sweep_bounds), filter, overrides)? {
             let collider = &self.colliders[index];
             let cast = cast_against(
                 shape,
@@ -489,7 +550,7 @@ impl QuerySnapshot {
                 displacement,
                 skin,
                 &collider.shape,
-                collider.pose,
+                collider.pose.local(origin),
                 sweep_bounds,
             )?;
             let Some((fraction, distance, triangle_index)) = cast else {
@@ -497,7 +558,7 @@ impl QuerySnapshot {
             };
             let candidate = QueryHit {
                 body: collider.body,
-                point: distance.point_b,
+                point: origin + distance.point_b,
                 normal: distance.normal,
                 distance: displacement.length() * fraction,
                 fraction,
@@ -533,7 +594,7 @@ impl QuerySnapshot {
     /// проникновения и первая ошибка формы выбираются так же.
     fn candidates(
         &self,
-        query: Aabb,
+        query: WorldBounds,
         filter: QueryFilter,
         overrides: QueryOverrides<'_>,
     ) -> Result<Vec<usize>, QueryError> {
@@ -566,7 +627,7 @@ impl QuerySnapshot {
     #[cfg(test)]
     fn linear_candidates(
         &self,
-        query: Aabb,
+        query: WorldBounds,
         filter: QueryFilter,
         overrides: QueryOverrides<'_>,
     ) -> Result<Vec<usize>, QueryError> {
@@ -620,14 +681,14 @@ fn x_order(left: &QueryCollider, right: &QueryCollider) -> std::cmp::Ordering {
 /// (хендл и AABB) снимок решает, можно ли переиспользовать дерево.
 #[derive(Clone, Debug)]
 pub(crate) struct ColliderTree {
-    keys: Vec<(BodyHandle, Aabb)>,
+    keys: Vec<(BodyHandle, WorldBounds)>,
     nodes: Vec<ColliderTreeNode>,
     items: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ColliderTreeNode {
-    bounds: Aabb,
+    bounds: WorldBounds,
     /// Лист: начало диапазона в `items`. Внутренний узел: индекс правого потомка; левый
     /// потомок следует сразу за узлом.
     start: u32,
@@ -636,7 +697,7 @@ struct ColliderTreeNode {
 }
 
 impl ColliderTree {
-    fn build(keys: Vec<(BodyHandle, Aabb)>) -> Self {
+    fn build(keys: Vec<(BodyHandle, WorldBounds)>) -> Self {
         let mut tree = Self {
             nodes: Vec::with_capacity(2 * keys.len().div_ceil(COLLIDER_TREE_LEAF)),
             items: (0..keys.len() as u32).collect(),
@@ -656,7 +717,7 @@ impl ColliderTree {
         let bounds = items
             .iter()
             .map(|&item| keys[item as usize].1)
-            .reduce(Aabb::union)
+            .reduce(WorldBounds::union)
             .expect("BVH node has at least one collider");
         let node = self.nodes.len();
         self.nodes.push(ColliderTreeNode {
@@ -668,7 +729,7 @@ impl ColliderTree {
             return;
         }
         let (low, high) = items.iter().fold(
-            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            (DVec3::INFINITY, DVec3::NEG_INFINITY),
             |(low, high), &item| {
                 let center = keys[item as usize].1.center();
                 (low.min(center), high.max(center))
@@ -696,7 +757,7 @@ impl ColliderTree {
     }
 
     /// Передаёт `visit` элементы, чьи AABB пересекают `query`, в порядке обхода.
-    fn query(&self, query: Aabb, mut visit: impl FnMut(u32)) {
+    fn query(&self, query: WorldBounds, mut visit: impl FnMut(u32)) {
         if self.nodes.is_empty() {
             return;
         }
@@ -1147,7 +1208,10 @@ mod tests {
 
         for (index, &handle) in handles.iter().enumerate() {
             let state = snapshot.body_state(handle).unwrap();
-            assert_eq!(state.pose.position, Vec3::new(index as f32 * 3.0, 0.0, 0.0));
+            assert_eq!(
+                state.pose.position,
+                Vec3::new(index as f32 * 3.0, 0.0, 0.0).into()
+            );
             assert!((state.mass - (1.0 + index as f32)).abs() < 1.0e-5);
         }
         assert_eq!(snapshot.collision_layer_mask(handles[0]), 0b011);
@@ -1325,10 +1389,10 @@ mod tests {
                 min: center - Vec3::splat(rng.range(0.0, 6.0)),
                 max: center + Vec3::splat(rng.range(0.0, 6.0)),
             };
-            let candidates = snapshot.candidates(bounds, filter, overrides);
+            let candidates = snapshot.candidates(bounds.into(), filter, overrides);
             assert_eq!(
                 candidates,
-                reference.candidates(bounds, filter, overrides),
+                reference.candidates(bounds.into(), filter, overrides),
                 "candidates, query {query}"
             );
             nonempty[0] += candidates.is_ok_and(|found| !found.is_empty()) as usize;
@@ -1514,7 +1578,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hit.body, ball);
-        let expected = 10.0 - second.body_state(ball).unwrap().pose.position.y - 0.5;
+        let expected = 10.0 - second.body_state(ball).unwrap().pose.position.to_vec3().y - 0.5;
         assert!((hit.distance - expected).abs() < 1.0e-4, "{hit:?}");
 
         // Выключенный static-коллайдер остаётся в дереве: override может включить его.

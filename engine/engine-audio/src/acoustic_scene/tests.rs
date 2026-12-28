@@ -15,6 +15,14 @@ pub(crate) fn translation(position: [f32; 3]) -> [f32; 16] {
     matrix
 }
 
+pub(crate) fn placed(position: [f32; 3]) -> AcousticPlacement {
+    AcousticPlacement::from_matrix(translation(position)).unwrap()
+}
+
+fn at(position: [f32; 3]) -> WorldPosition {
+    WorldPosition::from_meters(position.map(f64::from)).unwrap()
+}
+
 pub(crate) fn shape(
     object: u64,
     instance: Option<u64>,
@@ -30,7 +38,7 @@ pub(crate) fn shape(
             role,
             ..AcousticShapeComponent::default()
         },
-        transform: translation(position),
+        placement: placed(position),
     }
 }
 
@@ -140,26 +148,26 @@ fn listener_enters_and_leaves_an_auto_group_with_hysteresis() {
     let detail = MeshKey::Group(group(None, "house"), Role::Detail);
     let proxy = MeshKey::Group(group(None, "house"), Role::Proxy);
 
-    model.set_listener([10.0, 0.0, 0.0]);
+    model.set_listener(at([10.0, 0.0, 0.0]));
     let (removed, created) = keys(&model.plan());
     assert!(removed.is_empty());
     assert_eq!(created, HashSet::from([proxy.clone()]));
 
     // Box half extent 0.5 + margin 2: entering at x = 2.5.
-    model.set_listener([2.4, 0.0, 0.0]);
+    model.set_listener(at([2.4, 0.0, 0.0]));
     let (removed, created) = keys(&model.plan());
     assert_eq!(removed, HashSet::from([proxy.clone()]));
     assert_eq!(created, HashSet::from([detail.clone()]));
 
     // Still detail just past the entry distance: leaving needs another 0.5 m.
-    model.set_listener([2.9, 0.0, 0.0]);
+    model.set_listener(at([2.9, 0.0, 0.0]));
     assert!(model.plan().is_empty());
-    model.set_listener([3.1, 0.0, 0.0]);
+    model.set_listener(at([3.1, 0.0, 0.0]));
     let (removed, created) = keys(&model.plan());
     assert_eq!(removed, HashSet::from([detail]));
     assert_eq!(created, HashSet::from([proxy]));
     // Re-entering needs the original margin again.
-    model.set_listener([2.7, 0.0, 0.0]);
+    model.set_listener(at([2.7, 0.0, 0.0]));
     assert!(model.plan().is_empty());
 }
 
@@ -199,7 +207,7 @@ fn two_prefab_instances_with_the_same_group_name_switch_independently() {
         ],
         generic,
     );
-    model.set_listener([0.0; 3]);
+    model.set_listener(at([0.0; 3]));
     let (_, created) = keys(&model.plan());
     assert_eq!(
         created,
@@ -221,7 +229,7 @@ fn group_modes_select_detail_proxy_or_nothing_and_ungrouped_shapes_stay_active()
         ],
         generic,
     );
-    model.set_listener([100.0, 0.0, 0.0]);
+    model.set_listener(at([100.0, 0.0, 0.0]));
     let (_, created) = keys(&model.plan());
     let ungrouped = MeshKey::Object(handle(3));
     let detail = MeshKey::Group(group(None, "house"), Role::Detail);
@@ -253,11 +261,11 @@ fn moving_a_shape_rebuilds_only_its_own_group_mesh() {
         ),
         shape(3, None, "", None, [80.0, 0.0, 0.0]),
     ];
-    model.set_listener([20.0, 0.0, 0.0]);
+    model.set_listener(at([20.0, 0.0, 0.0]));
     model.set_shapes(shapes.clone(), generic);
     let _ = model.plan();
 
-    shapes[0].transform = translation([1.0, 0.0, 0.0]);
+    shapes[0].placement = placed([1.0, 0.0, 0.0]);
     model.set_shapes(shapes.clone(), generic);
     let plan = model.plan();
     let moved = MeshKey::Group(group(Some(1), "a"), Role::Proxy);

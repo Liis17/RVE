@@ -29,7 +29,8 @@ struct TerrainChunkGpu {
     ivec4 tile_cell_origin[8];
     vec4 tile_fraction[8];
     ivec2 global_vertex_origin;
-    ivec2 padding;
+    int far;
+    int padding;
 };
 
 #ifdef LOCAL_SHADOW
@@ -45,10 +46,12 @@ layout(set = 1, binding = 10, std430) readonly buffer TerrainChunkTable {
 layout(set = 1, binding = 11, std430) readonly buffer TerrainPatchTable {
     struct TerrainPatchGpu { ivec4 range; uvec4 draw; } patches[];
 } terrain_patch_table;
+layout(set = 1, binding = 12) uniform utexture2DArray terrain_far_heights;
 
 layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
+    ivec4 anchor; // cell x, height step, cell z at the origin
 } terrain_push;
 
 #else
@@ -90,7 +93,8 @@ struct TerrainChunkGpu {
     ivec4 tile_cell_origin[8];
     vec4 tile_fraction[8];
     ivec2 global_vertex_origin;
-    ivec2 padding;
+    int far;
+    int padding;
 };
 
 layout(set = 1, binding = 0) uniform utexture2DArray terrain_chunk_heights;
@@ -101,10 +105,12 @@ layout(set = 1, binding = 10, std430) readonly buffer TerrainChunkTable {
 layout(set = 1, binding = 11, std430) readonly buffer TerrainPatchTable {
     struct TerrainPatchGpu { ivec4 range; uvec4 draw; } patches[];
 } terrain_patch_table;
+layout(set = 1, binding = 12) uniform utexture2DArray terrain_far_heights;
 
 layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
+    ivec4 anchor; // cell x, height step, cell z at the origin
 } terrain_push;
 #endif
 
@@ -115,20 +121,41 @@ int terrain_edge_mode(uint edge_modes, int edge, int segment) {
 }
 
 int terrain_height(uint chunk_slot, ivec2 local_cell) {
-    uint stored = texelFetch(
-        usampler2DArray(terrain_chunk_heights, terrain_chunk_sampler),
-        ivec3(local_cell, int(terrain_chunk_table.chunks[chunk_slot].layer)),
-        0
-    ).r;
+    int layer = int(terrain_chunk_table.chunks[chunk_slot].layer);
+    int source = terrain_chunk_table.chunks[chunk_slot].far;
+    if (terrain_push.anchor.w != 0 && source != 0) {
+        // R32_UINT carries the bit pattern of the absolute signed quantum.
+        return int(texelFetch(usampler2DArray(terrain_far_heights, terrain_chunk_sampler),
+            ivec3(local_cell >> (source + 1), layer), 0).r);
+    }
+    uint stored = terrain_chunk_table.chunks[chunk_slot].far != 0
+        ? texelFetch(
+            usampler2DArray(terrain_far_heights, terrain_chunk_sampler),
+            ivec3(local_cell >> 2, layer),
+            0
+        ).r
+        : texelFetch(
+            usampler2DArray(terrain_chunk_heights, terrain_chunk_sampler),
+            ivec3(local_cell, layer),
+            0
+        ).r;
     return terrain_chunk_table.chunks[chunk_slot].base + int(stored);
 }
 
+// q - anchor.y as float. The difference of two i32 heights may not fit i32, so whole blocks of 1024
+// steps, the grain of the anchor, are subtracted apart; the only rounding is the final addition.
+float terrain_height_steps(int q) {
+    return float((q >> 10) - (terrain_push.anchor.y >> 10)) * 1024.0 + float(q & 1023);
+}
+
+// Indices are reduced to the anchor near the camera as integers, before any float rounding, so
+// neighbouring patches still compute a shared vertex identically.
 vec3 terrain_world_position(ivec2 global_cell, int q) {
     vec2 horizontal = terrain_push.origin_cell_size.xz
-        + vec2(global_cell) * terrain_push.origin_cell_size.w;
+        + vec2(global_cell - terrain_push.anchor.xz) * terrain_push.origin_cell_size.w;
     return vec3(
         horizontal.x,
-        terrain_push.origin_cell_size.y + float(q) * terrain_push.height_lod_camera_shadow.x,
+        terrain_push.origin_cell_size.y + terrain_height_steps(q) * terrain_push.height_lod_camera_shadow.x,
         horizontal.y
     );
 }
@@ -142,7 +169,8 @@ void main() {
     int level = patch_range.w & 255;
     bool quarter = (patch_range.w & 256) != 0;
     ivec2 offset = ivec2(patch_draw.zw);
-    ivec2 grid = ivec2(in_grid) - offset;
+    bool hierarchy = terrain_push.anchor.w != 0;
+    ivec2 grid = ivec2(in_grid) + (hierarchy ? offset : -offset);
     int grid_width = quarter ? 8 : 16;
     int step = 1 << level;
     ivec2 local_cell = patch_range.xy - chunk_origin + grid * step;
@@ -166,16 +194,15 @@ void main() {
     }
     int edge_mode = edge < 0 ? 0 : terrain_edge_mode(patch_draw.y, edge, segment);
     vec3 current_world = terrain_world_position(chunk_origin + local_cell, q);
-    int target_q = terrain_height(chunk_slot, patch_range.xy - chunk_origin + target_grid * step);
-    vec3 target_world = terrain_world_position(
-        patch_range.xy + target_grid * step,
-        target_q
-    );
-    if (target_grid != grid && level < 4 && edge_mode != 2) {
+    int target_q = q;
+    vec3 target_world = current_world;
+    if (target_grid != grid && level < (hierarchy ? 8 : 4) && edge_mode != 2) {
+        target_q = terrain_height(chunk_slot, patch_range.xy - chunk_origin + target_grid * step);
+        target_world = terrain_world_position(patch_range.xy + target_grid * step, target_q);
         if (edge_mode == 1) {
             morph = 1.0;
         } else {
-            vec3 camera = frame.camera_position.xyz;
+            vec3 camera = frame.local_light_params.yzw;
             vec3 delta = current_world - camera;
             float distance_to_camera = sqrt(
                 delta.x * delta.x + delta.z * delta.z
@@ -194,17 +221,15 @@ void main() {
     } else {
         world_position = mix(current_world, target_world, morph);
     }
-    vec3 local_position = vec3(
-        float(local_cell.x) * terrain_push.origin_cell_size.w,
-        float(q - chunk_base) * terrain_push.height_lod_camera_shadow.x,
-        float(local_cell.y) * terrain_push.origin_cell_size.w
-    );
-    ivec2 target_local = patch_range.xy - chunk_origin + target_grid * step;
-    local_position += vec3(
-        float(target_local.x - local_cell.x) * terrain_push.origin_cell_size.w,
-        float(target_q - q) * terrain_push.height_lod_camera_shadow.x,
-        float(target_local.y - local_cell.y) * terrain_push.origin_cell_size.w
-    ) * morph;
+    // Coarse pages have no triplanar material and no bounded q-base span.
+    float local_y = 0.0;
+    if (terrain_chunk_table.chunks[chunk_slot].far <= 1) {
+        local_y = float(q - chunk_base) * terrain_push.height_lod_camera_shadow.x
+            + float(target_q - q) * terrain_push.height_lod_camera_shadow.x * morph;
+    }
+    vec2 local_xz = vec2(local_cell) * terrain_push.origin_cell_size.w
+        + vec2((target_grid - grid) * step) * terrain_push.origin_cell_size.w * morph;
+    vec3 local_position = vec3(local_xz.x, local_y, local_xz.y);
 
 #ifdef TERRAIN_SHADOW
 #ifdef LOCAL_SHADOW
@@ -229,7 +254,7 @@ void main() {
     out_world_position = world_position;
     out_tangent = vec4(0.0);
     out_terrain_local_position = local_position;
-    out_terrain_lod = uint(level);
+    out_terrain_lod = hierarchy ? uint(patch_range.w) | 0x80000000u : uint(level);
     out_terrain_chunk_slot = chunk_slot;
 #endif
 }

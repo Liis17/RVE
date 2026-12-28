@@ -69,7 +69,7 @@ An omitted shape material uses generic coefficients. The generated companion to 
 
 In `[objects.acoustic_probes]` supply all three fields. Box `half_extents` (three numbers) and `spacing` must be in (0,10000] metres. `height` above the floor must be in [0,10000]. The limit is 65536 probes per volume and eight geometry states per volume. Split a volume or reduce nearby groups if baking exceeds the state limit.
 
-`rve-build check` verifies the library for scenes with probes without baking. Missing or mismatched libraries with probes fail project validation (exit 2). Shapes alone without a library produce a warning and are ignored. `rve-build build` reuses a matching scene sidecar or cached bake and generates missing or stale data. The generated `.rveacoustics` is an implicit scene dependency (binary version 1, up to 1 GiB and 65536 batches). Runtime reverb depends on matching bake inputs, group state and listener volume. Keep source materials and geometry in the project. Server-only builds (`--server-only`) skip acoustic assets, baking and the library.
+`rve-build check` verifies the library for scenes with probes without baking. Missing or mismatched libraries with probes fail project validation (exit 2). Shapes alone without a library produce a warning and are ignored. `rve-build build` reuses a matching scene sidecar or cached bake and generates missing or stale data. The generated `.rveacoustics` is an implicit scene dependency (binary version 2, up to 1 GiB and 65536 batches). Files of version 1 are stale: bake them again in the editor or let `rve-build build` do it. Runtime reverb depends on matching bake inputs, group state and listener volume. Keep source materials and geometry in the project. Server-only builds (`--server-only`) skip acoustic assets, baking and the library.
 
 ## Examples
 
@@ -198,6 +198,10 @@ rve_sdk::export_scripts! { "Divider" => create, }
 ```
 
 ## Pitfalls
+
+Directions, distances, zones, obstacles and probe volumes use exact positions, so sound works the same 10,000 km from the origin. Positions given by scripts are 32-bit numbers and are rounded there to about 1 metre. To place a sound exactly, attach it to an object.
+
+If the baked file cannot be read, reverb is computed in real time and reading is repeated in the background.
 
 A detail-only group loses its geometry outside the selection bounds. Supply a proxy for distant listeners or leave the group name empty for permanent geometry.
 

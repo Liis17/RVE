@@ -339,6 +339,18 @@ fn import_files(root: &Path, arguments: &Value) -> Result<Value, String> {
 
 /// Разрешён только обычный файл известного типа ассета, не ссылка и не junction.
 fn check_import_source(source: &Path) -> Result<String, String> {
+    let name = check_source_file(source)?;
+    if AssetKind::of(&name) == AssetKind::Other {
+        return Err(format!(
+            "{}: file type is not an importable asset",
+            source.display()
+        ));
+    }
+    Ok(name)
+}
+
+/// Имя обычного файла; ссылки и junction отклоняются.
+pub(crate) fn check_source_file(source: &Path) -> Result<String, String> {
     let display = source.display();
     let name = source
         .file_name()
@@ -353,9 +365,6 @@ fn check_import_source(source: &Path) -> Result<String, String> {
     }
     if !metadata.is_file() {
         return Err(format!("{display} is not a file"));
-    }
-    if AssetKind::of(name) == AssetKind::Other {
-        return Err(format!("{display}: file type is not an importable asset"));
     }
     Ok(name.to_owned())
 }
@@ -477,7 +486,7 @@ fn ensure_terrain_assets_clean(app: &mut EditorApp, path: &str) -> Result<(), St
     Ok(())
 }
 
-fn virtual_asset_path(root: &Path, file: &Path) -> Result<String, String> {
+pub(crate) fn virtual_asset_path(root: &Path, file: &Path) -> Result<String, String> {
     let assets = paths::resolve_assets_directory(root, "")?;
     let relative = file
         .strip_prefix(assets)
@@ -508,7 +517,7 @@ fn extension(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -841,6 +850,11 @@ mod tests {
         fs::create_dir_all(root.join("Assets/terrains/Island.chunks")).unwrap();
         fs::write(root.join("Assets/terrains/Island.rveterrain"), "manifest").unwrap();
         fs::write(
+            root.join("Assets/terrains/Island.rveterraingen"),
+            "settings",
+        )
+        .unwrap();
+        fs::write(
             root.join("Assets/terrains/Island.chunks/chunk.bin"),
             "chunk",
         )
@@ -863,6 +877,23 @@ mod tests {
         );
         assert!(!root.join("Assets/terrains/Island.rveterrain").exists());
         assert!(!root.join("Assets/terrains/Island.chunks").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("Assets/terrains/Coast.rveterraingen")).unwrap(),
+            "settings"
+        );
+        call_file_tool(
+            &mut app,
+            "delete_asset",
+            &json!({"path":"terrains/Coast.rveterrain"}),
+        )
+        .unwrap();
+        for extension in ["rveterrain", "chunks", "rveterraingen"] {
+            assert!(
+                !root
+                    .join(format!("Assets/terrains/Coast.{extension}"))
+                    .exists()
+            );
+        }
     }
 
     #[test]

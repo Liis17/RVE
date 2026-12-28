@@ -9,8 +9,7 @@ pub const CHUNK_HEADER_LEN: usize = 22;
 pub const CHUNK_UNCOMPRESSED_LEN: usize = 8 + VERTEX_COUNT * (2 + 8) + CELL_COUNT * 2;
 
 impl TerrainChunk {
-    pub fn encode(&self) -> Result<Vec<u8>, TerrainError> {
-        validate_storage(self)?;
+    pub(crate) fn payload(&self) -> Vec<u8> {
         let mut payload = Vec::with_capacity(CHUNK_UNCOMPRESSED_LEN);
         payload.extend_from_slice(&self.palette);
         for height in &self.heights {
@@ -26,7 +25,12 @@ impl TerrainChunk {
             payload.push(cell.type_id);
             payload.push(cell.density);
         }
+        payload
+    }
 
+    pub fn encode(&self) -> Result<Vec<u8>, TerrainError> {
+        validate_storage(self)?;
+        let payload = self.payload();
         let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3)
             .map_err(|error| TerrainError::InvalidChunkFile(error.to_string()))?;
         encoder
@@ -150,32 +154,34 @@ pub(crate) fn validate_storage(chunk: &TerrainChunk) -> Result<(), TerrainError>
         ));
     }
 
+    validate_weights(&chunk.palette, &chunk.weights)
+        .map_err(|message| TerrainError::InvalidChunkFile(message.into()))
+}
+
+/// Checks a layer palette and the vertex weights stored in its slot order.
+pub(crate) fn validate_weights(
+    palette: &[u8; TERRAIN_PALETTE_SIZE],
+    weights: &[[u8; TERRAIN_PALETTE_SIZE]],
+) -> Result<(), &'static str> {
     let mut layer_ids = BTreeSet::new();
-    for id in chunk.palette {
-        if id != u8::MAX && !layer_ids.insert(id) {
-            return Err(TerrainError::InvalidChunkFile(
-                "palette contains a duplicate layer id".into(),
-            ));
+    for id in palette {
+        if *id != u8::MAX && !layer_ids.insert(*id) {
+            return Err("palette contains a duplicate layer id");
         }
     }
     if layer_ids.is_empty() {
-        return Err(TerrainError::InvalidChunkFile("palette is empty".into()));
+        return Err("palette is empty");
     }
-    for weights in &chunk.weights {
+    for weights in weights {
         if weights.iter().map(|value| u16::from(*value)).sum::<u16>() != u16::from(u8::MAX) {
-            return Err(TerrainError::InvalidChunkFile(
-                "vertex layer weights do not sum to 255".into(),
-            ));
+            return Err("vertex layer weights do not sum to 255");
         }
-        if chunk
-            .palette
+        if palette
             .iter()
             .zip(weights)
             .any(|(id, value)| *id == u8::MAX && *value != 0)
         {
-            return Err(TerrainError::InvalidChunkFile(
-                "empty palette slot has nonzero weight".into(),
-            ));
+            return Err("empty palette slot has nonzero weight");
         }
     }
     Ok(())

@@ -53,12 +53,14 @@ impl Drop for Renderer {
         self.frames.clear();
         self.retired.clear();
         self.terrains.resources.clear();
+        self.probes = Default::default();
         self.environments.clear();
         self.viewports.clear();
         // Пайплайны экранных шейдеров и их layout освобождаем до device; retired уже очищен выше.
         self.screen_shaders.clear();
         self.screen_shader_layout.take();
         self.screen_temporal.history.take();
+        self.screen_temporal.ssr = Default::default();
         self.screen_temporal.exposure_resources.take();
         #[cfg(windows)]
         self.screen_temporal.fsr.take();
@@ -71,6 +73,7 @@ impl Drop for Renderer {
         self.skin_instances.clear();
         // Эмиттеры частиц держат буферы, наборы и текстуры; освобождаем их до мешей и device.
         if let Some(device) = self.device.as_ref() {
+            self.decals.destroy(device);
             self.particles.destroy(device);
             self.cull_pipelines.destroy(device);
             self.scatter_pipelines.destroy(device);
@@ -82,6 +85,8 @@ impl Drop for Renderer {
         self.surface_shaders.clear();
         self.textures.clear();
         self.color_luts.clear();
+        // Материалы и текстуры вернули свои места; набор уничтожается до sampler и layout.
+        self.bindless.take();
         if let Some(device) = self.device.as_ref() {
             if let Some(pool) = self.frame_descriptor_pool.take() {
                 // SAFETY: the device is idle; destroying the pool frees its frame sets.
@@ -135,6 +140,10 @@ impl Drop for Renderer {
             if let Some(pipeline) = self.local_shadow_pipeline.take() {
                 // SAFETY: the device is idle, so no command buffer uses this pipeline.
                 unsafe { device.destroy_pipeline(pipeline, None) };
+            }
+            if let Some(pipelines) = self.tree_pipelines.take() {
+                // The device is idle, so no command buffer uses these pipelines.
+                pipelines.destroy(device);
             }
             for pipeline in [
                 self.pipeline.take(),
@@ -199,6 +208,7 @@ impl Drop for Renderer {
                 pipelines.destroy(device);
             }
             self.fog_noise = None;
+            self.ssr.destroy(device);
             if let Some(pipelines) = self.occlusion_pipelines.take() {
                 pipelines.destroy(device);
             }
@@ -237,6 +247,10 @@ impl Drop for Renderer {
                 unsafe { device.destroy_descriptor_set_layout(layout, None) };
             }
             if let Some(pipeline) = self.overlay_pipeline.take() {
+                // SAFETY: the device is idle, so no command buffer uses this pipeline.
+                unsafe { device.destroy_pipeline(pipeline, None) };
+            }
+            if let Some(pipeline) = self.ribbon_pipeline.take() {
                 // SAFETY: the device is idle, so no command buffer uses this pipeline.
                 unsafe { device.destroy_pipeline(pipeline, None) };
             }
@@ -327,7 +341,10 @@ impl Renderer {
         leak_option!(screen_shader_layout);
         leak_vec!(frame_uniforms);
         leak_option!(builtin_user_uniform);
+        leak_option!(bindless);
         leak_option!(brdf_image);
+        std::mem::forget(std::mem::take(&mut self.decals));
+        std::mem::forget(std::mem::take(&mut self.probes));
         leak_vec!(environments);
         leak_option!(shadow_image);
         leak_option!(local_shadow_image);

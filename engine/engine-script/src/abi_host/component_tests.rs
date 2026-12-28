@@ -52,7 +52,7 @@ fn world(source: &str) -> World {
     World::from_document(&SceneDocument::parse("scene.rvescene", source).unwrap()).unwrap()
 }
 
-fn writable_transaction(world: &World) -> ScriptTransaction {
+pub(super) fn writable_transaction(world: &World) -> ScriptTransaction {
     let mut transaction = ScriptTransaction::default();
     transaction.begin(ScriptTransactionInit {
         world,
@@ -538,6 +538,43 @@ fn lod_get_reports_every_level_and_writes_only_the_capacity() {
         ));
         assert_eq!((count, buffer), (2, [5.0, 15.0]));
         assert!(!has_cull, "без cull_distance флаг сбрасывается");
+    }
+}
+
+#[test]
+fn screen_size_lod_group_has_no_distances_for_native_scripts() {
+    let world = world(
+        &COMPONENT_SCENE
+            .replace("cull_distance = 50.0", "mode = \"screen_size\"")
+            .replace("distance = 10.0", "screen_size = 0.5")
+            .replace("distance = 20.0", "screen_size = 0.2"),
+    );
+    let tower = abi_handle(&world, "tower");
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    // SAFETY: buffers and out-pointers are valid for each synchronous callback.
+    unsafe {
+        let mut count = 0_usize;
+        assert!(!host.lod_get.unwrap()(
+            host.ctx,
+            tower,
+            std::ptr::null_mut(),
+            0,
+            &mut count,
+            std::ptr::null_mut(),
+            std::ptr::null_mut()
+        ));
+        let distances = [5.0_f32, 15.0];
+        assert!(!host.lod_set.unwrap()(
+            host.ctx,
+            tower,
+            distances.as_ptr(),
+            2,
+            false,
+            0.0
+        ));
     }
 }
 
