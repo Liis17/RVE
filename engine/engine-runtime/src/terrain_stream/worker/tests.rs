@@ -73,7 +73,7 @@ fn scripts_see_neighbors_until_evicted_and_release_old_arrays() {
     while let Some(decoded) = state.decode_next() {
         decoded.unwrap();
     }
-    let old = state.snapshot(&far);
+    let old = state.snapshot(Some(&far));
     let weak = Arc::downgrade(&state.chunks[&at(1)]);
     assert!(old.is_loaded([0.; 3], 300., 12.));
     assert!(!old.sample([0.; 3], 300., 12., true).unwrap().approximate);
@@ -82,7 +82,7 @@ fn scripts_see_neighbors_until_evicted_and_release_old_arrays() {
         8.
     );
     move_to(&mut state, 5);
-    let new = state.snapshot(&far);
+    let new = state.snapshot(Some(&far));
     assert!(old.is_loaded([0.; 3], 300., 12.));
     assert!(!new.is_loaded([0.; 3], 300., 12.));
     assert_eq!(
@@ -96,7 +96,7 @@ fn scripts_see_neighbors_until_evicted_and_release_old_arrays() {
     while let Some(decoded) = state.decode_next() {
         decoded.unwrap();
     }
-    let latest = state.snapshot(&far);
+    let latest = state.snapshot(Some(&far));
     assert!(latest.is_loaded([0.; 3], 1025., 2.));
     assert!(!latest.is_loaded([0.; 3], 1024., 2.));
 }
@@ -236,7 +236,7 @@ fn failed_or_stale_chunk_stays_far_without_retry() {
             load(&mut state, &reader);
             assert!(state.decode_next().unwrap().unwrap_err().stale);
         }
-        let view = state.snapshot(&far_for(&state));
+        let view = state.snapshot(Some(&far_for(&state)));
         assert!(!view.is_loaded([0.; 3], 1., 1.));
         let sample = view.sample([0.; 3], 1., 1., true);
         if fail {
@@ -341,4 +341,203 @@ fn camera_keeps_centimeters_in_terrain_space_far_from_zero() {
         let [x, z] = super::super::camera_in_terrain(point(base + 40.01), point(base));
         assert!((x - 40.01).abs() < 1e-4 && z == 0.0, "{base}: {x}");
     }
+}
+
+#[test]
+fn regional_publication_retries_busy_resumes_after_frame_flush_and_accepts_partial_residency() {
+    let output = Output::default();
+    let key = TerrainResourceKey {
+        owner: 31,
+        path: "world.rveterrain".into(),
+    };
+    let root = |x| {
+        (
+            engine_render::TerrainPageKey {
+                level: 4,
+                coord: [x, 0],
+            },
+            false,
+        )
+    };
+    let wanted = vec![root(-1), root(1)];
+    *output.group.lock().unwrap() = Publication::Pages(Pages {
+        key: key.clone(),
+        desired: wanted,
+        pages: Vec::with_capacity(3),
+        pending: false,
+    });
+    let stale = HashMap::from([(
+        TerrainResourceKey {
+            owner: 30,
+            path: key.path.clone(),
+        },
+        9,
+    )]);
+    output
+        .publish_pages(&stale, |_, _| panic!("old owner"))
+        .unwrap();
+    let resources = HashMap::from([(key.clone(), 1)]);
+    output
+        .publish_pages(&resources, |_, p| {
+            Ok(TerrainPublication::Busy(std::mem::take(&mut p.pages)))
+        })
+        .unwrap();
+    output
+        .publish_pages(&resources, |_, p| {
+            assert!(!p.pending);
+            assert_eq!(p.pages.capacity(), 3);
+            let _ = std::mem::take(&mut p.pages);
+            Ok(TerrainPublication::Pending)
+        })
+        .unwrap();
+    output
+        .publish_pages(&resources, |_, p| {
+            assert!(p.pending && p.pages.capacity() == 0);
+            Ok(TerrainPublication::Installed(vec![root(1)]))
+        })
+        .unwrap();
+    assert!(
+        !output
+            .publish_pages(&resources, |_, _| panic!("double submit"))
+            .unwrap()
+    );
+    assert!(
+        matches!(&*output.group.lock().unwrap(),Publication::Installed(owner,actual) if *owner==key && *actual==[root(1)])
+    );
+}
+
+#[test]
+fn regional_minimal_seam_capacity_preserves_support_and_prefetch_yields() {
+    let (mut state, _) = fixture(6);
+    Arc::get_mut(&mut state.source).unwrap().collides = true;
+    state.body_limit = 1;
+    let reader = Reader {
+        stale: false,
+        fail: false,
+    };
+    state.urgent.insert(at(2));
+    move_to(&mut state, 5);
+    load(&mut state, &reader);
+    state.decode_next().unwrap().unwrap();
+    assert_eq!(state.next_body().unwrap().unwrap().coord(), at(2));
+    state.urgent.insert(at(1));
+    move_to(&mut state, 0);
+    assert_eq!(state.plan.bodies, [at(2)]);
+    assert!(state.surplus_bodies().is_empty());
+    state.body_limit = 2;
+    move_to(&mut state, 0);
+    assert_eq!(state.plan.bodies, [at(1), at(2)]);
+    state.urgent.clear();
+    move_to(&mut state, 5);
+    assert_eq!(state.surplus_bodies(), [at(2)]);
+}
+
+#[test]
+fn regional_background_worker_serves_one_shot_requests_without_a_gpu() {
+    let shared = Arc::new(Shared::default());
+    let mut active = HashMap::new();
+    let mut paths = HashMap::new();
+    for name in ["a.rveterrain", "b.rveterrain"] {
+        let (mut state, format) = fixture(3);
+        let source = Arc::get_mut(&mut state.source).unwrap();
+        source.collides = true;
+        source.path = name.into();
+        let far = far_for(&state);
+        let seed = Seed::new(
+            state,
+            far,
+            format,
+            Arc::new(Reader {
+                fail: false,
+                stale: false,
+            }),
+        );
+        let key = TerrainResourceKey {
+            owner: 1,
+            path: name.into(),
+        };
+        active.insert(key, seed.active.lock().unwrap().take().unwrap());
+        paths.insert(
+            name.to_owned(),
+            PhysicsState {
+                capacity: 1,
+                collisions: vec![([0.; 3], 0)],
+                ..Default::default()
+            },
+        );
+    }
+    let point = |x| WorldBounds {
+        min: glam::DVec3::new(x, 0., 1.),
+        max: glam::DVec3::new(x + 1., 1., 2.),
+    };
+    let motion = Motion {
+        moving: Some(vec![]),
+        requests: vec![(point(1.), 2), (point(300.), 1)],
+        paths,
+    };
+    *shared.motion.lock().unwrap() = Some(motion);
+    *shared.interest.lock().unwrap() = Some(Interest::default());
+    let input = shared.clone();
+    let handle = thread::spawn(move || run(input, active));
+    let worker = Worker {
+        shared: shared.clone(),
+        thread: Some(handle),
+        owner: 1,
+    };
+    let mut served = BTreeSet::new();
+    let mut resident = BTreeSet::new();
+    // A one-shot request can retire after its acknowledgement, even before
+    // another path publishes. Accept either interleaving and check both lifecycles.
+    for _ in 0..4 {
+        let (mut batch, _) = shared
+            .ready
+            .wait_timeout_while(
+                shared.bodies.lock().unwrap(),
+                Duration::from_secs(10),
+                |b| b.is_none(),
+            )
+            .unwrap();
+        let result = batch.take().expect("controller sweep was lost");
+        drop(batch);
+        if result.add.is_empty() {
+            assert_eq!(result.remove, [at(1)]);
+            assert!(resident.remove(&result.key.path));
+        } else {
+            assert!(result.remove.is_empty());
+            assert_eq!(result.add.len(), 1);
+            assert_eq!(result.add[0].coord(), at(1));
+            assert!(resident.insert(result.key.path.clone()));
+            assert!(served.insert(result.key.path));
+        }
+        let mut paths = HashMap::new();
+        for name in ["a.rveterrain", "b.rveterrain"] {
+            let installed: BTreeSet<_> = resident
+                .contains(name)
+                .then_some(at(1))
+                .into_iter()
+                .collect();
+            paths.insert(
+                name.to_owned(),
+                PhysicsState {
+                    capacity: 1,
+                    collisions: vec![([0.; 3], 0)],
+                    cached: installed.clone(),
+                    installed,
+                },
+            );
+        }
+        *shared.motion.lock().unwrap() = Some(Motion {
+            paths,
+            ..Default::default()
+        });
+        worker.thread.as_ref().unwrap().thread().unpark();
+    }
+    assert_eq!(served.len(), 2);
+    assert!(resident.is_empty());
+    assert!(matches!(
+        *shared.output.group.lock().unwrap(),
+        Publication::Empty
+    ));
+    drop(worker);
+    assert!(shared.output.stopped.load(Ordering::Acquire));
 }

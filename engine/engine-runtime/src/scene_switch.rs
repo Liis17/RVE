@@ -139,6 +139,7 @@ impl SceneLoader {
             &assets,
             path,
             self.normal_chains,
+            &self.physics,
             interrupted,
         )?;
         if interrupted() {

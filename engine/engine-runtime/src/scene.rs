@@ -415,13 +415,30 @@ impl PreparedScene {
     }
 }
 
-pub(crate) fn load_scene(
+#[cfg(test)]
+fn load_scene(
     resources: &ResourceHandle,
     assets: &Assets,
     scene_path: &str,
     graphical: bool,
 ) -> Result<PreparedScene, String> {
-    load_scene_interruptible(resources, assets, scene_path, graphical, &|| false)
+    load_scene_with_physics(
+        resources,
+        assets,
+        scene_path,
+        graphical,
+        &PhysicsSettings::default(),
+    )
+}
+
+pub(crate) fn load_scene_with_physics(
+    resources: &ResourceHandle,
+    assets: &Assets,
+    scene_path: &str,
+    graphical: bool,
+    physics: &PhysicsSettings,
+) -> Result<PreparedScene, String> {
+    load_scene_interruptible(resources, assets, scene_path, graphical, physics, &|| false)
         .map_err(load_error_text)
 }
 
@@ -439,6 +456,7 @@ pub(crate) fn load_scene_interruptible(
     assets: &Assets,
     scene_path: &str,
     graphical: bool,
+    physics: &PhysicsSettings,
     interrupted: &dyn Fn() -> bool,
 ) -> Result<PreparedScene, LoadError> {
     check_scene_interrupted(interrupted)?;
@@ -555,6 +573,7 @@ pub(crate) fn load_scene_interruptible(
         prefabs,
         scene_hash,
         graphical,
+        physics,
         interrupted,
         &mut |path: &str| assets.load_model(path).map_err(|error| error.to_string()),
         &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
@@ -707,6 +726,7 @@ fn prepare_scene_with_model_loader(
         prefabs,
         scene_hash,
         graphical,
+        &engine_project::PhysicsSettings::default(),
         &|| false,
         load_model,
         |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
@@ -723,6 +743,7 @@ fn prepare_scene_with_loaders_interruptible(
     prefabs: PreparedPrefabs,
     scene_hash: [u8; 32],
     graphical: bool,
+    physics: &PhysicsSettings,
     interrupted: &dyn Fn() -> bool,
     mut load_model: impl FnMut(&str) -> Result<Model, String>,
     mut load_texture: impl FnMut(&str) -> Result<TextureData, String>,
@@ -913,6 +934,7 @@ fn prepare_scene_with_loaders_interruptible(
         &mut load_texture,
         interrupted,
         graphical,
+        physics,
     )?;
     check_scene_interrupted(interrupted)?;
     set.normal_scene_paths.retain(|path| {
@@ -970,7 +992,11 @@ fn prepare_scene_with_loaders_interruptible(
                 .insert_terrain(path, full)
                 .map_err(|error| LoadError::Failed(error.to_string()))?,
             Ground::Streaming(initial) => {
-                physics_shapes.insert_streamed_terrain(path, &initial.far);
+                if let Some(far) = &initial.far {
+                    physics_shapes.insert_streamed_terrain(path, far);
+                } else {
+                    physics_shapes.insert_regional_terrain(path, &initial.source.desc);
+                }
                 physics_shapes.set_streamed_chunks(path, std::mem::take(&mut initial.shapes));
             }
         }
@@ -1031,7 +1057,7 @@ fn load_navigation(
                 .iter()
                 .filter_map(|path| Some(model_geometry(path, assets.models.get(path)?)))
                 .collect::<Vec<_>>();
-            let hash = engine_nav_scene::input_hash_with_far(
+            let hash = engine_nav_scene::input_hash_with_digests(
                 engine_nav_scene::NavInputs {
                     world: &prepared.world,
                     models: &models,
@@ -1041,7 +1067,7 @@ fn load_navigation(
                     },
                 },
                 &|path| match &assets.terrains.get(path)?.terrain {
-                    Ground::Streaming(initial) => Some(initial.far.as_ref()),
+                    Ground::Streaming(initial) => initial.nav,
                     Ground::Full(_) => None,
                 },
             )
@@ -1071,6 +1097,7 @@ fn prepare_terrain_assets(
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
     interrupted: &dyn Fn() -> bool,
     graphical: bool,
+    physics: &PhysicsSettings,
 ) -> Result<BTreeMap<String, PreparedTerrain>, LoadError> {
     let mut manifests = BTreeMap::new();
     for object in world.objects() {
@@ -1084,6 +1111,8 @@ fn prepare_terrain_assets(
     // Headless validates each terrain PNG once per scene, without retaining its pixels.
     let mut headless_sizes = HashMap::new();
     let mut prepared = BTreeMap::new();
+    let resource_count = manifests.len();
+    let mut eager_bytes = 0usize;
     for (path, manifest_path) in manifests {
         check_scene_interrupted(interrupted)?;
         let label = format!("/{}", manifest_path.as_str());
@@ -1113,6 +1142,16 @@ fn prepare_terrain_assets(
                 "{label}: terrain has {} chunks, maximum is {MAX_TERRAIN_CHUNKS}",
                 desc.chunks.len()
             )));
+        }
+
+        if !graphical {
+            // One uncompressed chunk plus a shared height field and decoding scratch.
+            eager_bytes = eager_bytes.saturating_add(desc.chunks.len().saturating_mul(1_100_000));
+            if eager_bytes > 1024 << 20 {
+                return Err(LoadError::Failed(format!(
+                    "{label}: eager terrain exceeds 1 GiB scene budget"
+                )));
+            }
         }
 
         let prepared_maps = if graphical {
@@ -1240,10 +1279,28 @@ fn prepare_terrain_assets(
                     .iter()
                     .map(|(path, model)| model_geometry(path, model))
                     .collect::<Vec<_>>();
-                PhysicsSceneDesc::from_world(world, &geometry, Vec3::ZERO, 60, 1)
-                    .map_err(|e| LoadError::Failed(e.to_string()))?
-                    .moving_bounds()
-                    .collect::<Vec<_>>()
+                let mut bodies = PhysicsSceneDesc::from_world(world, &geometry, Vec3::ZERO, 60, 1)
+                    .map_err(|e| LoadError::Failed(e.to_string()))?;
+                bodies.collision_matrix = physics.collision_matrix.masks;
+                let mut moving = Vec::new();
+                for t in frame.terrains.iter().filter(|t| {
+                    t.path.as_str() == path
+                        && world
+                            .object(t.object)
+                            .and_then(|o| o.terrain.as_ref())
+                            .is_some_and(|c| c.collides)
+                }) {
+                    let origin = glam::DVec3::from_array(t.position.to_meters());
+                    for (mut bounds, v) in bodies.moving_bounds_for_layer(Some(u32::from(t.layer)))
+                    {
+                        bounds.min = (bounds.min.map(f64::next_down).map(f64::next_down) - origin)
+                            .map(f64::next_down);
+                        bounds.max = (bounds.max.map(f64::next_up).map(f64::next_up) - origin)
+                            .map(f64::next_up);
+                        moving.push((bounds, v));
+                    }
+                }
+                moving
             } else {
                 Vec::new()
             };
@@ -1253,11 +1310,16 @@ fn prepare_terrain_assets(
                 cameras: instances()
                     .map(|t| crate::terrain_stream::camera_in_terrain(camera, t.position))
                     .collect(),
-                origins: instances().map(|t| t.position.to_meters()).collect(),
+                // Bounds above are already local to each colliding placement.
+                origins: vec![[0.; 3]],
                 distances: components.iter().map(|t| t.stream_distance).collect(),
                 moving: &moving,
                 collides,
                 disabled: &disabled_foliage,
+                far: f64::from(frame.camera.far),
+                maps: &layer_maps,
+                resources: resource_count,
+                nav: world.navigation().is_some() && !resources.is_packed(),
             };
             Ground::Streaming(Box::new(crate::terrain_stream::Initial::load(
                 resources,
@@ -3417,14 +3479,24 @@ fn upload_terrain_resources(
         )?;
         terrain_meshes.insert(path.clone(), levels);
         let far;
-        if let Ground::Streaming(initial) = &prepared.terrain {
-            far = engine_scene_render::terrain_far_chunk_data(desc, &initial.far)
+        if let Ground::Streaming(initial) = &prepared.terrain
+            && let Some(legacy) = &initial.far
+        {
+            far = engine_scene_render::terrain_far_chunk_data(desc, legacy)
                 .map_err(RenderError::InvalidTerrain)?;
             render_desc.far_chunks = &far;
         }
-        let id = renderer
-            .create_terrain(&render_desc)
-            .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
+        let id = if let Ground::Streaming(initial) = &prepared.terrain
+            && let Some((h, budget)) = &initial.hierarchy
+        {
+            renderer.create_terrain_hierarchy(
+                &render_desc,
+                engine_scene_render::terrain_hierarchy_config(h, *budget),
+            )
+        } else {
+            renderer.create_terrain(&render_desc)
+        }
+        .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
         created.terrains.insert(id);
 
         let full = match &prepared.terrain {
@@ -5189,6 +5261,7 @@ distance = 10.0
             PreparedPrefabs::default(),
             [0; 32],
             false,
+            &engine_project::PhysicsSettings::default(),
             interrupted,
             load_model,
             load_texture,
@@ -5657,6 +5730,7 @@ distance = 10.0
                 PreparedPrefabs::default(),
                 [0; 32],
                 false,
+                &engine_project::PhysicsSettings::default(),
                 &|| false,
                 |path| {
                     // У модели уровня другой размер: сфера берётся только из базовой.
@@ -7244,6 +7318,125 @@ mod terrain_prepare_tests {
         }
     }
 
+    #[test]
+    fn regional_player_loads_loose_and_packed_and_honors_legacy_precedence() {
+        use engine_files::VirtualPath;
+        use engine_pak::{ArchiveSetRegistry, ArchiveWriter, WriterOptions};
+        use engine_terrain::{FarRegionCoord, TerrainCoverage, TerrainFarBuilder};
+        let c = ChunkCoord::new(0, 0);
+        let manifest_path = "/terrain/island.rveterrain";
+        let text = manifest(vec![c]);
+        let desc = TerrainDesc::from_toml(&text).unwrap();
+        let full = TerrainChunk::new(c, 0).unwrap();
+        let bytes = full.encode().unwrap();
+        let len = bytes.len() as u64;
+        let mut builder = TerrainFarBuilder::new(&desc);
+        builder.add(&full, len).unwrap();
+        let legacy = builder.finish().unwrap().encode().unwrap();
+        let region = TerrainCoverage::new(&desc)
+            .unwrap()
+            .build_region(FarRegionCoord::of(c), |_| Ok((full.clone(), len)))
+            .unwrap();
+        for packed in [false, true] {
+            for mode in ["v1", "v2", "both", "missing", "index", "frame"] {
+                let project = TempProject::new();
+                let mut files = std::collections::BTreeMap::from([
+                    (manifest_path, text.as_bytes().to_vec()),
+                    ("/terrain/island.chunks/c_0_0.rvetchunk", bytes.clone()),
+                ]);
+                if matches!(mode, "v1" | "both") {
+                    files.insert("/terrain/island.chunks/far.rvetfar", legacy.clone());
+                }
+                if !matches!(mode, "v1" | "missing") {
+                    let mut data = region.clone();
+                    if mode == "index" {
+                        data[64] ^= 1
+                    }
+                    if mode == "frame" {
+                        *data.last_mut().unwrap() ^= 1
+                    }
+                    files.insert("/terrain/island.chunks/far/r_0_0.rvetfar", data);
+                }
+                let source_mode = if packed {
+                    let registry = "/rve/assets.toml";
+                    files.insert(registry, Vec::new());
+                    let assignments = files
+                        .keys()
+                        .map(|p| (VirtualPath::parse(p).unwrap(), "base".into()))
+                        .collect();
+                    let index = ArchiveSetRegistry::new(vec!["base".into()], assignments)
+                        .unwrap()
+                        .to_toml()
+                        .unwrap();
+                    files.insert(registry, index.into_bytes());
+                    let mut writer = ArchiveWriter::new(
+                        std::io::Cursor::new(Vec::new()),
+                        WriterOptions::default(),
+                    )
+                    .unwrap();
+                    for (p, b) in files {
+                        writer
+                            .add_local(VirtualPath::parse(p).unwrap(), b.as_slice(), None)
+                            .unwrap();
+                    }
+                    project.write(
+                        "base.rvepak",
+                        &writer.finish().unwrap().into_inner().into_inner(),
+                    );
+                    SourceMode::Registry
+                } else {
+                    for (p, b) in files {
+                        project.write(&p[1..], &b)
+                    }
+                    SourceMode::Loose
+                };
+                let mut system = ResourceSystem::start(ResourceConfig {
+                    root: project.root().to_owned(),
+                    source_mode,
+                    worker_count: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+                let handle = system.handle();
+                let result = prepare_scene_with_loaders_interruptible(
+                    &handle,
+                    &Assets::with_resources(handle.clone()),
+                    "scene.rvescene",
+                    terrain_scene(2),
+                    PreparedPrefabs::default(),
+                    [0; 32],
+                    true,
+                    &engine_project::PhysicsSettings::default(),
+                    &|| false,
+                    |_| unreachable!(),
+                    |_| Ok(texture()),
+                );
+                system.shutdown().unwrap();
+                if packed && matches!(mode, "index" | "frame" | "missing") {
+                    let msg = error_text(result.err().expect("invalid registry cache"));
+                    assert!(msg.contains("r_0_0.rvetfar"), "{mode} {msg}");
+                } else {
+                    let prepared =
+                        result.unwrap_or_else(|e| panic!("{packed} {mode}: {}", error_text(e)));
+                    let super::Ground::Streaming(s) =
+                        &prepared.render_assets.terrains[&manifest_path[1..]].terrain
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(s.hierarchy.is_some(), mode == "v2");
+                    assert_eq!(s.far.is_some(), mode != "v2");
+                    assert!(
+                        !project
+                            .root()
+                            .join("terrain/island.chunks/far.rvetfar")
+                            .exists()
+                            || matches!(mode, "v1" | "both")
+                    );
+                }
+            }
+        }
+    }
+
     fn manifest(chunks: Vec<ChunkCoord>) -> String {
         let mut desc =
             TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/textures/albedo.png")]);
@@ -7272,6 +7465,7 @@ mod terrain_prepare_tests {
             PreparedPrefabs::default(),
             [0; 32],
             false,
+            &engine_project::PhysicsSettings::default(),
             &|| false,
             |_| unreachable!("terrain-only scene does not load models"),
             load_texture,
@@ -7292,6 +7486,25 @@ mod terrain_prepare_tests {
         match error {
             LoadError::Interrupted => "preparation interrupted".to_owned(),
             LoadError::Failed(message) => message,
+        }
+    }
+
+    #[test]
+    fn regional_headless_preflights_the_budget_before_reading_maps_or_chunks() {
+        let project = TempProject::new();
+        for (count, reason) in [(1024, "1 GiB"), (1025, "maximum is 1024")] {
+            project.write(
+                "terrain/island.rveterrain",
+                manifest((0..count).map(|x| ChunkCoord::new(x, 0)).collect()).as_bytes(),
+            );
+            let error = error_text(
+                prepare(&project, terrain_scene(1), |_| {
+                    panic!("unexpected texture read")
+                })
+                .err()
+                .unwrap(),
+            );
+            assert!(error.contains(reason), "{error}");
         }
     }
 

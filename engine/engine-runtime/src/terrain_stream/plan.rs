@@ -3,7 +3,7 @@
 use engine_physics::WorldBounds;
 use engine_terrain::{CHUNK_CELLS, ChunkCoord, TerrainDesc};
 use glam::Vec3;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// Запас вокруг AABB подвижного тела, метры. К нему добавляется путь тела за секунду.
 const BODY_MARGIN: f64 = 32.0;
@@ -29,6 +29,8 @@ pub(super) fn stream_radius(
 #[derive(Debug)]
 pub(super) struct StreamArea {
     coords: BTreeSet<ChunkCoord>,
+    chunks: Spatial,
+    roots: Spatial,
     /// Сторона чанка в метрах.
     side: f64,
     /// Дальше этого расстояния от камеры до прямоугольника чанка он не нужен.
@@ -68,6 +70,16 @@ impl StreamArea {
         let load = f64::from(radius) + side * 0.5;
         Self {
             coords: desc.chunks.iter().copied().collect(),
+            chunks: Spatial::new(desc.chunks.clone(), side),
+            roots: Spatial::new(
+                desc.chunks
+                    .iter()
+                    .map(|c| ChunkCoord::new(c.x >> 4, c.z >> 4))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                16. * side,
+            ),
             side,
             load,
             keep: load + side,
@@ -107,25 +119,18 @@ impl StreamArea {
             .flat_map(|z| (-extent..=extent).map(move |x| (x, z)))
             .filter(|&(x, z)| gap(x).hypot(gap(z)) <= reach)
             .collect();
-        let mut counts = HashMap::<(i64, i64), usize>::new();
-        for coord in &self.coords {
-            for (x, z) in &offsets {
-                *counts
-                    .entry((i64::from(coord.x) + x, i64::from(coord.z) + z))
-                    .or_default() += 1;
-            }
-        }
-        counts.into_values().max().unwrap_or(0)
+        offsets.len().min(self.coords.len())
     }
 
     pub(super) fn plan(&self, input: &PlanInput<'_>) -> Plan {
         let mut near = BTreeMap::<ChunkCoord, f64>::new();
         for &camera in input.cameras {
-            self.visit(
-                camera.map(|axis| axis - self.keep),
-                camera.map(|axis| axis + self.keep),
-                |coord| {
-                    let distance = self.distance(coord, camera);
+            self.chunks.nearest(
+                camera,
+                camera,
+                self.keep,
+                input.capacity.saturating_add(1),
+                |coord, distance| {
                     let known = near.entry(coord).or_insert(f64::INFINITY);
                     *known = known.min(distance);
                 },
@@ -147,6 +152,21 @@ impl StreamArea {
         };
         let mut full = region(input.loaded_full);
         let truncated = full.len() > input.capacity;
+        if input.cameras.len() > 1 {
+            // Reserve the nearest chunk of every placement before any second choice.
+            let nearest: BTreeSet<_> = input
+                .cameras
+                .iter()
+                .filter_map(|eye| {
+                    full.iter()
+                        .min_by(|&&a, &&b| {
+                            self.distance(a, *eye).total_cmp(&self.distance(b, *eye))
+                        })
+                        .copied()
+                })
+                .collect();
+            full.sort_by_key(|c| !nearest.contains(c));
+        }
         full.truncate(input.capacity);
 
         let mut under = BTreeSet::new();
@@ -210,30 +230,135 @@ impl StreamArea {
             .fold(f64::INFINITY, f64::min)
     }
 
-    /// Существующие чанки, чьи прямоугольники пересекают прямоугольник `min..=max`.
-    fn visit(&self, min: [f64; 2], max: [f64; 2], mut visit: impl FnMut(ChunkCoord)) {
-        if min.into_iter().chain(max).any(f64::is_nan) {
-            return;
+    pub(super) fn visit(&self, min: [f64; 2], max: [f64; 2], mut visit: impl FnMut(ChunkCoord)) {
+        self.chunks
+            .nearest(min, max, 0., engine_physics::MAX_TERRAIN_BODIES, |c, _| {
+                visit(c)
+            });
+    }
+    pub(super) fn tile_distance(&self, c: ChunkCoord, level: u8, cameras: &[[f64; 2]]) -> f64 {
+        let lo = [c.x, c.z].map(|n| f64::from(n) * self.side);
+        cameras
+            .iter()
+            .map(|eye| {
+                let axis = |i: usize| {
+                    (lo[i] - eye[i])
+                        .max(eye[i] - lo[i] - self.side * (1 << level) as f64)
+                        .max(0.)
+                };
+                axis(0).hypot(axis(1))
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+    pub(super) fn roots(&self, cameras: &[[f64; 2]], far: f64, cap: usize) -> Vec<ChunkCoord> {
+        let mut roots = BTreeMap::new();
+        for &eye in cameras {
+            self.roots.nearest(eye, eye, far, cap, |r, d| {
+                let v = roots
+                    .entry(ChunkCoord::new(r.x * 16, r.z * 16))
+                    .or_insert(f64::INFINITY);
+                *v = v.min(d);
+            });
         }
-        let low = min.map(|axis| (axis / self.side).floor() as i32);
-        let high = max.map(|axis| (axis / self.side).floor() as i32);
-        let span = |axis: usize| i64::from(high[axis]) - i64::from(low[axis]) + 1;
-        if span(0).saturating_mul(span(1)) > self.coords.len() as i64 {
-            for coord in &self.coords {
-                if (low[0]..=high[0]).contains(&coord.x) && (low[1]..=high[1]).contains(&coord.z) {
-                    visit(*coord);
+        let mut sorted: Vec<_> = roots.into_iter().collect();
+        sorted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        sorted.into_iter().take(cap).map(|v| v.0).collect()
+    }
+}
+
+// Median split over occupied cells only. The priority queue contains distances
+// to bounding boxes; stopping after N leaves also bounds very wide camera views.
+#[derive(Debug)]
+struct Spatial {
+    nodes: Vec<Node>,
+    side: f64,
+}
+#[derive(Debug)]
+pub(super) struct Node {
+    min: ChunkCoord,
+    max: ChunkCoord,
+    children: Option<[usize; 2]>,
+}
+impl Spatial {
+    fn new(mut coords: Vec<ChunkCoord>, side: f64) -> Self {
+        let mut s = Self {
+            nodes: Vec::with_capacity(coords.len() * 2),
+            side,
+        };
+        if !coords.is_empty() {
+            s.split(&mut coords);
+        }
+        s
+    }
+    fn split(&mut self, coords: &mut [ChunkCoord]) -> usize {
+        let (mut min, mut max) = (coords[0], coords[0]);
+        for c in coords.iter() {
+            min.x = min.x.min(c.x);
+            min.z = min.z.min(c.z);
+            max.x = max.x.max(c.x);
+            max.z = max.z.max(c.z);
+        }
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            min,
+            max,
+            children: None,
+        });
+        if coords.len() > 1 {
+            let mid = coords.len() / 2;
+            coords.select_nth_unstable_by_key(mid, |c| {
+                if max.x.abs_diff(min.x) > max.z.abs_diff(min.z) {
+                    (c.x, c.z)
+                } else {
+                    (c.z, c.x)
                 }
-            }
-            return;
+            });
+            let (a, b) = coords.split_at_mut(mid);
+            self.nodes[index].children = Some([self.split(a), self.split(b)]);
         }
-        for z in low[1]..=high[1] {
-            for x in low[0]..=high[0] {
-                let coord = ChunkCoord::new(x, z);
-                if self.contains(coord) {
-                    visit(coord);
+        index
+    }
+    fn nearest(
+        &self,
+        min: [f64; 2],
+        max: [f64; 2],
+        radius: f64,
+        limit: usize,
+        mut visit: impl FnMut(ChunkCoord, f64),
+    ) -> usize {
+        if self.nodes.is_empty() || min.into_iter().chain(max).any(f64::is_nan) {
+            return 0;
+        }
+        let mut queue = BinaryHeap::new();
+        let distance = |i: usize| {
+            let n = &self.nodes[i];
+            let gap = |a: i32, b: i32, j: usize| {
+                (f64::from(a) * self.side - max[j])
+                    .max(min[j] - (f64::from(b) + 1.) * self.side)
+                    .max(0.)
+            };
+            gap(n.min.x, n.max.x, 0).hypot(gap(n.min.z, n.max.z, 1))
+        };
+        queue.push(std::cmp::Reverse((distance(0).to_bits(), 0usize)));
+        let mut found = 0;
+        let mut work = 0;
+        while let Some(std::cmp::Reverse((bits, i))) = queue.pop() {
+            let d = f64::from_bits(bits);
+            if d > radius || found >= limit {
+                break;
+            }
+            work += 1;
+            let node = &self.nodes[i];
+            if let Some(children) = node.children {
+                for child in children {
+                    queue.push(std::cmp::Reverse((distance(child).to_bits(), child)));
                 }
+            } else {
+                visit(node.min, d);
+                found += 1;
             }
         }
+        work
     }
 }
 
@@ -408,6 +533,29 @@ mod tests {
             let near = |x| ChunkCoord::new(x, -7);
             assert_eq!(plan(&[body(0.0)]), [near(x)]);
             assert_eq!(plan(&[body(-0.04)]).len(), 1 + usize::from(x == -index));
+        }
+    }
+
+    #[test]
+    fn regional_queries_visit_only_local_nodes_and_bound_a_world_sized_radius() {
+        for side in [32, 64, 128] {
+            for stride in [1, 2] {
+                let mut d = desc(side);
+                for c in &mut d.chunks {
+                    c.x *= stride;
+                    c.z *= stride;
+                }
+                let area = StreamArea::new(&d, 480.);
+                let eye = [5248.; 2];
+                let local = area.chunks.nearest(eye, eye, 864., 128, |_, _| {});
+                let wide = area.chunks.nearest(eye, eye, 1e12, 32, |_, _| {});
+                assert!(local < 256 && wide < 150, "{side}/{stride}: {local}/{wide}");
+                let other = area.roots(&[eye, [128.; 2]], 1024., 32);
+                assert!(
+                    other.contains(&ChunkCoord::new(0, 0))
+                        && other.contains(&ChunkCoord::new(16, 16))
+                );
+            }
         }
     }
 
