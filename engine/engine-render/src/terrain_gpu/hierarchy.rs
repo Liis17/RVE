@@ -555,12 +555,17 @@ impl Renderer {
         Ok(())
     }
 
-    /// Extend or replace the working set in one transaction. Coordinates are in
-    /// chunk units. Repeated immutable pages reuse their slots, including parents.
+    /// Publish a delta for the union of all views' desired L4 roots. Supply the
+    /// complete root key list each time (at most twice the physical page count),
+    /// but only newly available pages. Omitted roots retire with their subtrees.
+    /// A requested root can still be loading. Descendants need resident parents
+    /// or parents in this batch. Retry refused pages after reclamation.
+    /// The priority point is in chunk units.
     pub fn publish_terrain_pages(
         &mut self,
         id: TerrainId,
         eye: [f64; 2],
+        roots: &[Key],
         updates: Vec<PreparedTerrainPage>,
     ) -> Result<(), RenderError> {
         self.retry_terrain_pages(id)?;
@@ -594,23 +599,23 @@ impl Renderer {
                 return Err(invalid("foreign revision or duplicate page"));
             }
         }
-        let mut keys: BTreeSet<_> = h.pages.keys().copied().collect();
-        keys.extend(incoming.keys().copied());
-        let old_full: BTreeSet<_> = r.chunks.keys().copied().collect();
-        let mut all_full = old_full.clone();
-        all_full.extend(
+        let window = Window::new(
+            roots,
+            budget,
+            &h.slots,
+            &r.slots,
             incoming
-                .values()
-                .filter_map(|u| u.full.as_ref().map(|f| f.coord)),
-        );
+                .iter()
+                .map(|(&key, page)| (key, page.full.is_some())),
+        )?;
         let mut slots = h.slots.clone();
         let mut full_slots = r.slots.clone();
         slots.reclaim(frame, upload);
         full_slots.reclaim(frame, upload);
         let prior_retired = [slots.retired_count(), full_slots.retired_count()];
         let target = resident(
-            &keys,
-            &all_full,
+            &window.pages,
+            &window.full,
             eye,
             budget,
             h.full_slots,
@@ -635,35 +640,15 @@ impl Renderer {
                 validate_child(parent_page, key, &update.page)?;
             }
         }
-        let removed: Vec<_> = h
-            .pages
-            .keys()
-            .filter(|k| !target.pages.contains(k))
-            .copied()
-            .collect();
-        let added: Vec<_> = target
-            .pages
-            .iter()
-            .filter(|k| !h.pages.contains_key(k))
-            .copied()
-            .collect();
-        let remove_full: Vec<_> = old_full.difference(&target.full).copied().collect();
-        let add_full: Vec<_> = target.full.difference(&old_full).copied().collect();
-
-        slots.set_remove_group(&removed, &added, r.last_read_frame_serial, serial, |_| {
-            Ok(())
-        })?;
-        full_slots.set_remove_group(
-            &remove_full,
-            &add_full,
+        let added = stage_slots(&mut slots, &target.pages, r.last_read_frame_serial, serial)?;
+        let add_full = stage_slots(
+            &mut full_slots,
+            &target.full,
             r.last_read_frame_serial,
             serial,
-            |_| Ok(()),
         )?;
         let mut pages = h.pages.clone();
-        for key in removed {
-            pages.remove(&key);
-        }
+        pages.retain(|key, _| target.pages.contains(key));
         let layout = terrain::terrain_staging_layout();
         let len = added.len() * STRIDE + add_full.len() * layout.chunk_stride;
         let mut p = Publication {
@@ -784,6 +769,68 @@ fn validate_child(parent: &Page, key: Key, child: &Page) -> Result<(), RenderErr
         }
     }
     Ok(())
+}
+
+struct Window {
+    pages: BTreeSet<Key>,
+    full: BTreeSet<[i32; 2]>,
+}
+
+impl Window {
+    fn new(
+        roots: &[Key],
+        budget: TerrainHierarchyBudget,
+        pool: &TerrainSlotPool<Key>,
+        full_pool: &TerrainSlotPool,
+        incoming: impl Iterator<Item = (Key, bool)>,
+    ) -> Result<Self, RenderError> {
+        if roots.len() > budget.slots as usize * 2 {
+            return Err(invalid("terrain window exceeds root key budget"));
+        }
+        let mut wanted = BTreeSet::new();
+        for &root in roots {
+            if root.level != 4
+                || root.coord.iter().any(|&c| !(-2048..=2047).contains(&c))
+                || !wanted.insert(root)
+            {
+                return Err(invalid("invalid or duplicate L4 window key"));
+            }
+        }
+        let contains = |coord| wanted.contains(&Key::at(coord, 4));
+        let mut pages: BTreeSet<_> = pool
+            .active_keys()
+            .filter(|k| contains(k.origin()))
+            .collect();
+        let mut full: BTreeSet<_> = full_pool.active_keys().filter(|&c| contains(c)).collect();
+        for (key, has_full) in incoming {
+            if !contains(key.origin()) {
+                return Err(invalid("page outside requested terrain window"));
+            }
+            pages.insert(key);
+            if has_full {
+                full.insert(key.coord);
+            }
+        }
+        Ok(Self { pages, full })
+    }
+}
+
+// Called on cloned pools. Nothing is removed from the live set until the
+// entire publication is installed, and removed slots cannot fund this batch.
+fn stage_slots<K: Copy + Ord>(
+    pool: &mut TerrainSlotPool<K>,
+    wanted: &BTreeSet<K>,
+    frame: u64,
+    serial: u64,
+) -> Result<Vec<K>, RenderError> {
+    let removed: Vec<_> = pool.active_keys().filter(|k| !wanted.contains(k)).collect();
+    let added: Vec<_> = wanted
+        .iter()
+        .copied()
+        .filter(|&k| pool.active_slot(k).is_none())
+        .collect();
+    pool.set_remove_group(&removed, &added, frame, serial, |_| Ok(()))?;
+    Ok(added)
 }
 
 struct Target {

@@ -2297,6 +2297,10 @@ impl<K: Copy + Ord> TerrainSlotPool<K> {
         }
     }
 
+    pub fn active_keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.active.keys().copied()
+    }
+
     pub fn active_slot(&self, coord: K) -> Option<u32> {
         self.active.get(&coord).map(|slot| slot.slot)
     }

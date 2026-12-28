@@ -393,3 +393,157 @@ fn decal_runs_follow_exact_page_set_range_and_instance() {
         }
     }
 }
+
+#[test]
+fn moving_window_reclaims_entire_branches_and_recovers_full_after_return() {
+    let budget = TerrainHierarchyBudget {
+        slots: 6,
+        reserve: 1,
+        full_reserve: 1,
+        ..Default::default()
+    };
+    let mut slots = TerrainSlotPool::new(6);
+    let mut full = TerrainSlotPool::new(2);
+    let mut serial = 0u64;
+    let mut count = 0;
+    let mut used = BTreeSet::new();
+    for region in [0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1, 0] {
+        let x = region * 64;
+        let root = key(x, 4);
+        let path: BTreeSet<_> = (0..=4).map(|l| key(x, l)).collect();
+        let eye = [x as f64 + 0.5, 0.5];
+        // One root upload fits even before retiring the previous branch.
+        // Next submit only the four new children including full, never that root again.
+        for root_only in [true, false] {
+            serial += 1;
+            let incoming = path
+                .iter()
+                .filter(|k| (k.level == 4) == root_only)
+                .map(|&k| (k, k.level == 0));
+            let window = Window::new(&[root], budget, &slots, &full, incoming).unwrap();
+            assert!(window.pages.is_subset(&path));
+            let target = resident(&window.pages, &window.full, eye, budget, 2, &slots, &full);
+            let mut staged = slots.clone();
+            let mut staged_full = full.clone();
+            let added = stage_slots(&mut staged, &target.pages, serial, serial).unwrap();
+            let new_full = stage_slots(&mut staged_full, &target.full, serial, serial).unwrap();
+            if root_only {
+                assert_eq!(added, [root]);
+                assert!(new_full.is_empty());
+                assert_eq!(slots.active_slot(root), None);
+                if count > 0 {
+                    assert_eq!(slots.active_keys().count(), 5);
+                    assert_eq!(full.active_keys().count(), 1);
+                    assert_eq!(staged.retired_count(), 5);
+                    assert_eq!(staged_full.retired_count(), 1);
+                    assert_eq!(staged.clone().free_after_reclaim(serial - 1, serial), 0);
+                    // The prior L4 was uploaded one batch before its four descendants.
+                    assert_eq!(staged.clone().free_after_reclaim(serial, serial - 3), 0);
+                    assert_eq!(staged.clone().free_after_reclaim(serial, serial - 2), 1);
+                    assert_eq!(
+                        staged_full.clone().free_after_reclaim(serial, serial - 2),
+                        1
+                    );
+                    assert_eq!(
+                        staged_full.clone().free_after_reclaim(serial - 1, serial),
+                        1
+                    );
+                }
+            } else {
+                assert_eq!(added.len(), 4);
+                assert_eq!(new_full, [[x, 0]]);
+                assert_eq!(target.pages, path);
+                assert_eq!(staged.active_slot(root), slots.active_slot(root));
+            }
+            slots = staged;
+            full = staged_full;
+            slots.reclaim(serial, serial);
+            full.reclaim(serial, serial);
+            let pages: Pages = slots
+                .active_keys()
+                .map(|k| {
+                    used.insert(slots.active_slot(k).unwrap());
+                    let mut rows = [0; 16];
+                    rows[0] = 1;
+                    (
+                        k,
+                        Arc::new(Page {
+                            rows,
+                            range: [0; 2],
+                            heights: vec![0; N].into(),
+                            table: Default::default(),
+                        }),
+                    )
+                })
+                .collect();
+            let c = cut(Query {
+                pages: &pages,
+                full: &full.active_keys().collect(),
+                history: &BTreeSet::new(),
+                cap: 2048,
+                view: terrain::TerrainView {
+                    origin: [0.; 3].into(),
+                    camera: [eye[0] as f32 * 256., 0., 128.],
+                    cell_size: 1.,
+                    height_step: 1.,
+                    height_above_terrain: 0.,
+                    lod_base_distance: 64.,
+                },
+            });
+            assert!(!c.blocks.is_empty());
+            if root_only {
+                assert!(c.full.is_empty() && c.blocks.iter().all(|b| b.key == root));
+            } else {
+                assert_eq!(c.full, BTreeSet::from([[x, 0]]));
+                assert!(c.blocks.iter().all(|b| b.full && b.key == key(x, 0)));
+                count += 1;
+            }
+        }
+    }
+    assert_eq!((count, serial, used.len()), (13, 26, 6));
+    println!(
+        "moving window visits={count} publications={serial} physical slots={} full selections={count}",
+        used.len()
+    );
+}
+
+#[test]
+fn root_window_preserves_other_views_and_rejects_stale_or_unbounded_input() {
+    let budget = TerrainHierarchyBudget {
+        slots: 7,
+        reserve: 1,
+        ..Default::default()
+    };
+    let mut pool = TerrainSlotPool::new(7);
+    let mut full = TerrainSlotPool::new(2);
+    let a = key(-16, 4);
+    let b = key(64, 4);
+    let path: Vec<_> = (0..=4).map(|l| key(-16, l)).collect();
+    pool.set_group(&path, 0, 1, || Ok(())).unwrap();
+    full.set_group(&[[-16, 0]], 0, 1, || Ok(())).unwrap();
+    for ready in [false, true] {
+        let w = Window::new(
+            &[a, b],
+            budget,
+            &pool,
+            &full,
+            ready.then_some((b, false)).into_iter(),
+        )
+        .unwrap();
+        let target = resident(&w.pages, &w.full, [64., 0.], budget, 2, &pool, &full);
+        assert!(path.iter().all(|k| target.pages.contains(k)));
+        assert!(target.full.contains(&[-16, 0]));
+        assert_eq!(target.pages.contains(&b), ready);
+    }
+    for roots in [
+        vec![a, a],
+        vec![key(0, 2)],
+        vec![key(32768, 4)],
+        (0..15).map(|i| key(i * 16, 4)).collect(),
+    ] {
+        assert!(Window::new(&roots, budget, &pool, &full, std::iter::empty()).is_err());
+    }
+    assert!(Window::new(&[b], budget, &pool, &full, [(a, false)].into_iter()).is_err());
+    let empty = Window::new(&[], budget, &pool, &full, std::iter::empty()).unwrap();
+    assert!(empty.pages.is_empty() && empty.full.is_empty());
+}
