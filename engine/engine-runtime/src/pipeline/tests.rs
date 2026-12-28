@@ -2544,7 +2544,9 @@ fn particle_tick(
 
 #[test]
 fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_renders() {
-    let (frame_tx, frame_rx) = flume::bounded(1);
+    // Рендер должен принять второй снимок до снятия паузы, а третий — до Shutdown.
+    // В буферизованном канале команда управления может обогнать последний снимок.
+    let (frame_tx, frame_rx) = flume::bounded(0);
     let (control_tx, control_rx) = flume::unbounded();
     let (script_tx, script_rx) = flume::unbounded();
     let (applied_tx, applied_rx) = mpsc::channel();
