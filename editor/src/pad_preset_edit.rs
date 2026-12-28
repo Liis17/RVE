@@ -65,7 +65,7 @@ impl PadPresetDocument {
         let file = assets
             .resolve(&self.path)
             .map_err(|error| error.to_string())?;
-        std::fs::write(&file, text).map_err(|error| format!("{}: {error}", self.path))?;
+        crate::scene_edit::write_atomic(&file, text.as_bytes())?;
         self.saved = self.preset.clone();
         Ok(())
     }
@@ -249,6 +249,21 @@ mod tests {
         let reopened = PadPresetDocument::open(&assets, &path).unwrap();
         assert_eq!(reopened.preset.name, "Heavy hit");
         assert_eq!(reopened.preset.guid, document.preset.guid);
+    }
+
+    #[test]
+    fn failed_save_keeps_the_file_and_the_unsaved_preset() {
+        let temp = TempAssets::new();
+        let assets = temp.dir();
+        let path = create(&assets, "pads", "Hit").unwrap();
+        let mut document = PadPresetDocument::open(&assets, &path).unwrap();
+        document.preset.name = "Heavy hit".to_owned();
+        // Каталог на месте временного файла не даёт начать запись.
+        std::fs::create_dir(temp.0.join(format!("{path}.rve-tmp"))).unwrap();
+        assert!(document.save(&assets).is_err());
+        assert!(document.is_dirty());
+        let on_disk = PadPresetDocument::open(&assets, &path).unwrap();
+        assert_eq!(on_disk.preset.name, "Hit");
     }
 
     #[test]
