@@ -65,6 +65,27 @@ pub(super) fn section(ui: &mut Ui, title: &str) {
     });
 }
 
+/// Side of a [`tree_row`] icon before egui limits it to the font height.
+const TREE_ICON: f32 = 16.0;
+
+/// Height of every [`tree_row`] in the current style.
+pub(super) fn tree_row_height(ui: &Ui) -> f32 {
+    let text = ui.text_style_height(&egui::TextStyle::Button);
+    (text + 2.0 * ui.spacing().button_padding.y)
+        .max(22.0)
+        .max(ui.spacing().interact_size.y)
+}
+
+/// Upper bound of the [`tree_row`] width for a label `text` points wide.
+pub(super) fn tree_row_width(ui: &Ui, text: f32, icon: bool) -> f32 {
+    let icon = if icon {
+        TREE_ICON + ui.spacing().icon_spacing
+    } else {
+        0.0
+    };
+    icon + text + 2.0 * ui.spacing().button_padding.x
+}
+
 /// The paint belongs to the label's existing hit target, not the full row. Empty
 /// space after an object still starts a marquee instead of an object drag.
 pub(super) fn tree_row(
@@ -73,8 +94,8 @@ pub(super) fn tree_row(
     text: RichText,
     selected: bool,
 ) -> Response {
-    let image =
-        texture.map(|id| egui::Image::new(egui::load::SizedTexture::new(id, Vec2::splat(16.0))));
+    let image = texture
+        .map(|id| egui::Image::new(egui::load::SizedTexture::new(id, Vec2::splat(TREE_ICON))));
     let button = egui::Button::opt_image_and_text(image, Some(text.into()))
         .min_size(vec2(0.0, 22.0))
         .corner_radius(4)
