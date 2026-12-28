@@ -913,6 +913,41 @@ fn host(state: &mut HostState) -> RveHost {
         fog_set_quality: None,
         scene_wind: None,
         scene_set_wind: None,
+        nav_find_path: None,
+        physics_get_joint: None,
+        physics_set_joint: None,
+        physics_remove_joint: None,
+        physics_get_ccd: None,
+        physics_set_ccd: None,
+        spline_get: None,
+        spline_set: None,
+        spline_remove: None,
+        spline_edit_point: None,
+        spline_length: None,
+        spline_sample: None,
+        terrain_sample: None,
+        terrain_is_loaded: None,
+        spline_mesh_get: None,
+        spline_mesh_set: None,
+        trail_get: None,
+        trail_set: None,
+        trail_add_point: None,
+        trail_command: None,
+        audio_set_voice_position64: None,
+        audio_play_clip64: None,
+        trail_add_point64: None,
+        spline_sample64: None,
+        physics_shape_cast64: None,
+        physics_raycast_all64: None,
+        physics_overlap64: None,
+        raycast64: None,
+        nav_find_path64: None,
+        contact_point64: None,
+        spawn64: None,
+        object_set_world_position64: None,
+        object_world_position64: None,
+        object_set_local_position64: None,
+        object_local_position64: None,
     }
 }
 
@@ -2006,6 +2041,7 @@ fn sdk_spawn_api_forwards_present_fields_and_returns_the_pending_object() {
     let mut context = Context::new(&host, &mut properties).unwrap();
     let camera = context.find("camera").unwrap();
     let options = crate::SpawnOptions::new()
+        .position64([10_000_000.01; 3])
         .position([1.0, 2.0, 3.0])
         .rotation_deg([0.0, 90.0, 0.0])
         .scale([2.0; 3])
@@ -2886,7 +2922,7 @@ fn param_descriptor_layout_is_c_compatible() {
         offset_of!(RveScriptDesc, collision),
         size_of::<RveScriptDescV4>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(RVE_SCRIPT_ABI_MIN_VERSION, 3);
     assert_eq!(crate::abi::RVE_INPUT_MAX_BINDINGS, 16);
     assert_eq!(
@@ -3161,7 +3197,7 @@ fn animation_callbacks_and_params_keep_the_v9_layout() {
         offset_of!(RveHost, animation_set_speed)
             + size_of::<Option<crate::abi::RveAnimationSetSpeedFn>>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3183,7 +3219,7 @@ fn screen_shader_callbacks_are_appended_in_v14() {
     );
     assert_eq!(size_of::<crate::abi::RveScreenShaderState>(), 68);
     assert_eq!(offset_of!(crate::abi::RveScreenShaderState, params), 4);
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3207,7 +3243,7 @@ fn network_callbacks_and_v13_descriptor_layout_remain_compatible() {
         size_of::<crate::abi::RveScriptDescV15>(),
         size_of::<crate::abi::RveScriptDescV13>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3243,7 +3279,7 @@ fn ui_callbacks_are_appended_in_abi_v16_and_lifecycle_callbacks_in_v17() {
         offset_of!(crate::abi::RveScriptDesc, on_enable)
             + size_of::<Option<crate::abi::RveStartFn>>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
 }
 
 #[test]
@@ -3275,16 +3311,16 @@ fn lifecycle_descriptor_fields_follow_the_ui_event_in_abi_v17() {
 fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
     use std::mem::{offset_of, size_of};
     assert_eq!(
-        crate::abi::RVE_COMPONENT_NAMES.last(),
-        Some(&"volumetric_fog")
-    );
-    assert_eq!(
-        crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 2],
-        "acoustic_probes"
-    );
-    assert_eq!(
-        crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 3],
-        "acoustic_shape"
+        crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 7..],
+        [
+            "acoustic_shape",
+            "acoustic_probes",
+            "volumetric_fog",
+            "joint",
+            "spline",
+            "spline_mesh",
+            "trail_renderer"
+        ]
     );
     assert_eq!(
         offset_of!(RveHost, object_set_active),
@@ -3300,7 +3336,7 @@ fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
 fn runtime_physics_callbacks_append_after_the_hierarchy_tail_in_v18() {
     use std::mem::{offset_of, size_of};
 
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(RVE_TRIGGER_STAY, 4);
     assert_eq!(
         offset_of!(RveHost, physics_get_collider),
@@ -3317,7 +3353,7 @@ fn runtime_physics_callbacks_append_after_the_hierarchy_tail_in_v18() {
 fn component_callbacks_follow_the_v18_physics_tail_in_abi_v19() {
     use std::mem::{offset_of, size_of};
 
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(
         offset_of!(RveHost, light_get),
         offset_of!(RveHost, physics_shape_cast)
@@ -3353,7 +3389,7 @@ fn runtime_physics_value_types_are_c_layout_in_v18() {
         RveColliderValue, RveControllerValue, RveQueryOptions, RveQueryShape, RveRigidBodyValue,
     };
     use std::mem::{offset_of, size_of};
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     assert_eq!(size_of::<RveColliderValue>(), 40);
     assert_eq!(offset_of!(RveColliderValue, size), 8);
     assert_eq!(offset_of!(RveColliderValue, offset), 28);
@@ -4660,4 +4696,169 @@ fn scene_wind_is_none_without_callback_or_active_world() {
     }
     abi_host.scene_wind = Some(no_world);
     assert!(crate::scene::Scene { host: &abi_host }.wind().is_none());
+}
+
+#[test]
+fn terrain_queries_require_host_callbacks() {
+    use crate::terrain::{Terrain, TerrainError};
+    let mut state = HostState::default();
+    let abi_host = host(&mut state);
+    let api = Terrain { host: &abi_host };
+    let object = crate::Object { handle: 1 };
+    assert_eq!(
+        api.is_loaded(object, 0., 0.),
+        Err(TerrainError::Unavailable)
+    );
+    assert_eq!(
+        api.sample(object, 0., 0., true),
+        Err(TerrainError::Unavailable)
+    );
+}
+
+#[test]
+fn navigation_reports_paths_failures_and_hosts_without_the_callback() {
+    use crate::navigation::{NavError, NavPathStatus, Navigation};
+
+    let mut state = HostState::default();
+    let mut abi_host = host(&mut state);
+    let from = crate::Vec3::new(1.0, 2.0, 3.0);
+    let to = crate::Vec3::new(4.0, 5.0, 6.0);
+    assert_eq!(
+        Navigation { host: &abi_host }.find_path(from, to),
+        Err(NavError::Unavailable)
+    );
+
+    /// Echoes both ends for a positive goal; otherwise returns the negated `to.x` as the code.
+    unsafe extern "C" fn find_path(
+        _: *mut c_void,
+        from: *const [f32; 3],
+        to: *const [f32; 3],
+        points: *mut [f32; 3],
+        capacity: u32,
+        count: *mut u32,
+    ) -> u32 {
+        assert_eq!(capacity, 256);
+        // SAFETY: the SDK passes valid inputs and a buffer of `capacity` points.
+        unsafe {
+            if (*to)[0] <= 0.0 {
+                return (-(*to)[0]) as u32;
+            }
+            *points = *from;
+            *points.add(1) = *to;
+            *count = 2;
+        }
+        crate::abi::RVE_NAV_PARTIAL
+    }
+    abi_host.nav_find_path = Some(find_path);
+    let navigation = Navigation { host: &abi_host };
+    let path = navigation.find_path(from, to).unwrap();
+    assert_eq!(path.status, NavPathStatus::Partial);
+    assert_eq!(path.points, [from, to]);
+    for (code, error) in [
+        (2.0, NavError::Unavailable),
+        (3.0, NavError::StartOffMesh),
+        (4.0, NavError::SearchLimit),
+        (5.0, NavError::PathTooLong),
+        (6.0, NavError::InvalidPoint),
+        (99.0, NavError::Unavailable),
+    ] {
+        let goal = crate::Vec3::new(-code, 0.0, 0.0);
+        assert_eq!(navigation.find_path(from, goal), Err(error));
+    }
+}
+
+#[test]
+fn splines_are_unavailable_on_hosts_without_the_callbacks() {
+    use crate::{Spline, SplineError, SplinePoint};
+
+    let mut state = HostState::default();
+    let abi_host = host(&mut state);
+    let mut properties = Params::new();
+    let mut ctx = Context::new(&abi_host, &mut properties).unwrap();
+    let object = ctx.object();
+    let unavailable = SplineError::Unavailable;
+    let point = SplinePoint::default();
+    assert_eq!(object.spline(&ctx), Err(unavailable));
+    assert_eq!(
+        object.set_spline(&mut ctx, &Spline::default()),
+        Err(unavailable)
+    );
+    assert_eq!(object.remove_spline(&mut ctx), Err(unavailable));
+    assert_eq!(
+        object.insert_spline_point(&mut ctx, 0, point),
+        Err(unavailable)
+    );
+    assert_eq!(
+        object.set_spline_point(&mut ctx, 0, point),
+        Err(unavailable)
+    );
+    assert_eq!(object.remove_spline_point(&mut ctx, 0), Err(unavailable));
+    assert_eq!(object.spline_length(&ctx), Err(unavailable));
+    assert_eq!(object.sample_spline(&ctx, 0.0), Err(unavailable));
+    assert_eq!(object.sample_spline_distance(&ctx, 0.0), Err(unavailable));
+}
+
+#[test]
+fn ribbons_are_unavailable_on_hosts_without_the_callbacks() {
+    use crate::{RibbonError, SplineMesh, Trail, Vec3};
+
+    let mut state = HostState::default();
+    let abi_host = host(&mut state);
+    let mut properties = Params::new();
+    let mut ctx = Context::new(&abi_host, &mut properties).unwrap();
+    let object = ctx.object();
+    let unavailable = RibbonError::Unavailable;
+    let mesh = SplineMesh {
+        visible: true,
+        width: 1.0,
+        color: [1.0; 4],
+    };
+    let trail = Trail {
+        emitting: true,
+        width: 1.0,
+        lifetime: 1.0,
+        fade_time: 0.0,
+        color: [1.0; 4],
+    };
+    assert_eq!(object.spline_mesh(&ctx), Err(unavailable));
+    assert_eq!(object.set_spline_mesh(&mut ctx, &mesh), Err(unavailable));
+    assert_eq!(object.trail(&ctx), Err(unavailable));
+    assert_eq!(object.set_trail(&mut ctx, &trail), Err(unavailable));
+    assert_eq!(
+        object.add_trail_point(&mut ctx, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)),
+        Err(unavailable)
+    );
+    assert_eq!(object.break_trail(&mut ctx), Err(unavailable));
+    assert_eq!(object.clear_trail(&mut ctx), Err(unavailable));
+}
+
+#[test]
+fn abi42_missing_callbacks_never_fall_back_to_rounded_points() {
+    let mut state = HostState::default();
+    let host = lifecycle_host(&mut state);
+    let mut properties = Params::new();
+    let mut ctx = Context::new(&host, &mut properties).unwrap();
+    let object = crate::Object { handle: 1 };
+    let p = [10_000_000.01; 3];
+    assert_eq!(object.local_position64(&ctx), None);
+    assert_eq!(object.world_position64(&ctx), None);
+    assert!(!object.set_world_position64(&mut ctx, p));
+    assert!(!object.set_local_position64(&mut ctx, p));
+    assert!(
+        ctx.spawn(
+            "prefabs/bolt.rveprefab",
+            &crate::SpawnOptions::new().position([1.; 3]).position64(p)
+        )
+        .is_none()
+    );
+    assert!(state.lifecycle_calls.is_empty());
+    assert_eq!(
+        ctx.physics().raycast64(p, [1., 0., 0.], 2.),
+        Err(crate::PhysicsError::Unavailable)
+    );
+    assert_eq!(ctx.physics().contact_point64(), None);
+    assert_eq!(
+        ctx.play_clip64("sample.wav", Default::default()),
+        Err(crate::AudioError::Unavailable)
+    );
 }

@@ -2,7 +2,61 @@
 
 use crate::*;
 
+fn supports_bc(
+    enabled: bool,
+    features: vk::FormatFeatureFlags,
+    (w, h, levels, layers): (u32, u32, u32, u32),
+    properties: impl FnOnce() -> Result<vk::ImageFormatProperties, vk::Result>,
+) -> Result<bool, RenderError> {
+    let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+        | vk::FormatFeatureFlags::TRANSFER_DST;
+    if !enabled || !features.contains(required) {
+        return Ok(false);
+    }
+    match properties() {
+        Ok(p) => Ok(w <= p.max_extent.width
+            && h <= p.max_extent.height
+            && levels <= p.max_mip_levels
+            && layers <= p.max_array_layers),
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Renderer {
+    /// Upload one vertex stream and additional triangle lists sharing it.
+    pub fn create_mesh_with_lods(
+        &mut self,
+        vertices: &[Vertex],
+        indices: &[u32],
+        skin: Option<(&[SkinVertex], u32)>,
+        lods: &[&[u32]],
+    ) -> Result<MeshId, RenderError> {
+        let mut packed = Vec::new();
+        let mut ranges = Vec::new();
+        let data = if lods.is_empty() {
+            indices
+        } else {
+            validate_mesh(vertices.len(), indices)?;
+            packed.extend_from_slice(indices);
+            for &part in lods {
+                validate_mesh(vertices.len(), part)?;
+                ranges.push((packed.len() as u64 * 4, part.len() as u32));
+                packed.extend_from_slice(part);
+            }
+            &packed
+        };
+        let id = match skin {
+            Some((weights, count)) => self.create_skinned_mesh(vertices, weights, data, count)?,
+            None => self.create_mesh(vertices, data)?,
+        };
+        let mesh = self.meshes[id.0].as_mut().expect("new mesh");
+        mesh.index_count = indices.len() as u32;
+        mesh.lod_ranges = ranges;
+        Ok(id)
+    }
+
     /// Записывает асинхронную загрузку треугольного меша в GPU. Каждые три индекса образуют треугольник.
     /// Ошибка отправки пачки может вернуться из следующего `create_mesh`, `destroy_mesh` или кадра.
     pub fn create_mesh(
@@ -10,7 +64,22 @@ impl Renderer {
         vertices: &[Vertex],
         indices: &[u32],
     ) -> Result<MeshId, RenderError> {
-        self.create_mesh_inner(vertices, indices, false)
+        self.create_mesh_inner(vertices, indices, false, None)
+    }
+
+    /// Меш дерева: как [`Renderer::create_mesh`], плюс данные ветра на каждую вершину.
+    /// С материалом, у которого задан [`Material::tree`], его качает [`Frame::wind`]; с другим
+    /// материалом меш статичен. Первый вызов создаёт пайплайны шейдера деревьев.
+    pub fn create_tree_mesh(
+        &mut self,
+        vertices: &[Vertex],
+        tree: &[TreeVertex],
+        indices: &[u32],
+    ) -> Result<MeshId, RenderError> {
+        validate_mesh(vertices.len(), indices)?;
+        validate_tree_vertices(vertices.len(), tree)?;
+        self.ensure_tree_pipelines()?;
+        self.create_mesh_inner(vertices, indices, false, Some(tree))
     }
 
     /// Меш для skinning: вершины читает compute, поэтому буфер доступен как storage.
@@ -19,7 +88,7 @@ impl Renderer {
         vertices: &[Vertex],
         indices: &[u32],
     ) -> Result<MeshId, RenderError> {
-        self.create_mesh_inner(vertices, indices, true)
+        self.create_mesh_inner(vertices, indices, true, None)
     }
 
     pub(crate) fn create_mesh_inner(
@@ -27,22 +96,24 @@ impl Renderer {
         vertices: &[Vertex],
         indices: &[u32],
         skinned: bool,
+        tree: Option<&[TreeVertex]>,
     ) -> Result<MeshId, RenderError> {
         validate_mesh(vertices.len(), indices)?;
         let instance = self.instance()?.clone();
         let device = self.device()?.clone();
-        let bounds = LocalBounds::from_vertices(vertices);
+        let bounds = match tree {
+            Some(tree) => tree::wind_bounds(vertices, tree),
+            None => LocalBounds::from_vertices(vertices),
+        };
         let vertex_data = vertex_bytes(vertices);
+        // Данные ветра идут в staging сразу за вершинами, но копируются в свой буфер.
+        let tree_data = tree.map_or(&[][..], tree_vertex_bytes);
+        let vertex_size = vertex_data.len() + tree_data.len();
         let index_data = index_bytes(indices);
-        let layout = mesh_upload_layout(
-            0,
-            vertex_data.len(),
-            index_data.len(),
-            self.upload_alignment,
-        )
-        .ok_or(RenderError::InvalidMesh(
-            "размер меша переполняет диапазон буфера",
-        ))?;
+        let layout = mesh_upload_layout(0, vertex_size, index_data.len(), self.upload_alignment)
+            .ok_or(RenderError::InvalidMesh(
+                "размер меша переполняет диапазон буфера",
+            ))?;
         let capacity = upload_batch_capacity(layout.end, self.upload_alignment).ok_or(
             RenderError::InvalidMesh("размер меша переполняет диапазон буфера"),
         )?;
@@ -50,7 +121,7 @@ impl Renderer {
             batch.oversized
                 || upload_batch_flush_required(
                     batch.cursor,
-                    vertex_data.len(),
+                    vertex_size,
                     index_data.len(),
                     self.upload_alignment,
                     batch.capacity,
@@ -82,7 +153,7 @@ impl Renderer {
             .ok_or(RenderError::InvalidState("upload batch отсутствует"))?;
         let layout = mesh_upload_layout(
             batch.cursor,
-            vertex_data.len(),
+            vertex_size,
             index_data.len(),
             self.upload_alignment,
         )
@@ -110,7 +181,21 @@ impl Renderer {
             vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             index_data.len(),
         )?;
+        let tree_buffer = tree
+            .map(|_| {
+                DeviceBuffer::new(
+                    &instance,
+                    &device,
+                    self.physical_device,
+                    vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    tree_data.len(),
+                )
+            })
+            .transpose()?;
         batch.staging.write_at(layout.vertex_offset, vertex_data)?;
+        batch
+            .staging
+            .write_at(layout.vertex_offset + vertex_data.len(), tree_data)?;
         batch.staging.write_at(layout.index_offset, index_data)?;
         batch.record_mesh_copies(
             &vertex_buffer,
@@ -119,6 +204,7 @@ impl Renderer {
             vertex_data.len(),
             index_data.len(),
             skinned,
+            tree_buffer.as_ref().map(|buffer| (buffer, tree_data.len())),
         );
         batch.cursor = layout.end;
         let upload_serial = batch.serial;
@@ -126,9 +212,12 @@ impl Renderer {
             vertex_buffer,
             index_buffer,
             index_count: indices.len() as u32,
+            lod_ranges: Vec::new(),
             bounds,
             upload_serial,
             skin: None,
+            tree: tree_buffer,
+            leaves: None,
         }));
         Ok(MeshId(self.meshes.len() - 1))
     }
@@ -152,6 +241,12 @@ impl Renderer {
             .map(|buffers| buffers.upload_serial)
             .ok_or(RenderError::InvalidMesh("MeshId не принадлежит renderer"))?;
         self.flush_upload_serial(upload_serial)?;
+        if let Some(source) = self.meshes[mesh.0]
+            .as_ref()
+            .and_then(|buffers| buffers.leaves.as_ref())
+        {
+            self.destroy_mesh(source.card)?;
+        }
         let buffers = self
             .meshes
             .get_mut(mesh.0)
@@ -213,6 +308,101 @@ impl Renderer {
         validate_texture_extent(chain.width(), chain.height(), self.max_texture_size)?;
         let texture = Arc::new(self.upload_mip_chain(chain)?);
         self.textures.push(Some(texture));
+        Ok(TextureId(self.textures.len() - 1))
+    }
+
+    pub(crate) fn supports_sampled_array(
+        &self,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        levels: u32,
+        layers: u32,
+    ) -> Result<bool, RenderError> {
+        let instance = self.instance()?;
+        let gpu = self.physical_device;
+        // SAFETY: the selected physical device belongs to this instance.
+        unsafe {
+            supports_bc(
+                matches!(
+                    format,
+                    vk::Format::R8_UNORM | vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM
+                ) || instance
+                    .get_physical_device_features(gpu)
+                    .texture_compression_bc
+                    != 0,
+                instance
+                    .get_physical_device_format_properties(gpu, format)
+                    .optimal_tiling_features,
+                (w, h, levels, layers),
+                || {
+                    instance.get_physical_device_image_format_properties(
+                        gpu,
+                        format,
+                        vk::ImageType::TYPE_2D,
+                        vk::ImageTiling::OPTIMAL,
+                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageCreateFlags::empty(),
+                    )
+                },
+            )
+        }
+    }
+
+    /// Copies every cooked level, decoding blocks only for unsupported device formats.
+    pub fn create_lit_texture(
+        &mut self,
+        t: &engine_assets::lit::LitTexture,
+    ) -> Result<TextureId, RenderError> {
+        let (w, h) = (t.width(), t.height());
+        validate_texture_extent(w, h, self.max_texture_size)?;
+        let levels = mip_level_count(w, h);
+        let format = vk::Format::from_raw(t.map().vk_format() as i32);
+        let space = if format == vk::Format::BC7_SRGB_BLOCK {
+            TextureColorSpace::Srgb
+        } else {
+            TextureColorSpace::Linear
+        };
+        let direct = self.supports_sampled_array(format, w, h, levels, 1)?;
+        let slot = self.reserve_texture_slot()?;
+        let rgba;
+        let (storage, bytes) = if direct {
+            (format, t.blocks())
+        } else {
+            rgba = t.rgba();
+            (texture_format(space), rgba.as_slice())
+        };
+        let (image, serial) =
+            self.upload_image(storage, levels, w, h, bytes, MipSource::AllLevels)?;
+        let mut texture = self.finish_texture(image, space, serial, slot);
+        texture.reconstruct_z = format == vk::Format::BC5_UNORM_BLOCK;
+        self.textures.push(Some(Arc::new(texture)));
+        Ok(TextureId(self.textures.len() - 1))
+    }
+
+    /// Uploads an sRGB colour texture whose mip levels were built by the caller: tightly packed
+    /// RGBA8 levels, base first, down to one texel. Alpha is linear. A batch submission error is
+    /// reported as in `create_texture`.
+    pub fn create_color_texture_from_mips(
+        &mut self,
+        width: u32,
+        height: u32,
+        levels: &[u8],
+    ) -> Result<TextureId, RenderError> {
+        validate_texture_extent(width, height, self.max_texture_size)?;
+        let mip_levels = mip_level_count(width, height);
+        validate_mip_chain(width, height, levels.len())?;
+        let slot = self.reserve_texture_slot()?;
+        let (image, upload_serial) = self.upload_image(
+            texture_format(TextureColorSpace::Srgb),
+            mip_levels,
+            width,
+            height,
+            levels,
+            MipSource::AllLevels,
+        )?;
+        let texture = self.finish_texture(image, TextureColorSpace::Srgb, upload_serial, slot);
+        self.textures.push(Some(Arc::new(texture)));
         Ok(TextureId(self.textures.len() - 1))
     }
 
@@ -294,16 +484,28 @@ impl Renderer {
         })
     }
 
+    /// Есть ли среди вызовов деревья, которые двигает ветер. Нужен превью, которые рисуются по
+    /// запросу.
+    pub fn draws_have_trees(&self, draws: &[DrawCommand]) -> bool {
+        draws.iter().any(|draw| {
+            crate::passes::material_for_draw(&self.materials, draw)
+                .is_some_and(|material| material.tree && material.shader.is_none())
+        })
+    }
+
     /// Compiles a user surface and atomically creates its four scene pipelines.
     pub fn create_surface_shader(
         &mut self,
         source: &SurfaceShaderSource,
     ) -> Result<ShaderId, RenderError> {
         validate_surface_shader_source(source)?;
-        let compiled = compile_surface_shader(source)
+        let compiled = compile_surface_shader_for(source, self.bindless.is_some())
             .map_err(|error| RenderError::InvalidShader(error.to_string()))?;
-        let pipelines = self.create_surface_pipelines(&compiled)?;
+        let pipelines = self.create_surface_pipelines(&compiled, false)?;
         self.surface_shaders.push(Some(GpuSurfaceShader {
+            retired_decals: Vec::new(),
+            source: source.clone(),
+            ssr: None,
             device: self.device()?.clone(),
             pipelines,
             properties: source.properties.clone(),
@@ -322,9 +524,18 @@ impl Renderer {
                 RenderError::InvalidShader("ShaderId не принадлежит renderer".to_owned())
             })?;
         validate_shader_destroyable(live.references)?;
-        let resource = self.surface_shaders[shader.0].take().ok_or_else(|| {
+        let mut resource = self.surface_shaders[shader.0].take().ok_or_else(|| {
             RenderError::InvalidShader("ShaderId не принадлежит renderer".to_owned())
         })?;
+        for mrt in [false, true] {
+            if let Some(pair) = self
+                .decals
+                .pipelines
+                .remove(&(decals::Kind::Surface(shader), mrt))
+            {
+                resource.retired_decals.extend(pair);
+            }
+        }
         self.retired
             .retire(RetiredResource::SurfaceShader(Box::new(resource)), 0);
         Ok(())
@@ -404,7 +615,7 @@ impl Renderer {
             width,
             height,
             rgba,
-            TextureRole::Color,
+            MipSource::BaseLevel,
         )?;
         let (pool, set) = match allocate_image_set(&device, image_set_layout, image.view, sampler) {
             Ok(resources) => resources,
@@ -700,4 +911,50 @@ impl Renderer {
             _ => Ok(()),
         }
     }
+}
+
+#[test]
+fn partial_bc_support_is_independent_of_descriptor_slots() {
+    use vk::FormatFeatureFlags as F;
+    let full = F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR | F::TRANSFER_DST;
+    let properties = || {
+        Ok(vk::ImageFormatProperties {
+            max_extent: vk::Extent3D {
+                width: 8,
+                height: 8,
+                depth: 1,
+            },
+            max_mip_levels: 4,
+            max_array_layers: 1,
+            ..Default::default()
+        })
+    };
+    let size = (8, 8, 4, 1);
+    assert!(!supports_bc(true, full, (8, 8, 4, 2), properties).unwrap());
+    for bindless in [false, true] {
+        let slots = bindless.then(|| SlotTable::new(1));
+        for (flags, direct) in [
+            (full, true),
+            (full & !F::TRANSFER_DST, false),
+            (full & !F::SAMPLED_IMAGE_FILTER_LINEAR, false),
+            (F::empty(), false),
+        ] {
+            let held = slots.as_ref().map(|s| s.allocate_texture().unwrap());
+            assert_eq!(supports_bc(true, flags, size, properties).unwrap(), direct);
+            if let Some(table) = &slots {
+                assert!(table.allocate_texture().is_err());
+                drop(held);
+                assert_eq!(table.allocate_texture().unwrap().index(), 0);
+            }
+        }
+    }
+    assert!(!supports_bc(false, full, size, || unreachable!()).unwrap());
+    assert!(!supports_bc(true, full, (16, 8, 5, 1), properties).unwrap());
+    assert!(
+        !supports_bc(true, full, size, || Err(
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+        ))
+        .unwrap()
+    );
+    assert!(supports_bc(true, full, size, || Err(vk::Result::ERROR_DEVICE_LOST)).is_err());
 }

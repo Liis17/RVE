@@ -3,23 +3,33 @@
 //! Используется и runtime, и редактором в Play-режиме. Мир передаётся по ссылке в каждый вызов;
 //! после его замены вызовите [`AudioBridge::scene_replaced`] до следующей синхронизации позиций.
 
+use crate::mixer::{WorldListener, offset_from, world_origin as origin_of_world};
 use crate::zones::{ZoneRng, closest_point_world as zone_closest_point_world, sample_point};
 use crate::{
-    AcousticBakeProbeVolume, AcousticShapeInstance, AudioError, AudioEvent, AudioHandle, Distances,
-    MixId as AudioMixId, PlayRequest, Rolloff,
+    AcousticBakeProbeVolume, AcousticPlacement, AcousticShapeInstance, AudioError, AudioEvent,
+    AudioHandle, Distances, MixId as AudioMixId, PlayRequest, Rolloff,
 };
-use engine_resources::{ResourceErrorKind, ResourceHandle};
+use engine_resources::ResourceHandle;
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
     AudioGroup, AudioRequest, AudioRolloff, AudioSourceComponent, AudioZoneComponent, ClipParams,
     MixSnapshot, PrefabTemplate, SOUND_EVENT_EXTENSION, SoundEvent, SoundEventCatalog, VoiceId,
-    World, acoustic_probes_problem, acoustic_shape_problem,
+    World, WorldPosition, acoustic_probes_problem, acoustic_shape_problem,
 };
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn emitter_position(position: engine_scene::ScenePosition) -> Option<WorldPosition> {
+    position
+        .exact()
+        .or_else(|| crate::mixer::position_from_meters(position.to_array()))
+}
+
+mod sidecar;
+
+use sidecar::{Progress, SidecarLoad};
 
 /// Расстояния клипов скриптов, запущенных с позицией.
 pub const SCRIPT_DISTANCES: Distances = Distances {
@@ -69,7 +79,7 @@ pub struct AudioBridge {
     /// Громкость, заданная `set_sound_volume`; применяется к текущему и следующим запускам.
     volumes: HashMap<ObjectHandle, f32>,
     /// Позиции излучателей, переданные звуковому потоку в последнем `sync_positions`.
-    emitters: HashMap<ObjectHandle, [f32; 3]>,
+    emitters: HashMap<ObjectHandle, WorldPosition>,
     /// Команды, которые очередь звука отклонила за текущий вызов; сворачиваются в одно предупреждение.
     rejected: Vec<String>,
     /// Пути вне `[[assets]]`, о которых уже предупреждали: предупреждение один раз на путь.
@@ -91,43 +101,12 @@ pub struct AudioBridge {
     acoustic_probes: Vec<AcousticBakeProbeVolume>,
     acoustic_geometry_sent: bool,
     resources: Option<ResourceHandle>,
+    /// `.rveacoustics` of the current world while it is being read.
+    sidecar: Option<SidecarLoad>,
 }
 
 /// Сколько предупреждений моста хранится до того, как их заберёт владелец.
 const WARNING_LIMIT: usize = 32;
-
-fn read_baked_resource(resources: &ResourceHandle, path: &str) -> Result<Option<Vec<u8>>, String> {
-    let stat = match resources
-        .stat(path)
-        .map_err(|error| error.to_string())?
-        .wait()
-    {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == ResourceErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
-    let bytes = read_bounded_resource(stat.size, crate::acoustic_bake::MAX_FILE_BYTES, |range| {
-        resources
-            .read_range(path, range)
-            .map_err(|error| error.to_string())?
-            .wait()
-            .map_err(|error| error.to_string())
-    })?;
-    Ok(Some(bytes))
-}
-
-fn read_bounded_resource(
-    size: u64,
-    max_bytes: usize,
-    read_range: impl FnOnce(Range<u64>) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
-    let max_bytes = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let bytes = read_range(0..size.min(max_bytes.saturating_add(1)))?;
-    if size > max_bytes || bytes.len() as u64 > max_bytes {
-        return Err(".rveacoustics exceeds the supported file size".to_owned());
-    }
-    Ok(bytes)
-}
 
 impl AudioBridge {
     pub fn new(handle: AudioHandle) -> Self {
@@ -160,6 +139,7 @@ impl AudioBridge {
             acoustic_probes: Vec::new(),
             acoustic_geometry_sent: false,
             resources: None,
+            sidecar: None,
         }
     }
 
@@ -332,7 +312,9 @@ impl AudioBridge {
                 AudioRequest::SetVoicePosition { voice, position } => {
                     // Явная позиция отменяет слежение за объектом.
                     self.followers.remove(&voice);
-                    self.handle.set_emitter(voice, position);
+                    if let Some(point) = emitter_position(position) {
+                        self.handle.set_emitter_exact(voice, point);
+                    }
                 }
                 AudioRequest::SetParam { voice, name, value } => {
                     let result = self.handle.set_param(voice, name, value);
@@ -406,7 +388,10 @@ impl AudioBridge {
             }
             None => None,
         };
-        let position = params.position.or(follow_position);
+        let position = params
+            .position
+            .and_then(emitter_position)
+            .or(follow_position);
         if is_sound_event_path(path) {
             let event = self.sound_events.get_shared(path);
             let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());
@@ -451,7 +436,7 @@ impl AudioBridge {
             stream: params.stream,
         };
         let result = match position {
-            Some(position) => self.handle.play_at(voice, path, request, position),
+            Some(position) => self.handle.play_at_exact(voice, path, request, position),
             None => self.handle.play(voice, path, request),
         };
         if result.is_ok()
@@ -511,7 +496,7 @@ impl AudioBridge {
             match position {
                 Some(position) => {
                     self.handle
-                        .play_at(voice, audio.clip.as_str(), request, position)
+                        .play_at_exact(voice, audio.clip.as_str(), request, position)
                 }
                 None => self.handle.play(voice, audio.clip.as_str(), request),
             }
@@ -585,22 +570,17 @@ impl AudioBridge {
     pub fn sync_positions_at(&mut self, world: &World, elapsed: Duration) {
         self.poll_events();
         let camera = world.world_matrix(world.active_camera());
-        let listener = camera.and_then(|camera| {
-            let position = camera.w_axis.truncate();
-            position.is_finite().then(|| position.to_array())
-        });
-        if let Some(camera) = camera {
-            let position = camera.w_axis.truncate();
+        let listener = listener_position(world);
+        if let (Some(camera), Some(position)) = (camera, listener) {
             let right = camera.x_axis.truncate().normalize_or_zero();
             // Камера смотрит вдоль -Z своей системы координат.
             let forward = -camera.z_axis.truncate().normalize_or_zero();
-            if position.is_finite()
-                && right.is_finite()
-                && right.length_squared() > 0.0
-                && forward.length_squared() > 0.0
-            {
-                self.handle
-                    .set_listener(position.to_array(), right.to_array(), forward.to_array());
+            if right.is_finite() && right.length_squared() > 0.0 && forward.length_squared() > 0.0 {
+                self.handle.set_listener_exact(WorldListener {
+                    position,
+                    right: right.to_array(),
+                    forward: forward.to_array(),
+                });
             }
         }
 
@@ -608,7 +588,7 @@ impl AudioBridge {
         for (&voice, &object) in &self.followers {
             let alive = world.is_alive(object) && world.active_in_hierarchy(object) == Some(true);
             match world_position(world, object) {
-                Some(position) if alive => self.handle.set_emitter(voice, position),
+                Some(position) if alive => self.handle.set_emitter_exact(voice, position),
                 _ => lost.push(voice),
             }
         }
@@ -633,15 +613,11 @@ impl AudioBridge {
             if !spatial {
                 continue;
             }
-            match world.world_matrix(object) {
-                Some(matrix) => {
-                    let position = matrix.w_axis.truncate();
-                    if position.is_finite() {
-                        self.handle.set_emitter(voice, position.to_array());
-                        self.emitters.insert(object, position.to_array());
-                    }
-                }
-                None => stale.push(object),
+            if let Some(position) = world_position(world, object) {
+                self.handle.set_emitter_exact(voice, position);
+                self.emitters.insert(object, position);
+            } else if world.world_matrix(object).is_none() {
+                stale.push(object);
             }
         }
         for object in stale {
@@ -654,6 +630,7 @@ impl AudioBridge {
         }
         self.sync_zones(world, listener, elapsed);
         self.sync_acoustic_shapes(world);
+        self.poll_sidecar();
         self.flush_rejected();
     }
 
@@ -673,33 +650,27 @@ impl AudioBridge {
             }
             if let Some(shape) = &object.acoustic_shape
                 && acoustic_shape_problem(shape).is_none()
-                && let Some(matrix) = world.world_matrix(object.handle)
+                && let Some(placement) = AcousticPlacement::of(world, object.handle)
             {
-                let transform = matrix.to_cols_array();
-                if transform.iter().all(|value| value.is_finite()) {
-                    shapes.push(AcousticShapeInstance {
-                        object: object.handle,
-                        instance: world
-                            .nearest_prefab_instance(object.handle)
-                            .and_then(|instance| world.object(instance))
-                            .map(|instance| instance.id.clone()),
-                        shape: shape.clone(),
-                        transform,
-                    });
-                }
+                shapes.push(AcousticShapeInstance {
+                    object: object.handle,
+                    instance: world
+                        .nearest_prefab_instance(object.handle)
+                        .and_then(|instance| world.object(instance))
+                        .map(|instance| instance.id.clone()),
+                    shape: shape.clone(),
+                    placement,
+                });
             }
             if let Some(component) = object.acoustic_probes
                 && acoustic_probes_problem(&component).is_none()
-                && let Some(matrix) = world.world_matrix(object.handle)
+                && let Some(placement) = AcousticPlacement::of(world, object.handle)
             {
-                let transform = matrix.to_cols_array();
-                if transform.iter().all(|value| value.is_finite()) {
-                    probes.push(AcousticBakeProbeVolume {
-                        object: object.handle,
-                        component,
-                        transform,
-                    });
-                }
+                probes.push(AcousticBakeProbeVolume {
+                    object: object.handle,
+                    component,
+                    placement,
+                });
             }
         }
         if self.acoustic_geometry_sent
@@ -719,34 +690,50 @@ impl AudioBridge {
         self.acoustic_shapes.clear();
         self.acoustic_probes.clear();
         self.acoustic_geometry_sent = false;
-        let bytes = match (
-            self.resources.as_ref(),
-            crate::acoustic_bake::acoustic_bake_sidecar_path(Path::new(world.source_label())),
-        ) {
-            (Some(resources), Some(path)) => {
-                let path = format!(
-                    "/{}",
-                    path.to_string_lossy()
-                        .replace('\\', "/")
-                        .trim_start_matches('/')
-                );
-                match read_baked_resource(resources, &path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        let message =
-                            format!("failed to read {path}: {error}; using real-time reverb");
-                        log::warn!("запечённая акустика недоступна: {message}");
-                        self.keep_warning(message);
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-        self.handle.set_acoustic_baked_data(bytes);
+        // The answer of a read for the previous world is dropped together with the read.
+        self.sidecar = self
+            .resources
+            .clone()
+            .zip(crate::acoustic_bake::acoustic_bake_sidecar_path(Path::new(
+                world.source_label(),
+            )))
+            .map(|(resources, path)| {
+                let path = path.to_string_lossy().replace('\\', "/");
+                SidecarLoad::new(resources, format!("/{}", path.trim_start_matches('/')))
+            });
+        self.poll_sidecar();
     }
 
-    fn sync_zones(&mut self, world: &World, listener: Option<[f32; 3]>, elapsed: Duration) {
+    /// Collects the bake when it is ready. Until then, and after a failure, reverb is simulated
+    /// in real time.
+    fn poll_sidecar(&mut self) {
+        let Some(mut load) = self.sidecar.take() else {
+            return;
+        };
+        if !self.handle.acoustics_running() {
+            return;
+        }
+        match load.poll(self.zone_time) {
+            Progress::Pending => self.sidecar = Some(load),
+            Progress::Done(Some(bytes)) => self.handle.set_acoustic_baked_data(bytes),
+            Progress::Done(None) => {}
+            Progress::Failed { message, last } => {
+                if load.first_failure() {
+                    let message = format!(
+                        "failed to read {}: {message}; using real-time reverb",
+                        load.path()
+                    );
+                    log::warn!("запечённая акустика недоступна: {message}");
+                    self.keep_warning(message);
+                }
+                if !last {
+                    self.sidecar = Some(load);
+                }
+            }
+        }
+    }
+
+    fn sync_zones(&mut self, world: &World, listener: Option<WorldPosition>, elapsed: Duration) {
         self.zone_time = self.zone_time.max(elapsed);
         let now = self.zone_time.as_secs_f64();
         let mut seen = HashSet::new();
@@ -776,16 +763,7 @@ impl AudioBridge {
                 state.was_active = was_active;
             }
 
-            let transform = world.world_matrix(object.handle).map(|matrix| {
-                (
-                    [
-                        matrix.x_axis.truncate().to_array(),
-                        matrix.y_axis.truncate().to_array(),
-                        matrix.z_axis.truncate().to_array(),
-                    ],
-                    matrix.w_axis.truncate().to_array(),
-                )
-            });
+            let transform = AcousticPlacement::of(world, object.handle);
             let location = if world.active_in_hierarchy(object.handle) == Some(true) {
                 listener
                     .zip(transform)
@@ -851,8 +829,7 @@ impl AudioBridge {
                             }
                             let mut point = sample_point(&component.shape, &mut self.zone_rng);
                             point[1] += rule.height;
-                            let position = local_to_world(transform, point);
-                            if finite_point(position) {
+                            if let Some(position) = local_to_world(transform, point) {
                                 scatter.push((rule.event.as_str().to_owned(), position));
                                 voice_budget -= 1;
                             }
@@ -894,7 +871,7 @@ impl AudioBridge {
         }
 
         for (voice, position) in move_emitters {
-            self.handle.set_emitter(voice, position);
+            self.handle.set_emitter_exact(voice, position);
         }
         for (object, voice) in stop {
             if self.stop_voice(voice, "остановка звуковой зоны") {
@@ -948,7 +925,7 @@ impl AudioBridge {
         &mut self,
         voice: VoiceId,
         path: &str,
-        position: [f32; 3],
+        position: WorldPosition,
         looping: bool,
     ) -> Result<(), AudioError> {
         if is_sound_event_path(path) {
@@ -974,7 +951,7 @@ impl AudioBridge {
                 mix_error,
             )
         } else {
-            self.handle.play_at(
+            self.handle.play_at_exact(
                 voice,
                 path,
                 PlayRequest {
@@ -998,7 +975,9 @@ impl AudioBridge {
     /// Последняя позиция излучателя, переданная звуковому потоку. Нужна отладке и тестам Play,
     /// которые не должны зависеть от момента обработки команд потоком.
     pub fn emitter_of(&self, object: ObjectHandle) -> Option<[f32; 3]> {
-        self.emitters.get(&object).copied()
+        self.emitters
+            .get(&object)
+            .map(|position| offset_from(*position, origin_of_world()))
     }
 
     fn poll_events(&mut self) {
@@ -1054,7 +1033,7 @@ fn source_position(
     world: &World,
     object: ObjectHandle,
     audio: &AudioSourceComponent,
-) -> Option<[f32; 3]> {
+) -> Option<WorldPosition> {
     if audio.spatial_blend <= 0.0 {
         return None;
     }
@@ -1111,38 +1090,48 @@ fn is_sound_event_path(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(SOUND_EVENT_EXTENSION))
 }
 
-/// Позиция объекта по последней мировой матрице; `None`, если матрицы нет или она не конечна.
-fn world_position(world: &World, object: ObjectHandle) -> Option<[f32; 3]> {
+/// Точная позиция объекта по последнему пересчёту мира; `None`, если матрицы нет, она не конечна
+/// или позиция за краем мира.
+fn world_position(world: &World, object: ObjectHandle) -> Option<WorldPosition> {
     let position = world.world_matrix(object)?.w_axis.truncate();
-    position.is_finite().then(|| position.to_array())
+    world
+        .exact_world_position(object)
+        .or_else(|| WorldPosition::from_meters(position.to_array().map(f64::from)))
 }
 
-type ZoneTransform = ([[f32; 3]; 3], [f32; 3]);
-
-fn listener_position(world: &World) -> Option<[f32; 3]> {
+fn listener_position(world: &World) -> Option<WorldPosition> {
     world_position(world, world.active_camera())
 }
 
+/// Ближайшая к слушателю точка зоны и расстояние до неё. Счёт идёт относительно зоны, поэтому
+/// не зависит от её удаления от начала мира.
 fn zone_location(
-    transform: ZoneTransform,
-    listener: [f32; 3],
+    zone_transform: AcousticPlacement,
+    listener: WorldPosition,
     zone: &AudioZoneComponent,
-) -> Option<([f32; 3], f32)> {
-    let local_listener = world_to_local(transform, listener);
-    let closest_world = zone_closest_point_world(
+) -> Option<(WorldPosition, f32)> {
+    let relative = offset_from(listener, zone_transform.position);
+    let closest = zone_closest_point_world(
         &zone.shape,
-        transform.0,
-        transform.1,
-        listener,
-        local_listener,
+        zone_transform.basis,
+        [0.0; 3],
+        relative,
+        world_to_local(zone_transform.basis, relative),
     );
-    let distance = distance(listener, closest_world);
-    (distance.is_finite() && finite_point(closest_world)).then_some((closest_world, distance))
+    let distance = distance(relative, closest);
+    if !distance.is_finite() {
+        return None;
+    }
+    // Внутри зоны излучатель — сам слушатель: округление дало бы ложное направление.
+    let emitter = if closest == relative {
+        listener
+    } else {
+        zone_transform.position.translated(closest.map(f64::from))?
+    };
+    Some((emitter, distance))
 }
 
-fn world_to_local(transform: ZoneTransform, point: [f32; 3]) -> Option<[f32; 3]> {
-    let (basis, origin) = transform;
-    let relative = sub(point, origin);
+fn world_to_local(basis: [[f32; 3]; 3], relative: [f32; 3]) -> Option<[f32; 3]> {
     let bc = cross(basis[1], basis[2]);
     let ca = cross(basis[2], basis[0]);
     let ab = cross(basis[0], basis[1]);
@@ -1158,14 +1147,13 @@ fn world_to_local(transform: ZoneTransform, point: [f32; 3]) -> Option<[f32; 3]>
     finite_point(local).then_some(local)
 }
 
-fn local_to_world(transform: ZoneTransform, point: [f32; 3]) -> [f32; 3] {
-    let (basis, origin) = transform;
-    std::array::from_fn(|index| {
-        origin[index]
-            + basis[0][index] * point[0]
-            + basis[1][index] * point[1]
-            + basis[2][index] * point[2]
-    })
+fn local_to_world(transform: AcousticPlacement, point: [f32; 3]) -> Option<WorldPosition> {
+    let basis = transform.basis;
+    transform.position.translated(std::array::from_fn(|index| {
+        f64::from(basis[0][index]) * f64::from(point[0])
+            + f64::from(basis[1][index]) * f64::from(point[1])
+            + f64::from(basis[2][index]) * f64::from(point[2])
+    }))
 }
 
 fn distance(left: [f32; 3], right: [f32; 3]) -> f32 {

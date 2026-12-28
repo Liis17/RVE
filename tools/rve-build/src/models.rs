@@ -1,6 +1,7 @@
 use crate::error::BuildError;
+use crate::navigation::navigation_cache_dir;
 use crate::temporary::TempDir;
-use engine_assets::{Assets, PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION};
+use engine_assets::{Assets, ModelSource, PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION};
 use engine_files::VirtualPath;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -17,7 +18,9 @@ pub(crate) const MODEL_CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 const STALE_CACHE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 const UFBX_VERSION: &str = "0.11.5";
 const MIKKTSPACE_VERSION: &str = "1.0.0";
-const CACHE_KEY_CONTEXT: &str = "RVE rve-build prepared model cache key v1";
+const GLTF_VERSION: &str = "1.4.1";
+const ZUNE_JPEG_VERSION: &str = "0.5.15";
+const CACHE_KEY_CONTEXT: &str = "RVE rve-build prepared model cache key v2";
 const MAX_CACHE_RECORD_BYTES: u64 = (PREBUILT_MODEL_MAX_BYTES + CACHE_HEADER_BYTES) as u64;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -78,12 +81,16 @@ impl ModelPreparer {
         &mut self,
         assets: &Assets,
         path: &VirtualPath,
-        fbx_bytes: &[u8],
+        source_bytes: Vec<u8>,
     ) -> Result<Vec<u8>, BuildError> {
         let asset_path = format!("/{path}");
+        // Снимок включает внешние буферы и JPEG glTF: ключ кеша и преобразование видят одни байты.
+        let source = assets
+            .model_source_from_bytes(&asset_path, source_bytes)
+            .map_err(|error| BuildError::input(format!("модель {asset_path}: {error}")))?;
         let (bytes, _) = match &mut self.cache {
-            Some(cache) => cache.prepare(assets, &asset_path, fbx_bytes)?,
-            None => (convert(assets, &asset_path, fbx_bytes)?, CacheOutcome::Miss),
+            Some(cache) => cache.prepare(assets, &source)?,
+            None => (convert(assets, &source)?, CacheOutcome::Miss),
         };
 
         if self.mode == ModelPreparationMode::Build {
@@ -155,7 +162,16 @@ pub(crate) fn prune_audio_cache(project_dir: &Path, max_bytes: u64) -> io::Resul
     )
 }
 
-fn prune_cache_at(
+pub(crate) fn prune_navigation_cache(project_dir: &Path, max_bytes: u64) -> io::Result<()> {
+    prune_cache_at(
+        &navigation_cache_dir(project_dir),
+        engine_nav_scene::NAV_EXTENSION,
+        max_bytes,
+        |path| fs::remove_file(path),
+    )
+}
+
+pub(crate) fn prune_cache_at(
     root: &Path,
     cache_extension: &str,
     max_bytes: u64,
@@ -272,20 +288,19 @@ impl ModelCache {
     fn prepare(
         &mut self,
         assets: &Assets,
-        asset_path: &str,
-        fbx_bytes: &[u8],
+        source: &ModelSource,
     ) -> Result<(Vec<u8>, CacheOutcome), BuildError> {
-        let key = cache_key(asset_path, fbx_bytes);
+        let key = cache_key(source);
         let path = self.entry_path(&key);
-        let outcome = match self.read_entry(&path, &key, assets, asset_path) {
+        let outcome = match self.read_entry(&path, &key, assets, source.path()) {
             CacheRead::Hit(bytes) => return Ok((bytes, CacheOutcome::Hit)),
             CacheRead::Miss => CacheOutcome::Miss,
             CacheRead::Rejected => CacheOutcome::Rejected,
         };
-        let bytes = convert(assets, asset_path, fbx_bytes)?;
+        let bytes = convert(assets, source)?;
         if self.writable
             && !self.write_disabled
-            && let Err(error) = self.write_entry(&path, &key, &bytes)
+            && let Err(error) = write_entry(&path, &key, &bytes)
         {
             self.warn_unavailable(&error);
             self.write_disabled = true;
@@ -320,45 +335,6 @@ impl ModelCache {
         }
     }
 
-    fn write_entry(&mut self, path: &Path, key: &[u8; 32], payload: &[u8]) -> io::Result<()> {
-        if payload.len() > PREBUILT_MODEL_MAX_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "готовая модель превышает предел 256 MiB",
-            ));
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("путь кеша без родительского каталога"))?;
-        fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(
-            ".{}.tmp-{}-{}",
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("model"),
-            std::process::id(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            file.write_all(CACHE_MAGIC)?;
-            file.write_all(&CACHE_SCHEMA_VERSION.to_le_bytes())?;
-            file.write_all(key)?;
-            file.write_all(&(payload.len() as u64).to_le_bytes())?;
-            file.write_all(blake3::hash(payload).as_bytes())?;
-            file.write_all(payload)?;
-            file.sync_all()?;
-            fs::rename(&temp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
-    }
-
     fn entry_path(&self, key: &[u8; 32]) -> PathBuf {
         let hex = blake3::Hash::from_bytes(*key).to_hex().to_string();
         self.root.join(&hex[..2]).join(format!("{hex}.rvemodel"))
@@ -375,9 +351,10 @@ impl ModelCache {
     }
 }
 
-fn convert(assets: &Assets, asset_path: &str, fbx_bytes: &[u8]) -> Result<Vec<u8>, BuildError> {
+fn convert(assets: &Assets, source: &ModelSource) -> Result<Vec<u8>, BuildError> {
+    let asset_path = source.path();
     let bytes = assets
-        .convert_model_from_bytes(asset_path, fbx_bytes)
+        .convert_model_source(source)
         .map_err(|error| BuildError::input(format!("модель {asset_path}: {error}")))?;
     if bytes.len() > PREBUILT_MODEL_MAX_BYTES {
         return Err(BuildError::input(format!(
@@ -387,19 +364,23 @@ fn convert(assets: &Assets, asset_path: &str, fbx_bytes: &[u8]) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn cache_key(asset_path: &str, fbx_bytes: &[u8]) -> [u8; 32] {
+fn cache_key(source: &ModelSource) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(CACHE_KEY_CONTEXT);
     hash_field(&mut hasher, &CACHE_SCHEMA_VERSION.to_le_bytes());
     hash_field(&mut hasher, &PREBUILT_MODEL_VERSION.to_le_bytes());
     hash_field(&mut hasher, converter_revision().as_bytes());
-    hash_field(&mut hasher, asset_path.as_bytes());
-    hash_field(&mut hasher, fbx_bytes);
+    hash_field(&mut hasher, source.path().as_bytes());
+    hash_field(&mut hasher, source.bytes());
+    for (path, bytes) in source.files() {
+        hash_field(&mut hasher, path.as_bytes());
+        hash_field(&mut hasher, bytes);
+    }
     *hasher.finalize().as_bytes()
 }
 
 fn converter_revision() -> String {
     format!(
-        "engine-assets-{};ufbx-{UFBX_VERSION};bevy_mikktspace-{MIKKTSPACE_VERSION}",
+        "engine-assets-{};meshopt-0.7.0;ufbx-{UFBX_VERSION};bevy_mikktspace-{MIKKTSPACE_VERSION};gltf-{GLTF_VERSION};zune-jpeg-{ZUNE_JPEG_VERSION}",
         engine_assets::VERSION
     )
 }
@@ -409,7 +390,46 @@ fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn read_cache_record(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn write_entry(path: &Path, key: &[u8; 32], payload: &[u8]) -> io::Result<()> {
+    if payload.len() > PREBUILT_MODEL_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "готовая модель превышает предел 256 MiB",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("путь кеша без родительского каталога"))?;
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model"),
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(CACHE_MAGIC)?;
+        file.write_all(&CACHE_SCHEMA_VERSION.to_le_bytes())?;
+        file.write_all(key)?;
+        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(blake3::hash(payload).as_bytes())?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub(crate) fn read_cache_record(path: &Path) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
     let length = file.metadata()?.len();
     if length > MAX_CACHE_RECORD_BYTES {
@@ -441,7 +461,7 @@ fn read_cache_record(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_cache_record(mut record: Vec<u8>, key: &[u8; 32]) -> Option<Vec<u8>> {
+pub(crate) fn decode_cache_record(mut record: Vec<u8>, key: &[u8; 32]) -> Option<Vec<u8>> {
     if record.len() < CACHE_HEADER_BYTES || &record[..8] != CACHE_MAGIC {
         return None;
     }
@@ -494,30 +514,108 @@ fn is_hex_name(name: &str, length: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_SCHEMA_VERSION, MIKKTSPACE_VERSION, ModelCache,
-        STALE_CACHE_TEMP_AGE, UFBX_VERSION, cache_key, decode_cache_record, is_cache_temp_filename,
-        model_cache_dir, prune_audio_cache, prune_cache_at, prune_model_cache,
+        CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_SCHEMA_VERSION, GLTF_VERSION, MIKKTSPACE_VERSION,
+        ModelCache, STALE_CACHE_TEMP_AGE, UFBX_VERSION, ZUNE_JPEG_VERSION, cache_key,
+        decode_cache_record, is_cache_temp_filename, model_cache_dir, prune_audio_cache,
+        prune_cache_at, prune_model_cache,
     };
-    use engine_assets::{Assets, PREBUILT_MODEL_MAX_BYTES};
+    use engine_assets::{Assets, ModelSource, PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION};
     use std::fs::{self, OpenOptions};
     use std::time::{Duration, SystemTime};
 
     const FIXTURE: &[u8] =
         include_bytes!("../../../engine/engine-assets/tests/fixtures/skin_chain.fbx");
 
+    fn fbx(assets: &Assets, bytes: &[u8]) -> ModelSource {
+        assets
+            .model_source_from_bytes("/models/skin.fbx", bytes.to_vec())
+            .unwrap()
+    }
+
+    #[test]
+    fn sidecar_changes_invalidate_the_snapshot_and_release_matches_loose() {
+        let root = temp_dir("rve-model-lods");
+        let assets = Assets::new(root.path());
+        let path = root.path().join("skin.fbx");
+        fs::write(&path, FIXTURE).unwrap();
+        let read = || assets.read_model_source("/skin.fbx").unwrap();
+        let plain = read();
+        let settings = root.path().join("skin.fbx.lod.toml");
+        fs::write(
+            &settings,
+            "levels=[{screen_size=0.5,ratio=0.5,max_error=1.0}]",
+        )
+        .unwrap();
+        let configured = read();
+        assert_ne!(cache_key(&plain), cache_key(&configured));
+        let loose = assets.load_model("/skin.fbx").unwrap();
+        fs::write(settings, "levels=[]").unwrap();
+        assert_ne!(cache_key(&configured), cache_key(&read()));
+        assert!(assets.load_model("/skin.fbx").is_err());
+        fs::write(path, assets.convert_model_source(&configured).unwrap()).unwrap();
+        let release = assets.load_model("/skin.fbx").unwrap();
+        assert_eq!(loose.lods, release.lods);
+        assert_eq!(loose.meshes, release.meshes);
+    }
+
+    #[test]
+    fn release_preserves_a_reduced_grid_lod_without_the_sidecar() {
+        let root = temp_dir("rve-grid-lod");
+        let assets = Assets::new(root.path());
+        let path = root.path().join("grid.fbx");
+        let settings = root.path().join("grid.fbx.lod.toml");
+        fs::write(
+            &path,
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension: { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+GlobalSettings: { Version: 1000 }
+Objects: {
+ Geometry: 1000, "Geometry::Grid", "Mesh" {
+  Vertices: *27 { a: 0,0,0, 1,0,0, 2,0,0, 0,1,0, 1,1,0, 2,1,0, 0,2,0, 1,2,0, 2,2,0 }
+  PolygonVertexIndex: *16 { a: 0,1,4,-4, 1,2,5,-5, 3,4,7,-7, 4,5,8,-8 }
+  GeometryVersion: 124
+ }
+ Model: 2000, "Model::Grid", "Mesh" { Version: 232 }
+}
+Connections: {
+ C: "OO",1000,2000
+ C: "OO",2000,0
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &settings,
+            "levels=[{screen_size=0.5,ratio=0.5,max_error=1.0}]",
+        )
+        .unwrap();
+        let loose = assets.load_model("/grid.fbx").unwrap();
+        assert_eq!(loose.lods.len(), 1);
+        let indices = &loose.lods[0].parts[0];
+        assert!(!indices.is_empty() && indices.len() < loose.meshes[0].indices.len());
+
+        let bytes = assets.convert_model("/grid.fbx").unwrap();
+        fs::remove_file(settings).unwrap();
+        fs::write(path, bytes).unwrap();
+        let release = assets.load_model("/grid.fbx").unwrap();
+        assert_eq!(release.lods, loose.lods);
+    }
+
     #[test]
     fn cache_key_tracks_path_and_fbx_bytes() {
-        assert_eq!(
-            cache_key("/models/a.fbx", FIXTURE),
-            cache_key("/models/a.fbx", FIXTURE)
-        );
+        let assets = Assets::new("unused");
+        let key = |path: &str, bytes: &[u8]| {
+            cache_key(
+                &assets
+                    .model_source_from_bytes(path, bytes.to_vec())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(key("/models/a.fbx", FIXTURE), key("/models/a.fbx", FIXTURE));
+        assert_ne!(key("/models/a.fbx", FIXTURE), key("/models/b.fbx", FIXTURE));
         assert_ne!(
-            cache_key("/models/a.fbx", FIXTURE),
-            cache_key("/models/b.fbx", FIXTURE)
-        );
-        assert_ne!(
-            cache_key("/models/a.fbx", FIXTURE),
-            cache_key("/models/a.fbx", b"changed")
+            key("/models/a.fbx", FIXTURE),
+            key("/models/a.fbx", b"changed")
         );
     }
 
@@ -526,17 +624,16 @@ mod tests {
         let root = temp_dir("rve-model-cache-test");
         let assets = Assets::new(root.path());
         let mut cache = ModelCache::new(model_cache_dir(root.path()), true);
-        let (first, first_outcome) = cache.prepare(&assets, "/models/skin.fbx", FIXTURE).unwrap();
+        let (first, first_outcome) = cache.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
         assert_eq!(first_outcome, super::CacheOutcome::Miss);
-        let (second, second_outcome) = cache.prepare(&assets, "/models/skin.fbx", FIXTURE).unwrap();
+        let (second, second_outcome) = cache.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
         assert_eq!(second_outcome, super::CacheOutcome::Hit);
         assert_eq!(second, first);
 
-        let key = cache_key("/models/skin.fbx", FIXTURE);
+        let key = cache_key(&fbx(&assets, FIXTURE));
         let entry = cache.entry_path(&key);
         fs::write(&entry, b"corrupt").unwrap();
-        let (repaired, repaired_outcome) =
-            cache.prepare(&assets, "/models/skin.fbx", FIXTURE).unwrap();
+        let (repaired, repaired_outcome) = cache.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
         assert_eq!(repaired_outcome, super::CacheOutcome::Rejected);
         assert_eq!(repaired, first);
         let bytes = fs::read(&entry).unwrap();
@@ -548,16 +645,105 @@ mod tests {
         let mut foreign = fs::read(&entry).unwrap();
         foreign[12] ^= 0x80;
         fs::write(&entry, foreign).unwrap();
-        let (_, foreign_outcome) = cache.prepare(&assets, "/models/skin.fbx", FIXTURE).unwrap();
+        let (_, foreign_outcome) = cache.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
         assert_eq!(foreign_outcome, super::CacheOutcome::Rejected);
         assert!(fs::read(&entry).unwrap().starts_with(CACHE_MAGIC));
 
         let mut changed = FIXTURE.to_vec();
         changed.push(b'\n');
-        let (_, changed_outcome) = cache
-            .prepare(&assets, "/models/skin.fbx", &changed)
-            .unwrap();
+        let (_, changed_outcome) = cache.prepare(&assets, &fbx(&assets, &changed)).unwrap();
         assert_eq!(changed_outcome, super::CacheOutcome::Miss);
+    }
+
+    /// Треугольник: позиции в `mesh.bin`, base color — внешний файл `texture`.
+    fn write_gltf(root: &std::path::Path, texture: &str) {
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"mesh.bin","byteLength":60}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":24}}],
+            "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}}],
+            "images":[{{"uri":"{texture}"}}],"textures":[{{"source":0}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"material":0}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}]}}"#
+        );
+        fs::write(root.join("model.gltf"), json).unwrap();
+        fs::write(root.join("mesh.bin"), triangle(1.0)).unwrap();
+    }
+
+    fn triangle(size: f32) -> Vec<u8> {
+        [
+            0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+        ]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect()
+    }
+
+    #[test]
+    fn gltf_cache_follows_buffers_and_jpeg_but_not_external_png() {
+        let root = temp_dir("rve-model-cache-gltf");
+        let assets = Assets::new(root.path());
+        let mut cache = ModelCache::new(model_cache_dir(root.path()), true);
+        let jpeg = include_bytes!("../../../engine/engine-assets/tests/fixtures/gltf/gradient.jpg");
+        let mut prepare = || {
+            let source = assets.read_model_source("/model.gltf").unwrap();
+            let paths: Vec<String> = source.files().map(|(path, _)| path.to_owned()).collect();
+            let (bytes, outcome) = cache.prepare(&assets, &source).unwrap();
+            (paths, bytes, outcome)
+        };
+
+        write_gltf(root.path(), "color.jpg");
+        fs::write(root.path().join("color.jpg"), jpeg).unwrap();
+        let (paths, first, outcome) = prepare();
+        assert_eq!(paths, ["/color.jpg", "/mesh.bin"]);
+        assert_eq!(outcome, super::CacheOutcome::Miss);
+        assert_eq!(prepare().2, super::CacheOutcome::Hit);
+
+        fs::write(root.path().join("mesh.bin"), triangle(2.0)).unwrap();
+        let (_, resized, outcome) = prepare();
+        assert_eq!(outcome, super::CacheOutcome::Miss);
+        assert_ne!(resized, first);
+
+        // Данные после EOI декодер пропускает, но ключ обязан заметить любую правку файла.
+        let mut edited = jpeg.to_vec();
+        edited.push(0);
+        fs::write(root.path().join("color.jpg"), edited).unwrap();
+        assert_eq!(prepare().2, super::CacheOutcome::Miss);
+
+        // Внешний PNG хранится ссылкой: его правка не меняет готовую модель.
+        write_gltf(root.path(), "color.png");
+        fs::write(root.path().join("color.png"), b"first").unwrap();
+        let (paths, _, outcome) = prepare();
+        assert_eq!(paths, ["/mesh.bin"]);
+        assert_eq!(outcome, super::CacheOutcome::Miss);
+        fs::write(root.path().join("color.png"), b"second").unwrap();
+        assert_eq!(prepare().2, super::CacheOutcome::Hit);
+    }
+
+    #[test]
+    fn entry_with_an_old_model_version_is_rejected_and_rebuilt() {
+        let root = temp_dir("rve-model-cache-old-version");
+        let assets = Assets::new(root.path());
+        let mut cache = ModelCache::new(model_cache_dir(root.path()), true);
+        let source = fbx(&assets, FIXTURE);
+        let (current, _) = cache.prepare(&assets, &source).unwrap();
+        let key = cache_key(&source);
+        let entry = cache.entry_path(&key);
+        for version in [PREBUILT_MODEL_VERSION - 1, PREBUILT_MODEL_VERSION + 1] {
+            let mut other = current.clone();
+            other[8..12].copy_from_slice(&version.to_le_bytes());
+            super::write_entry(&entry, &key, &other).unwrap();
+            let (rebuilt, outcome) = cache.prepare(&assets, &source).unwrap();
+            assert_eq!(outcome, super::CacheOutcome::Rejected);
+            assert_eq!(rebuilt, current);
+            assert_eq!(
+                cache.prepare(&assets, &source).unwrap().1,
+                super::CacheOutcome::Hit
+            );
+        }
     }
 
     #[test]
@@ -566,28 +752,22 @@ mod tests {
         let assets = Assets::new(cold_root.path());
         let cache_root = model_cache_dir(cold_root.path());
         let mut readonly = ModelCache::new(cache_root.clone(), false);
-        let (_, outcome) = readonly
-            .prepare(&assets, "/models/skin.fbx", FIXTURE)
-            .unwrap();
+        let (_, outcome) = readonly.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
         assert_eq!(outcome, super::CacheOutcome::Miss);
         assert!(!cache_root.exists());
 
         let warm_root = temp_dir("rve-model-cache-readonly-rejected");
         let assets = Assets::new(warm_root.path());
         let mut writer = ModelCache::new(model_cache_dir(warm_root.path()), true);
-        writer
-            .prepare(&assets, "/models/skin.fbx", FIXTURE)
-            .unwrap();
-        let key = cache_key("/models/skin.fbx", FIXTURE);
+        writer.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
+        let key = cache_key(&fbx(&assets, FIXTURE));
         let entry = writer.entry_path(&key);
         fs::write(&entry, b"corrupt entry").unwrap();
         let before = fs::read(&entry).unwrap();
         let modified = fs::metadata(&entry).unwrap().modified().unwrap();
 
         let mut readonly = ModelCache::new(model_cache_dir(warm_root.path()), false);
-        let (_, outcome) = readonly
-            .prepare(&assets, "/models/skin.fbx", FIXTURE)
-            .unwrap();
+        let (_, outcome) = readonly.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
         assert_eq!(outcome, super::CacheOutcome::Rejected);
         assert_eq!(fs::read(&entry).unwrap(), before);
         assert_eq!(fs::metadata(&entry).unwrap().modified().unwrap(), modified);
@@ -602,7 +782,7 @@ mod tests {
         let assets = Assets::new(root.path());
         let mut cache = ModelCache::new(cache_path, true);
 
-        let (bytes, outcome) = cache.prepare(&assets, "/models/skin.fbx", FIXTURE).unwrap();
+        let (bytes, outcome) = cache.prepare(&assets, &fbx(&assets, FIXTURE)).unwrap();
         assert_eq!(outcome, super::CacheOutcome::Miss);
         assert!(engine_assets::is_prebuilt_model(&bytes));
     }
@@ -762,8 +942,16 @@ mod tests {
         assert!(
             super::converter_revision().contains(&format!("bevy_mikktspace-{MIKKTSPACE_VERSION}"))
         );
+        assert!(
+            super::converter_revision()
+                .contains(&format!("meshopt-{}", locked_version(lock, "meshopt")))
+        );
         assert_eq!(locked_version(lock, "ufbx"), UFBX_VERSION);
+        assert!(super::converter_revision().contains(&format!("gltf-{GLTF_VERSION}")));
+        assert!(super::converter_revision().contains(&format!("zune-jpeg-{ZUNE_JPEG_VERSION}")));
         assert_eq!(locked_version(lock, "bevy_mikktspace"), MIKKTSPACE_VERSION);
+        assert_eq!(locked_version(lock, "gltf"), GLTF_VERSION);
+        assert_eq!(locked_version(lock, "zune-jpeg"), ZUNE_JPEG_VERSION);
     }
 
     fn locked_version<'a>(lock: &'a str, name: &str) -> &'a str {

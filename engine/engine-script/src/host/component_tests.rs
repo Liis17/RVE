@@ -234,7 +234,7 @@ return Script
     let group = tower.lod_group.clone().unwrap();
     assert_eq!(
         (group.levels[0].distance, group.cull_distance),
-        (20.0, Some(80.0))
+        (Some(20.0), Some(80.0))
     );
 
     let speaker = world.object(world.handle("speaker").unwrap()).unwrap();
@@ -289,6 +289,34 @@ return Script
     assert_eq!(
         world.object(lamp).unwrap().point_light.unwrap().intensity,
         1.0
+    );
+}
+
+#[test]
+fn screen_size_lod_group_reads_as_nil_and_refuses_distances() {
+    let scene = SCENE
+        .replace(
+            "[objects.lod_group]\ncull_distance = 50.0",
+            "[objects.lod_group]\nmode = \"screen_size\"",
+        )
+        .replace("distance = 10.0", "screen_size = 0.5");
+    let world_document = SceneDocument::parse("test.rvescene", &scene).unwrap();
+    let mut world = World::from_document(&world_document).unwrap();
+    let source = r#"
+local Script = {}
+function Script:on_update()
+  assert(rve.find("tower"):get_lod() == nil)
+  rve.find("tower"):set_lod_distances({ 20.0 }, nil)
+end
+return Script
+"#;
+    let sources = BTreeMap::from([("driver.lua".to_owned(), source.to_owned())]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    run_once(&mut world, &mut host);
+    let errors = errors(&mut host);
+    assert!(
+        errors.iter().any(|error| error.contains("screen_size")),
+        "{errors:?}"
     );
 }
 

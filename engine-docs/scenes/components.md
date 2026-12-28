@@ -15,6 +15,7 @@ Select the initial viewpoint independently of object activity. See [rendering](.
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `settings` | path | absent | .camerasettings projection and view |
+| `far` | number | inherited | [Far clipping distance](../rendering/cameras.md) in scene units. Must be finite and greater than the effective near plane |
 | `post_process` | path | absent | .postprocess effects |
 | `active` | bool | false | Select exactly one if multiple cameras exist |
 | `cursor` | table | {} | Startup cursor policy |
@@ -32,6 +33,7 @@ Select the initial viewpoint independently of object activity. See [rendering](.
 
 ```toml
 [objects.camera]
+far = 250.0
 active = true
 [objects.camera.cursor]
 hide_on_start = true
@@ -143,7 +145,7 @@ Prepare [models and textures](assets.md) before assignment. See [rendering](../r
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `model` | path | required | FBX geometry |
+| `model` | path | required | [FBX, glTF](assets.md#models) or [tree model](../rendering/trees.md) |
 | `texture` | path | absent | PNG base color |
 | `materials` | paths | [] | One per part in import order, empty string retains slot |
 | `material` | table | absent | Override individual properties |
@@ -179,15 +181,25 @@ roughness = 0.6
 
 ### `lod_group`
 
-The base mesh covers near views. Switching uses 10% hysteresis. See [rendering](../rendering/README.md).
+The base mesh covers near views and `levels` replace it one after another as the object gets smaller. Returning to a finer level needs a 10% margin past the threshold, so an object on a boundary does not flicker. See [rendering](../rendering/README.md).
+
+`mode` selects the metric:
+
+- `distance` compares the distance from the camera to the object position, divided by the largest world scale and corrected for the field of view. A threshold is the distance for an object of scale 1 and a 45 degree camera.
+- `screen_size` compares the size of the base model on screen: `radius / (distance × tan(fov / 2))`. The sphere surrounds the bounding box of the base model, `distance` goes to the center of the sphere and `fov` is the narrower field of view. The value is the fraction of the narrower viewport side that the sphere covers, so 0.5 means half of the view. The model pivot does not matter. A camera inside the sphere always sees the base mesh.
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
+| `mode` | string | `distance` | `distance` or `screen_size` |
 | `levels` | tables | required | 1–6 increasingly distant models |
-| `levels.model` | path | required | Replacement FBX |
-| `levels.distance` | number | required | Positive strictly increasing threshold |
+| `levels.model` | path | required | Replacement FBX, glTF or [tree model](../rendering/trees.md) |
+| `levels.distance` | number | required in `distance` mode | Positive strictly increasing threshold. The level starts at this distance |
+| `levels.screen_size` | number | required in `screen_size` mode | Positive strictly decreasing threshold. The level starts below this size |
 | `levels.texture` | path | absent | PNG replacement |
-| `cull_distance` | number | absent | Hide beyond this distance above final threshold |
+| `cull_distance` | number | absent | `distance` mode. Hide at this distance and beyond. Must exceed the last threshold |
+| `cull_screen_size` | number | absent | `screen_size` mode. Hide below this positive size. Must be less than the last threshold |
+
+Thresholds of the other mode are an error, and the scene does not load. The sphere uses the base model in its bind pose and does not follow animation. Scripts cannot read or change `screen_size` thresholds.
 
 ```toml
 [objects.mesh_renderer]
@@ -211,6 +223,20 @@ model = "/models/distant.fbx"
 distance = 60.0
 ```
 
+```toml
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+[objects.lod_group]
+mode = "screen_size"
+cull_screen_size = 0.01
+[[objects.lod_group.levels]]
+model = "/models/far.fbx"
+screen_size = 0.3
+[[objects.lod_group.levels]]
+model = "/models/distant.fbx"
+screen_size = 0.1
+```
+
 ### `terrain`
 
 Use a static root with identity rotation and scale. `parent`, `keep_on_load`, collider, rigid body and character controller are forbidden. Declare the terrain and optional physical material in `[[assets]]`. Invalid paths, undeclared resources or an invalid material reject loading. See [Terrain](terrain.md) and [Terrain collision](../physics/terrain-collision.md) for file formats, queries and limits.
@@ -218,6 +244,7 @@ Use a static root with identity rotation and scale. `parent`, `keep_on_load`, co
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `terrain` | path | required | Declared `.rveterrain` grid |
+| `stream_distance` | finite float > 0 | automatic | Full chunk radius in metres. Invalid values reject the scene. Values below eight times the resolved LOD base distance are raised to that minimum with a warning. See [Chunk streaming](terrain.md#chunk-streaming). |
 | `casts_shadow` | bool | true | Include in shadow pass |
 | `collides` | bool | true | One static collision body per chunk of an active object; omitted when true on save |
 | `physics_material` | path | absent | Declared `.rvephysmat`; all chunks use it. Without it: friction 0.5, bounciness 0 |
@@ -263,6 +290,7 @@ id = "ground"
 static = true
 [objects.terrain]
 terrain = "/Ground.rveterrain"
+stream_distance = 640.0
 collides = true
 physics_material = "/ground.rvephysmat"
 [[objects]]
@@ -283,7 +311,7 @@ Requires a non-static skinned mesh. See [Animation](animation.md) for nested fie
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `clips` | paths | [] | Additional FBX motions with distinct stems |
+| `clips` | paths | [] | Additional `.fbx`, `.gltf` or `.glb` motions with distinct stems |
 | `default_motion` | string | absent | Nonempty startup motion |
 | `play_on_start` | bool | true | Start automatically |
 | `looping` | bool | true | Repeat playback |
@@ -314,13 +342,16 @@ Pairs specify ordered minimum and maximum values. See [rendering](../rendering/R
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `capacity` | integer | 256 | 1–262144 additive or 1–65536 alpha particles |
+| `render_mode` | string | billboard | billboard draws camera-facing quads; mesh draws the model of the same object's `mesh_renderer`. Omitted when billboard. See [mesh particles](#mesh-particles) |
+| `casts_shadow` | bool | true | Shadows of mesh particles; billboards never cast shadows |
+| `capacity` | integer | 256 | 1–262144 additive or 1–65536 alpha particles; 1–4096 in mesh mode |
 | `blend` | string | additive | additive or alpha |
 | `seed` | u32 | 1 | Random sequence |
 | `shape` | table | point | Spawn geometry |
-| `shape.kind` | string | required | point, sphere, cone or box |
+| `shape.kind` | string | required | point, sphere, cone, box or segment |
 | `shape.radius` | number | required | Nonnegative for sphere and cone |
-| `shape.angle` | number | required | Cone half-angle 0–π/2 radians |
+| `shape.angle` | number | required | Cone or segment spread half-angle around +Y, 0–π/2 radians |
+| `shape.length` | number | required | Nonnegative segment length along local X, centred on the object |
 | `shape.half_extents` | vec3 | required | Nonnegative box half sizes |
 | `rate` | number | 10 | Nonnegative particles per second |
 | `wind_influence` | number | 0 | Finite scene wind multiplier, 0–4 inclusive; omitted when zero. Invalid values fail loading with the field name |
@@ -331,7 +362,7 @@ Pairs specify ordered minimum and maximum values. See [rendering](../rendering/R
 | `bursts.count` | u32 | required | Positive particle count |
 | `lifetime` | pair | [1,2] | Positive seconds |
 | `speed` | pair | [0,1] | Nonnegative initial speed |
-| `size` | pair | [0.1,0.2] | Nonnegative initial size |
+| `size` | pair | [0.1,0.2] | Nonnegative initial size: quad width in metres, or the model scale in mesh mode |
 | `rotation` | pair | [0,0] | Initial angle |
 | `angular_velocity` | pair | [0,0] | Spin rate |
 | `gravity` | vec3 | [0,0,0] | Acceleration |
@@ -364,6 +395,65 @@ looping = false
 bursts = [{time=0.0,count=40}]
 speed = [1.0,3.0]
 ```
+
+For a segment, the object scale has separate roles: `scale.x` multiplies the length and `scale.y` multiplies the speed. Rotation sets the direction of the line and of the spread cone. Other shapes keep scaling speed with the whole matrix.
+
+#### Mesh particles
+
+`render_mode = "mesh"` turns the emitter into a source of lit debris: blocks, shards or shell cases.
+
+- The model and materials come from `mesh_renderer` of the same object, including later `set_material` and `set_material_params` calls. The object does not draw the model itself; use a second object to show it. `set_visible(false)` hides the debris while the simulation continues. Destroying the object removes its debris at once.
+- The mode requires `mesh_renderer` and rejects `animator` and `lod_group` on the same object. A skinned model is drawn in its bind pose.
+- Lit materials with the Opaque or Mask blend mode are supported. Parts with a Blend, custom shader or tree material are skipped with one warning per object and material.
+- `rotation` and `angular_velocity` turn each piece around its own random axis. The RGB part of `color_over_life` multiplies the base color. `size_over_life` scales the piece and is the way to make it disappear.
+- `blend`, `texture`, `flipbook`, `soft_distance` and the alpha part of `color_over_life` have no effect.
+- Pieces write depth and motion vectors, so they work with TAA and upscaling. Their shadows lag one simulation step behind.
+
+With `collision`, pieces bounce, lose spin through `friction` and freeze after contact at low speed until the end of their life. Collision uses the depth image of the camera that owns the simulation, so it has limits:
+
+- A piece in flight that is off screen or behind another object collides with nothing.
+- Pieces do not collide with each other or with physics bodies, and push nothing.
+- A piece is treated as a sphere of its smallest half extent: it does not settle on a face and can sink slightly into the ground.
+- A frozen piece stays in place when its support moves or disappears, including a moving character it landed on.
+- The result differs between clients and views. A server has no particles; do not base gameplay on them.
+
+Use models of tens to a few hundred triangles: automatic model LOD does not apply to pieces, they always use the full mesh. Every piece is drawn again for each shadow cascade and shadowed local light, so set `casts_shadow = false` for small crumbs.
+
+### `decal`
+
+Project a marking onto opaque meshes or terrain inside an oriented box. The box follows the object's full transform, including its parents. Projection points along local −Z. The top of the image faces local +Y.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `size` | vec3 | required | Full local width, height and depth. Each value must be positive |
+| `material` | path | required | Declared `.rvemat` using built-in Lit |
+| `order` | i32 | 0 | Higher values draw last. Ties use the full object ID in ascending order |
+| `layer_mask` | u32 | 4294967295 | Bit n enables receiver layer n. Zero disables projection |
+
+```toml
+[objects.decal]
+size = [1.0, 1.0, 0.1]
+material = "/materials/mark.rvemat"
+```
+
+```toml
+[objects.decal]
+size = [2.0, 0.5, 0.1]
+material = "/materials/stripe.rvemat"
+order = 2
+layer_mask = 5
+```
+
+The stripe example affects layers 0 and 2. To leave gaps in the stripe, use a base color texture with transparent pixels. The projector multiplies the texture RGB by `base_color` and blends the result into the receiver's albedo using texture alpha. Without a texture the color covers the whole box. The material's `texture_scales.base_color_texture` controls UV scale.
+
+Decals affect lighting and screen-space reflections. Only static projectors contribute to reflection probe captures. Masked and transparent surfaces, particles and separately rendered terrain foliage do not receive decals.
+
+- **Limits.** One receiver, a model part or a terrain patch, takes up to 16 projectors with up to 4 different textures. Projectors without a texture do not use a texture slot. The count includes every projector in view whose mask matches and whose box touches the receiver's bounds, so a floor made of one large mesh counts all the marks on it. Above either limit the receiver loses all its decals, and the log repeats a warning while this lasts.
+- **Depth.** The object sits at the center of the box, so half of `size.z` reaches to each side of the surface. Surfaces are not rejected by angle: a side face inside the box gets a stretched image, and a deep box can mark the back of a thin wall. Keep the depth just large enough for the bumps of the surface.
+- **Layers.** The mask tests the `layer` of the object that owns the mesh or terrain. Children do not inherit it. By default a decal also marks characters and debris inside its box.
+- **Temporary marks.** Do not set `static = true` on marks that appear and disappear. In a scene with reflection probes, adding, changing or removing a static projector captures all probes again.
+
+To place marks from a script, see [Leave a crack at the impact point](../physics/scripting.md#leave-a-crack-at-the-impact-point).
 
 ### `volumetric_fog`
 
@@ -433,6 +523,7 @@ Dynamic bodies require a root and exclude triangle meshes. Static objects allow 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `kind` | string | dynamic | dynamic, static or kinematic |
+| `ccd` | string | auto | [Continuous collision detection](../physics/simulation.md#continuous-collision-detection) accepts auto, off or on. Scene and prefab writers omit auto. |
 | `mass` | number | 1 | Positive body mass |
 | `linear_damping` | number | 0 | Nonnegative translation damping |
 | `angular_damping` | number | 0.05 | Nonnegative spin damping |
@@ -450,6 +541,131 @@ Dynamic bodies require a root and exclude triangle meshes. Static objects allow 
 mass = 8.0
 linear_damping = 0.1
 lock_rotation = true
+```
+
+### `joint`
+
+Requires a collider on this object and on the connected one, and a dynamic body on at least one of them. See [joints](../physics/joints.md) for the kinds and their behavior.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `kind` | string | fixed | fixed, ball_socket, hinge, distance or spring |
+| `connected` | object ID | absent | Second object. Absent anchors to the world |
+| `anchor` | vec3 | [0,0,0] | Local point of this object |
+| `connected_anchor` | vec3 | absent | Local point of the second object or a world position. Absent uses the starting place of `anchor` |
+| `axis` | vec3 | [0,1,0] | Nonzero local hinge axis |
+| `limits_deg` | pair | absent | Hinge range, −180 ≤ min ≤ max ≤ 180 |
+| `motor_speed_deg` | number | 0 | Signed hinge speed in degrees per second |
+| `motor_max_torque` | number | 0 | Nonnegative motor torque in N·m. Zero turns it off |
+| `min_distance` | number | 0 | Nonnegative, at most `max_distance`, in metres |
+| `max_distance` | number | 1 | Largest distance in metres |
+| `rest_length` | number | 1 | Nonnegative spring length in metres |
+| `stiffness` | number | 100 | Nonnegative spring stiffness in N/m |
+| `damping` | number | 1 | Nonnegative spring damping in N·s/m |
+| `collide_connected` | bool | false | Allow contacts between the two objects |
+| `break_force` | number | absent | Positive force in newtons that breaks the joint |
+| `break_torque` | number | absent | Positive torque in N·m that breaks the joint |
+
+```toml
+[objects.collider]
+[objects.rigid_body]
+[objects.joint]
+kind = "ball_socket"
+anchor = [0.0, 1.0, 0.0]
+```
+
+```toml
+[objects.collider]
+[objects.rigid_body]
+[objects.joint]
+kind = "hinge"
+connected = "post"
+anchor = [-0.5, 0.0, 0.0]
+limits_deg = [0.0, 100.0]
+break_force = 400.0
+```
+
+### `spline`
+
+Describe a curve for scripts in the local space of the object. See [splines](splines.md) for the kinds and queries.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `kind` | string | catmull_rom | linear, catmull_rom or bezier |
+| `closed` | bool | false | Join the last point to the first |
+| `points` | tables | [] | Up to 1024 entries with `position` and optional `in_tangent` and `out_tangent` vectors |
+
+```toml
+[objects.spline]
+points = [{ position = [0.0, 0.0, 0.0] }, { position = [4.0, 0.0, 0.0] }]
+```
+
+```toml
+[objects.spline]
+kind = "bezier"
+closed = true
+[[objects.spline.points]]
+position = [-2.0, 0.0, 0.0]
+in_tangent = [0.0, 0.0, 1.5]
+out_tangent = [0.0, 0.0, -1.5]
+[[objects.spline.points]]
+position = [2.0, 0.0, 0.0]
+in_tangent = [0.0, 0.0, -1.5]
+out_tangent = [0.0, 0.0, 1.5]
+```
+
+### `spline_mesh`
+
+Draw a flat strip along the `spline` of the same object, which is required. See [ribbons and trails](ribbons.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `material` | path | absent | Declared `.rvemat`. Absent gives white Lit |
+| `visible` | bool | true | Draw the strip |
+| `width` | number | 1.0 | Above 0, world metres |
+| `segment_length` | number | 0.25 | 0.02–10 metres between cross-sections |
+| `tile_length` | number | 1.0 | Metres per texture repeat, 0 stretches |
+| `color` | vec4 | [1,1,1,1] | Linear RGBA multiplier |
+
+```toml
+[objects.spline]
+points = [{ position = [0.0, 0.0, 0.0] }, { position = [4.0, 0.0, 0.0] }]
+[objects.spline_mesh]
+width = 2.0
+```
+
+### `trail_renderer`
+
+Draw a trail through contact points from a script or between two points of a blade. See [ribbons and trails](ribbons.md#trail-renderer-component) for every limit.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `source` | string | points | points or blade |
+| `blade_start`, `blade_end` | vec3 | [0,0,0], [0,1,0] | Local ends of the blade |
+| `material` | path | absent | Declared `.rvemat`. Absent gives white Lit |
+| `emitting` | bool | true | Accept new points |
+| `width` | number | 0.05 | Metres, for points |
+| `surface_offset` | number | 0.005 | Lift along the normal, for points |
+| `min_distance` | number | 0.05 | 0.001–10 metres between points |
+| `break_distance` | number | 2.0 | Longer jumps start a new section |
+| `lifetime` | number | 8.0 | Seconds |
+| `fade_time` | number | 2.0 | 0 to `lifetime` seconds |
+| `max_points` | integer | 256 | 2–1024 |
+| `tile_length` | number | 0.5 | Metres per texture repeat, 0 stretches |
+| `color` | vec4 | [1,1,1,1] | Linear RGBA multiplier |
+
+```toml
+[objects.trail_renderer]
+width = 0.04
+min_distance = 0.03
+```
+
+```toml
+[objects.trail_renderer]
+source = "blade"
+blade_end = [0.0, 1.2, 0.0]
+lifetime = 0.12
+fade_time = 0.1
 ```
 
 ### `character_controller`
@@ -743,6 +959,33 @@ shape = { kind = "sphere", radius = 0.2 }
 speed = [1.0, 3.0]
 gravity = [0.0, -3.0, 0.0]
 size_over_life = [{ time = 0.0, size = 1.0 }, { time = 1.0, size = 0.0 }]
+```
+
+### Debris along a line
+
+Declare `/models/block.fbx` in scene assets. A script places the object and emits a burst; see [a burst between two points](../rendering/scene-controls.md#a-burst-between-two-points).
+
+```toml
+[[objects]]
+id = "debris"
+[objects.transform]
+position = [0.0, 0.1, -5.0]
+[objects.mesh_renderer]
+model = "/models/block.fbx"
+[objects.particle_emitter]
+render_mode = "mesh"
+capacity = 512
+looping = false
+rate = 0.0
+shape = { kind = "segment", length = 1.0, angle = 0.4 }
+lifetime = [6.0, 8.0]
+speed = [3.0, 6.0]
+size = [0.5, 1.0]
+rotation = [0.0, 6.28]
+angular_velocity = [-8.0, 8.0]
+gravity = [0.0, -9.81, 0.0]
+size_over_life = [{ time = 0.0, size = 1.0 }, { time = 0.9, size = 1.0 }, { time = 1.0, size = 0.0 }]
+collision = { restitution = 0.3, friction = 0.4, thickness = 0.02 }
 ```
 
 ## Pitfalls

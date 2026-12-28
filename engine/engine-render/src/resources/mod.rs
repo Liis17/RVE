@@ -3,15 +3,19 @@
 use crate::*;
 
 mod api;
+mod bindless;
 mod buffers;
 mod descriptors;
 mod environments;
 mod frame_targets;
 mod image;
 mod materials;
+mod reflection_probes;
+pub(crate) use reflection_probes::*;
 mod upload;
 mod viewports;
 
+pub(crate) use bindless::*;
 pub(crate) use buffers::*;
 pub(crate) use descriptors::*;
 pub(crate) use environments::*;
@@ -52,9 +56,11 @@ pub(crate) enum RetiredResource {
     FsrView(#[allow(dead_code)] Box<FsrView>),
     #[cfg(all(windows, feature = "dlss"))]
     DlssView(#[allow(dead_code)] Box<DlssView>),
+    Probes(#[allow(dead_code)] Box<BakedProbes>),
     Environment(#[allow(dead_code)] Box<GpuEnvironment>),
     SkinInstance(#[allow(dead_code)] Box<skin::SkinInstance>),
     ParticleEmitter(#[allow(dead_code)] Box<ParticleEmitter>),
-    Terrain(#[allow(dead_code)] Box<TerrainResource>),
+    TerrainPreview(#[allow(dead_code)] Box<terrain_gpu::TerrainPreview>),
+    Terrain(TerrainId, #[allow(dead_code)] Box<TerrainResource>),
     ScreenShader(#[allow(dead_code)] Box<ScreenShaderPipelines>),
 }

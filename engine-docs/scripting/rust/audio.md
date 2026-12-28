@@ -8,6 +8,10 @@ Attach an audio source for object playback. Store voice IDs to stop independent 
 
 An object identifies the sound source. Use its playback controls from a callback and distinguish the requested settings from what a listener hears.
 
+## Precise emitters
+
+`Context::play_clip64` accepts `ClipOptions64` with `position: Option<[f64; 3]>`. Use `abi::RveAudioPlayExParams64` with `play_clip_spatial64`, `play_clip_playback64` or `play_clip_with_params64` for spatial options, playback settings or event parameters. Set `has_position` to pass the XYZ point. `set_voice_position64(voice, [x, y, z])` pins a spatial voice and cancels tracking. A fixed position and `follow` are mutually exclusive. Stream, fade, volume and attenuation retain their existing behavior.
+
 ## Reference
 
 ### AudioError

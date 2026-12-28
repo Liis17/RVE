@@ -105,6 +105,7 @@ impl Renderer {
                 }
             };
             temporal.state.submitted(submission.plan);
+            temporal.ssr.submitted();
             temporal.foliage.submitted(submission.foliage);
             temporal.last_submitted_at = Some(submission.submitted_at);
             temporal.exposure.submitted(submission.exposure);
@@ -312,7 +313,9 @@ impl Renderer {
                 .resources
                 .get_mut(terrain_id.0)
                 .and_then(Option::as_mut)
+                && terrain.last_read_frame_serial != self.submission_generation
             {
+                terrain.commit_terrain_cut();
                 terrain.last_read_frame_serial = self.submission_generation;
             }
         }
@@ -462,6 +465,7 @@ impl Renderer {
     }
 
     pub(crate) fn complete_frame_slot(&mut self, frame_slot: usize) {
+        self.decals.slots[frame_slot].clear();
         let frame = &mut self.frames[frame_slot];
         frame.completed_generation = frame.submission_generation;
         let safe_generation = self
@@ -539,13 +543,14 @@ pub(crate) fn prepare_frame(
     frame: &Frame<'_>,
     render_extent: vk::Extent2D,
 ) -> Result<PreparedFrame, RenderError> {
-    prepare_frame_with_temporal(frame, render_extent, None)
+    prepare_frame_with_temporal(frame, render_extent, None, None)
 }
 
 pub(crate) fn prepare_frame_with_temporal(
     frame: &Frame<'_>,
     render_extent: vk::Extent2D,
     temporal: Option<TemporalPlan>,
+    previous_wind: Option<(Wind, f64)>,
 ) -> Result<PreparedFrame, RenderError> {
     fog::validate_fog_volumes(frame.fog_volumes)?;
     let shadow_requests = index_local_light_shadows(frame.lights, frame.local_light_shadows)?;
@@ -566,8 +571,14 @@ pub(crate) fn prepare_frame_with_temporal(
         Err(error) => return Err(error),
     };
     let shadow_plan = select_local_shadow_slots(&lights, &shadow_requests, frame.camera.position);
-    let uniforms =
-        frame_uniform_bytes_with_count(frame, lights.len(), depth_range, render_extent, temporal)?;
+    let uniforms = frame_uniform_bytes_with_count(
+        frame,
+        lights.len(),
+        depth_range,
+        render_extent,
+        temporal,
+        previous_wind,
+    )?;
     let light_bytes =
         local_light_bytes_for_selected(&lights, &shadow_plan.assignments, frame.camera.view)?;
     let mut local_shadow_spheres = vec![([0.; 3], 0.); shadow_plan.matrices.len()];
@@ -613,12 +624,31 @@ pub(crate) fn frame_uniform_bytes(
     .map(|prepared| prepared.uniforms)
 }
 
+/// Фазы пяти волн ряби `water_ripple_normal` в точке отсчёта вида: рябь неподвижна в мире.
+pub(crate) fn ripple_origin_phases(origin: ViewOrigin) -> [f32; 5] {
+    const WAVES: [([f32; 3], f32); 5] = [
+        ([0.94, 0.26, 0.22], 22.0),
+        ([-0.27, 0.81, 0.52], 34.0),
+        ([0.58, -0.76, 0.29], 52.0),
+        ([-0.81, -0.16, 0.56], 78.0),
+        ([0.10, 0.58, -0.81], 114.0),
+    ];
+    let origin = origin.to_meters();
+    WAVES.map(|(direction, wave_number)| {
+        let phase: f64 = (0..3)
+            .map(|axis| f64::from(direction[axis] * wave_number) * origin[axis])
+            .sum();
+        phase.rem_euclid(std::f64::consts::TAU) as f32
+    })
+}
+
 pub(crate) fn frame_uniform_bytes_with_count(
     frame: &Frame<'_>,
     local_light_count: usize,
     depth_range: DepthRange,
     render_extent: vk::Extent2D,
     temporal: Option<TemporalPlan>,
+    previous_wind: Option<(Wind, f64)>,
 ) -> Result<[u8; FRAME_UNIFORMS_SIZE], RenderError> {
     validate_view_settings(frame.view)?;
     if !frame
@@ -693,12 +723,12 @@ pub(crate) fn frame_uniform_bytes_with_count(
         frame.shadow_cascades.len() as f32,
         0.0,
     ]);
-    values[112..116].copy_from_slice(&[
-        frame.camera.position[0],
-        frame.camera.position[1],
-        frame.camera.position[2],
-        0.0,
-    ]);
+    // Пользовательские шейдеры читают камеру в мировых координатах, встроенные — глаз вида
+    // в local_light_params.yzw.
+    let origin = frame.origin.to_meters();
+    let eye = frame.camera.position;
+    let camera: [f32; 3] = std::array::from_fn(|axis| (origin[axis] + f64::from(eye[axis])) as f32);
+    values[112..115].copy_from_slice(&camera);
     let (rotation, intensity, skybox, present) =
         frame
             .environment
@@ -718,7 +748,7 @@ pub(crate) fn frame_uniform_bytes_with_count(
             });
     values[116..132].copy_from_slice(rotation.as_flattened());
     values[132..136].copy_from_slice(&[intensity, skybox, present, 0.0]);
-    values[136..140].copy_from_slice(&[local_light_count as f32, 0.0, 0.0, 0.0]);
+    values[136..140].copy_from_slice(&[local_light_count as f32, eye[0], eye[1], eye[2]]);
     values[140..156].copy_from_slice(frame.camera.view.as_flattened());
     values[156..160].copy_from_slice(&[
         depth_range.near,
@@ -746,5 +776,14 @@ pub(crate) fn frame_uniform_bytes_with_count(
         values[180] = (frame.scene_time.rem_euclid(RIPPLE_PERIOD_SECONDS)
             * (std::f64::consts::TAU / RIPPLE_PERIOD_SECONDS)) as f32;
     }
+    values[181] = tree::origin_phase(frame.origin);
+    // Ветер деревьев. Без прошлого кадра вида он равен текущему, и скорость от ветра нулевая.
+    let wind = tree::wind_uniform(frame.wind, frame.scene_time, frame.origin);
+    values[184..192].copy_from_slice(&wind);
+    values[192..200].copy_from_slice(&previous_wind.map_or(wind, |(wind, time)| {
+        tree::wind_uniform(wind, time, frame.origin)
+    }));
+    values[200..203].copy_from_slice(&origin.map(|meters| meters as f32));
+    values[203..208].copy_from_slice(&ripple_origin_phases(frame.origin));
     Ok(float_bytes(&values))
 }

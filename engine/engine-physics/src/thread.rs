@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use flume::{Receiver, RecvError, Selector, Sender};
 
-use crate::Pose;
+use crate::ExactPose;
+use crate::joint::JointHandle;
 use crate::query::{QueryError, QuerySnapshot};
 use crate::scene::{PhysicsSceneBinding, PhysicsSceneDesc};
 use crate::world::{
@@ -28,9 +29,11 @@ pub enum PhysicsRequest {
 pub struct PhysicsStepResult {
     pub sequence: u64,
     pub substeps: usize,
-    pub poses: Vec<(BodyHandle, Pose)>,
+    pub poses: Vec<(BodyHandle, ExactPose)>,
     /// Позы тел из `poses` перед последним подшагом, см. `StepResult::previous_poses`.
-    pub previous_poses: Vec<Pose>,
+    pub previous_poses: Vec<ExactPose>,
+    /// Тела, покинувшие мир, см. `StepResult::lost`.
+    pub lost: Vec<(BodyHandle, ExactPose)>,
     /// Доля fixed step в остатке аккумулятора, см. `StepResult::interpolation_alpha`.
     pub interpolation_alpha: f32,
     pub events: Vec<PhysicsEvent>,
@@ -120,6 +123,7 @@ pub enum PhysicsClientError {
     NotInitialized,
     StepOutstanding,
     InvalidBody { body: BodyHandle, message: String },
+    InvalidJoint { joint: JointHandle, message: String },
     RequestChannelDisconnected,
     ReplyChannelDisconnected,
     ControlChannelDisconnected,
@@ -141,6 +145,9 @@ impl fmt::Display for PhysicsClientError {
             }
             Self::InvalidBody { body, message } => {
                 write!(formatter, "physics body {} is invalid: {message}", body.0)
+            }
+            Self::InvalidJoint { joint, message } => {
+                write!(formatter, "physics joint {} is invalid: {message}", joint.0)
             }
             Self::RequestChannelDisconnected => {
                 formatter.write_str("physics request channel disconnected")
@@ -405,6 +412,16 @@ impl PhysicsClient {
                         continue;
                     }
                 }
+                BodyChange::PendingRegions(_) => {}
+                BodyChange::InsertJoint { handle, desc }
+                | BodyChange::UpdateJoint { handle, desc } => {
+                    desc.validate()
+                        .map_err(|error| PhysicsClientError::InvalidJoint {
+                            joint: *handle,
+                            message: error.to_string(),
+                        })?;
+                }
+                BodyChange::RemoveJoint { .. } => {}
             }
             sent_changes.push(change);
         }
@@ -510,6 +527,7 @@ fn snapshot_result(
         substeps: step.substeps,
         poses: step.poses,
         previous_poses: step.previous_poses,
+        lost: step.lost,
         interpolation_alpha: step.interpolation_alpha,
         events: step.events,
         snapshot,
@@ -603,6 +621,7 @@ mod tests {
                 substeps: 0,
                 poses: Vec::new(),
                 previous_poses: Vec::new(),
+                lost: Vec::new(),
                 interpolation_alpha: 0.0,
                 events: Vec::new(),
                 snapshot: PhysicsWorld::new(Vec3::ZERO)
@@ -991,7 +1010,7 @@ mod tests {
                     },
                     PhysicsCommand::Teleport {
                         body: removed,
-                        pose: Pose::IDENTITY,
+                        pose: Pose::IDENTITY.into(),
                     },
                     PhysicsCommand::SetVelocity {
                         body: kept,
@@ -1056,7 +1075,7 @@ mod tests {
                     },
                     PhysicsCommand::Teleport {
                         body,
-                        pose: Pose::IDENTITY,
+                        pose: Pose::IDENTITY.into(),
                     },
                 ],
             )
@@ -1113,6 +1132,7 @@ mod tests {
                     mass: 0.0,
                     linear_damping: 0.0,
                     angular_damping: 0.0,
+                    ccd: Default::default(),
                     gravity_scale: 1.0,
                     lock_rotation: false,
                 }],

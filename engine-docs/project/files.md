@@ -17,6 +17,16 @@ A virtual path selects the same resource in loose development files and packed g
 | `Assets/` | directory | asset root | Use virtual names inside it |
 | `Scripts/` | directory | optional | Match heavy_scripts |
 
+### Terrain assets
+
+The editor saves derived [far data](../scenes/terrain.md#derived-far-data) in `<stem>.chunks/far.rvetfar`. Keep the manifest and all source chunks together. The builder regenerates the far file even if the project already contains one.
+
+A terrain uses a `.rveterrain` manifest and a sibling `<stem>.chunks/` folder of `.rvetchunk` files. Optional `<stem>.rveterraingen` stores editor-only generation settings. The settings can refer to an editor-only `.rvegeo` file, an imported [real-world area](../editor/real-world-terrain.md), and to a heightmap. Manage the group through Project; builds use saved chunks and exclude the settings file, the area and heightmaps used only for generation. See [Terrain generation](../editor/terrain-generation.md) for the complete settings format and workflows.
+
+### Baked scene data
+
+Bakes write files next to the scene: `<scene>.rveacoustics` for [acoustics](../audio/acoustics.md) and `<scene>.rvenav` for the [navigation mesh](../scenes/navigation.md). Keep them with the scene. They need no `[[assets]]` entry.
+
 ### Virtual paths
 
 ```text
@@ -24,7 +34,9 @@ A virtual path selects the same resource in loose development files and packed g
 scripts/jump.lua
 ```
 
-New Project supplies `Assets/scenes/main.rvescene`, `Assets/models/cube.fbx`, `Assets/cameras/default.camerasettings`, `Assets/cameras/default.postprocess` and `Assets/scripts/jump.lua`. The Rust crate has `Scripts/Cargo.toml` and `Scripts/src/lib.rs`. A project using `HeavyScripts/` instead sets `heavy_scripts = "HeavyScripts"`. This is a disk directory relative to the project. Generated files include `.rve/sdk/rve-sdk/`, `.rve/target/`, `.rve/cargo-home/` and model and acoustics caches.
+New Project supplies `Assets/scenes/main.rvescene`, `Assets/models/cube.fbx`, `Assets/cameras/default.camerasettings`, `Assets/cameras/default.postprocess` and `Assets/scripts/jump.lua`. The Rust crate has `Scripts/Cargo.toml` and `Scripts/src/lib.rs`. A project using `HeavyScripts/` instead sets `heavy_scripts = "HeavyScripts"`. This is a disk directory relative to the project. Generated files include `.rve/sdk/rve-sdk/`, `.rve/target/`, `.rve/cargo-home/` and model, acoustics and navigation caches.
+
+[Tree models](../rendering/trees.md) use `.rvetree` files under `Assets/`. Reference them as models in a Mesh Renderer or in a mesh foliage type of a [terrain](../scenes/terrain.md). The build includes their external PNG dependencies.
 
 ### `[[prefabs]]`
 

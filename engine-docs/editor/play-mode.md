@@ -12,11 +12,19 @@ Play uses the current scene including unsaved scene edits. With no scene or a pr
 
 **Process off** (default). Press Play and focus Game. Use Escape to release a captured cursor. Pause toggles simulation and Stop ends the session. Game quit requests end Play.
 
+**Scene during Play**. Game shows the game camera. Scene shows the running world through its own editor camera, without the game camera's post-processing or screen shaders. Fly, orbit, pan and zoom it with the usual [Scene navigation](shortcuts.md#keyboard-and-pointer-controls); this moves neither the game camera nor any object. The game receives keyboard and mouse input only while the pointer is over Game. Holding the right mouse button in Scene releases a captured cursor; click Game to return to it. Object selection and editing stay disabled until Stop. With **Process on**, Scene shows the edited scene, not the separate player's world.
+
 Terrain collision for the starting scene uses the editor's current CPU terrain data. Scenes requested later with `rve.scene.load` read terrain assets from disk. Preparation and insertion use the same terrain snapshot; failed preparation retains the current scene. Activation restores chunk collision from that snapshot, and chunk-body-limit warnings appear in Console. Changes to terrain during Play do not rebuild collision: Stop and restart to test them. See [Terrain collision](../physics/terrain-collision.md).
+
+**Navigation mesh**. A scene with a `[navigation]` section uses the `.rvenav` file next to it. If the mesh is missing or was baked from other settings or geometry, Console shows a warning and path queries report that navigation is unavailable. Play does not bake: use [Bake Navigation](scene-editing.md#scene-navigation) before starting. Process Play uses a copy made at start, removed together with the temporary scene. It is accepted only if it matches the scene as edited, including unsaved changes.
+
+**Baked acoustics**. A `.rveacoustics` file next to the scene is used the same way in both modes. If it was baked by an earlier engine version, Console shows a warning at start and reverb is computed in real time: run **Bake acoustics** again.
+
+**Precise positions**. Console shows one warning when a scene or a prefab available for spawning uses [precise positions](../scenes/scene-files.md#precise-positions), and one more for each on-demand prefab that needs them. Play starts as usual. With **Process on** the player reports the same warning.
 
 ### Process on
 
-**Process on**. Keep the matching SDK player installed. Press Play to start a separate player. The editor saves dirty terrain before launch and uses temporary snapshots for scene edits and pending prefab registrations. Watch the toolbar for loading, running, stopping, forced termination or exit. Check Console for launch errors, player messages and final status. Stop requests shutdown. A nonresponsive player can be terminated. Embedded Pause, live world queries and editor console commands are unavailable for that process.
+**Process on**. The separate player uses [chunk streaming](../scenes/terrain.md#chunk-streaming). Embedded Play keeps all chunks loaded. Keep the matching SDK player installed. Press Play to start a separate player. The editor saves dirty terrain before launch and uses temporary snapshots for scene edits and pending prefab registrations. Watch the toolbar for loading, running, stopping, forced termination or exit. Check Console for launch errors, player messages and final status. Stop requests shutdown. A nonresponsive player can be terminated. Embedded Pause, live world queries and editor console commands are unavailable for that process.
 
 ### Network
 
@@ -52,6 +60,8 @@ rve-build run Orbit -- --frames 120
 ```
 
 **Check a script.** Open the starter main scene, leave Process off and choose Offline. Press Play, observe the camera, pause, resume and run `help` in Console. Compare Game and Scene in Profiler, then Stop.
+
+**Watch the game from outside.** Drag the Scene tab beside Game, leave Process off and press Play. Hold the right mouse button in Scene and fly with W/A/S/D: Game keeps its own view. Move the pointer to Game and click it to control the game again.
 
 **Test a connection.** In a networking-enabled project choose Host on port 7777 and start Play. Copy the fingerprint from the host Console. In a second editor with a compatible project select Client, enter `127.0.0.1:7777` and the copied fingerprint, then start Play. Check both logs and stop the client before the host.
 

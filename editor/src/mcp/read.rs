@@ -15,7 +15,7 @@ use engine_scene::{
     AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CharacterControllerComponent,
     ColliderComponent, HeavyScript, LiteScript, LodGroup, MeshRenderer, NetworkIdentityComponent,
     NetworkTransformComponent, ParticleEmitterComponent, PointLightComponent, RigidBodyComponent,
-    SceneObject, SpotLightComponent,
+    SceneObject, ScenePosition, SpotLightComponent,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -359,6 +359,8 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             (object.mesh_renderer.is_some(), "mesh_renderer"),
             (object.lod_group.is_some(), "lod_group"),
             (object.directional_light.is_some(), "directional_light"),
+            (object.decal.is_some(), "decal"),
+            (object.reflection_probe.is_some(), "reflection_probe"),
             (object.point_light.is_some(), "point_light"),
             (object.spot_light.is_some(), "spot_light"),
             (object.environment.is_some(), "environment"),
@@ -368,6 +370,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
                 object.character_controller.is_some(),
                 "character_controller",
             ),
+            (object.joint.is_some(), "joint"),
             (object.audio_source.is_some(), "audio_source"),
             (object.audio_zone.is_some(), "audio_zone"),
             (object.acoustic_shape.is_some(), "acoustic_shape"),
@@ -378,6 +381,9 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             (object.network_identity.is_some(), "network_identity"),
             (object.network_transform.is_some(), "network_transform"),
             (object.ui_canvas.is_some(), "ui_canvas"),
+            (object.spline.is_some(), "spline"),
+            (object.spline_mesh.is_some(), "spline_mesh"),
+            (object.trail_renderer.is_some(), "trail_renderer"),
         ]
         .into_iter()
         .filter_map(|(present, name)| present.then_some(name)),
@@ -386,7 +392,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
 }
 
 fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::WorldObject) -> Value {
-    json!({
+    let mut value = json!({
         "id": object.id,
         "name": object.name,
         "parent": object.parent.and_then(|handle| world.object(handle)).map(|parent| parent.id.as_str()),
@@ -402,12 +408,15 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "mesh_renderer": object.mesh_renderer,
         "lod_group": object.lod_group,
         "directional_light": object.directional_light,
+        "decal": object.decal,
+        "reflection_probe": object.reflection_probe,
         "point_light": object.point_light,
         "spot_light": object.spot_light,
         "environment": object.environment,
         "collider": object.collider,
         "rigid_body": object.rigid_body,
         "character_controller": object.character_controller,
+        "joint": object.joint,
         "audio_source": object.audio_source,
         "audio_zone": object.audio_zone,
         "acoustic_shape": object.acoustic_shape,
@@ -418,9 +427,21 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "network_identity": object.network_identity,
         "network_transform": object.network_transform,
         "ui_canvas": object.ui_canvas,
+        "spline": object.spline,
+        "spline_mesh": object.spline_mesh,
+        "trail_renderer": object.trail_renderer,
         "lite_scripts": object.lite_scripts,
         "heavy_scripts": object.heavy_scripts,
-    })
+    });
+    // `position` остаётся представлением f32, точные части добавляются рядом.
+    let precise = Some(object.exact_position).filter(|position| position.needs_parts());
+    if let Some((sector, offset)) = precise
+        .and_then(ScenePosition::exact)
+        .map(|position| position.parts())
+    {
+        value["transform"]["position_parts"] = json!({"sector": sector, "offset": offset});
+    }
+    value
 }
 
 fn get_component(arguments: &Value, state: &EditorState) -> Result<Value, String> {
@@ -467,17 +488,19 @@ fn component_sample() -> SceneObject {
             material: None,
             materials: Vec::new(),
         }),
-        lod_group: Some(LodGroup {
-            levels: Vec::new(),
-            cull_distance: None,
-        }),
+        lod_group: Some(LodGroup::default()),
         directional_light: Some(default_light()),
+        decal: Some(crate::scene_edit::default_decal(virtual_path(
+            "materials/example.rvemat",
+        ))),
+        reflection_probe: Some(crate::scene_edit::default_probe()),
         point_light: Some(PointLightComponent::default()),
         spot_light: Some(SpotLightComponent::default()),
         environment: Some(default_environment()),
         collider: Some(ColliderComponent::default()),
         rigid_body: Some(RigidBodyComponent::default()),
         character_controller: Some(CharacterControllerComponent::default()),
+        joint: Some(engine_scene::JointComponent::default()),
         audio_source: Some(AudioSourceComponent::with_clip(virtual_path(
             "audio/example.wav",
         ))),
@@ -498,6 +521,7 @@ fn component_sample() -> SceneObject {
             visible: true,
             layer: None,
         }),
+        spline: Some(crate::scene_edit::default_spline()),
         ..SceneObject::default()
     }
 }
@@ -509,7 +533,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 22] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 28] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -517,12 +541,15 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 22] {
         (ComponentKind::MeshRenderer, "mesh_renderer"),
         (ComponentKind::LodGroup, "lod_group"),
         (ComponentKind::DirectionalLight, "directional_light"),
+        (ComponentKind::Decal, "decal"),
+        (ComponentKind::ReflectionProbe, "reflection_probe"),
         (ComponentKind::PointLight, "point_light"),
         (ComponentKind::SpotLight, "spot_light"),
         (ComponentKind::Environment, "environment"),
         (ComponentKind::Collider, "collider"),
         (ComponentKind::RigidBody, "rigid_body"),
         (ComponentKind::CharacterController, "character_controller"),
+        (ComponentKind::Joint, "joint"),
         (ComponentKind::AudioSource, "audio_source"),
         (ComponentKind::AudioZone, "audio_zone"),
         (ComponentKind::AcousticShape, "acoustic_shape"),
@@ -533,6 +560,9 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 22] {
         (ComponentKind::NetworkIdentity, "network_identity"),
         (ComponentKind::NetworkTransform, "network_transform"),
         (ComponentKind::UiCanvas, "ui_canvas"),
+        (ComponentKind::Spline, "spline"),
+        (ComponentKind::SplineMesh, "spline_mesh"),
+        (ComponentKind::TrailRenderer, "trail_renderer"),
     ]
 }
 
@@ -544,12 +574,15 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::MeshRenderer(value) => serde_json::to_value(value),
         Component::LodGroup(value) => serde_json::to_value(value),
         Component::DirectionalLight(value) => serde_json::to_value(value),
+        Component::Decal(value) => serde_json::to_value(value),
+        Component::ReflectionProbe(value) => serde_json::to_value(value),
         Component::PointLight(value) => serde_json::to_value(value),
         Component::SpotLight(value) => serde_json::to_value(value),
         Component::Environment(value) => serde_json::to_value(value),
         Component::Collider(value) => serde_json::to_value(value),
         Component::RigidBody(value) => serde_json::to_value(value),
         Component::CharacterController(value) => serde_json::to_value(value),
+        Component::Joint(value) => serde_json::to_value(value),
         Component::AudioSource(value) => serde_json::to_value(value),
         Component::AudioZone(value) => serde_json::to_value(value),
         Component::AcousticShape(value) => serde_json::to_value(value),
@@ -560,6 +593,9 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::NetworkIdentity(value) => serde_json::to_value(value),
         Component::NetworkTransform(value) => serde_json::to_value(value),
         Component::UiCanvas(value) => serde_json::to_value(value),
+        Component::Spline(value) => serde_json::to_value(value),
+        Component::SplineMesh(value) => serde_json::to_value(value),
+        Component::TrailRenderer(value) => serde_json::to_value(value),
     }
     .map_err(|error| error.to_string())
 }
@@ -706,7 +742,7 @@ pub(super) fn optional_string<'a>(
     }
 }
 
-fn optional_bool(arguments: &Value, name: &str) -> Result<Option<bool>, String> {
+pub(super) fn optional_bool(arguments: &Value, name: &str) -> Result<Option<bool>, String> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
@@ -993,8 +1029,24 @@ mod tests {
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
         let described_components = described["components"].as_array().unwrap();
-        assert_eq!(described_components.len(), 22);
-        for kind in ["acoustic_shape", "acoustic_probes", "volumetric_fog"] {
+        assert_eq!(
+            described_components.len(),
+            super::component_kind_list().len()
+        );
+        let joint = described_components
+            .iter()
+            .find(|component| component["kind"] == "joint")
+            .expect("describe_components must include joint");
+        assert_eq!(
+            joint["default"],
+            json!(engine_scene::JointComponent::default())
+        );
+        for kind in [
+            "acoustic_shape",
+            "acoustic_probes",
+            "volumetric_fog",
+            "spline",
+        ] {
             assert!(
                 described_components
                     .iter()

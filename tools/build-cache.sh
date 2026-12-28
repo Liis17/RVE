@@ -4,9 +4,10 @@
 # first build in a worktree and again after a successful build: one call pulls
 # units missing in build/ and pushes units missing in the cache.
 #
-# Files in deps/ are hardlinked, so they take disk space once; a unit rebuilt
-# with other inputs gets a new hash and a new local file. Workspace crates and
-# incremental data are never shared: Cargo rebuilds them per checkout anyway.
+# A unit is build/<package>/<hash>/ (the build-dir layout of Cargo 1.100+).
+# Compiled files in its out/ are hardlinked, so they take disk space once; a unit
+# rebuilt with other inputs gets a new hash and a new local file. Workspace crates
+# and incremental data are never shared: Cargo rebuilds them per checkout anyway.
 set -euo pipefail
 export LC_ALL=C
 
@@ -21,35 +22,49 @@ build=$root/build
 workspace=$(cd "$root" && cargo tree --workspace --depth 0 --prefix none --offline |
     awk 'NF { print $1 }' | sort -u)
 
+# list PROFILE_DIR: its units as sorted <package>/<hash> lines.
+list() {
+    (cd "$1/build" && ls -d */*/fingerprint 2>/dev/null) | sed 's|/fingerprint$||' | sort
+}
+
 # sync SRC DST: add third-party units that DST does not have yet.
 sync() {
-    local src=$1 dst=$2 profile from to units new unit
+    local src=$1 dst=$2 profile from to new
     for profile in "$src"/*/; do
-        [ -d "$profile.fingerprint" ] || continue
+        [ -d "${profile}build" ] || continue
         profile=$(basename "$profile")
-        from=$src/$profile
-        to=$dst/$profile
-        mkdir -p "$to/deps" "$to/build" "$to/.fingerprint"
+        from=$src/$profile/build
+        to=$dst/$profile/build
+        mkdir -p "$to"
 
-        # A unit is <package>-<hash>; the same hash names its files in deps/.
-        units=$(awk 'NR == FNR { skip[$0] = 1; next }
-            { pkg = $0; sub(/-[0-9a-f]+$/, "", pkg); if (!(pkg in skip)) print }' \
-            <(echo "$workspace") <(ls "$from/.fingerprint"))
-        [ -n "$units" ] || continue
-
-        comm -23 \
-            <(ls "$from/deps" | grep -Ff <(echo "$units" | sed -E 's/.*-([0-9a-f]+)$/-\1./') | sort) \
-            <(ls "$to/deps" | sort) |
-            (cd "$from/deps" && xargs -r -d '\n' cp -l -t "$to/deps")
-
-        # Cargo rewrites these small files in place, so they are copied, with
-        # mtimes kept. Fingerprints go last: they mark the unit as complete.
-        new=$(comm -23 <(echo "$units" | sort) <(ls "$to/.fingerprint" | sort))
+        new=$(comm -23 <(list "$src/$profile") <(list "$dst/$profile") |
+            awk -F/ 'NR == FNR { skip[$0] = 1; next } !($1 in skip)' <(echo "$workspace") -)
         [ -n "$new" ] || continue
-        for unit in $new; do
-            [ ! -d "$from/build/$unit" ] || echo "$unit"
-        done | (cd "$from/build" && xargs -r -d '\n' cp -a -t "$to/build")
-        echo "$new" | (cd "$from/.fingerprint" && xargs -r -d '\n' cp -a -t "$to/.fingerprint")
+
+        # A unit with run/ is a build script run: its out/ is OUT_DIR, which the
+        # script rewrites in place, so it is copied like the small Cargo files,
+        # with mtimes kept. Fingerprints go last: they mark the unit as complete.
+        (
+            cd "$from"
+            compiled=() runs=() fingerprints=()
+            for unit in $new; do
+                if [ -d "$unit/run" ]; then
+                    runs+=("$unit/run")
+                    [ ! -d "$unit/out" ] || runs+=("$unit/out")
+                elif [ -d "$unit/out" ]; then
+                    compiled+=("$unit/out")
+                fi
+                fingerprints+=("$unit/fingerprint")
+            done
+            copy() { # copy CP_FLAGS PATH...
+                local flags=$1
+                shift
+                [ $# -eq 0 ] || printf '%s\n' "$@" | xargs -d '\n' cp "$flags" --parents -t "$to"
+            }
+            copy -alf "${compiled[@]}"
+            copy -af "${runs[@]}"
+            copy -af "${fingerprints[@]}"
+        )
         echo "$profile: $(echo "$new" | wc -l) units -> $dst"
     done
 }

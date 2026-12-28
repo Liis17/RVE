@@ -1,0 +1,7 @@
+[projection]
+fov_deg = 42.0
+near = 0.1
+far = 200.0
+
+[render]
+anti_aliasing = "taa"

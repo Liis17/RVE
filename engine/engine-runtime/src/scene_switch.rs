@@ -330,17 +330,27 @@ fn scene_preparer_loop(loader: SceneLoader, state: Arc<ScenePreparerState>, wake
         while wake_rx.try_recv().is_ok() {}
         let generation = request.generation;
         let path = request.path.clone();
-        let interrupted = || {
-            state.stopping.load(Ordering::Acquire)
-                || state.latest.load(Ordering::Acquire) != generation
-        };
+        // Discard an unclaimed result on the loader thread before building the next scene.
+        let stale = state
+            .result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(stale);
+        let current = Arc::clone(&state);
+        let interrupted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            current.stopping.load(Ordering::Acquire)
+                || current.latest.load(Ordering::Acquire) != generation
+        });
         if interrupted() {
             continue;
         }
         // Паника загрузчика становится ошибкой этого поколения: поток не умирает, текущая сцена не
         // меняется, а scripts thread сообщает ошибку через `report_scene_failure`.
         let result = match catch_unwind(AssertUnwindSafe(|| {
-            loader.prepare(&path, &interrupted, Some(&wake_rx))
+            let mut scoped = loader.clone();
+            scoped.resources = loader.resources.interruptible(&interrupted);
+            scoped.prepare(&path, interrupted.as_ref(), Some(&wake_rx))
         })) {
             Ok(result) => result,
             Err(payload) => {
@@ -355,6 +365,7 @@ fn scene_preparer_loop(loader: SceneLoader, state: Arc<ScenePreparerState>, wake
             log::debug!("отброшена устаревшая подготовка сцены {path}");
             continue;
         }
+        drop(interrupted);
         let prepared = match result {
             Ok((scene, geometry)) => ScenePrepared::ready(request, scene, geometry),
             Err(LoadError::Interrupted) => continue,
@@ -399,7 +410,7 @@ pub(crate) struct SceneGpuIds {
     pub color_luts: HashSet<ColorLutId>,
     pub terrains: HashSet<TerrainResourceKey>,
     pub ui_scene_owners: HashSet<u64>,
-    /// Scene generations that own cached particle textures.
+    /// Scene generations that own cached particle and decal textures.
     pub cache_owners: HashSet<u64>,
 }
 
@@ -421,6 +432,7 @@ impl SceneGpuIds {
                 }
             }
         }
+        ids.materials.extend(table.ribbon_material_ids());
         for levels in table.skin_instances.values() {
             ids.skins.extend(
                 levels
@@ -438,9 +450,9 @@ impl SceneGpuIds {
         ids.cache_owners
             .extend(table.terrains.values().map(|(key, _)| key.owner));
         ids.cache_owners
-            .extend(table.particle_texture_owners.values().copied());
+            .extend(table.texture_owners.values().copied());
         ids.cache_owners
-            .extend(table.particle_template_owners.values().copied());
+            .extend(table.template_texture_owners.values().copied());
         ids
     }
 
@@ -520,6 +532,7 @@ struct PendingScene {
     ui: PreparedUi,
     physics_geometry: Vec<engine_physics::ModelGeometry>,
     physics_shapes: engine_physics::ShapeCache,
+    navigation: Option<Arc<engine_nav::NavMap>>,
 }
 
 /// Всё, что нужно для применения замены на scripts thread.
@@ -609,6 +622,7 @@ impl SceneSwitch {
             sound_events,
             render_assets,
             physics_shapes,
+            navigation,
             prefabs,
             ui,
             ..
@@ -624,6 +638,7 @@ impl SceneSwitch {
                 ui,
                 physics_geometry,
                 physics_shapes,
+                navigation,
             },
         ));
         Ok(Some(SceneUpload {
@@ -711,6 +726,7 @@ impl SceneSwitch {
                 .changes
                 .extend(trial_sync.remove_objects(&replacement.removed));
             trial_spawn.shapes = pending.physics_shapes.clone();
+            trial_sync.start_streamed_terrains(&mut trial_spawn.shapes);
             trial_spawn.add_scene_geometry(pending.physics_geometry.clone());
             trial_spawn
                 .insert_scene_bodies(&mut trial_sync, &trial_world, &replacement.added)
@@ -735,6 +751,8 @@ impl SceneSwitch {
             &pending.path,
             ctx.time,
         )?;
+        ctx.scripts.set_navigation_map(pending.navigation);
+        ctx.scripts.set_terrains(table.script_terrains());
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
         }
@@ -766,14 +784,16 @@ impl SceneSwitch {
             gpu.joint_counts.remove(object);
         }
         gpu.by_object.extend(rekey(&mut table.by_object, &handles));
+        gpu.decals.extend(rekey(&mut table.decals, &handles));
         gpu.material_sources
             .extend(rekey(&mut table.material_sources, &handles));
         gpu.skin_instances
             .extend(rekey(&mut table.skin_instances, &handles));
-        gpu.particle_texture_owners
-            .extend(rekey(&mut table.particle_texture_owners, &handles));
+        gpu.texture_owners
+            .extend(rekey(&mut table.texture_owners, &handles));
         gpu.joint_counts
             .extend(rekey(&mut table.joint_counts, &handles));
+        gpu.ribbons.extend(rekey(&mut table.ribbons, &handles));
         for (scene_object, desc) in table.particle_descs.drain() {
             if let Some(&object) = handles.get(&scene_object) {
                 ctx.prefabs.send_particles(ParticleRequest::Create {
@@ -787,12 +807,14 @@ impl SceneSwitch {
         // продолжает его видеть. Новые записи того же пути не используются: их GPU-ресурсы не
         // входят в `live` и освобождаются ниже.
         retain_resident(&mut gpu.prefabs, &mut table.prefabs);
+        retain_resident(&mut gpu.decal_templates, &mut table.decal_templates);
         retain_resident(&mut gpu.particle_templates, &mut table.particle_templates);
         retain_resident(
-            &mut gpu.particle_template_owners,
-            &mut table.particle_template_owners,
+            &mut gpu.template_texture_owners,
+            &mut table.template_texture_owners,
         );
         retain_resident(&mut gpu.material_templates, &mut table.material_templates);
+        retain_resident(&mut gpu.ribbon_templates, &mut table.ribbon_templates);
         gpu.environments.extend(table.environments);
         gpu.animation_models.extend(table.animation_models);
         gpu.animation_clips.extend(table.animation_clips);
@@ -808,8 +830,11 @@ impl SceneSwitch {
         gpu.color_luts.extend(table.color_luts);
         // Terrain components cannot survive a scene replacement, so the new table owns exactly
         // the terrain resources referenced by the replacement scene.
+        gpu.terrain_streams = table.terrain_streams;
+        gpu.full_terrains = table.full_terrains;
         gpu.terrains = table.terrains;
         gpu.terrain_meshes = table.terrain_meshes;
+        gpu.leaf_collision_terrains = table.leaf_collision_terrains;
         gpu.ui_scene_owners.extend(table.ui_scene_owners);
 
         ctx.animation.replace_objects(
@@ -1398,6 +1423,116 @@ return Script
         );
     }
 
+    /// Пишет сцену с полом на высоте `y` и скриптом, который ищет путь в `on_start` и `on_destroy`.
+    /// `baked` — высота пола, по которой запечён `.rvenav`; `None` не создаёт файл.
+    fn write_nav_scene(dir: &TempDir, name: &str, y: f32, extra: &str, baked: Option<f32>) {
+        let scene = |y: f32| {
+            format!(
+                "[navigation]\n[[assets]]\npath = \"scripts/nav.lua\"\n\
+                 [[objects]]\nid = \"camera_n\"\n[objects.camera]\nactive = true\n\
+                 [[objects]]\nid = \"floor\"\n[objects.transform]\nposition = [0.0, {y:?}, 0.0]\n\
+                 [objects.collider]\nshape = \"box\"\nhalf_extents = [4.0, 0.5, 4.0]\noffset = [0.0, -0.5, 0.0]\n\
+                 [[objects]]\nid = \"probe\"\n[[objects.lite_scripts]]\npath = \"scripts/nav.lua\"\n{extra}"
+            )
+        };
+        dir.write(&format!("levels/{name}.rvescene"), &scene(y));
+        if let Some(y) = baked {
+            let document = engine_scene::SceneDocument::parse(name, &scene(y)).unwrap();
+            let world = World::from_document(&document).unwrap();
+            let inputs = engine_nav_scene::NavInputs {
+                world: &world,
+                models: &[],
+                terrain: &|_| None,
+            };
+            let mut file = std::io::Cursor::new(Vec::new());
+            engine_nav_scene::bake(inputs, &mut file, &|| false).unwrap();
+            dir.write_bytes(&format!("levels/{name}.rvenav"), file.get_ref());
+        }
+    }
+
+    #[test]
+    fn scene_switch_replaces_the_navigation_mesh_only_after_success() {
+        const NAV: &str = r#"
+local Script = {}
+local function height()
+  local failure
+  for _, y in ipairs({0, 50}) do
+    local path, reason = rve.nav.find_path({x=0, y=y, z=0}, {x=1, y=y, z=0})
+    if path then return tostring(y) end
+    failure = reason
+  end
+  return failure
+end
+function Script:on_start() rve.log("nav start " .. height()) end
+function Script:on_destroy() rve.log("nav destroy " .. height()) end
+return Script
+"#;
+        let mut rig = Rig::start("levels/c.rvescene");
+        rig._dir.write("scripts/nav.lua", NAV);
+        write_nav_scene(&rig._dir, "nav_a", 0.0, "", Some(0.0));
+        write_nav_scene(&rig._dir, "nav_b", 50.0, "", Some(50.0));
+        let missing = "[[objects.heavy_scripts]]\nname = \"Missing\"\n";
+        write_nav_scene(&rig._dir, "nav_rejected", 50.0, missing, Some(50.0));
+        write_nav_scene(&rig._dir, "nav_stale", 0.0, "", Some(50.0));
+        write_nav_scene(&rig._dir, "nav_missing", 0.0, "", None);
+        // Файл прежней версии формата: сцена открывается, но без сетки.
+        write_nav_scene(&rig._dir, "nav_old", 0.0, "", Some(0.0));
+        let old = rig._dir.root().join("levels/nav_old.rvenav");
+        let mut bytes = std::fs::read(&old).unwrap();
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&old, bytes).unwrap();
+
+        let mut switch = |name: &str| {
+            rig.load(&format!("levels/{name}.rvescene")).unwrap();
+            let failures = rig.commit();
+            rig.frame_update();
+            let mut messages = rig.messages();
+            messages.retain(|message| message.starts_with("nav "));
+            (failures.len(), messages)
+        };
+        assert_eq!(switch("nav_a"), (0, vec!["nav start 0".to_owned()]));
+        assert_eq!(switch("nav_rejected"), (1, Vec::new()));
+        assert_eq!(
+            switch("nav_b"),
+            (
+                0,
+                vec!["nav destroy 0".to_owned(), "nav start 50".to_owned()]
+            )
+        );
+        assert_eq!(
+            switch("nav_stale"),
+            (
+                0,
+                vec![
+                    "nav destroy 50".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
+        );
+        switch("nav_a");
+        assert_eq!(
+            switch("nav_old"),
+            (
+                0,
+                vec![
+                    "nav destroy 0".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
+        );
+        switch("nav_a");
+        assert_eq!(
+            switch("nav_missing"),
+            (
+                0,
+                vec![
+                    "nav destroy 0".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
+        );
+    }
+
     #[test]
     fn id_collision_with_a_persistent_object_is_rejected_before_any_teardown() {
         let mut rig = Rig::new();
@@ -1472,7 +1607,7 @@ return Script
             ],
         );
         uploaded
-            .particle_template_owners
+            .template_texture_owners
             .insert("prefabs/stale.rveprefab".to_owned(), 99);
         rig.switch.accept(SceneUploadReply {
             generation: stale.generation,
@@ -1744,6 +1879,32 @@ return Script
     }
 
     #[test]
+    fn switching_keeps_persistent_decal_bindings_and_releases_only_departing_owners() {
+        let mut rig = Rig::new();
+        let player = rig.world.handle("player").unwrap();
+        let enemy = rig.world.handle("enemy").unwrap();
+        let material = engine_scene_render::DecalMaterial {
+            base_color: [0.1, 0.2, 0.3],
+            texture: None,
+            texture_scale: 1.0,
+        };
+        let mut gpu = GpuSceneTable::default();
+        gpu.decals.extend([(player, material), (enemy, material)]);
+        gpu.texture_owners.extend([(player, 41), (enemy, 42)]);
+        rig.adopt_gpu(gpu);
+        rig.load("levels/b.rvescene").unwrap();
+        assert!(rig.commit().is_empty());
+        assert_eq!(rig.gpu.decals.len(), 1);
+        assert_eq!(rig.gpu.decals[&player], material);
+        let released = rig
+            .released()
+            .into_iter()
+            .flat_map(|ids| ids.cache_owners)
+            .collect::<Vec<_>>();
+        assert_eq!(released, vec![42]);
+    }
+
+    #[test]
     fn resident_prefab_templates_keep_their_gpu_and_cpu_entries_across_a_switch() {
         let mut rig = Rig::start("levels/pa.rvescene");
         let x = "prefabs/x.rveprefab";
@@ -1948,6 +2109,64 @@ return Script
                 "{scene_path}: no duplicate release"
             );
         }
+    }
+
+    fn ribbon_materials(value: usize) -> engine_scene_render::ribbon::RibbonMaterials {
+        engine_scene_render::ribbon::RibbonMaterials {
+            spline_mesh: Some(fake_material(value)),
+            trail: Some(fake_material(value + 1)),
+        }
+    }
+
+    #[test]
+    fn ribbon_materials_follow_their_objects_and_are_released_once() {
+        let mut rig = Rig::new();
+        let player = rig.world.handle("player").unwrap();
+        let enemy = rig.world.handle("enemy").unwrap();
+        let mut gpu = GpuSceneTable::default();
+        gpu.ribbons.insert(player, ribbon_materials(1));
+        gpu.ribbons.insert(enemy, ribbon_materials(3));
+        gpu.ribbon_templates.insert(
+            "prefabs/x.rveprefab".to_owned(),
+            vec![None, Some(ribbon_materials(5))],
+        );
+        rig.adopt_gpu(gpu);
+
+        // Отказ замены освобождает только материалы новой загрузки.
+        let mut rejected = GpuSceneTable::default();
+        rejected.ribbon_templates.insert(
+            "prefabs/y.rveprefab".to_owned(),
+            vec![Some(ribbon_materials(7))],
+        );
+        rig.load_with_table("levels/clash.rvescene", rejected)
+            .unwrap();
+        assert_eq!(rig.commit().len(), 1);
+        let released = rig.released();
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(
+            released[0].materials,
+            HashSet::from([fake_material(7), fake_material(8)])
+        );
+        assert_eq!(rig.gpu.ribbons.len(), 2);
+
+        rig.load("levels/b.rvescene").unwrap();
+        assert!(rig.commit().is_empty());
+        assert_eq!(
+            rig.gpu.ribbons,
+            HashMap::from([(player, ribbon_materials(1))]),
+            "лента сохраняемого объекта остаётся"
+        );
+        let released = rig
+            .released()
+            .into_iter()
+            .flat_map(|ids| ids.materials)
+            .collect::<Vec<_>>();
+        assert_eq!(released.len(), 2, "{released:?}");
+        assert_eq!(
+            HashSet::from_iter(released),
+            HashSet::from([fake_material(3), fake_material(4)]),
+            "резидентный шаблон и сохраняемый объект держат свои материалы"
+        );
     }
 
     #[test]
@@ -2257,6 +2476,139 @@ return Script
     }
 
     #[test]
+    fn terrain_io_is_cancelled_before_the_next_scene_is_prepared() {
+        for (suffix, stat, warm) in [
+            (".rvetchunk", true, false),
+            ("far.rvetfar", false, false),
+            (".rvetchunk", false, false),
+            (".rvetchunk", false, true),
+            ("ground.png", false, false),
+            (".rveterrain", false, false),
+            (".save-journal", true, false),
+        ] {
+            let mut rig = Rig::new();
+            write_terrain(&rig, 0);
+            if warm {
+                let root = rig._dir.root();
+                let manifest =
+                    std::fs::read_to_string(root.join("terrain/ground.rveterrain")).unwrap();
+                let desc = engine_terrain::TerrainDesc::from_toml(&manifest).unwrap();
+                let bytes =
+                    std::fs::read(root.join("terrain/ground.chunks/c_0_0.rvetchunk")).unwrap();
+                let chunk = engine_terrain::TerrainChunk::decode(&bytes, desc.chunks[0]).unwrap();
+                let mut builder = engine_terrain::TerrainFarBuilder::new(&desc);
+                builder.add(&chunk, bytes.len() as u64).unwrap();
+                rig._dir.write_bytes(
+                    "terrain/ground.chunks/far.rvetfar",
+                    &builder.finish().unwrap().encode().unwrap(),
+                );
+            }
+            rig._dir.write("levels/t.rvescene", &terrain_level(1));
+            let system = ResourceSystem::start(ResourceConfig {
+                root: rig._dir.root().to_owned(),
+                worker_count: 2,
+                ..Default::default()
+            })
+            .unwrap();
+            let (entered, waiting) = flume::bounded(1);
+            let (release, gate) = flume::bounded::<()>(1);
+            let handle = system
+                .handle()
+                .with_job_hook(Arc::new(move |path, is_stat| {
+                    if path.ends_with(suffix) && stat == is_stat {
+                        entered.send(()).unwrap();
+                        let _ = gate.recv_timeout(SIGNAL_TIMEOUT);
+                    }
+                }));
+            let mut modules = ModuleHost::new();
+            let preparer = start_scene_preparer(
+                &mut modules,
+                SceneLoader::new(handle, PhysicsSettings::default(), false, true),
+            )
+            .unwrap();
+            preparer.submit(rig.switch.begin("levels/t.rvescene"));
+            waiting.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+            preparer.submit(rig.switch.begin("levels/c.rvescene"));
+            let ready = preparer.wait_ready();
+            drop(release);
+            ready.unwrap_or_else(|_| panic!("blocked on {suffix} stat={stat}"));
+            let c = preparer.take_result().unwrap();
+            assert_eq!(c.path, "levels/c.rvescene");
+            assert!(c.result.is_ok());
+            assert!(modules.shutdown().is_empty());
+        }
+    }
+
+    #[test]
+    fn terrain_switch_releases_superseded_data_before_loading_c() {
+        let mut rig = Rig::new();
+        write_terrain(&rig, 0);
+        for path in [
+            "levels/ta.rvescene",
+            "levels/tb.rvescene",
+            "levels/tc.rvescene",
+        ] {
+            rig._dir.write(path, &terrain_level(1));
+        }
+        let (entered, waiting) = flume::bounded(1);
+        let (release, gate) = flume::bounded::<()>(1);
+        let handle = rig
+            .loader
+            .resources
+            .clone()
+            .with_job_hook(Arc::new(move |path, _| {
+                if path.ends_with("tc.rvescene") {
+                    entered.send(()).unwrap();
+                    let _ = gate.recv_timeout(SIGNAL_TIMEOUT);
+                }
+            }));
+        let mut modules = ModuleHost::new();
+        let preparer = start_scene_preparer(
+            &mut modules,
+            SceneLoader::new(handle, PhysicsSettings::default(), false, true),
+        )
+        .unwrap();
+        let track = |prepared: &ScenePrepared| {
+            let terrain = prepared
+                .result
+                .as_ref()
+                .unwrap()
+                .0
+                .render_assets
+                .terrains
+                .values()
+                .next()
+                .unwrap();
+            let crate::scene::Ground::Streaming(initial) = &terrain.terrain else {
+                panic!()
+            };
+            Arc::downgrade(&initial.source)
+        };
+        preparer.submit(rig.switch.begin("levels/ta.rvescene"));
+        preparer.wait_ready().unwrap();
+        let active = preparer.take_result().unwrap();
+        let a = track(&active);
+        preparer.submit(rig.switch.begin("levels/tb.rvescene"));
+        preparer.wait_ready().unwrap();
+        let b = track(preparer.state.result.lock().unwrap().as_ref().unwrap());
+        assert!(a.strong_count() > 0 && b.strong_count() > 0);
+        preparer.submit(rig.switch.begin("levels/tc.rvescene"));
+        waiting.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+        let live_b = b.strong_count();
+        drop(release);
+        assert_eq!(live_b, 0);
+        preparer.wait_ready().unwrap();
+        let next = preparer.take_result().unwrap();
+        let c = track(&next);
+        assert!(a.strong_count() > 0 && c.strong_count() > 0);
+        drop(active);
+        assert_eq!(a.strong_count(), 0);
+        drop(next);
+        assert_eq!(c.strong_count(), 0);
+        assert!(modules.shutdown().is_empty());
+    }
+
+    #[test]
     fn terrain_switch_3000_to_3000_uses_final_body_set_and_new_cache_without_panicking() {
         let mut rig = Rig::new();
         write_terrain(&rig, 0);
@@ -2287,7 +2639,7 @@ return Script
             let engine_physics::BodyChange::Insert { desc, .. } = change else {
                 panic!("removal after insertion")
             };
-            assert_eq!(desc.pose.position.y, 5.);
+            assert_eq!(desc.pose.position.to_meters().y, 5.);
         }
         let names = rig.names();
         let changes = rig.spawn_physics.changes.len();

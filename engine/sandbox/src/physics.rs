@@ -191,11 +191,9 @@ impl StressPhysics {
 
 #[cfg(test)]
 mod tests {
-    use super::{STRESS_CUBE_SIZE, StressPhysics};
+    use super::{FLOOR_TOP, StressPhysics};
     use crate::scene::{STRESS_GRID, Scene};
     use glam::Mat4;
-
-    const REST_HEIGHT: f32 = -1.0 + STRESS_CUBE_SIZE * 0.5;
 
     /// Блок 8×8 из сетки сцены: полный 48×48 слишком медленен для шагов в debug-сборке.
     fn block_copies() -> Vec<Mat4> {
@@ -208,8 +206,11 @@ mod tests {
             .collect()
     }
 
-    fn center_height(model: &Mat4) -> f32 {
-        model.w_axis.y
+    fn bottom_height(model: &Mat4) -> f32 {
+        // Половина проекции повёрнутого куба на вертикаль. Масштаб уже включён в оси.
+        let half_height =
+            0.5 * (model.x_axis.y.abs() + model.y_axis.y.abs() + model.z_axis.y.abs());
+        model.w_axis.y - half_height
     }
 
     /// Копия кадра: шаг меняет мир, поэтому заимствование из `frame_transforms` нельзя держать.
@@ -234,10 +235,10 @@ mod tests {
         }
         assert_eq!(physics.awake(), 0, "кубы не уснули за {steps} шагов");
         for model in physics.transforms() {
-            let height = center_height(&model);
+            let height = bottom_height(&model);
             assert!(
-                (height - REST_HEIGHT).abs() < 0.02,
-                "куб лежит на высоте {height}, ожидалось {REST_HEIGHT}"
+                (height - FLOOR_TOP).abs() < 0.02,
+                "нижняя точка куба на высоте {height}, пол на {FLOOR_TOP}, матрица {model:?}"
             );
         }
     }

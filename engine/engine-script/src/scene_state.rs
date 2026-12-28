@@ -4,6 +4,7 @@
 //! `ctx.load_scene` проверяет путь по списку и ставит запрос; хост отдаёт его вызывающему коду
 //! только после конца кадра. Текущая сцена меняется лишь при успешной замене.
 
+use crate::navigation::Navigation;
 use engine_files::VirtualPath;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,6 +19,9 @@ pub(crate) struct SceneState {
     pub(crate) request: Option<String>,
     /// Запрос штатного завершения приложения, принятый успешным callback.
     pub(crate) quit_requested: bool,
+    pub(crate) terrains: std::collections::HashMap<String, crate::TerrainSnapshot>,
+    /// Навигационная сетка текущей сцены.
+    pub(crate) navigation: Option<Navigation>,
 }
 
 pub(crate) type SharedSceneState = Rc<RefCell<SceneState>>;

@@ -1,4 +1,29 @@
 use super::*;
+#[test]
+fn ssr_maps_all_camera_parameters() {
+    let post = engine_scene::PostProcessSettings {
+        ssr: engine_scene::SsrSettings {
+            enabled: true,
+            max_distance: 17.,
+            thickness: 0.03,
+            max_steps: 31,
+            roughness_cutoff: 0.42,
+        },
+        ..Default::default()
+    };
+
+    let mapped = render_post_process(&post, None);
+    assert_eq!(
+        mapped.ssr,
+        engine_render::Ssr {
+            enabled: true,
+            max_distance: 17.,
+            thickness: 0.03,
+            max_steps: 31,
+            roughness_cutoff: 0.42
+        }
+    );
+}
 
 #[test]
 fn scene_defaults_map_to_renderer_defaults() {

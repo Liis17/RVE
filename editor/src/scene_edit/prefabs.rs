@@ -2,13 +2,14 @@
 
 use super::{
     EditorScene, ensure_asset, ensure_param_assets, expand_document_with, file_stem,
-    remap_document_script_refs, remap_object_script_refs, rename_reference, subtree_ids, unique_id,
+    remap_document_refs, remap_instance_refs, remap_object_refs, rename_reference,
+    ribbon_materials, subtree_ids, unique_id,
 };
 use engine_files::VirtualPath;
 use engine_scene::{
     HeavyParamsOverride, LiteParamsOverride, MaterialAlphaMode, MaterialOverride,
     MeshRendererOverride, PrefabInstance, PrefabOverride, SceneDocument, SceneObject,
-    SceneTransform, TransformOverride,
+    ScenePosition, SceneTransform, TransformOverride,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -18,7 +19,7 @@ impl EditorScene {
         &mut self,
         prefab: &VirtualPath,
         parent: Option<&str>,
-        position: [f32; 3],
+        position: ScenePosition,
     ) -> Result<String, String> {
         let id = unique_id(&self.document, file_stem(prefab), &HashSet::new());
         let instance = PrefabInstance {
@@ -107,7 +108,7 @@ impl EditorScene {
             for parent in parents {
                 *parent = parent.take().map(mapped);
             }
-            remap_document_script_refs(document, |reference| mapped(reference.to_owned()));
+            remap_document_refs(document, |reference| mapped(reference.to_owned()));
             ensure_asset(document, prefab);
             document.instances.push(PrefabInstance {
                 id: id.to_owned(),
@@ -127,7 +128,7 @@ impl EditorScene {
     /// (`door1-handle`). Вложенные экземпляры остаются экземплярами, overrides переходят
     /// на них или на скопированные объекты.
     pub fn unpack(&mut self, id: &str) -> Result<(), String> {
-        let instance = self
+        let mut instance = self
             .instance(id)
             .cloned()
             .ok_or_else(|| format!("{id:?} не является экземпляром префаба"))?;
@@ -166,6 +167,23 @@ impl EditorScene {
 
         let mut objects = prefab.objects.clone();
         let mut nested = prefab.instances.clone();
+        // Ссылки префаба локальны, а ссылки overrides уже действуют в сцене: переводятся до слияния.
+        for object in &mut objects {
+            remap_object_refs(object, |reference| {
+                rename_reference(&renamed, reference.to_owned())
+            });
+        }
+        for inner in &mut nested {
+            remap_instance_refs(inner, |reference| {
+                rename_reference(&renamed, reference.to_owned())
+            });
+        }
+        // Внешние ссылки `id.<local>...` переходят на новые объекты.
+        let outside = |reference: String| match reference.strip_prefix(&format!("{id}.")) {
+            Some(local) => rename_reference(&renamed, local.to_owned()),
+            None => reference,
+        };
+        remap_instance_refs(&mut instance, |reference| outside(reference.to_owned()));
         for change in &instance.overrides {
             let (head, rest) = match change.target.split_once('.') {
                 Some((head, rest)) => (head, Some(rest)),
@@ -202,9 +220,6 @@ impl EditorScene {
             |parent: Option<String>| parent.map(|parent| rename_reference(&renamed, parent));
         for object in &mut objects {
             object.parent = remap(object.parent.take());
-            remap_object_script_refs(object, |reference| {
-                rename_reference(&renamed, reference.to_owned())
-            });
             object.id = renamed[&object.id].clone();
         }
         for inner in &mut nested {
@@ -232,11 +247,6 @@ impl EditorScene {
                 root.transform = Some(transform);
             }
         }
-        // Внешние ссылки `id.<local>...` переходят на новые объекты.
-        let outside = |reference: String| match reference.strip_prefix(&format!("{id}.")) {
-            Some(local) => rename_reference(&renamed, local.to_owned()),
-            None => reference,
-        };
         let assets = prefab.assets.clone();
         self.edit(None, |document| {
             document.instances.retain(|existing| existing.id != id);
@@ -253,7 +263,7 @@ impl EditorScene {
             for parent in parents {
                 *parent = parent.take().map(outside);
             }
-            remap_document_script_refs(document, |reference| outside(reference.to_owned()));
+            remap_document_refs(document, |reference| outside(reference.to_owned()));
             for asset in assets {
                 if !document
                     .assets
@@ -405,6 +415,7 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
     };
     let mut collected = Vec::new();
     for object in &document.objects {
+        collected.extend(object.decal.iter().map(|d| d.material.clone()));
         if let Some(mesh) = &object.mesh_renderer {
             collected.push(mesh.model.clone());
             collected.extend(mesh.texture.clone());
@@ -432,10 +443,12 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
         if let Some(shape) = &object.acoustic_shape {
             collected.extend(shape.material.iter().cloned());
         }
+        collected.extend(ribbon_materials(&object.spline_mesh, &object.trail_renderer).cloned());
     }
     for instance in &document.instances {
         collected.push(instance.prefab.clone());
         for change in &instance.overrides {
+            collected.extend(change.decal.iter().map(|d| d.material.clone()));
             if let Some(mesh) = &change.mesh_renderer {
                 collected.extend(mesh.model.clone());
                 collected.extend(mesh.texture.clone());
@@ -454,6 +467,8 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
             if let Some(shape) = &change.acoustic_shape {
                 collected.extend(shape.material.iter().cloned());
             }
+            collected
+                .extend(ribbon_materials(&change.spline_mesh, &change.trail_renderer).cloned());
         }
     }
     paths.extend(collected);
@@ -557,6 +572,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.character_controller.is_some() {
         base.character_controller = outer.character_controller;
     }
+    if outer.joint.is_some() {
+        base.joint = outer.joint.clone();
+    }
     if outer.audio_source.is_some() {
         base.audio_source = outer.audio_source.clone();
     }
@@ -578,11 +596,26 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.volumetric_fog.is_some() {
         base.volumetric_fog = outer.volumetric_fog;
     }
+    if outer.decal.is_some() {
+        base.decal = outer.decal.clone();
+    }
+    if outer.reflection_probe.is_some() {
+        base.reflection_probe = outer.reflection_probe;
+    }
     if outer.network_identity.is_some() {
         base.network_identity = outer.network_identity;
     }
     if outer.network_transform.is_some() {
         base.network_transform = outer.network_transform;
+    }
+    if outer.spline.is_some() {
+        base.spline = outer.spline.clone();
+    }
+    if outer.spline_mesh.is_some() {
+        base.spline_mesh = outer.spline_mesh.clone();
+    }
+    if outer.trail_renderer.is_some() {
+        base.trail_renderer = outer.trail_renderer.clone();
     }
     if outer.ui_canvas.is_some() {
         base.ui_canvas = outer.ui_canvas.clone();
@@ -609,7 +642,7 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     }
 }
 
-fn is_empty(change: &PrefabOverride) -> bool {
+pub(super) fn is_empty(change: &PrefabOverride) -> bool {
     change.name.is_none()
         && change.transform.is_none()
         && change.mesh_renderer.is_none()
@@ -621,6 +654,7 @@ fn is_empty(change: &PrefabOverride) -> bool {
         && change.collider.is_none()
         && change.rigid_body.is_none()
         && change.character_controller.is_none()
+        && change.joint.is_none()
         && change.audio_source.is_none()
         && change.audio_zone.is_none()
         && change.acoustic_shape.is_none()
@@ -628,8 +662,13 @@ fn is_empty(change: &PrefabOverride) -> bool {
         && change.animator.is_none()
         && change.particle_emitter.is_none()
         && change.volumetric_fog.is_none()
+        && change.decal.is_none()
+        && change.reflection_probe.is_none()
         && change.network_identity.is_none()
         && change.network_transform.is_none()
+        && change.spline.is_none()
+        && change.spline_mesh.is_none()
+        && change.trail_renderer.is_none()
         && change.ui_canvas.is_none()
         && change.lite_params.is_empty()
         && change.heavy_params.is_empty()
@@ -734,6 +773,11 @@ pub(crate) fn object_override(
         (Some(from), Some(to)) => change.character_controller = (to != from).then_some(to),
         _ => return Err(COMPONENTS.to_owned()),
     }
+    match (&base.joint, &edited.joint) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.joint = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
     match (&base.audio_source, &edited.audio_source) {
         (None, None) => {}
         (Some(from), Some(to)) => change.audio_source = (to != from).then(|| to.clone()),
@@ -769,6 +813,31 @@ pub(crate) fn object_override(
     match (base.volumetric_fog, edited.volumetric_fog) {
         (None, None) => {}
         (Some(from), Some(to)) => change.volumetric_fog = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.decal, &edited.decal) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.decal = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (base.reflection_probe, edited.reflection_probe) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.reflection_probe = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.spline, &edited.spline) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.spline = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.spline_mesh, &edited.spline_mesh) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.spline_mesh = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.trail_renderer, &edited.trail_renderer) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.trail_renderer = (to != from).then(|| to.clone()),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (base.network_identity, edited.network_identity) {
@@ -928,12 +997,15 @@ pub enum OverrideField {
     Mesh,
     Camera,
     Light,
+    Decal,
+    ReflectionProbe,
     PointLight,
     SpotLight,
     Environment,
     Collider,
     RigidBody,
     CharacterController,
+    Joint,
     AudioSource,
     AudioZone,
     AcousticShape,
@@ -944,6 +1016,9 @@ pub enum OverrideField {
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
+    Spline,
+    SplineMesh,
+    TrailRenderer,
     LiteParams(VirtualPath),
     HeavyParams(String),
 }
@@ -968,12 +1043,15 @@ impl EditorScene {
             OverrideField::Mesh => change.mesh_renderer.is_some(),
             OverrideField::Camera => change.camera.is_some(),
             OverrideField::Light => change.directional_light.is_some(),
+            OverrideField::Decal => change.decal.is_some(),
+            OverrideField::ReflectionProbe => change.reflection_probe.is_some(),
             OverrideField::PointLight => change.point_light.is_some(),
             OverrideField::SpotLight => change.spot_light.is_some(),
             OverrideField::Environment => change.environment.is_some(),
             OverrideField::Collider => change.collider.is_some(),
             OverrideField::RigidBody => change.rigid_body.is_some(),
             OverrideField::CharacterController => change.character_controller.is_some(),
+            OverrideField::Joint => change.joint.is_some(),
             OverrideField::AudioSource => change.audio_source.is_some(),
             OverrideField::AudioZone => change.audio_zone.is_some(),
             OverrideField::AcousticShape => change.acoustic_shape.is_some(),
@@ -984,6 +1062,9 @@ impl EditorScene {
             OverrideField::NetworkIdentity => change.network_identity.is_some(),
             OverrideField::NetworkTransform => change.network_transform.is_some(),
             OverrideField::UiCanvas => change.ui_canvas.is_some(),
+            OverrideField::Spline => change.spline.is_some(),
+            OverrideField::SplineMesh => change.spline_mesh.is_some(),
+            OverrideField::TrailRenderer => change.trail_renderer.is_some(),
             OverrideField::LiteParams(path) => {
                 change.lite_params.iter().any(|params| &params.path == path)
             }
@@ -1020,12 +1101,15 @@ impl EditorScene {
                     OverrideField::Mesh => change.mesh_renderer = None,
                     OverrideField::Camera => change.camera = None,
                     OverrideField::Light => change.directional_light = None,
+                    OverrideField::Decal => change.decal = None,
+                    OverrideField::ReflectionProbe => change.reflection_probe = None,
                     OverrideField::PointLight => change.point_light = None,
                     OverrideField::SpotLight => change.spot_light = None,
                     OverrideField::Environment => change.environment = None,
                     OverrideField::Collider => change.collider = None,
                     OverrideField::RigidBody => change.rigid_body = None,
                     OverrideField::CharacterController => change.character_controller = None,
+                    OverrideField::Joint => change.joint = None,
                     OverrideField::AudioSource => change.audio_source = None,
                     OverrideField::AudioZone => change.audio_zone = None,
                     OverrideField::AcousticShape => change.acoustic_shape = None,
@@ -1036,6 +1120,9 @@ impl EditorScene {
                     OverrideField::NetworkIdentity => change.network_identity = None,
                     OverrideField::NetworkTransform => change.network_transform = None,
                     OverrideField::UiCanvas => change.ui_canvas = None,
+                    OverrideField::Spline => change.spline = None,
+                    OverrideField::SplineMesh => change.spline_mesh = None,
+                    OverrideField::TrailRenderer => change.trail_renderer = None,
                     OverrideField::LiteParams(path) => {
                         change.lite_params.retain(|params| &params.path != path)
                     }
@@ -1056,7 +1143,7 @@ impl EditorScene {
             .origin(id)
             .cloned()
             .ok_or_else(|| format!("{id:?} не является объектом экземпляра"))?;
-        let change = self
+        let mut change = self
             .object_override(id)
             .cloned()
             .ok_or_else(|| format!("у объекта {id:?} нет overrides"))?;
@@ -1065,6 +1152,26 @@ impl EditorScene {
             .map(|instance| instance.prefab.clone())
             .ok_or_else(|| format!("экземпляр {:?} не найден", origin.instance))?;
         let mut prefab = (self.loader)(&path).map_err(|error| error.to_string())?;
+        // Id сцены переводится в локальный id префаба; объект вне экземпляра префаб назвать не может.
+        if let Some(connected) = change
+            .joint
+            .as_mut()
+            .and_then(|joint| joint.connected.as_mut())
+        {
+            let instance = &origin.instance;
+            *connected = if connected == instance {
+                nested_root(&self.loader, &path)?
+            } else {
+                connected
+                    .strip_prefix(&format!("{instance}."))
+                    .ok_or_else(|| {
+                        format!(
+                            "joint.connected {connected:?} находится вне экземпляра {instance:?}"
+                        )
+                    })?
+                    .to_owned()
+            };
+        }
         let (head, rest) = match change.target.split_once('.') {
             Some((head, rest)) => (head, Some(rest)),
             None => (change.target.as_str(), None),
@@ -1142,6 +1249,7 @@ impl EditorScene {
 /// Ресурсы, которые вводит override.
 fn override_paths(change: &PrefabOverride) -> Vec<VirtualPath> {
     let mut paths = Vec::new();
+    paths.extend(change.decal.iter().map(|d| d.material.clone()));
     if let Some(mesh) = &change.mesh_renderer {
         paths.extend(mesh.model.clone());
         paths.extend(mesh.texture.clone());
@@ -1184,6 +1292,7 @@ fn override_paths(change: &PrefabOverride) -> Vec<VirtualPath> {
     {
         paths.push(texture);
     }
+    paths.extend(ribbon_materials(&change.spline_mesh, &change.trail_renderer).cloned());
     paths
 }
 
@@ -1199,7 +1308,7 @@ mod tests {
         AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
         AudioZoneComponent, AudioZoneRule, ColliderComponent, MaterialAlphaMode, MaterialOverride,
         ParamValue, PrefabOverride, RigidBodyComponent, RigidBodyKind, SceneDocument, SceneError,
-        SceneTransform, World,
+        ScenePosition, SceneTransform, World, WorldPosition,
     };
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -1260,7 +1369,7 @@ mod tests {
         let mut scene = scene_with(&files);
         let id = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [2.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [2.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -1317,7 +1426,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1328,7 +1437,7 @@ mod tests {
         scene
             .edit_object("door.lock", None, |object| {
                 object.name = Some("Applied".to_owned());
-                object.transform.position = [7.0, 3.0, 1.0];
+                object.transform.position = [7.0, 3.0, 1.0].into();
                 Ok(())
             })
             .unwrap();
@@ -1371,13 +1480,13 @@ mod tests {
         scene.set_camera_active("camera", true).unwrap();
         let first = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
         let second = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [1.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -1493,12 +1602,12 @@ mod tests {
     fn editing_an_instance_object_writes_a_sparse_override() {
         let (_, mut scene, _) = door_scene();
         let mut transform = scene.object("door.handle").unwrap().transform;
-        transform.position[1] = 3.0;
+        transform.position = [0.5, 3.0, 0.0].into();
         scene.set_transform("door.handle", transform, None).unwrap();
         let change = scene.object_override("door.handle").unwrap();
         assert_eq!(change.target, "handle");
         let moved = change.transform.unwrap();
-        assert_eq!(moved.position, Some([0.5, 3.0, 0.0]));
+        assert_eq!(moved.position, Some([0.5, 3.0, 0.0].into()));
         assert_eq!((moved.rotation, moved.scale), (None, None));
         assert!(change.mesh_renderer.is_none());
         assert_eq!(
@@ -1508,9 +1617,91 @@ mod tests {
         assert!(scene.is_overridden("door.handle", &OverrideField::Transform));
 
         // Повторная правка пересчитывает override, а не накапливает его.
-        transform.position[1] = 1.0;
+        transform.position = [0.5, 1.0, 0.0].into();
         scene.set_transform("door.handle", transform, None).unwrap();
         assert!(scene.object_override("door.handle").is_none());
+    }
+
+    /// Дверь-шарнир: корень — dynamic тело, соединённое с неподвижной рамой префаба.
+    const HINGED_DOOR: &str = "[[objects]]\nid = \"leaf\"\n[objects.collider]\n[objects.rigid_body]\nkind = \"dynamic\"\n[objects.joint]\nkind = \"hinge\"\nconnected = \"frame\"\n[[objects]]\nid = \"frame\"\nparent = \"leaf\"\n[objects.collider]\n";
+
+    fn hinged_scene() -> EditorScene {
+        let files = Files::with(&[("prefabs/hinged.rveprefab", HINGED_DOOR)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/hinged.rveprefab"), [0.0; 3].into()),
+                None,
+            )
+            .unwrap();
+        let wall = scene.create_object(&NewObject::Empty, None).unwrap();
+        scene.change_id(&wall, "wall").unwrap();
+        scene
+            .set_component("wall", Component::Collider(ColliderComponent::default()))
+            .unwrap();
+        scene
+    }
+
+    fn connected(scene: &EditorScene, id: &str) -> Option<String> {
+        scene.object(id)?.joint.clone()?.connected
+    }
+
+    fn edit_joint(scene: &mut EditorScene, change: impl FnOnce(&mut engine_scene::JointComponent)) {
+        scene
+            .edit_object("hinged", None, |object| {
+                change(object.joint.as_mut().unwrap());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn joint_override_follows_ids_and_disappears_with_its_object() {
+        let mut scene = hinged_scene();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged.frame"));
+        assert!(!scene.is_overridden("hinged", &OverrideField::Joint));
+        edit_joint(&mut scene, |joint| {
+            joint.connected = Some("wall".to_owned())
+        });
+        assert!(scene.is_overridden("hinged", &OverrideField::Joint));
+
+        scene.change_id("wall", "pillar").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("pillar"));
+        let error = scene.prefab_with_override("hinged").unwrap_err();
+        assert!(error.contains("вне экземпляра"), "{error}");
+        // Без второго объекта действует соединение самого префаба.
+        scene.delete_object("pillar").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged.frame"));
+        assert!(scene.instance("hinged").unwrap().overrides.is_empty());
+        assert!(scene.undo());
+        scene.revert_field("hinged", &OverrideField::Joint).unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged.frame"));
+
+        // Настройка без смены объекта переносится в префаб с локальным id.
+        edit_joint(&mut scene, |joint| joint.break_force = Some(50.0));
+        let (_, prefab) = scene.prefab_with_override("hinged").unwrap();
+        let joint = prefab.objects[0].joint.as_ref().unwrap();
+        assert_eq!(joint.connected.as_deref(), Some("frame"));
+        assert_eq!(joint.break_force, Some(50.0));
+    }
+
+    #[test]
+    fn unpack_keeps_prefab_and_overridden_joints_connected() {
+        let mut scene = hinged_scene();
+        scene.unpack("hinged").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged-frame"));
+
+        let mut scene = hinged_scene();
+        edit_joint(&mut scene, |joint| joint.break_force = Some(50.0));
+        scene.unpack("hinged").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged-frame"));
+
+        let mut scene = hinged_scene();
+        edit_joint(&mut scene, |joint| {
+            joint.connected = Some("wall".to_owned())
+        });
+        scene.unpack("hinged").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("wall"));
     }
 
     #[test]
@@ -1520,7 +1711,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/sky.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/sky.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1572,7 +1763,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/speaker.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/speaker.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1621,7 +1812,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1674,7 +1865,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1685,7 +1876,7 @@ mod tests {
             .set_component("zone", Component::AudioZone(zone.clone()))
             .unwrap();
         let mut transform = scene.object("zone").unwrap().transform;
-        transform.position = [3.0, 2.0, 1.0];
+        transform.position = [3.0, 2.0, 1.0].into();
         scene.set_transform("zone", transform, None).unwrap();
 
         let change = scene.object_override("zone").unwrap();
@@ -1770,7 +1961,7 @@ mod tests {
         assert!(scene.is_overridden("building", &OverrideField::AcousticProbes));
 
         let mut transform = scene.object("building").unwrap().transform;
-        transform.position = [3.0, 2.0, 1.0];
+        transform.position = [3.0, 2.0, 1.0].into();
         scene.set_transform("building", transform, None).unwrap();
         let override_ = scene.object_override("building").unwrap();
         assert_eq!(override_.acoustic_shape, Some(original_shape.clone()));
@@ -1944,7 +2135,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/hero.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/hero.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1981,13 +2172,84 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
     }
 
     #[test]
+    fn decal_prefab_override_registers_material_and_reverts_independently() {
+        let files = Files::with(&[(
+            "prefabs/stamp.rveprefab",
+            "[[assets]]\npath='/a.rvemat'\n[[objects]]\nid='stamp'\n[objects.decal]\nsize=[1,1,1]\nmaterial='/a.rvemat'\n[objects.reflection_probe]\nshape='sphere'\nradius=2.0",
+        )]);
+        let mut scene = scene_with(&files);
+        let id = scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/stamp.rveprefab"), [0.; 3].into()),
+                None,
+            )
+            .unwrap();
+        let mut replacement = crate::scene_edit::default_decal(path("/b.rvemat"));
+        replacement.order = -3;
+        replacement.layer_mask = 1 << 31;
+        scene
+            .edit_object(&id, None, |o| {
+                o.decal = Some(replacement.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.is_overridden(&id, &OverrideField::Decal));
+        let saved = scene.document().to_toml().unwrap();
+        let mut scene =
+            EditorScene::parse(path("scenes/test.rvescene"), &saved, files.loader()).unwrap();
+        assert_eq!(
+            scene.object(&id).unwrap().decal.as_ref(),
+            Some(&replacement)
+        );
+        scene.revert_field(&id, &OverrideField::Decal).unwrap();
+        assert!(!scene.is_overridden(&id, &OverrideField::Decal));
+        assert!(scene.object(&id).unwrap().reflection_probe.is_some());
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object(&id).unwrap().decal.as_ref(),
+            Some(&replacement)
+        );
+    }
+
+    #[test]
+    fn reflection_probe_override_reverts_and_undo_restores_it() {
+        let files = Files::with(&[(
+            "prefabs/probe.rveprefab",
+            "[[objects]]\nid='probe'\n[objects.reflection_probe]\nshape='sphere'\nradius=2.0",
+        )]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/probe.rveprefab"), [0.; 3].into()),
+                None,
+            )
+            .unwrap();
+        scene
+            .edit_object("probe", None, |object| {
+                object.reflection_probe = Some(crate::scene_edit::default_probe());
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.is_overridden("probe", &OverrideField::ReflectionProbe));
+        scene
+            .revert_field("probe", &OverrideField::ReflectionProbe)
+            .unwrap();
+        assert!(!scene.is_overridden("probe", &OverrideField::ReflectionProbe));
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object("probe").unwrap().reflection_probe,
+            Some(crate::scene_edit::default_probe())
+        );
+    }
+
+    #[test]
     fn local_light_prefab_overrides_replace_whole_components_and_revert() {
         let prefab = "[[objects]]\nid = \"lamp\"\n[objects.point_light]\ncolor = [0.8, 0.6, 0.4]\nintensity = 1.0\nrange = 5.0\n[objects.spot_light]\ncolor = [0.4, 0.6, 0.8]\nintensity = 2.0\nrange = 7.0\ninner_angle_deg = 10.0\nouter_angle_deg = 20.0\n";
         let files = Files::with(&[("prefabs/lamp.rveprefab", prefab)]);
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/lamp.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/lamp.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2049,7 +2311,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2100,7 +2362,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2157,7 +2419,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         scene
             .edit_object("door", None, |object| {
                 object.name = Some("Front door".to_owned());
-                object.transform.position = [4.0, 0.0, 0.0];
+                object.transform.position = [4.0, 0.0, 0.0].into();
                 Ok(())
             })
             .unwrap();
@@ -2189,7 +2451,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2241,7 +2503,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/params.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/params.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2283,7 +2545,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/models.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/models.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2359,7 +2621,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         assert_eq!(
             nested.transform.unwrap(),
             SceneTransform {
-                position: [7.0, 3.0, 1.0],
+                position: [7.0, 3.0, 1.0].into(),
                 rotation: [0.0, 30.0, 0.0],
                 scale: [2.0, 2.0, 2.0],
             }
@@ -2390,7 +2652,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         assert_eq!(
             nested.transform.unwrap(),
             SceneTransform {
-                position: [7.0, 3.0, 1.0],
+                position: [7.0, 3.0, 1.0].into(),
                 rotation: [0.0, 30.0, 0.0],
                 scale: [2.0, 2.0, 2.0],
             }
@@ -2412,6 +2674,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let added = scene.edit_object("door.handle", None, |object| {
             object.camera = Some(engine_scene::CameraComponent {
                 settings: None,
+                far: None,
                 post_process: None,
                 screen_shaders: Vec::new(),
                 active: false,
@@ -2457,10 +2720,13 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         let model = path("/models/box.fbx");
         let root = scene
-            .create_object(&NewObject::Mesh(model.clone(), [3.0, 0.0, 1.0]), None)
+            .create_object(
+                &NewObject::Mesh(model.clone(), [3.0, 0.0, 1.0].into()),
+                None,
+            )
             .unwrap();
         let child = scene
-            .create_object(&NewObject::Mesh(model, [0.0, 2.0, 0.0]), Some(&root))
+            .create_object(&NewObject::Mesh(model, [0.0, 2.0, 0.0].into()), Some(&root))
             .unwrap();
         let leaf = scene
             .create_object(&NewObject::Empty, Some(&child))
@@ -2544,7 +2810,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [1.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -2624,6 +2890,76 @@ params = { model = { asset = "/models/base-b.fbx" } }
     }
 
     #[test]
+    fn precise_positions_survive_prefab_create_apply_revert_and_unpack() {
+        let meters = |value: [f64; 3]| -> ScenePosition {
+            WorldPosition::from_meters(value).unwrap().into()
+        };
+        let position = |scene: &EditorScene, id: &str| scene.object(id).unwrap().transform.position;
+        let place = |scene: &mut EditorScene, id: &str, position: ScenePosition| {
+            let mut transform = scene.object(id).unwrap().transform;
+            transform.position = position;
+            scene.set_transform(id, transform, None).unwrap();
+        };
+        let far = meters([10_000_000.01, 0.0, 0.0]);
+        let inner = meters([600.1, 10_000_000.01, -1234.56]);
+
+        // Create: корень переходит в экземпляр, ребёнок — в файл префаба.
+        let files = Files::default();
+        let mut scene = scene_with(&files);
+        let root = scene.create_object(&NewObject::Empty, None).unwrap();
+        let child = scene.create_object(&NewObject::Empty, Some(&root)).unwrap();
+        place(&mut scene, &root, far);
+        place(&mut scene, &child, inner);
+        let prefab_path = path("/prefabs/far.rveprefab");
+        let prefab = scene.prefab_from_subtree(&root, "far").unwrap();
+        files.write(prefab_path.as_str(), &prefab.to_toml().unwrap());
+        scene.replace_with_instance(&root, &prefab_path).unwrap();
+        let part = format!("{root}.{child}");
+        assert_eq!(position(&scene, &root), far);
+        assert_eq!(position(&scene, &part), inner);
+        assert!(scene.object_override(&part).is_none());
+
+        // Override различает части с одинаковой проекцией f32 и возвращается через Revert.
+        let same_f32 = meters([600.1, 10_000_000.02, -1234.56]);
+        assert_eq!(same_f32.to_array(), inner.to_array());
+        assert_ne!(same_f32, inner);
+        place(&mut scene, &part, same_f32);
+        let change = scene.object_override(&part).unwrap();
+        assert_eq!(change.transform.unwrap().position, Some(same_f32));
+        scene.revert_override(&part).unwrap();
+        assert_eq!(position(&scene, &part), inner);
+
+        // Apply переносит части в файл префаба.
+        let applied = meters([1000.01, 0.0, 0.0]);
+        place(&mut scene, &part, applied);
+        let (file, prefab) = scene.prefab_with_override(&part).unwrap();
+        files.write(file.as_str(), &prefab.to_toml().unwrap());
+        scene.drop_override(&part).unwrap();
+        assert!(scene.object_override(&part).is_none());
+        assert_eq!(position(&scene, &part), applied);
+
+        // Unpack переносит в объекты сцены и файл, и overrides, и позицию экземпляра.
+        place(&mut scene, &part, inner);
+        scene.unpack(&root).unwrap();
+        let child = scene
+            .document()
+            .objects
+            .iter()
+            .find(|object| object.parent.as_deref() == Some(root.as_str()))
+            .unwrap();
+        assert_eq!(child.transform.position, inner);
+        assert_eq!(position(&scene, &root), far);
+        assert!(scene.undo());
+        assert_eq!(position(&scene, &part), inner);
+        let copy = scene.duplicate_object(&root).unwrap();
+        assert_eq!(position(&scene, &copy), far);
+        let overridden = scene.view().objects.iter().any(|object| {
+            object.id.starts_with(&format!("{copy}.")) && object.transform.position == inner
+        });
+        assert!(overridden, "копия экземпляра сохраняет точный override");
+    }
+
+    #[test]
     fn a_prefab_opens_saves_and_rejects_including_itself() {
         let files = Files::with(&[("prefabs/door.rveprefab", DOOR)]);
         let label = path("/prefabs/door.rveprefab");
@@ -2638,7 +2974,10 @@ params = { model = { asset = "/models/base-b.fbx" } }
                 .all(|object| object.camera.is_none())
         );
         let error = prefab
-            .create_object(&NewObject::Prefab(label.clone(), [0.0; 3]), Some("frame"))
+            .create_object(
+                &NewObject::Prefab(label.clone(), [0.0; 3].into()),
+                Some("frame"),
+            )
             .unwrap_err();
         assert!(error.contains("цикл"), "{error}");
 
@@ -2671,7 +3010,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/fx.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/fx.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2720,7 +3059,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/mist.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/mist.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2751,13 +3090,107 @@ params = { model = { asset = "/models/base-b.fbx" } }
     }
 
     #[test]
+    fn spline_override_replaces_the_whole_component_and_reverts() {
+        let prefab = "[[objects]]\nid = \"path\"\n[objects.spline]\nkind = \"linear\"\n[[objects.spline.points]]\nposition = [1.0, 0.0, 0.0]\n";
+        let files = Files::with(&[("prefabs/path.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/path.rveprefab"), [0.0; 3].into()),
+                None,
+            )
+            .unwrap();
+        let original = scene.object("path").unwrap().spline.clone().unwrap();
+        scene
+            .edit_object("path", None, |object| {
+                let spline = object.spline.as_mut().unwrap();
+                spline
+                    .points
+                    .push(engine_scene::SplinePoint::new([4.0, 0.0, 0.0]));
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.is_overridden("path", &OverrideField::Spline));
+        assert_eq!(
+            scene.object_override("path").unwrap().spline,
+            scene.object("path").unwrap().spline
+        );
+        assert!(scene.remove_spline("path").is_err());
+        scene.revert_field("path", &OverrideField::Spline).unwrap();
+        assert!(!scene.is_overridden("path", &OverrideField::Spline));
+        assert_eq!(scene.object("path").unwrap().spline, Some(original));
+    }
+
+    #[test]
+    fn ribbon_overrides_replace_the_whole_component_and_revert() {
+        let prefab = "[[objects]]\nid = \"road\"\n[objects.spline]\n[[objects.spline.points]]\nposition = [1.0, 0.0, 0.0]\n[objects.spline_mesh]\nwidth = 2.0\n[objects.trail_renderer]\nwidth = 0.1\n";
+        let files = Files::with(&[("prefabs/road.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/road.rveprefab"), [0.0; 3].into()),
+                None,
+            )
+            .unwrap();
+        let material = path("/materials/road.rvemat");
+        scene
+            .edit_object("road", None, |object| {
+                let mesh = object.spline_mesh.as_mut().unwrap();
+                mesh.width = 4.0;
+                mesh.material = Some(material.clone());
+                object.trail_renderer.as_mut().unwrap().lifetime = 3.0;
+                Ok(())
+            })
+            .unwrap();
+        for field in [OverrideField::SplineMesh, OverrideField::TrailRenderer] {
+            assert!(scene.is_overridden("road", &field));
+        }
+        assert!(!scene.is_overridden("road", &OverrideField::Spline));
+        let change = scene.object_override("road").unwrap().clone();
+        let object = scene.object("road").unwrap();
+        assert_eq!(change.spline_mesh, object.spline_mesh);
+        assert_eq!(change.trail_renderer, object.trail_renderer);
+        assert!(
+            scene
+                .document()
+                .assets
+                .iter()
+                .any(|asset| asset.path == material),
+            "материал переопределения объявлен в сцене"
+        );
+        assert!(scene.remove_spline_mesh("road").is_err());
+        assert!(scene.remove_trail_renderer("road").is_err());
+
+        scene
+            .revert_field("road", &OverrideField::SplineMesh)
+            .unwrap();
+        assert!(!scene.is_overridden("road", &OverrideField::SplineMesh));
+        assert!(scene.is_overridden("road", &OverrideField::TrailRenderer));
+        let mesh = scene.object("road").unwrap().spline_mesh.clone().unwrap();
+        assert_eq!((mesh.width, mesh.material), (2.0, None));
+        scene
+            .revert_field("road", &OverrideField::TrailRenderer)
+            .unwrap();
+        assert_eq!(
+            scene
+                .object("road")
+                .unwrap()
+                .trail_renderer
+                .as_ref()
+                .unwrap()
+                .lifetime,
+            8.0
+        );
+    }
+
+    #[test]
     fn network_components_override_replaces_the_component_and_reverts() {
         let prefab = "[[objects]]\nid = \"crate\"\n[objects.network_identity]\nauthority = \"owner\"\n[objects.network_transform]\nsend_rate_hz = 10\n";
         let files = Files::with(&[("prefabs/crate.rveprefab", prefab)]);
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2818,7 +3251,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();

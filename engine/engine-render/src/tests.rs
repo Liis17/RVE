@@ -51,11 +51,12 @@ use super::{
     batch_draws, instance_attributes, instance_binding, pack_instances,
 };
 use super::{
-    MipUploadPlan, NormalMipChain, TextureRole, color_mip_subresource_range, mip_chain_layout,
-    mip_upload_plan, normal_mip_chain, upload_flush_required, validate_texture_extent,
-    validate_texture_role,
+    MipSource, MipUploadPlan, NormalMipChain, TextureRole, color_mip_subresource_range,
+    mip_chain_layout, mip_upload_plan, normal_mip_chain, upload_flush_required,
+    validate_texture_extent, validate_texture_role,
 };
-use ash::vk;
+use ash::vk::{self, Handle as _};
+use engine_core::position::ViewOrigin;
 use std::time::{Duration, Instant};
 use std::{
     collections::HashSet,
@@ -565,6 +566,7 @@ fn device_report_explains_missing_hdr_blend_support() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::SAMPLED_IMAGE
@@ -590,6 +592,7 @@ fn device_report_rejects_push_constant_limit_below_draw_layout() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -690,6 +693,7 @@ fn device_evaluation_requires_compute_on_the_selected_graphics_queue_and_extende
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![false],
+        independent_blend: false,
         storage_image_extended_formats: false,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -702,6 +706,7 @@ fn device_evaluation_requires_compute_on_the_selected_graphics_queue_and_extende
     };
     let reasons = evaluate_device(&facts, &[]).reasons;
     assert!(reasons.contains(&NO_GRAPHICS_COMPUTE_QUEUE_FAMILY_REASON.to_owned()));
+    assert!(reasons.contains(&"не поддерживается independentBlend".to_owned()));
     assert!(reasons.contains(&"не поддерживается shaderStorageImageExtendedFormats".to_owned()));
     assert!(
         !reasons
@@ -710,6 +715,7 @@ fn device_evaluation_requires_compute_on_the_selected_graphics_queue_and_extende
     );
 
     facts.compute_queue_families[0] = true;
+    facts.independent_blend = true;
     facts.storage_image_extended_formats = true;
     facts.offscreen_format_features &= !vk::FormatFeatureFlags::STORAGE_IMAGE;
     let reasons = evaluate_device(&facts, &[]).reasons;
@@ -794,6 +800,7 @@ fn device_evaluation_accepts_all_shared_requirements() {
         ]),
         graphics_queue_families: vec![false, true],
         compute_queue_families: vec![false, true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -825,6 +832,7 @@ fn device_evaluation_accepts_api_major_version_two() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![true],
         compute_queue_families: vec![true],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -868,6 +876,7 @@ fn device_evaluation_reports_each_missing_shared_requirement() {
         supported_extensions: HashSet::new(),
         graphics_queue_families: vec![false, false],
         compute_queue_families: vec![false, false],
+        independent_blend: true,
         storage_image_extended_formats: true,
         offscreen_format_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
@@ -910,6 +919,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: false,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "integrated tie".to_owned(),
@@ -918,6 +928,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: false,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "discrete".to_owned(),
@@ -926,6 +937,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: true,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "discrete tie".to_owned(),
@@ -934,6 +946,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: true,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "unsupported discrete".to_owned(),
@@ -942,6 +955,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: true,
             suitable: false,
             reasons: vec!["unsupported".to_owned()],
+            bindless_unsupported: Vec::new(),
         },
     ];
     assert_eq!(
@@ -1005,22 +1019,31 @@ fn acquire_result_classification_preserves_success_suboptimal_and_skip_actions()
 
 #[test]
 fn embedded_shaders_are_spirv_words() {
-    for shader in [
+    let material_shaders = [
         MESH_VERTEX_SHADER,
         MESH_OPAQUE_FRAGMENT_SHADER,
         MESH_MASK_FRAGMENT_SHADER,
         MESH_BLEND_FRAGMENT_SHADER,
         SHADOW_VERTEX_SHADER,
         SHADOW_FRAGMENT_SHADER,
-        OVERLAY_VERTEX_SHADER,
-        OVERLAY_FRAGMENT_SHADER,
-        UI_VERTEX_SHADER,
-        UI_FRAGMENT_SHADER,
-        FULLSCREEN_VERTEX_SHADER,
-        TONEMAP_FRAGMENT_SHADER,
-        OUTPUT_FRAGMENT_SHADER,
-        CLUSTER_COMPUTE_SHADER,
-    ] {
+    ];
+    for shader in material_shaders {
+        assert_ne!(shader.select(false), shader.select(true));
+    }
+    for shader in material_shaders
+        .into_iter()
+        .flat_map(|shader| [shader.select(false), shader.select(true)])
+        .chain([
+            OVERLAY_VERTEX_SHADER,
+            OVERLAY_FRAGMENT_SHADER,
+            UI_VERTEX_SHADER,
+            UI_FRAGMENT_SHADER,
+            FULLSCREEN_VERTEX_SHADER,
+            TONEMAP_FRAGMENT_SHADER,
+            OUTPUT_FRAGMENT_SHADER,
+            CLUSTER_COMPUTE_SHADER,
+        ])
+    {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(shader)).unwrap();
         assert_eq!(words[0], 0x0723_0203);
     }
@@ -1337,6 +1360,8 @@ fn mip_chain_layout_packs_levels_densely_from_base() {
         .map(|(_, _, extent)| extent.width as usize * extent.height as usize * 4)
         .sum();
     assert_eq!(total, 84);
+    assert!(crate::validate_mip_chain(4, 4, total).is_ok());
+    assert!(crate::validate_mip_chain(4, 4, 64).is_err());
 }
 
 #[test]
@@ -1521,10 +1546,10 @@ fn normal_role_requires_linear_color_space() {
 #[test]
 fn mip_upload_plan_copies_normal_levels_at_absolute_offsets() {
     assert_eq!(
-        mip_upload_plan(TextureRole::Color, 256, 4, 4, 3),
+        mip_upload_plan(MipSource::BaseLevel, 256, 4, 4, 3),
         MipUploadPlan::Blit
     );
-    let MipUploadPlan::Copies(copies) = mip_upload_plan(TextureRole::Normal, 256, 4, 4, 3) else {
+    let MipUploadPlan::Copies(copies) = mip_upload_plan(MipSource::AllLevels, 256, 4, 4, 3) else {
         panic!("normal map должна копировать уровни");
     };
     let offsets: Vec<(u32, usize)> = copies
@@ -1541,7 +1566,7 @@ fn mip_upload_plan_copies_normal_levels_at_absolute_offsets() {
 
 #[test]
 fn mip_upload_plan_normal_single_level_copies_only_base() {
-    let MipUploadPlan::Copies(copies) = mip_upload_plan(TextureRole::Normal, 64, 1, 1, 1) else {
+    let MipUploadPlan::Copies(copies) = mip_upload_plan(MipSource::AllLevels, 64, 1, 1, 1) else {
         panic!("normal map должна копировать уровни");
     };
     assert_eq!(
@@ -1617,7 +1642,7 @@ fn normal_mip_chain_upload_copies_end_exactly_at_chain_length() {
     // Загрузка готовой цепочки выбирает Copies: последний регион заканчивается на границе данных.
     let chain = NormalMipChain::build(5, 3, &[128; 5 * 3 * 4]).unwrap();
     let MipUploadPlan::Copies(copies) = mip_upload_plan(
-        TextureRole::Normal,
+        MipSource::AllLevels,
         0,
         chain.width(),
         chain.height(),
@@ -1764,12 +1789,18 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
         projection[0][0] = if aspect >= 1.0 { 1.0 / aspect } else { 1.0 };
         projection[1][1] = if aspect < 1.0 { aspect } else { 1.0 };
         let frame = Frame {
+            origin: ViewOrigin::Absolute,
+            light_positions: &[],
+            probe_draws: None,
             scene_time: 0.0,
             wind: Default::default(),
             particles: &[],
             terrains: &[],
             fog_volumes: &[],
+            decals: &[],
+            reflection_probes: &[],
             particle_step: 0.0,
+            ribbons: Default::default(),
             clear_color: [0.0; 4],
             camera: FrameCamera {
                 view: IDENTITY_MATRIX,
@@ -2260,12 +2291,16 @@ fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
     let draw = |mesh, casts_shadow| DrawCommand {
+        position: None,
+        layer: 0,
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(mesh),
         material: None,
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow,
 
@@ -2287,12 +2322,16 @@ fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
 #[test]
 fn shadow_culling_uses_the_current_cascade_frustum() {
     let draw = DrawCommand {
+        position: None,
+        layer: 0,
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(0),
         material: None,
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
 
@@ -2334,12 +2373,16 @@ fn shadow_array_has_four_depth_layers_and_tracks_sample_layout_dependencies() {
 #[test]
 fn draw_validation_rejects_unknown_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        position: None,
+        layer: 0,
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(mesh),
         material: material.map(MaterialId),
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
 
@@ -2538,7 +2581,7 @@ fn rasterization_state_uses_material_sidedness_and_model_determinant() {
 }
 
 #[test]
-fn material_uniforms_pack_five_std140_vec4s_with_declared_offsets() {
+fn material_uniforms_pack_six_std140_vec4s_with_declared_offsets() {
     let material = Material {
         base_color: [0.2, 0.4, 0.8],
         metallic: 0.3,
@@ -2551,12 +2594,12 @@ fn material_uniforms_pack_five_std140_vec4s_with_declared_offsets() {
         occlusion_strength: 0.7,
         ..Material::default()
     };
-    assert_eq!(MATERIAL_UNIFORMS_SIZE, 80);
+    assert_eq!(MATERIAL_UNIFORMS_SIZE, 96);
     assert_eq!(
         floats(&material_uniform_bytes(&material)),
         [
             0.2, 0.4, 0.8, 1.0, 0.3, 0.7, 1.5, 1.0, 2.0, 3.0, 4.0, 0.0, 0.6, 0.25, 1.0, 0.7, 0.0,
-            0.0, 0.0, 0.0
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         ]
     );
     assert_eq!(
@@ -2600,10 +2643,12 @@ fn wetness_distinguishes_a_real_height_map_from_fallback_and_runtime_override() 
         (Some(1.0), 2.0),
     ] {
         let draw = DrawCommand {
+            layer: 0,
+            is_static: false,
             wetness: value,
             ..instance_draw(IDENTITY, None)
         };
-        let (bytes, _) = pack_instances([&[draw][..]]);
+        let (bytes, _) = pack_instances([&[draw][..]], |_| 0);
         assert_eq!(floats(&bytes)[19], encoded);
     }
 }
@@ -2638,17 +2683,21 @@ fn water_ripple_uses_a_distinct_slot_without_changing_instance_stride_or_custom_
     let draws = [
         instance_draw(IDENTITY, None),
         DrawCommand {
+            layer: 0,
+            is_static: false,
             wetness: Some(0.5),
             ripple_strength: Some(0.0),
             ..instance_draw(IDENTITY, None)
         },
         DrawCommand {
+            layer: 0,
+            is_static: false,
             wetness: Some(0.5),
             ripple_strength: Some(1.0),
             ..instance_draw(IDENTITY, None)
         },
     ];
-    let (bytes, bases) = pack_instances([&draws[..2], &draws[2..]]);
+    let (bytes, bases) = pack_instances([&draws[..2], &draws[2..]], |_| 0);
     assert_eq!(bytes.len(), 3 * INSTANCE_STRIDE);
     assert_eq!(bases, [0, 2]);
     let film = bytes
@@ -2834,12 +2883,16 @@ fn foliage_requests_the_depth_prepass_except_in_overdraw_view() {
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {
+        position: None,
+        layer: 0,
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(0),
         material: None,
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: false,
         skin: None,
@@ -2859,11 +2912,23 @@ fn surface_pipeline_selection_covers_prepass_and_builtin_debug_draws() {
     let shader = ShaderId(4);
     let custom = Some(shader);
     assert_eq!(
-        select_pipeline_choice(None, AlphaMode::Opaque, DrawPass::OpaqueAndMask, false),
+        select_pipeline_choice(
+            None,
+            false,
+            AlphaMode::Opaque,
+            DrawPass::OpaqueAndMask,
+            false
+        ),
         Some(PipelineChoice::Builtin(DrawPipeline::Opaque))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Opaque, DrawPass::OpaqueAndMask, true),
+        select_pipeline_choice(
+            custom,
+            false,
+            AlphaMode::Opaque,
+            DrawPass::OpaqueAndMask,
+            true
+        ),
         Some(PipelineChoice::Surface(
             shader,
             SurfacePipelineVariant::OpaqueAfterPrepass
@@ -2872,6 +2937,7 @@ fn surface_pipeline_selection_covers_prepass_and_builtin_debug_draws() {
     assert_eq!(
         select_pipeline_choice(
             custom,
+            false,
             AlphaMode::Mask { cutoff: 0.5 },
             DrawPass::OpaqueAndMask,
             true
@@ -2882,18 +2948,18 @@ fn surface_pipeline_selection_covers_prepass_and_builtin_debug_draws() {
         ))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Blend, DrawPass::Blend, false),
+        select_pipeline_choice(custom, false, AlphaMode::Blend, DrawPass::Blend, false),
         Some(PipelineChoice::Surface(
             shader,
             SurfacePipelineVariant::Blend
         ))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Opaque, DrawPass::Wireframe, false),
+        select_pipeline_choice(custom, false, AlphaMode::Opaque, DrawPass::Wireframe, false),
         Some(PipelineChoice::Builtin(DrawPipeline::Wireframe))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Blend, DrawPass::Prepass, false),
+        select_pipeline_choice(custom, false, AlphaMode::Blend, DrawPass::Prepass, false),
         None
     );
 }
@@ -2970,12 +3036,16 @@ fn derivative_tangent_basis_maps_v_down_texels_and_preserves_mirrored_orientatio
 #[test]
 fn draw_validation_rejects_destroyed_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        position: None,
+        layer: 0,
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(mesh),
         material: material.map(MaterialId),
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
 
@@ -3241,12 +3311,16 @@ fn push_constants_hold_lod_and_shadow_layer() {
 
 fn instance_draw(model: [[f32; 4]; 4], previous_model: Option<[[f32; 4]; 4]>) -> DrawCommand {
     DrawCommand {
+        position: None,
+        layer: 0,
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(0),
         material: None,
         model,
         previous_model,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
         skin: None,
@@ -3260,7 +3334,7 @@ fn instances_hold_model_normal_and_previous_model_column_by_column() {
     model[3] = [5.0, 6.0, 7.0, 1.0];
     let mut previous_model = IDENTITY;
     previous_model[3] = [2.0, 3.0, 4.0, 1.0];
-    let (bytes, bases) = pack_instances([&[instance_draw(model, Some(previous_model))][..]]);
+    let (bytes, bases) = pack_instances([&[instance_draw(model, Some(previous_model))][..]], |_| 0);
     assert_eq!(bases, [0]);
     assert_eq!(INSTANCE_STRIDE, 176);
     let values = floats(&bytes);
@@ -3276,19 +3350,66 @@ fn instances_hold_model_normal_and_previous_model_column_by_column() {
 }
 
 #[test]
+fn instances_carry_the_material_record_index_outside_the_normal_matrix() {
+    let mut second = instance_draw(IDENTITY, None);
+    second.material = Some(MaterialId(7));
+    let draws = [instance_draw(IDENTITY, None), second];
+    let last = super::BINDLESS_MATERIAL_CAPACITY - 1;
+    let index = |draw: &DrawCommand| draw.material.map_or(3, |_| last);
+    let (bytes, _) = pack_instances([&draws[..]], index);
+    assert_eq!(super::INSTANCE_MATERIAL_OFFSET, 108);
+    let values = floats(&bytes);
+    for (instance, expected) in [(0, 3), (1, last)] {
+        let column = &values[instance * 44 + 24..instance * 44 + 28];
+        assert_eq!(column, &[0.0, 0.0, 1.0, expected as f32]);
+        assert_eq!(column[3] as u32, expected);
+    }
+}
+
+#[test]
+fn draws_of_different_materials_share_a_batch_only_with_a_common_set() {
+    let key = |set| super::SceneDrawKey {
+        decal: None,
+        pipeline: vk::Pipeline::null(),
+        material_set: vk::DescriptorSet::from_raw(set),
+        vertex_buffers: [vk::Buffer::null(); 2],
+        index_buffer: vk::Buffer::null(),
+        index_count: 3,
+        rasterization: (vk::CullModeFlags::BACK, vk::FrontFace::COUNTER_CLOCKWISE),
+        index_offset: 0,
+        lod_level: 0,
+    };
+    let counts = |sets: [u64; 3]| {
+        batch_draws(sets.into_iter().map(key).enumerate())
+            .map(|batch| batch.count)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts([1, 1, 1]), [3]);
+    assert_eq!(counts([1, 2, 1]), [1, 1, 1]);
+    let instances = [1, 1, 2, 1].map(|set| super::SceneDrawKey {
+        decal: Some((vk::PipelineLayout::null(), vk::DescriptorSet::from_raw(set))),
+        ..key(1)
+    });
+    let runs = batch_draws(instances.into_iter().enumerate())
+        .map(|batch| (batch.first, batch.count))
+        .collect::<Vec<_>>();
+    assert_eq!(runs, [(0, 2), (2, 1), (3, 1)]);
+}
+
+#[test]
 fn instances_reuse_model_without_previous_and_place_views_back_to_back() {
     let mut model = IDENTITY;
     model[3] = [1.0, 2.0, 3.0, 1.0];
     let first = [instance_draw(IDENTITY, None), instance_draw(model, None)];
     let second = [instance_draw(model, None)];
-    let (bytes, bases) = pack_instances([&first[..], &[], &second[..]]);
+    let (bytes, bases) = pack_instances([&first[..], &[], &second[..]], |_| 0);
     assert_eq!(bases, [0, 2, 2]);
     assert_eq!(bytes.len(), 3 * INSTANCE_STRIDE);
     let values = floats(&bytes[INSTANCE_STRIDE..2 * INSTANCE_STRIDE]);
     // Без previous_model прошлый кадр совпадает с текущим: motion vector нулевой.
     assert_eq!(&values[..16], &values[28..44]);
     assert_eq!(&values[12..16], &[1.0, 2.0, 3.0, 1.0]);
-    assert_eq!(pack_instances([&[][..]]), (Vec::new(), vec![0]));
+    assert_eq!(pack_instances([&[][..]], |_| 0), (Vec::new(), vec![0]));
 }
 
 #[test]
@@ -3397,12 +3518,18 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     };
     let cascades = [matrix(17.0), matrix(33.0), matrix(49.0), matrix(65.0)];
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
+        reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,
@@ -3424,7 +3551,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         joint_palettes: &[],
     };
     let values = floats(&frame_uniform_bytes(&frame).unwrap());
-    assert_eq!(FRAME_UNIFORMS_SIZE, 736);
+    assert_eq!(FRAME_UNIFORMS_SIZE, 832);
     let view_projection = perspective_projection();
     assert_eq!(&values[0..16], view_projection.as_flattened());
     assert_eq!(
@@ -3445,7 +3572,9 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     assert_eq!(&values[104..108], &[7.0, 8.0, 9.0, 0.0]);
     assert_eq!(&values[108..112], &[1.0, 1.0 / 2048.0, 4.0, 0.0]);
     assert_eq!(&values[112..116], &[10.0, 11.0, 12.0, 0.0]);
-    assert_eq!(&values[136..140], &[0.0; 4]);
+    // Глаз в координатах вида; в абсолютном виде он совпадает с мировым.
+    assert_eq!(&values[136..140], &[0.0, 10.0, 11.0, 12.0]);
+    assert_eq!(&values[200..208], &[0.0; 8]);
     assert_eq!(&values[140..156], IDENTITY.as_flattened());
     assert!((values[156] - 0.1).abs() < 1e-5);
     assert!((values[157] - 20.0).abs() < 1e-3);
@@ -3469,6 +3598,45 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         assert_eq!(&uploaded[..180], &values[..180]);
         assert!((uploaded[180] - phase).abs() < 1e-6);
         assert_eq!(&uploaded[181..184], &[0.0; 3]);
+        // Без прошлого кадра вида ветер деревьев не создаёт скорости.
+        assert_eq!(&uploaded[184..192], &uploaded[192..200]);
+    }
+
+    let eye = engine_core::position::WorldPosition::from_meters([1e7, 0.0, 0.0]).unwrap();
+    let origin = ViewOrigin::around(eye);
+    let meters = origin.to_meters()[0];
+    let far = floats(&frame_uniform_bytes(&Frame { origin, ..frame }).unwrap());
+    assert_eq!(far[112], (meters + 10.0) as f32);
+    assert_eq!(&far[136..140], &values[136..140]);
+    assert_eq!(&far[200..203], &[meters as f32, 0.0, 0.0]);
+
+    // Вид с разными сдвигами по осям: мировой глаз, точка отсчёта и фазы ряби лежат в своих полях.
+    let eye = engine_core::position::WorldPosition::from_meters([1e7, 2100.0, -3e6]).unwrap();
+    let origin = ViewOrigin::around(eye);
+    let center = origin.to_meters();
+    assert_eq!(center, [9766.0 * 1024.0, 2048.0, -2930.0 * 1024.0]);
+    let far = floats(&frame_uniform_bytes(&Frame { origin, ..frame }).unwrap());
+    let eye = [10.0, 11.0, 12.0];
+    for axis in 0..3 {
+        assert_eq!(far[112 + axis], (center[axis] + eye[axis]) as f32);
+        assert_eq!(far[137 + axis], eye[axis] as f32);
+        assert_eq!(far[200 + axis], center[axis] as f32);
+    }
+    // Волны `water_ripple_normal` из mesh.frag.
+    let waves = [
+        ([0.94_f32, 0.26, 0.22], 22.0_f32),
+        ([-0.27, 0.81, 0.52], 34.0),
+        ([0.58, -0.76, 0.29], 52.0),
+        ([-0.81, -0.16, 0.56], 78.0),
+        ([0.10, 0.58, -0.81], 114.0),
+    ];
+    for (index, (direction, wave_number)) in waves.into_iter().enumerate() {
+        let phase: f64 = (0..3)
+            .map(|axis| f64::from(direction[axis] * wave_number) * center[axis])
+            .sum();
+        let packed = far[203 + index];
+        assert!(packed > 0.0, "фаза {index} не упакована");
+        assert!((f64::from(packed) - phase.rem_euclid(std::f64::consts::TAU)).abs() < 1e-5);
     }
 
     let normals = Frame {
@@ -3502,16 +3670,22 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
         debug_view: 0,
     };
     let mut state = super::temporal::TemporalState::default();
-    let first = state.plan(key, previous, false);
+    let first = state.plan(key, ViewOrigin::Absolute, previous, false);
     state.submitted(first);
-    let plan = state.plan(key, current, false);
+    let plan = state.plan(key, ViewOrigin::Absolute, current, false);
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
+        reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,
@@ -3536,6 +3710,12 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
 
         joint_palettes: &[],
     };
+    let previous_wind = super::Wind {
+        direction: 90.0,
+        strength: 3.0,
+        gust_strength: 0.5,
+        gust_frequency: 0.25,
+    };
     let uniforms = super::prepare_frame_with_temporal(
         &frame,
         vk::Extent2D {
@@ -3543,10 +3723,17 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
             height: 360,
         },
         Some(plan),
+        Some((previous_wind, 32.0)),
     )
     .unwrap()
     .uniforms;
     let values = floats(&uniforms);
+    // Текущий ветер — штиль, прошлый кадр вида сохраняет свой.
+    assert_eq!(values[186], 0.0);
+    assert_eq!(
+        &values[192..200],
+        super::tree::wind_uniform(previous_wind, 32.0, ViewOrigin::Absolute)
+    );
     assert_eq!(&values[0..16], current.as_flattened());
     assert_eq!(&values[160..176], previous.as_flattened());
     assert_eq!(
@@ -3565,12 +3752,18 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
         assert!(
             matches!(
                 frame_uniform_bytes(&Frame {
+                    origin: ViewOrigin::Absolute,
+                    light_positions: &[],
+                    probe_draws: None,
                     scene_time: 0.0,
                     wind: Default::default(),
                     particles: &[],
                     terrains: &[],
                     fog_volumes: &[],
+                    decals: &[],
+                    reflection_probes: &[],
                     particle_step: 0.0,
+                    ribbons: Default::default(),
                     clear_color: [0.0; 4],
                     camera: FrameCamera {
                         view: IDENTITY,
@@ -3601,12 +3794,18 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
     invalid[2][1] = f32::NAN;
     let invalid_cascades = [invalid];
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
+        reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,
@@ -3637,12 +3836,18 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
 fn frame_uniforms_reject_more_than_four_shadow_cascades() {
     let too_many = [IDENTITY; 5];
     let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
+        reflection_probes: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         clear_color: [0.0; 4],
         camera: FrameCamera {
             view: IDENTITY,
@@ -4132,6 +4337,8 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
         Some(150),
         Some(160),
         None,
+        None,
+        None,
         Some(165),
         Some(175),
         Some(180),
@@ -4161,6 +4368,8 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
             Some(ns(5)),
             Some(ns(5)),
             Some(ns(10)),
+            None,
+            None,
             None,
             Some(ns(5)),
             Some(ns(10)),
@@ -4419,6 +4628,10 @@ fn fog_and_particle_stages_follow_wireframe_in_profile_order() {
     assert_eq!(position(GpuPass::ParticleSort), wireframe + 3);
     assert_eq!(position(GpuPass::ParticleDraw), wireframe + 4);
     assert_eq!(position(GpuPass::Exposure), wireframe + 5);
+    let opaque = position(GpuPass::FoliageDraw);
+    assert_eq!(position(GpuPass::MeshParticleSimulation), opaque + 1);
+    assert_eq!(position(GpuPass::MeshParticleDraw), opaque + 2);
+    assert_eq!(position(GpuPass::Skybox), opaque + 3);
     for (index, pass) in GpuPass::ALL.iter().enumerate() {
         assert_eq!(*pass as usize, index);
     }
@@ -4430,7 +4643,7 @@ fn fog_and_particle_stages_follow_wireframe_in_profile_order() {
 
 #[test]
 fn query_ranges_of_views_and_output_cover_pool_without_overlap() {
-    assert_eq!(TIMESTAMP_QUERY_COUNT, 98);
+    assert_eq!(TIMESTAMP_QUERY_COUNT, 106);
     let mut owner = [None::<usize>; TIMESTAMP_QUERY_COUNT as usize];
     let mut layout = GpuProfileLayout::default();
     for index in 0..MAX_PROFILED_VIEWS {

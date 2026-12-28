@@ -23,9 +23,10 @@ use engine_resources::ResourceHandle;
 use engine_scene::document::mesh_collider_model;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AudioRequest, MIX_SNAPSHOT_EXTENSION, ObjectHandle, PrefabTemplate, SceneDocument,
-    SoundEventCatalog, VoiceId, World, activity_audio_requests,
+    AudioRequest, MIX_SNAPSHOT_EXTENSION, NetMode, ObjectHandle, PrefabTemplate, SceneDocument,
+    SoundEventCatalog, VoiceId, World, activity_audio_requests, precision_warnings,
 };
+use engine_scene_render::ParticleCommandQueue;
 use engine_script::{
     CommandError, GamepadRequest, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSpec, PreparedUi,
     ScriptCursor, ScriptEvent, ScriptFrameTime, ScriptHost, ScriptInput, ScriptInterruptHandle,
@@ -134,6 +135,7 @@ fn watch(shared: &WatchdogShared, fire: &dyn Fn(), limit: Duration) {
 #[derive(Default)]
 pub struct PlayPrefabs {
     terrain_shapes: ShapeCache,
+    script_terrains: std::collections::HashMap<String, engine_script::TerrainSnapshot>,
     templates: BTreeMap<String, Arc<PrefabTemplate>>,
     catalog: PrefabCatalog,
     /// Исходники lite-скриптов шаблонов; без них `register_prefab` не скомпилирует класс.
@@ -155,22 +157,30 @@ impl PlayPrefabs {
         terrains: &crate::terrain_edit::EditorTerrains,
     ) -> Result<(), String> {
         let mut shapes = ShapeCache::default();
+        let mut snapshots = std::collections::HashMap::new();
         for object in world.objects() {
             let Some(component) = &object.terrain else {
                 continue;
             };
+            let path = component.terrain.as_str();
+            let Some(terrain) = terrains.by_path(path) else {
+                if component.collides {
+                    return Err(format!("terrain {path:?} is not loaded in the editor"));
+                }
+                continue;
+            };
+            snapshots
+                .entry(path.to_owned())
+                .or_insert_with(|| engine_script::TerrainSnapshot::Full(terrain.terrain_arc()));
             if !component.collides {
                 continue;
             }
-            let path = component.terrain.as_str();
-            let terrain = terrains
-                .by_path(path)
-                .ok_or_else(|| format!("terrain {path:?} is not loaded in the editor"))?;
             shapes
                 .insert_terrain(path, terrain.terrain())
                 .map_err(|error| error.to_string())?;
         }
         self.terrain_shapes = shapes;
+        self.script_terrains = snapshots;
         Ok(())
     }
 
@@ -248,25 +258,18 @@ impl PlayPrefabs {
         Ok(catalog)
     }
 
-    /// Загружает `.rveui` из компонентов мира и быстрых префабов до загрузки скриптов.
+    /// Загружает `.rveui` из `[[assets]]` сцены и быстрых префабов до загрузки скриптов, как
+    /// runtime: `rve.ui.open` открывает и документы, которых нет ни в одном `ui_canvas`.
     pub fn prepare_ui(&mut self, world: &World, assets: &Assets) -> Result<(), String> {
         let paths = world
-            .objects()
+            .asset_paths()
             .iter()
-            .filter_map(|object| {
-                object
-                    .ui_canvas
-                    .as_ref()
-                    .map(|canvas| canvas.document.clone())
-            })
-            .chain(self.templates.values().flat_map(|template| {
-                template.objects().iter().filter_map(|object| {
-                    object
-                        .ui_canvas
-                        .as_ref()
-                        .map(|canvas| canvas.document.clone())
-                })
-            }))
+            .chain(
+                self.templates
+                    .values()
+                    .flat_map(|template| template.assets().iter().map(|asset| &asset.path)),
+            )
+            .filter(|path| engine_script::is_ui_document(path))
             .collect::<BTreeSet<_>>();
         let Some(resources) = self.resources.as_ref() else {
             if paths.is_empty() {
@@ -274,7 +277,7 @@ impl PlayPrefabs {
             }
             return Err("ресурсы проекта недоступны для UI Canvas".to_owned());
         };
-        self.ui = engine_script::load_ui(&ProjectUiAssets { resources, assets }, paths.iter())?;
+        self.ui = engine_script::load_ui(&ProjectUiAssets { resources, assets }, paths)?;
         Ok(())
     }
 
@@ -406,6 +409,15 @@ impl PlayPrefabs {
                 },
             );
         }
+        let templates = prefabs
+            .templates
+            .iter()
+            .map(|(path, template)| (path.as_str(), template.as_ref()));
+        warnings.extend(
+            precision_warnings(document, templates, instanced)
+                .iter()
+                .map(ToString::to_string),
+        );
         (prefabs, warnings)
     }
 
@@ -501,7 +513,7 @@ fn root_body(sync: &PhysicsSceneSync, root: ObjectHandle) -> Option<BodyHandle> 
 }
 
 /// Геометрия модели для мешевого коллайдера: позиции и индексы мешей.
-fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeometry, String> {
+pub(crate) fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeometry, String> {
     let model = assets
         .load_model(path)
         .map_err(|error| format!("{path}: {error}"))?;
@@ -510,6 +522,7 @@ fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeometry, Strin
         meshes: model
             .meshes
             .iter()
+            .filter(|mesh| mesh.is_solid())
             .map(|mesh| PhysicsModelMesh {
                 positions: mesh
                     .vertices
@@ -670,22 +683,12 @@ fn load_heavy_prefab(
         }
         geometry.push(collider_geometry(&assets, model)?);
     }
-    let ui_paths = template
-        .objects()
-        .iter()
-        .filter_map(|object| {
-            object
-                .ui_canvas
-                .as_ref()
-                .map(|canvas| canvas.document.clone())
-        })
-        .collect::<BTreeSet<_>>();
     let ui = engine_script::load_ui(
         &ProjectUiAssets {
             resources,
             assets: &assets,
         },
-        ui_paths.iter(),
+        template.assets().iter().map(|asset| &asset.path),
     )?;
     Ok(HeavyPrefab {
         template: Arc::new(template),
@@ -723,7 +726,7 @@ pub struct PlaySession {
     /// Pad presets the scripts of this session started, by path.
     pad_presets: PresetCache,
     /// Команды эмиттеров частиц, поставленные скриптами с прошлого забора; забирает viewport.
-    particle_commands: Vec<engine_scene::world::ParticleCommand>,
+    particle_commands: ParticleCommandQueue,
     particle_dt: f32,
     heavy: HeavyLoads,
     last_step: PlayStep,
@@ -748,6 +751,7 @@ pub struct PlayScene {
     model_geometry: Vec<ModelGeometry>,
     animation_models: std::collections::HashMap<String, Result<Arc<Model>, String>>,
     animation_clips: std::collections::HashMap<String, Result<Arc<Vec<ModelAnimation>>, String>>,
+    navigation: Option<Arc<engine_nav::NavMap>>,
 }
 
 impl PlayScene {
@@ -803,7 +807,24 @@ impl PlayScene {
             model_geometry,
             animation_models,
             animation_clips,
+            navigation: None,
         })
+    }
+
+    /// Читает навигационную сетку рядом со сценой; `Err` — предупреждение, сцена остаётся без неё.
+    pub fn load_navigation(
+        &mut self,
+        resources: &engine_resources::ResourceHandle,
+        terrains: &crate::terrain_edit::EditorTerrains,
+    ) -> Result<(), String> {
+        self.navigation = crate::nav_bake::load_for_play(
+            resources,
+            Some(&self.path),
+            &self.world,
+            &self.model_geometry,
+            terrains,
+        )?;
+        Ok(())
     }
 }
 
@@ -970,6 +991,7 @@ impl PlaySession {
         let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
             mut terrain_shapes,
+            script_terrains,
             templates,
             catalog,
             mut sources,
@@ -1003,6 +1025,7 @@ impl PlaySession {
             },
         )
         .map_err(|error| error.to_string())?;
+        host.set_terrains(script_terrains);
         host.set_enabled_scenes(&enabled_scenes)?;
         host.set_fixed_step_config(
             physics_settings.fixed_hz,
@@ -1069,7 +1092,7 @@ impl PlaySession {
             pad_gate: PadGate::default(),
             gamepad_requests: Vec::new(),
             pad_presets: PresetCache::default(),
-            particle_commands: Vec::new(),
+            particle_commands: ParticleCommandQueue::default(),
             particle_dt: 0.0,
             heavy: HeavyLoads::new(resources),
         })
@@ -1295,28 +1318,31 @@ impl PlaySession {
         self.frame = frame_time.frame;
         self.watchdog
             .set_deadline(Some(Instant::now() + self.time_limit));
-        self.host.update_frame(&mut self.world, frame_time);
+        self.host
+            .update_frame_with_animation(&mut self.world, frame_time, |host, world| {
+                self.animation.apply(host.drain_animation_requests());
+                let events = self.animation.advance(frame_time.dt);
+                let mut finished = Vec::new();
+                let mut markers = Vec::new();
+                for event in events {
+                    match event {
+                        AnimationEvent::Finished { object, motion } => {
+                            finished.push((object, motion))
+                        }
+                        AnimationEvent::Marker {
+                            object,
+                            motion,
+                            clip,
+                            marker,
+                        } => markers.push((object, motion, clip, marker)),
+                    }
+                }
+                host.queue_animation_events(world, finished);
+                host.set_animation_matches(self.animation.matches());
+                markers
+            });
         self.watchdog.set_deadline(None);
         self.gamepad_requests = self.host.take_gamepad_requests();
-        // Порядок как в runtime: запросы скриптов, затем время; события уйдут в следующий update.
-        self.animation.apply(self.host.drain_animation_requests());
-        let events = self.animation.advance(frame_time.dt);
-        let mut finished = Vec::new();
-        let mut markers = Vec::new();
-        for event in events {
-            match event {
-                AnimationEvent::Finished { object, motion } => finished.push((object, motion)),
-                AnimationEvent::Marker {
-                    object,
-                    motion,
-                    clip,
-                    marker,
-                } => markers.push((object, motion, clip, marker)),
-            }
-        }
-        self.host.queue_animation_events(&self.world, finished);
-        self.host.queue_animation_markers(&self.world, markers);
-        self.host.set_animation_matches(self.animation.matches());
         if let Some(network) = &mut self.network {
             network.apply(&mut self.world, &mut self.host);
         }
@@ -1328,10 +1354,14 @@ impl PlaySession {
         let mut physics_step = Duration::ZERO;
         if let Some(physics) = &mut self.physics {
             let mut commands = self.host.drain_physics_commands();
+            physics.insert_returned(&mut self.world);
             let synced = physics
                 .sync
                 .sync_world_commands(&mut self.world)
                 .map_err(|error| error.to_string())?;
+            // Соединения сверяются после всех вставок и удалений тел этого кадра, как в runtime.
+            let client = self.host.network_mode() == NetMode::Client;
+            let joints = physics.sync.sync_joints(&self.world, client);
             physics.warnings.extend(
                 physics
                     .sync
@@ -1341,7 +1371,8 @@ impl PlaySession {
             );
             commands.extend(synced);
             commands.append(&mut physics.velocities);
-            let changes = std::mem::take(&mut physics.changes);
+            let mut changes = std::mem::take(&mut physics.changes);
+            changes.extend(joints);
             physics
                 .client
                 .step_with_changes(frame_time.dt, changes, commands)
@@ -1355,8 +1386,11 @@ impl PlaySession {
             world_changes,
             prefab_replies,
         };
+        // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
+        self.world.recalculate_world_matrices();
+        self.world.advance_trails(frame_time.dt);
         self.particle_commands
-            .extend(self.host.drain_particle_commands());
+            .push_tick(&self.world, self.host.drain_particle_commands());
         let particle_dt = self.particle_dt + frame_time.dt;
         self.particle_dt = if particle_dt.is_finite() {
             particle_dt
@@ -1367,8 +1401,6 @@ impl PlaySession {
             audio
                 .bridge
                 .apply(self.host.drain_audio_requests(), &self.world);
-            // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
-            self.world.recalculate_world_matrices();
             audio
                 .bridge
                 .sync_positions_at(&self.world, Duration::from_secs_f64(self.elapsed.max(0.0)));
@@ -1545,6 +1577,11 @@ impl PlaySession {
         }
     }
 
+    /// Навигационная сетка стартовой сцены; вызывается до первого шага.
+    pub fn set_navigation(&mut self, navigation: Option<Arc<engine_nav::NavMap>>) {
+        self.host.set_navigation_map(navigation);
+    }
+
     /// Запрос `rve.scene.load`, принятый последним кадром. Его выполняет редактор через
     /// [`Self::replace_scene`] после подготовки сцены.
     pub fn take_scene_request(&mut self) -> Option<String> {
@@ -1586,6 +1623,7 @@ impl PlaySession {
             model_geometry,
             animation_models,
             animation_clips,
+            navigation,
         } = scene;
         // Тела новой сцены должны строиться, как при старте: иначе замена отвергается до изменений.
         PhysicsSceneDesc::from_world(&world, &model_geometry, glam::Vec3::ZERO, 60, 8)
@@ -1643,6 +1681,9 @@ impl PlaySession {
         let replacement = self
             .host
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
+        // Старые скрипты уже получили on_destroy с прежней сеткой, новые ещё не запускались.
+        self.host.set_navigation_map(navigation);
+        self.host.set_terrains(prefabs.script_terrains);
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
         }
@@ -1675,7 +1716,7 @@ impl PlaySession {
             physics.warnings = warnings;
         }
         self.pending_ui_images
-            .push((format!("play:scene:{path}"), prefabs.ui_images().clone()));
+            .push((format!("play:scene:{path}"), prefabs.ui.images));
         self.world.recalculate_world_matrices();
         if let Some(audio) = &mut self.audio {
             audio.bridge.scene_replaced(&self.world, &sound_events);
@@ -1760,6 +1801,19 @@ impl PlaySession {
                 return;
             }
         };
+        if let Some(warning) = template.precision_warning() {
+            // У корня префаба пустой id.
+            let message = if warning.object_id.is_empty() {
+                warning.message.clone()
+            } else {
+                format!("объект {}: {}", warning.object_id, warning.message)
+            };
+            self.pending_events.push(ScriptEvent {
+                level: engine_script::ScriptEventLevel::Warn,
+                source: warning.source.clone(),
+                message,
+            });
+        }
         // Регистрация компилирует Lua шаблона: зависший top-level chunk прерывает watchdog.
         self.watchdog
             .set_deadline(Some(Instant::now() + self.time_limit));
@@ -1807,17 +1861,14 @@ impl PlaySession {
     }
 
     /// Забирает команды эмиттеров частиц, накопленные со времени прошлого забора.
-    pub fn take_particle_commands(&mut self) -> Vec<engine_scene::world::ParticleCommand> {
+    pub fn take_particle_commands(&mut self) -> ParticleCommandQueue {
         std::mem::take(&mut self.particle_commands)
     }
 
     /// Возвращает забранные, но не применённые кадром команды: они идут перед накопленными.
-    pub fn restore_particle_commands(
-        &mut self,
-        commands: Vec<engine_scene::world::ParticleCommand>,
-    ) {
+    pub fn restore_particle_commands(&mut self, commands: ParticleCommandQueue) {
         let newer = std::mem::replace(&mut self.particle_commands, commands);
-        self.particle_commands.extend(newer);
+        self.particle_commands.append(&newer);
     }
 
     /// Забирает scaled time, накопленное для одного GPU шага частиц.
@@ -2011,6 +2062,14 @@ impl PlayPhysics {
         }
     }
 
+    /// Возвращает тела объектам, которые выходили за границы мира и возвращены в него извне.
+    fn insert_returned(&mut self, world: &mut World) {
+        let inserted = self
+            .sync
+            .insert_returned_objects(world, &self.geometry, &mut self.shapes);
+        self.changes.extend(inserted);
+    }
+
     fn receive(&mut self, world: &mut World, host: &mut ScriptHost) -> Result<(), String> {
         match self
             .client
@@ -2021,14 +2080,18 @@ impl PlayPhysics {
             Some(PhysicsReceive::Step(result)) => {
                 if result.skipped_commands > 0 {
                     self.warnings.push(format!(
-                        "физика отклонила команд коллайдера или тела: {}",
+                        "физика отклонила команд коллайдера, тела или соединений: {}",
                         result.skipped_commands
                     ));
                 }
                 self.sync
                     .apply_physics_poses(world, &result.poses)
                     .map_err(|error| error.to_string())?;
+                self.sync
+                    .apply_lost_bodies(world, &result.lost)
+                    .map_err(|error| error.to_string())?;
                 host.set_physics_snapshot_with_sync(result.snapshot, &self.sync);
+                self.sync.apply_joint_breaks(world, &result.events);
                 host.queue_physics_events(result.events);
                 Ok(())
             }
@@ -2082,6 +2145,7 @@ mod tests {
     use super::*;
     use engine_project::{InputAction, PhysicsSettings, PrefabCatalogEntry, PrefabCatalogFile};
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
+    use engine_scene::world::ParticleCommand;
     use engine_script::PrefabStatus;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
@@ -2289,6 +2353,23 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .height_at(0.25, 0.25)
             .unwrap();
         assert!(expected > original_height);
+        let mut no_collision = editor.view().clone();
+        for object in &mut no_collision.objects {
+            if let Some(component) = &mut object.terrain {
+                component.collides = false;
+            }
+        }
+        let mut play = PlayPrefabs::default();
+        play.prepare_terrain_physics(
+            &World::from_document(&no_collision).unwrap(),
+            editor.terrains(),
+        )
+        .unwrap();
+        let surface = play.script_terrains["memory.rveterrain"]
+            .sample([0.; 3], 0.25, 0.25, false)
+            .unwrap();
+        assert_eq!(surface.height, expected);
+        assert!(!surface.approximate);
         let document = editor.view().clone();
         let world = World::from_document(&document).unwrap();
         let mut prefabs = PlayPrefabs::default();
@@ -2310,7 +2391,62 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .raycast(&ray, engine_physics::QueryFilter::default())
             .unwrap()
             .unwrap();
-        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+        assert!((hit.point.to_meters().y - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_returned_body_is_created_next_to_an_object_that_cannot_have_one() {
+        let ball = |id: &str| {
+            format!(
+                "[[objects]]\nid='{id}'\n[objects.transform]\nposition=[1e30,0,0]\n[objects.collider]\n"
+            )
+        };
+        let document = document(&format!(
+            "[[objects]]\nid='camera'\n[objects.camera]\n{}{}",
+            ball("broken"),
+            ball("good")
+        ));
+        let world = World::from_document(&document).unwrap();
+        let mut session = PlaySession::start_with_world_and_physics(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(String::new()),
+            PlayPrefabs::default(),
+            Vec::new(),
+            &PhysicsSettings::default(),
+            AudioConfig {
+                output: false,
+                mono_output: false,
+                ..AudioConfig::default()
+            },
+            AnimationBridge::default(),
+        )
+        .unwrap();
+        let handles = ["broken", "good"].map(|id| session.world.handle(id).unwrap());
+        for handle in handles {
+            let mut transform = session.world.object(handle).unwrap().transform;
+            transform.position = glam::Vec3::ZERO;
+            if handle == handles[0] {
+                transform.scale = glam::Vec3::ZERO;
+            }
+            session
+                .world
+                .set_local_transform(handle, transform)
+                .unwrap();
+        }
+        let physics = session.physics.as_mut().unwrap();
+        let _ = physics.sync.take_warnings();
+        for _ in 0..3 {
+            physics.insert_returned(&mut session.world);
+        }
+        assert!(matches!(
+            physics.changes.as_slice(),
+            [BodyChange::Insert { .. }]
+        ));
+        assert_eq!(physics.sync.bindings()[0].object, handles[1]);
+        assert_eq!(physics.sync.take_warnings().len(), 1);
     }
 
     #[test]
@@ -2374,7 +2510,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .raycast(&ray, engine_physics::QueryFilter::default())
             .unwrap()
             .unwrap();
-        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+        assert!((hit.point.to_meters().y - expected).abs() < 1e-5);
 
         let mut session = PlaySession::start_with_world_and_physics(
             &document,
@@ -2424,6 +2560,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             model_geometry: Vec::new(),
             animation_models: Default::default(),
             animation_clips: Default::default(),
+            navigation: None,
         };
         // A missing source must reject preparation before removing the current bodies.
         let before = session
@@ -2471,10 +2608,10 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .rev()
             .find_map(|change| match change {
                 BodyChange::Insert { desc, .. } => Some(desc),
-                BodyChange::Remove { .. } => None,
+                _ => None,
             })
             .unwrap();
-        let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose)
+        let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose.to_pose())
             .unwrap()
             .unwrap();
         assert!((f64::from(hit.point.y) - expected * 2.0).abs() < 1e-5);
@@ -2529,6 +2666,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
                 model_geometry: Vec::new(),
                 animation_models: Default::default(),
                 animation_clips: Default::default(),
+                navigation: None,
             })
             .unwrap();
         assert_eq!(
@@ -2764,6 +2902,38 @@ return Rumble
     }
 
     #[test]
+    fn trail_grows_in_play_freezes_on_pause_and_is_gone_in_a_new_session() {
+        let document = document(
+            "[[assets]]\npath = \"/groove.lua\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n[[objects]]\nid = \"groove\"\n[objects.trail_renderer]\nlifetime = 1.0\nfade_time = 0.5\n[[objects.lite_scripts]]\npath = \"/groove.lua\"\n",
+        );
+        let source = "local S = {}\nfunction S:on_update()\n  self.x = (self.x or 0) + 1\n  if self.x <= 3 then\n    self.object:trail_add_point({x = self.x, y = 0, z = 0}, {x = 0, y = 1, z = 0})\n  end\nend\nreturn S\n";
+        let start = || PlaySession::start(&document, None, |_| Ok(source.to_owned())).unwrap();
+        let points = |session: &PlaySession| {
+            let groove = session.world.handle("groove").unwrap();
+            session.world.object(groove).unwrap().trail.points().len()
+        };
+        let mut session = start();
+        for _ in 0..3 {
+            session.step(0.25).unwrap();
+        }
+        assert_eq!(points(&session), 3);
+        let time = session.world.trail_time();
+        session.set_paused(true);
+        for _ in 0..20 {
+            session.step(0.25).unwrap();
+        }
+        assert_eq!(session.world.trail_time(), time);
+        assert_eq!(points(&session), 3);
+        session.set_paused(false);
+        for _ in 0..6 {
+            session.step(0.25).unwrap();
+        }
+        assert_eq!(points(&session), 0, "след исчезает после паузы");
+        session.stop();
+        assert_eq!(points(&start()), 0);
+    }
+
+    #[test]
     fn play_receives_initial_physics_snapshot_before_on_start() {
         let source = r#"
 [[assets]]
@@ -2833,6 +3003,64 @@ mass = 1.0
     }
 
     #[test]
+    fn play_creates_joints_and_removes_the_component_after_a_break() {
+        let source = r#"
+[[assets]]
+path = "/joint.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "held"
+[objects.collider]
+[objects.rigid_body]
+kind = "dynamic"
+[objects.joint]
+[[objects]]
+id = "torn"
+[objects.transform]
+position = [5.0, 0.0, 0.0]
+[objects.collider]
+[objects.rigid_body]
+kind = "dynamic"
+[objects.joint]
+break_force = 0.01
+[[objects.lite_scripts]]
+path = "/joint.lua"
+"#;
+        let script = r#"
+local Script = {}
+function Script:on_joint_break(other)
+  rve.log("break " .. tostring(other) .. " " .. tostring(self.object:get_joint()))
+end
+return Script
+"#;
+        let mut session =
+            PlaySession::start(&document(source), None, |_| Ok(script.to_owned())).unwrap();
+        let mut breaks = Vec::new();
+        for _ in 0..30 {
+            session.step(1.0 / 60.0).unwrap();
+            breaks.extend(
+                session
+                    .drain_events()
+                    .into_iter()
+                    .map(|event| event.message),
+            );
+        }
+        assert_eq!(breaks, ["break nil nil"]);
+        let position = |id: &str| {
+            let object = session.world.handle(id).unwrap();
+            session.world.local_transform(object).unwrap().position.y
+        };
+        assert!(position("held").abs() < 0.05, "{}", position("held"));
+        assert!(position("torn") < -0.5, "{}", position("torn"));
+        let joint = |id: &str| session.world.joint(session.world.handle(id).unwrap());
+        assert!(joint("held").is_some());
+        assert!(joint("torn").is_none());
+        session.stop();
+    }
+
+    #[test]
     fn dropping_play_shuts_down_physics_with_an_outstanding_step() {
         let source = r#"
 [[objects]]
@@ -2881,6 +3109,7 @@ local Hero = {}
 function Hero:on_start()
   rve.find("hero"):play_animation("Walk", { loop = false })
 end
+function Hero:on_late_update() rve.log_info("late") end
 function Hero:on_message(sender, name, value)
   rve.log_info(name .. ":" .. value)
 end
@@ -2942,6 +3171,37 @@ return Hero
 
     #[test]
     fn animation_marker_reaches_play_script_before_animation_finished() {
+        let source = r#"
+local Hero = {}
+function Hero:on_update()
+  rve.log_info("update")
+  if rve.time.frame == 3 then
+    rve.start_coroutine(function() rve.log_info("resume") end)
+    rve.send("hero", "ordinary", true)
+    rve.timer.after(0.25, function() rve.log_info("timer") end)
+  end
+end
+function Hero:on_late_update()
+  if rve.time.frame == 1 then rve.find("hero"):play_animation("Walk", {loop=false}) end
+  rve.log_info("late")
+end
+function Hero:on_animation_marker(marker, motion, clip)
+  assert(motion == "Walk" and clip == "Walk")
+  rve.log_info(marker)
+  if rve.time.frame == 4 then
+    rve.send("hero", "reply", true)
+    local hero = rve.find("hero")
+    hero:play_animation("Walk", {loop=false})
+    hero:set_animation_speed(4)
+  end
+end
+function Hero:on_message(sender, name, value)
+  assert(sender == "hero")
+  if name == "animation_finished" then assert(value == "Walk") end
+  rve.log_info(name)
+end
+return Hero
+"#;
         let document = document(ANIMATED_SCENE);
         let world = World::from_document(&document).unwrap();
         let mut model = crate::viewport::animation::test_support::walk_model();
@@ -2961,7 +3221,7 @@ return Hero
             world,
             None,
             &InputSettings::default(),
-            |_| Ok(ANIMATED_HERO.to_owned()),
+            |_| Ok(source.to_owned()),
             PlayPrefabs::default(),
             Vec::new(),
             &PhysicsSettings::default(),
@@ -2971,24 +3231,93 @@ return Hero
         )
         .unwrap();
 
-        for _ in 0..12 {
-            session.step(0.1).unwrap();
+        for frame in 1..=6 {
+            session.step(0.25).unwrap();
+            let messages: Vec<_> = session
+                .drain_events()
+                .into_iter()
+                .map(|event| event.message)
+                .collect();
+            let expected = match frame {
+                4 => vec!["update", "resume", "ordinary", "timer", "late", "last_step"],
+                5 => vec!["update", "animation_finished", "reply", "late", "last_step"],
+                6 => vec!["update", "animation_finished", "late"],
+                _ => vec!["update", "late"],
+            };
+            assert_eq!(messages, expected, "frame {frame}");
         }
-        let messages: Vec<_> = session
-            .drain_events()
-            .into_iter()
-            .map(|event| event.message)
-            .collect();
-        let marker = messages
-            .iter()
-            .position(|message| message == "animation_marker:last_step:Walk:Walk")
-            .expect("the Lua marker hook runs in Play");
-        let finished = messages
-            .iter()
-            .position(|message| message == "animation_finished:Walk")
-            .expect("animation_finished remains a message in Play");
-        assert!(marker < finished, "{messages:?}");
         assert!(session.drain_animation_warnings().is_empty());
+    }
+
+    #[test]
+    fn marker_burst_keeps_its_tick_and_removed_emitters_leave_no_commands() {
+        let document = document(&format!(
+            "{ANIMATED_SCENE}\n[[objects]]\nid = \"dust\"\n[objects.particle_emitter]\n[[objects]]\nid = \"gone\"\n[objects.particle_emitter]\n"
+        ));
+        let world = World::from_document(&document).unwrap();
+        let mut model = crate::viewport::animation::test_support::walk_model();
+        model.animations[0]
+            .markers
+            .push(engine_assets::ModelMarker {
+                name: "step".to_owned(),
+                time: 1.0,
+            });
+        let animation = AnimationBridge::build(
+            &world,
+            |_| Ok(std::sync::Arc::new(model.clone())),
+            |_| Ok(std::sync::Arc::new(Vec::new())),
+        );
+        let source = r#"
+local Hero = {}
+function Hero:on_start() self.object:play_animation("Walk", {loop=false}) end
+function Hero:on_update()
+  if self.stepped then rve.find("dust"):set_world_position({x=50, y=0, z=0}) end
+end
+function Hero:on_animation_marker()
+  self.stepped = true
+  local dust = rve.find("dust")
+  dust:set_world_position({x=7, y=0, z=0})
+  dust:particles_emit(5)
+  rve.find("gone"):particles_emit(2)
+  rve.destroy("gone")
+end
+return Hero
+"#;
+        let mut session = PlaySession::start_with_world_limit(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(source.to_owned()),
+            PlayPrefabs::default(),
+            Vec::new(),
+            &PhysicsSettings::default(),
+            SCRIPT_TIME_LIMIT,
+            AudioConfig::default(),
+            animation,
+        )
+        .unwrap();
+        for _ in 0..8 {
+            session.step(0.25).unwrap();
+        }
+
+        let dust = session.world.handle("dust").unwrap();
+        assert!(session.world.handle("gone").is_none());
+        assert_eq!(
+            session.world.world_matrix(dust).unwrap().w_axis.x,
+            50.0,
+            "после выброса объект ушёл дальше"
+        );
+        let commands: Vec<_> = session
+            .take_particle_commands()
+            .iter()
+            .map(|placed| (placed.command, placed.transform[3][0]))
+            .collect();
+        let burst = engine_scene::world::ParticleCommand::Burst {
+            object: dust,
+            count: 5,
+        };
+        assert_eq!(commands, [(burst, 7.0)]);
     }
 
     #[test]
@@ -3035,6 +3364,205 @@ return Hero
             "{messages:?}"
         );
         assert!(session.drain_animation_warnings().is_empty());
+    }
+
+    /// Play настоящих файлов `examples/sword-effects`: тесты следят за шкалой и повтором примера.
+    struct SwordEffects {
+        session: PlaySession,
+        dt: f32,
+        objects: usize,
+        restarts: usize,
+        bursts: Vec<(String, u32)>,
+    }
+
+    impl SwordEffects {
+        fn start(steps_per_second: u16) -> Self {
+            let root = std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/sword-effects"
+            ));
+            let project = crate::project::OpenProject::open(root).unwrap();
+            let source = project.read_text("/scenes/main.rvescene").unwrap();
+            let document = SceneDocument::parse("main.rvescene", &source).unwrap();
+            let world = World::from_document(&document).unwrap();
+            let (prefabs, warnings) = PlayPrefabs::load(
+                &document,
+                &mut |path| project.read_text(path),
+                &[],
+                &PrefabCatalogFile::default(),
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let animation = crate::viewport::animation::project_bridge(&world, &project.assets);
+            let objects = world.objects().len();
+            let session = PlaySession::start_with_world_and_physics(
+                &document,
+                world,
+                None,
+                &project.settings.input,
+                |path| project.read_text(path),
+                prefabs,
+                Vec::new(),
+                &project.settings.physics,
+                AudioConfig::default(),
+                animation,
+            )
+            .unwrap();
+            Self {
+                session,
+                dt: 1.0 / f32::from(steps_per_second),
+                objects,
+                restarts: 0,
+                bursts: Vec::new(),
+            }
+        }
+
+        fn step(&mut self) {
+            self.session.step(self.dt).unwrap();
+            for placed in self.session.take_particle_commands().iter() {
+                match placed.command {
+                    ParticleCommand::Burst { object, count } => {
+                        let id = self.session.world.object(object).unwrap().id.to_string();
+                        self.bursts.push((id, count));
+                    }
+                    ParticleCommand::Restart { .. } => self.restarts += 1,
+                }
+            }
+            let errors: Vec<_> = self.session.drain_events();
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        fn run(&mut self, seconds: f32) {
+            for _ in 0..(seconds / self.dt).round() as usize {
+                self.step();
+            }
+        }
+
+        fn press_replay(&mut self) {
+            self.session
+                .input_mut()
+                .set_key(engine_script::Key::R, true);
+            self.step();
+            self.session
+                .input_mut()
+                .set_key(engine_script::Key::R, false);
+        }
+
+        fn cracks(&self) -> Vec<ObjectHandle> {
+            let objects = self.session.world.objects().iter();
+            objects
+                .filter(|object| object.decal.is_some())
+                .map(|object| object.handle)
+                .collect()
+        }
+
+        fn trail(&self, id: &str) -> Vec<engine_scene::TrailPoint> {
+            let handle = self.session.world.handle(id).unwrap();
+            let trail = &self.session.world.object(handle).unwrap().trail;
+            trail.points().iter().copied().collect()
+        }
+
+        fn grinding(&self) -> bool {
+            let crumbs = self.session.world.handle("crumbs").unwrap();
+            let object = self.session.world.object(crumbs).unwrap();
+            object.particles_playing
+        }
+
+        fn tip(&self) -> glam::Vec3 {
+            let tip = self.session.world.handle("sword_tip").unwrap();
+            let matrix = self.session.world.world_matrix(tip).unwrap();
+            matrix.w_axis.truncate()
+        }
+
+        fn assert_clean(&self) {
+            assert!(self.cracks().is_empty());
+            assert!(self.trail("groove").is_empty());
+            assert!(self.trail("arc").is_empty());
+            assert_eq!(self.session.world.objects().len(), self.objects);
+        }
+
+        /// Полный цикл от начала шкалы до 11.5 с. Возвращает место удара.
+        fn run_cycle(&mut self) -> glam::Vec3 {
+            self.bursts.clear();
+            self.run(0.4);
+            assert!(!self.grinding(), "стойка не крошит пол");
+            self.run(1.6);
+            assert!(self.grinding());
+            self.run(0.7);
+            assert!(!self.grinding(), "поднятое остриё не крошит пол");
+            self.run(2.2);
+            let sections: std::collections::BTreeSet<u32> = self
+                .trail("groove")
+                .iter()
+                .map(|point| point.section)
+                .collect();
+            assert_eq!(sections.len(), 2);
+            assert!(self.trail("arc").is_empty());
+            assert!(self.bursts.is_empty());
+            assert!(self.cracks().is_empty());
+
+            let mut waited = 0;
+            while self.cracks().is_empty() {
+                self.step();
+                waited += 1;
+                assert!(waited as f32 * self.dt < 1.3, "удара нет");
+            }
+            let hit = self.tip();
+            assert_eq!(self.cracks().len(), 1);
+            let arc_end = self.trail("arc").last().unwrap().edges[1].to_meters();
+            let arc_end = glam::DVec3::from_array(arc_end).as_vec3();
+            assert!(arc_end.distance(hit) < 0.001, "{arc_end} {hit}");
+            self.run(3.0);
+            assert_eq!(self.cracks().len(), 1);
+            assert_eq!(
+                self.bursts,
+                [
+                    ("debris_line".to_owned(), 110),
+                    ("debris_front".to_owned(), 70)
+                ]
+            );
+            self.run(2.4);
+            self.assert_clean();
+            hit
+        }
+    }
+
+    #[test]
+    fn sword_effects_demo_repeats_without_leftovers_at_any_step() {
+        let mut hits = Vec::new();
+        for steps_per_second in [30, 60, 144] {
+            let mut demo = SwordEffects::start(steps_per_second);
+            for _ in 0..3 {
+                hits.push(demo.run_cycle());
+                // Остаток цикла; шаги кругового ожидания не дают уйти от начала шкалы.
+                demo.press_replay();
+            }
+        }
+        for hit in &hits {
+            assert!(hit.distance(hits[0]) < 0.01, "{hits:?}");
+        }
+    }
+
+    #[test]
+    fn sword_effects_demo_loops_by_itself() {
+        let mut demo = SwordEffects::start(60);
+        demo.run(36.0 + 5.0);
+        assert_eq!(demo.bursts.len(), 6);
+        assert_eq!(demo.restarts, 4 * 3);
+        assert!(demo.cracks().is_empty());
+        assert!(!demo.trail("groove").is_empty());
+    }
+
+    #[test]
+    fn sword_effects_demo_replays_from_any_moment() {
+        // Волочение, середина взмаха, сразу после удара, исчезновение трещины.
+        for moment in [2.0, 5.95, 6.05, 10.2] {
+            let mut demo = SwordEffects::start(60);
+            demo.run(moment);
+            assert!(!demo.trail("groove").is_empty() || !demo.cracks().is_empty());
+            demo.press_replay();
+            demo.assert_clean();
+            demo.run_cycle();
+        }
     }
 
     #[test]
@@ -3646,6 +4174,32 @@ id = "camera"
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
+    const FAR_BALL_PREFAB: &str = "[[objects]]\nid = \"ball\"\n[objects.transform]\nposition_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }\n";
+
+    #[test]
+    fn precise_positions_are_reported_once_when_play_starts() {
+        let camera = "[[assets]]\npath = \"/prefabs/far.rveprefab\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n";
+        let files = [("prefabs/far.rveprefab", FAR_BALL_PREFAB)];
+        let heavy = PrefabCatalogFile::default();
+        let mut read = files_reader(&files);
+        let (prefabs, warnings) = PlayPrefabs::load(&document(camera), &mut read, &[], &heavy);
+        assert!(prefabs.catalog.get("prefabs/far.rveprefab").is_some());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("/prefabs/far.rveprefab: "),
+            "{warnings:?}"
+        );
+
+        // Экземпляр того же префаба уже вошёл в предупреждение сцены.
+        let far = document(&format!(
+            "{camera}[[objects]]\nid = \"far\"\n[objects.transform]\nposition_parts = {{ sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }}\n"
+        ));
+        let instanced = [VirtualPath::parse("prefabs/far.rveprefab").unwrap()];
+        let (_, warnings) = PlayPrefabs::load(&far, &mut read, &instanced, &heavy);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("объект far"), "{warnings:?}");
+    }
+
     #[test]
     fn fast_prefab_animator_is_reported_once_as_unsupported_for_spawn() {
         // Регрессия: аниматор шаблона при спавне не работает; это видно в логе Play, а не молча.
@@ -3858,13 +4412,17 @@ return Pad
         let (prefabs, warnings) = PlayPrefabs::load(&document, &mut read, &[], catalog);
         assert!(warnings.is_empty(), "{warnings:?}");
         let world = World::from_document(&document).unwrap();
+        let mut prefabs = prefabs.with_resources(assets.handle());
+        prefabs
+            .prepare_ui(&world, &Assets::with_resources(assets.handle()))
+            .unwrap();
         PlaySession::start_with_world_limit(
             &document,
             world,
             None,
             &InputSettings::default(),
             read,
-            prefabs.with_resources(assets.handle()),
+            prefabs,
             Vec::new(),
             &PhysicsSettings::default(),
             SCRIPT_TIME_LIMIT,
@@ -3948,6 +4506,73 @@ return Pad
         session.stop();
     }
 
+    const SCRIPT_UI: &str = "[[elements]]\nid = \"go\"\nbutton = {}\nrect = { anchor_min = [0.0, 0.0], anchor_max = [0.0, 0.0], offset_max = [100.0, 30.0] }\n";
+    const OPEN_UI: &str = r#"
+local Hud = {}
+function Hud:on_start()
+  rve.ui.open("/ui/hud.rveui")
+end
+function Hud:on_ui_event(event)
+  if event.kind == "click" then rve.log("clicked " .. event.id) end
+end
+return Hud
+"#;
+
+    /// Кадр Play с указателем над кнопкой: ввод UI, затем скрипты.
+    fn ui_frame(session: &mut PlaySession, pointer: Option<[f32; 2]>) {
+        session.update_ui_input(UiTick {
+            accepting: true,
+            pointer,
+            screen_px: [640, 480],
+            ..UiTick::default()
+        });
+        session.step(0.1).unwrap();
+    }
+
+    #[test]
+    fn script_opens_a_ui_document_declared_only_in_scene_assets() {
+        let scene = "[[assets]]\npath = \"/hud.lua\"\n[[assets]]\npath = \"/ui/hud.rveui\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects.lite_scripts]]\npath = \"/hud.lua\"\n";
+        let assets = TempAssets::new(&[("hud.lua", OPEN_UI), ("ui/hud.rveui", SCRIPT_UI)]);
+        let mut session = start_heavy(scene, &assets, &heavy_catalog(&[]));
+        ui_frame(&mut session, None);
+        assert!(!session.ui_paint().draw_list.vertices.is_empty());
+
+        let over = Some([20.0, 10.0]);
+        session
+            .input_mut()
+            .set_mouse_button(rve_sdk::MouseButton::Left, true);
+        ui_frame(&mut session, over);
+        session
+            .input_mut()
+            .set_mouse_button(rve_sdk::MouseButton::Left, false);
+        ui_frame(&mut session, over);
+        ui_frame(&mut session, over);
+        assert!(has_message(&mut session, "clicked go"));
+        session.stop();
+    }
+
+    #[test]
+    fn heavy_prefab_script_opens_a_ui_document_declared_only_in_prefab_assets() {
+        let prefab = "[[assets]]\npath = \"/hud.lua\"\n[[assets]]\npath = \"/ui/hud.rveui\"\n[[objects]]\nid = \"hud\"\n[[objects.lite_scripts]]\npath = \"/hud.lua\"\n";
+        let assets = TempAssets::new(&[
+            ("spawner.lua", SPAWN_ONCE),
+            ("prefabs/ball.rveprefab", prefab),
+            ("hud.lua", OPEN_UI),
+            ("ui/hud.rveui", SCRIPT_UI),
+        ]);
+        let mut session = start_heavy(
+            HEAVY_SCENE,
+            &assets,
+            &heavy_catalog(&["/prefabs/ball.rveprefab"]),
+        );
+        session.step(0.1).unwrap();
+        finish_heavy_load(&mut session);
+        session.step(0.1).unwrap();
+        ui_frame(&mut session, None);
+        assert!(!session.ui_paint().draw_list.vertices.is_empty());
+        session.stop();
+    }
+
     /// Spawn префаба, который не загрузится: объект мёртв, причина попадает в Error-события.
     fn assert_heavy_spawn_fails(files: &[(&str, &str)], path: &str) {
         let assets = TempAssets::new(files);
@@ -3968,6 +4593,42 @@ return Pad
             "{events:?}"
         );
         session.stop();
+    }
+
+    #[test]
+    fn a_heavy_prefab_with_precise_positions_warns_once_when_it_loads() {
+        const FAR_BOLT_PREFAB: &str = "[[objects]]\nid = \"ball\"\n[[objects]]\nid = \"bolt\"\nparent = \"ball\"\n[objects.transform]\nposition_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }\n";
+        for (prefab, prefix) in [
+            (FAR_BALL_PREFAB, "используются"),
+            (FAR_BOLT_PREFAB, "объект bolt: используются"),
+        ] {
+            let assets = TempAssets::new(&[
+                ("spawner.lua", SPAWN_ONCE),
+                ("prefabs/ball.rveprefab", prefab),
+            ]);
+            let mut session = start_heavy(
+                HEAVY_SCENE,
+                &assets,
+                &heavy_catalog(&["/prefabs/ball.rveprefab"]),
+            );
+            let mut warnings = Vec::new();
+            session.step(0.1).unwrap();
+            finish_heavy_load(&mut session);
+            for _ in 0..3 {
+                session.step(0.1).unwrap();
+                warnings.extend(
+                    session
+                        .drain_events()
+                        .into_iter()
+                        .filter(|event| event.message.contains("position_parts")),
+                );
+            }
+            assert_eq!(session.host.prefab_status(BALL), Some(PrefabStatus::Loaded));
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].source, "/prefabs/ball.rveprefab");
+            assert!(warnings[0].message.starts_with(prefix), "{warnings:?}");
+            session.stop();
+        }
     }
 
     #[test]
@@ -4213,6 +4874,96 @@ path = \"boss.lua\"
         assert!(
             !events.iter().any(|message| message == "player destroy"),
             "{events:?}"
+        );
+    }
+
+    #[test]
+    fn play_switch_replaces_the_navigation_mesh_only_after_success() {
+        const NAV: &str = r#"
+local Script = {}
+local function height()
+  local failure
+  for _, y in ipairs({0, 50}) do
+    local path, reason = rve.nav.find_path({x=0, y=y, z=0}, {x=1, y=y, z=0})
+    if path then return tostring(y) end
+    failure = reason
+  end
+  return failure
+end
+function Script:on_start() rve.log("nav start " .. height()) end
+function Script:on_destroy() rve.log("nav destroy " .. height()) end
+return Script
+"#;
+        fn text(y: f32, extra: &str) -> String {
+            format!(
+                "[navigation]\n[[assets]]\npath = \"scripts/nav.lua\"\n\
+                 [[objects]]\nid = \"camera_n\"\n[objects.camera]\n\
+                 [[objects]]\nid = \"floor\"\n[objects.transform]\nposition = [0.0, {y:?}, 0.0]\n\
+                 [objects.collider]\nshape = \"box\"\nhalf_extents = [4.0, 0.5, 4.0]\noffset = [0.0, -0.5, 0.0]\n\
+                 [[objects]]\nid = \"probe\"\n[[objects.lite_scripts]]\npath = \"scripts/nav.lua\"\n{extra}"
+            )
+        }
+        let files = EmptyAssets::new();
+        let assets = files.assets();
+        let scene = |name: &str, text: &str, baked: bool| {
+            let document = SceneDocument::parse(name, text).unwrap();
+            let world = World::from_document(&document).unwrap();
+            if baked {
+                let inputs = engine_nav_scene::NavInputs {
+                    world: &world,
+                    models: &[],
+                    terrain: &|_| None,
+                };
+                let path = files.root.join(name).with_extension("rvenav");
+                let mut file = std::fs::File::create(path).unwrap();
+                engine_nav_scene::bake(inputs, &mut file, &|| false).unwrap();
+            }
+            let mut scene = PlayScene::prepare(
+                name,
+                world,
+                PlayPrefabs::default(),
+                |_| Ok(NAV.to_owned()),
+                &assets,
+            )
+            .unwrap();
+            let loaded = scene.load_navigation(&files.resources.handle(), &Default::default());
+            assert_eq!(loaded.is_ok(), baked, "{name}: {loaded:?}");
+            scene
+        };
+        let mut session = start_session();
+        session.tick().unwrap();
+        let mut switch = |scene: PlayScene| {
+            let replaced = session.replace_scene(scene).is_ok();
+            session.tick().unwrap();
+            let mut found = messages(&mut session);
+            found.retain(|message| message.starts_with("nav "));
+            (replaced, found)
+        };
+        let missing = "[[objects.heavy_scripts]]\nname = \"Missing\"\n";
+        assert_eq!(
+            switch(scene("a.rvescene", &text(0.0, ""), true)),
+            (true, vec!["nav start 0".to_owned()])
+        );
+        assert_eq!(
+            switch(scene("rejected.rvescene", &text(50.0, missing), true)),
+            (false, Vec::new())
+        );
+        assert_eq!(
+            switch(scene("b.rvescene", &text(50.0, ""), true)),
+            (
+                true,
+                vec!["nav destroy 0".to_owned(), "nav start 50".to_owned()]
+            )
+        );
+        assert_eq!(
+            switch(scene("missing.rvescene", &text(0.0, ""), false)),
+            (
+                true,
+                vec![
+                    "nav destroy 50".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
         );
     }
 

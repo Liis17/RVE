@@ -1,10 +1,10 @@
 //! Выбор transfer-семейства и планирование барьеров передачи владения без Vulkan-устройства.
 
 use super::{
-    OwnershipTransfer, TextureRole, UploadQueues, color_mip_subresource_range,
-    device_queue_families, image_upload_barriers, mesh_upload_barriers,
-    select_transfer_queue_family, split_buffer_barrier, split_image_barrier,
-    texture_mip_destination_shader_barrier, texture_upload_barrier,
+    MipSource, OwnershipTransfer, UploadQueues, color_mip_subresource_range, device_queue_families,
+    image_upload_barriers, mesh_upload_barriers, select_transfer_queue_family,
+    split_buffer_barrier, split_image_barrier, texture_mip_destination_shader_barrier,
+    texture_upload_barrier,
 };
 use ash::vk;
 use ash::vk::Handle as _;
@@ -243,7 +243,7 @@ fn mesh_barriers_cover_vertex_index_and_skinning_reads() {
 #[test]
 fn color_upload_without_transfer_queue_keeps_current_barriers() {
     let image = vk::Image::from_raw(3);
-    let plan = image_upload_barriers(image, 5, TextureRole::Color, None);
+    let plan = image_upload_barriers(image, 5, MipSource::BaseLevel, None);
     let current = texture_upload_barrier(image, 5);
     assert_eq!(plan.before_copy.dst_stage_mask, current.dst_stage_mask);
     assert_eq!(plan.before_copy.subresource_range.level_count, 5);
@@ -256,7 +256,7 @@ fn color_upload_without_transfer_queue_keeps_current_barriers() {
 fn color_upload_hands_whole_chain_to_graphics_for_blits() {
     let image = vk::Image::from_raw(3);
     for mip_levels in [1, 5] {
-        let plan = image_upload_barriers(image, mip_levels, TextureRole::Color, Some(OWNERSHIP));
+        let plan = image_upload_barriers(image, mip_levels, MipSource::BaseLevel, Some(OWNERSHIP));
         let release = plan.release.expect("release Color");
         let acquire = plan.acquire.expect("acquire Color");
         assert_matching_image_pair(&release, &acquire);
@@ -275,7 +275,7 @@ fn color_upload_hands_whole_chain_to_graphics_for_blits() {
 #[test]
 fn normal_upload_publishes_chain_to_shaders_with_and_without_transfer_queue() {
     let image = vk::Image::from_raw(4);
-    let local = image_upload_barriers(image, 4, TextureRole::Normal, None);
+    let local = image_upload_barriers(image, 4, MipSource::AllLevels, None);
     assert!(local.release.is_none());
     let acquire = local.acquire.expect("барьер к шейдерам");
     assert_eq!(
@@ -284,7 +284,7 @@ fn normal_upload_publishes_chain_to_shaders_with_and_without_transfer_queue() {
     );
     assert_eq!(acquire.subresource_range.level_count, 4);
 
-    let split = image_upload_barriers(image, 4, TextureRole::Normal, Some(OWNERSHIP));
+    let split = image_upload_barriers(image, 4, MipSource::AllLevels, Some(OWNERSHIP));
     let release = split.release.expect("release Normal");
     let acquire = split.acquire.expect("acquire Normal");
     assert_matching_image_pair(&release, &acquire);
@@ -303,7 +303,7 @@ fn normal_upload_publishes_chain_to_shaders_with_and_without_transfer_queue() {
 fn transfer_queue_barriers_use_only_copy_stage() {
     // Очередь без GRAPHICS не поддерживает BLIT и шейдерные стадии.
     let allowed = vk::PipelineStageFlags2::COPY;
-    for role in [TextureRole::Color, TextureRole::Normal] {
+    for role in [MipSource::BaseLevel, MipSource::AllLevels] {
         let plan = image_upload_barriers(vk::Image::from_raw(5), 3, role, Some(OWNERSHIP));
         let release = plan.release.expect("release");
         for barrier in [plan.before_copy, release] {

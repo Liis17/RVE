@@ -2,27 +2,135 @@
 
 use super::*;
 
-/// Ресурсы эмиттеров тяжёлого префаба на render thread.
+/// Ресурсы декалей и эмиттеров тяжёлого префаба на render thread.
 #[derive(Default)]
-pub(crate) struct PrefabParticles {
+pub(crate) struct PrefabRenderResources {
     pub(crate) textures: Vec<TextureId>,
+    pub(crate) decals: Vec<(usize, engine_scene_render::DecalMaterial)>,
     /// Отдаются с `PrefabReady` и затем обнуляются.
     pub(crate) descs: Option<Vec<Option<ParticleEmitterDesc>>>,
 }
 
+/// Track only static capture inputs. LOD switches and moving projectors must not
+/// trigger a synchronous six-face bake. The console has a separate viewport.
+#[derive(Default)]
+pub(crate) struct ProbeDecals {
+    projectors: Vec<engine_render::Decal>,
+    layers: HashMap<ObjectHandle, u8>,
+    terrains: Vec<TerrainFrame>,
+}
+
+impl ProbeDecals {
+    /// `receivers` — статические приёмники и их слои до отсечения игровой камерой.
+    pub(crate) fn changed(
+        &mut self,
+        snapshot: &FrameSnapshot,
+        receivers: &[(ObjectHandle, u8)],
+    ) -> bool {
+        // Перенос матрицы зависит от сектора камеры, место проектора задаёт точная позиция.
+        let world = |mut decal: engine_render::Decal| {
+            decal.model[3] = [0.0, 0.0, 0.0, 1.0];
+            decal
+        };
+        let projectors = snapshot
+            .decals
+            .iter()
+            .copied()
+            .filter(|d| d.is_static)
+            .map(world);
+        let changed = self.projectors.iter().copied().ne(projectors.clone());
+        if changed {
+            self.projectors.clear();
+            self.projectors.extend(projectors);
+        }
+        if self.projectors.is_empty() {
+            self.layers.clear();
+            self.terrains.clear();
+            return changed;
+        }
+        let dirty = changed
+            || self.terrains != snapshot.terrains
+            || receivers.len() != self.layers.len()
+            || receivers
+                .iter()
+                .any(|(object, layer)| self.layers.get(object) != Some(layer));
+        if dirty {
+            self.layers.clear();
+            self.layers.extend(receivers.iter().copied());
+            self.terrains.clone_from(&snapshot.terrains);
+            return true;
+        }
+        false
+    }
+}
+
+/// Зонды вида и меши для их запекания. Запекание ждёт снимка с мешами вокруг зондов: до него вид
+/// показывает прежние кубы, а новая сцена — кадр без зондов.
+fn probe_frame<'a>(
+    renderer: &mut Renderer,
+    view: Option<ViewportId>,
+    revision: &mut u64,
+    snapshot: &'a FrameSnapshot,
+) -> (
+    &'a [engine_render::ReflectionProbe],
+    Option<&'a [ProbeDraw]>,
+) {
+    let pending = renderer.probe_bake_pending(view, &snapshot.reflection_probes);
+    let (probes, draws, rebake) = plan_probe_frame(pending, revision, snapshot);
+    if rebake {
+        renderer.request_probe_bake(view);
+    }
+    (probes, draws)
+}
+
+/// Решение [`probe_frame`] без GPU: зонды кадра, меши для запекания и нужно ли печь заново.
+pub(crate) fn plan_probe_frame<'a>(
+    pending: bool,
+    revision: &mut u64,
+    snapshot: &'a FrameSnapshot,
+) -> (
+    &'a [engine_render::ReflectionProbe],
+    Option<&'a [ProbeDraw]>,
+    bool,
+) {
+    let probes = snapshot.reflection_probes.as_slice();
+    let stale = *revision != snapshot.probe_revision;
+    if probes.is_empty() || !(stale || pending) {
+        return (probes, None, false);
+    }
+    snapshot
+        .probe_wanted
+        .store(snapshot.probe_draws.is_none(), Ordering::Release);
+    match &snapshot.probe_draws {
+        Some(draws) => {
+            *revision = snapshot.probe_revision;
+            (probes, Some(draws), stale)
+        }
+        None if pending => (&[], None, false),
+        None => (probes, None, false),
+    }
+}
+
 pub(crate) struct VulkanBackend {
+    /// Последние применённые [`FrameSnapshot::probe_revision`] окна и вида консоли.
+    probe_revision: u64,
+    #[cfg(feature = "dev-console")]
+    console_probe_revision: u64,
     pub(crate) renderer: Renderer,
     /// GPU-ресурсы тяжёлых префабов; `Renderer` выполняет создание и освобождение.
     pub(crate) prefabs: PrefabGpu<Renderer>,
     pub(crate) debug_view: DebugView,
     pub(crate) current_environment: Option<(EnvironmentCacheKey, EnvironmentId)>,
     pub(crate) pipeline_cache_path: Option<std::path::PathBuf>,
+    leaves: engine_scene_render::leaves::LeafFall,
     /// Игровое время последнего отправленного кадра: шаг частиц считается от него.
     pub(crate) last_submitted_sim_time: Option<f64>,
     /// Эмиттеры частиц по хендлам объектов: сцены при загрузке, spawn-объекты по заявкам.
     pub(crate) particle_emitters: HashMap<ObjectHandle, ParticleEmitterId>,
+    /// Объекты и материалы частиц-мешей, о пропуске которых уже сообщено.
+    reported_particle_parts: HashSet<(ObjectHandle, MaterialId)>,
     /// Текстуры тяжёлых префабов: описания ждут готовности, текстуры живут до освобождения.
-    pub(crate) prefab_particles: HashMap<PrefabToken, PrefabParticles>,
+    pub(crate) prefab_render_resources: HashMap<PrefabToken, PrefabRenderResources>,
     #[cfg(feature = "dev-console")]
     pub(crate) console_ui: Option<Arc<ConsoleUiSlot>>,
     #[cfg(feature = "dev-console")]
@@ -64,13 +172,18 @@ impl VulkanBackend {
     ) -> Self {
         Self {
             renderer,
+            probe_revision: 0,
+            #[cfg(feature = "dev-console")]
+            console_probe_revision: 0,
             prefabs: PrefabGpu::default(),
             debug_view,
             current_environment: None,
             pipeline_cache_path,
+            leaves: Default::default(),
             last_submitted_sim_time: None,
             particle_emitters: HashMap::new(),
-            prefab_particles: HashMap::new(),
+            reported_particle_parts: HashSet::new(),
+            prefab_render_resources: HashMap::new(),
             #[cfg(feature = "dev-console")]
             console_ui: None,
             #[cfg(feature = "dev-console")]
@@ -94,6 +207,25 @@ impl VulkanBackend {
     pub fn with_screenshots(mut self, screenshots: Receiver<PathBuf>) -> Self {
         self.screenshots = Some(screenshots);
         self
+    }
+
+    /// Один раз на объект и материал сообщает, что частицы-меши пропускают часть модели.
+    fn report_unsupported_particle_parts(&mut self, particles: &[ParticleSnapshot]) {
+        for instance in particles {
+            for part in instance.mesh.iter().flat_map(|mesh| &mesh.parts) {
+                if let Some(material) = part.material
+                    && !self.renderer.supports_particle_mesh(material)
+                    && self
+                        .reported_particle_parts
+                        .insert((instance.object, material))
+                {
+                    log::warn!(
+                        "частицы-меши объекта {:?}: часть модели пропущена, её материал должен быть Lit без Blend, custom shader и дерева",
+                        instance.object
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn queue_screenshots(&mut self) {
@@ -269,6 +401,7 @@ impl VulkanBackend {
         let shadow_cascades = snapshot.light.shadow.map_or_else(Vec::new, |settings| {
             cascade_view_projections(
                 snapshot.camera,
+                snapshot.origin,
                 width.max(1) as f32 / height.max(1) as f32,
                 Vec3::from_array(snapshot.light.direction),
                 settings,
@@ -343,10 +476,11 @@ impl RenderBackend for VulkanBackend {
             });
         }
         let particles = std::mem::take(&mut prefab.particles);
-        let created = match create_prefab_particles(
+        let created = match create_prefab_render_resources(
             &mut self.renderer,
-            &prefab.material_assets.textures,
+            &prefab.material_assets,
             &particles,
+            &prefab.decals,
         ) {
             Ok(created) => created,
             Err(error) => {
@@ -359,10 +493,10 @@ impl RenderBackend for VulkanBackend {
         };
         let reply = self.prefabs.submit(prefab);
         if reply.is_some() {
-            release_prefab_particles(&mut self.renderer, created.textures);
+            release_prefab_render_resources(&mut self.renderer, created.textures);
             self.game_ui.detach(&mut self.renderer, &token);
         } else {
-            self.prefab_particles.insert(token.clone(), created);
+            self.prefab_render_resources.insert(token.clone(), created);
             self.prefab_material_assets.insert(token, material_assets);
         }
         reply
@@ -373,14 +507,15 @@ impl RenderBackend for VulkanBackend {
         for reply in &mut replies {
             match reply {
                 PrefabReply::Ready(ready) => {
-                    if let Some(entry) = self.prefab_particles.get_mut(&ready.token) {
+                    if let Some(entry) = self.prefab_render_resources.get_mut(&ready.token) {
                         ready.particles = entry.descs.take().unwrap_or_default();
+                        ready.decals = std::mem::take(&mut entry.decals);
                     }
                 }
                 PrefabReply::Failed { token, .. } => {
                     self.game_ui.detach(&mut self.renderer, token);
-                    if let Some(entry) = self.prefab_particles.remove(token) {
-                        release_prefab_particles(&mut self.renderer, entry.textures);
+                    if let Some(entry) = self.prefab_render_resources.remove(token) {
+                        release_prefab_render_resources(&mut self.renderer, entry.textures);
                     }
                     self.prefab_material_assets.remove(token);
                 }
@@ -397,8 +532,8 @@ impl RenderBackend for VulkanBackend {
         self.prefabs.release(&mut self.renderer, token);
         self.prefab_material_assets.remove(token);
         self.game_ui.detach(&mut self.renderer, token);
-        if let Some(entry) = self.prefab_particles.remove(token) {
-            release_prefab_particles(&mut self.renderer, entry.textures);
+        if let Some(entry) = self.prefab_render_resources.remove(token) {
+            release_prefab_render_resources(&mut self.renderer, entry.textures);
         }
         self.material_caches.prune_unowned(&mut self.renderer);
     }
@@ -504,11 +639,13 @@ impl RenderBackend for VulkanBackend {
             .release_materials(&mut self.renderer, materials.iter().copied());
     }
 
-    fn apply_particle_commands(&mut self, commands: &[engine_scene::world::ParticleCommand]) {
+    fn apply_particle_commands(&mut self, commands: &ParticleCommandQueue) {
         for (emitter, burst) in resolve_particle_commands(&self.particle_emitters, commands) {
             let outcome = match burst {
                 None => self.renderer.restart_particle_emitter(emitter),
-                Some(count) => self.renderer.emit_particle_burst(emitter, count),
+                Some((count, position, transform)) => self
+                    .renderer
+                    .emit_particle_burst(emitter, count, position, transform),
             };
             if let Err(error) = outcome {
                 log::error!("команда эмиттера частиц не применена: {error}");
@@ -546,17 +683,38 @@ impl RenderBackend for VulkanBackend {
         height: u32,
     ) -> Result<FrameOutcome, String> {
         self.queue_screenshots();
+        let probes = probe_frame(&mut self.renderer, None, &mut self.probe_revision, snapshot);
+        if let Some(output) = &snapshot.terrain_output {
+            output.publish(&mut self.renderer, &self.scene_terrains)?;
+        }
         self.renderer.set_latency_frame(snapshot.sequence);
         let (light, shadow_cascades, environment) = self.frame_lighting(snapshot, width, height)?;
         let particle_step = particle_step(snapshot.sim_time, self.last_submitted_sim_time);
+        let leaves = self.leaves.update(
+            &self.renderer,
+            &snapshot.draws,
+            &snapshot.terrains,
+            snapshot.origin,
+            snapshot.camera.position,
+            snapshot.sim_time,
+            snapshot.wind,
+            || &snapshot.leaf_obstacles,
+        );
+        let mut draws = std::borrow::Cow::Borrowed(snapshot.draws.as_slice());
+        if !leaves.is_empty() {
+            draws.to_mut().extend(leaves);
+        }
+        self.report_unsupported_particle_parts(&snapshot.particles);
         let particles: Vec<ParticleEmitterFrame> = snapshot
             .particles
             .iter()
             .filter_map(|instance| {
                 Some(ParticleEmitterFrame {
                     emitter: *self.particle_emitters.get(&instance.object)?,
+                    position: instance.position,
                     transform: instance.transform,
                     emitting: instance.emitting,
+                    mesh: instance.mesh.clone(),
                 })
             })
             .collect();
@@ -566,6 +724,9 @@ impl RenderBackend for VulkanBackend {
             .map_err(|error| error.to_string())?;
         let ui_primitives = self.game_ui.primitives(&snapshot.ui);
         let frame = Frame {
+            origin: snapshot.origin,
+            light_positions: &snapshot.local_light_positions,
+            probe_draws: probes.1,
             scene_time: snapshot.sim_time,
             wind: snapshot.wind,
             joint_palettes: &joint_palettes,
@@ -585,7 +746,7 @@ impl RenderBackend for VulkanBackend {
             local_light_shadows: &snapshot.local_light_shadows,
             shadow_cascades: &shadow_cascades,
             light,
-            draws: &snapshot.draws,
+            draws: &draws,
             overlay: &[],
             ui: &ui_primitives,
             debug_view: self.debug_view,
@@ -605,7 +766,10 @@ impl RenderBackend for VulkanBackend {
             particles: &particles,
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            decals: &snapshot.decals,
+            reflection_probes: probes.0,
             particle_step,
+            ribbons: snapshot.ribbons.frame(),
         };
         let outcome = self
             .renderer
@@ -620,6 +784,7 @@ impl RenderBackend for VulkanBackend {
     }
 
     fn release_scene(&mut self) {
+        self.leaves = Default::default();
         self.game_ui.release_all(&mut self.renderer);
         for instance in self.scene_skin_instances.drain(..) {
             if let Err(error) = self.renderer.destroy_skin_instance(instance) {
@@ -705,6 +870,12 @@ impl RenderBackend for VulkanBackend {
             }
         };
 
+        let probes = probe_frame(
+            &mut self.renderer,
+            Some(viewport),
+            &mut self.console_probe_revision,
+            snapshot,
+        );
         let (light, shadow_cascades, environment) = self.frame_lighting(snapshot, width, height)?;
         let joint_palettes = palette_refs(snapshot);
         self.game_ui
@@ -712,6 +883,9 @@ impl RenderBackend for VulkanBackend {
             .map_err(|error| error.to_string())?;
         let game_ui = self.game_ui.primitives(&snapshot.ui);
         let scene = Frame {
+            origin: snapshot.origin,
+            light_positions: &snapshot.local_light_positions,
+            probe_draws: probes.1,
             scene_time: snapshot.sim_time,
             wind: snapshot.wind,
             joint_palettes: &joint_palettes,
@@ -751,7 +925,10 @@ impl RenderBackend for VulkanBackend {
             particles: &[],
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
+            decals: &snapshot.decals,
+            reflection_probes: probes.0,
             particle_step: 0.0,
+            ribbons: snapshot.ribbons.frame(),
         };
         let vertices = [
             UiVertex {

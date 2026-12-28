@@ -124,16 +124,19 @@ impl Quat {
     pub fn to_euler(self) -> Vec3 {
         let q = self.normalize();
         let r00 = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+        let r01 = 2.0 * (q.x * q.y - q.z * q.w);
         let r02 = 2.0 * (q.x * q.z + q.y * q.w);
-        let r10 = 2.0 * (q.x * q.y + q.z * q.w);
-        let r11 = 1.0 - 2.0 * (q.x * q.x + q.z * q.z);
         let r12 = 2.0 * (q.y * q.z - q.x * q.w);
         let r20 = 2.0 * (q.x * q.z - q.y * q.w);
+        let r21 = 2.0 * (q.y * q.z + q.x * q.w);
         let r22 = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
-        let x = (-r12).clamp(-1.0, 1.0).asin();
-        let cx = x.cos();
-        let (y, z) = if cx.abs() > 1.0e-6 {
-            (r02.atan2(r22), r10.atan2(r11))
+        let cx = (r02 * r02 + r22 * r22).sqrt();
+        let x = (-r12).atan2(cx);
+        let (y, z) = if cx > 16.0 * f32::EPSILON {
+            // Near the pole yaw is noisy. Taking roll relative to that yaw cancels the noise.
+            let y = r02.atan2(r22);
+            let (sy, cy) = y.sin_cos();
+            (y, (sy * r21 - cy * r01).atan2(cy * r00 - sy * r20))
         } else {
             ((-r20).atan2(r00), 0.0)
         };
@@ -301,6 +304,40 @@ mod tests {
         assert!(q.rotate_vec3(Vec3::Z).is_finite());
         close(q.rotate_vec3(Vec3::Z).dot(Vec3::Y), 1.0);
         assert_eq!(Quat::look_rotation(Vec3::ZERO, Vec3::Y), Quat::IDENTITY);
+    }
+
+    #[test]
+    fn euler_roundtrip_keeps_look_rotation_at_and_near_the_poles() {
+        // Tilt of the surface normal from the vertical, in radians: from a flat floor to a wall.
+        let tilts = [
+            0.0,
+            1.0e-7,
+            1.0e-6,
+            1.0e-5,
+            1.0e-4,
+            1.0e-3,
+            1.0e-2,
+            0.5,
+            std::f32::consts::FRAC_PI_2,
+        ];
+        for pole in [1.0, -1.0] {
+            for tilt in tilts {
+                let normal = Vec3::new(tilt.sin() * 0.6, tilt.cos() * pole, tilt.sin() * 0.8);
+                for step in 0..3600 {
+                    let (sin, cos) = (step as f32 * 0.1).to_radians().sin_cos();
+                    let q = Quat::look_rotation(normal, Vec3::new(sin, 0.0, cos));
+                    let restored = Quat::from_euler(q.to_euler());
+                    // Yaw and roll are ambiguous at the pole, so rotations are compared.
+                    for axis in [Vec3::Y, Vec3::Z] {
+                        let error = (q.rotate_vec3(axis) - restored.rotate_vec3(axis)).length();
+                        assert!(
+                            error < 1.0e-4,
+                            "pole {pole}, tilt {tilt}, step {step}, axis {axis:?}: {error}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,10 @@
-//! Превью PNG для панели Project: декодирование в фоне и LRU-кэш UI-текстур.
+//! Панель Project: PNG/HDR и отдельная очередь снимков моделей и материалов.
+
+mod cache;
+mod generate;
+mod project;
+pub use project::ProjectPreviews;
+pub(crate) use project::{Prepared, RenderRequest, Surface};
 
 use crate::console::ConsoleLog;
 use engine_assets::{HdrImageData, TextureData, decode_hdr, decode_png};
@@ -10,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 const MAX_PREVIEWS: usize = 64;
-const MAX_PREVIEW_SIDE: u32 = 128;
+pub(crate) const MAX_PREVIEW_SIDE: u32 = 128;
 
 type DecodeResult = (String, Result<TextureData, String>);
 

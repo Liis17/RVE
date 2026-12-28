@@ -151,7 +151,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     }
     ui.add_space(3.0);
     chrome::search(ui, &mut state.hierarchy_filter, ui.available_width());
-    chrome::section(ui, "Scene objects");
+    chrome::section(
+        ui,
+        if state.viewer.is_some() {
+            "Prefab"
+        } else {
+            "Scene objects"
+        },
+    );
     let Some(scene) = state.scene.as_ref() else {
         return;
     };
@@ -182,6 +189,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             );
             let children = children_map(&scene.view().objects);
             let tree = TreeContext {
+                materials: &state.materials,
                 scene,
                 icons: &state.icons,
                 children: &children,
@@ -247,14 +255,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             if !ui.input(|i| i.pointer.primary_down()) {
                 state.hierarchy_selection.marquee = None;
             }
-            background.context_menu(|ui| {
+            commands.extend(super::context_menu::show(&background, || {
                 create_menu(
-                    ui,
+                    &state.materials,
                     "",
                     scene.view().objects.iter().any(|o| o.environment.is_some()),
-                    &mut commands,
-                );
-            });
+                )
+            }));
         });
     });
     for command in commands {
@@ -263,51 +270,53 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 fn create_menu(
-    ui: &mut egui::Ui,
+    materials: &crate::materials::MaterialLibrary,
     parent: &str,
     has_environment: bool,
-    commands: &mut Vec<Command>,
-) {
+) -> Vec<super::context_menu::Entry<Command>> {
+    use super::context_menu::Entry::*;
     use crate::primitive_assets::Primitive;
-    let mut make = |ui: &mut egui::Ui, label: &str, kind: NewObject| {
-        if ui.button(label).clicked() {
-            commands.push(Command::CreateChild(kind, parent.to_owned()));
-            ui.close();
-        }
-    };
-    make(
-        ui,
-        if parent.is_empty() {
-            "Create Empty"
-        } else {
-            "Create Child"
+    let make = |name, kind| Item(name, Command::CreateChild(kind, parent.to_owned()));
+    let mut models = vec![if parent.is_empty() {
+        make("Terrain", NewObject::Terrain)
+    } else {
+        Disabled("Terrain", "Terrain must be a root object")
+    }];
+    models.extend(Primitive::ALL.map(|p| make(p.name(), NewObject::Primitive(p))));
+    let mut items = vec![
+        make(
+            if parent.is_empty() {
+                "Create Empty"
+            } else {
+                "Create Child"
+            },
+            NewObject::Empty,
+        ),
+        make("Camera", NewObject::Camera),
+        match materials.decal_paths().into_iter().next() {
+            Some(path) => make("Decal", NewObject::Decal(path)),
+            None => Disabled("Decal", "Requires a built-in Lit material"),
         },
-        NewObject::Empty,
-    );
-    make(ui, "Camera", NewObject::Camera);
-    ui.menu_button("Lights", |ui| {
-        make(ui, "Directional Light", NewObject::DirectionalLight);
-        make(ui, "Point Light", NewObject::PointLight);
-        make(ui, "Spot Light", NewObject::SpotLight);
-    });
-    ui.menu_button("3D", |ui| {
-        if parent.is_empty() {
-            make(ui, "Terrain", NewObject::Terrain);
-        } else {
-            ui.add_enabled(false, egui::Button::new("Terrain"))
-                .on_disabled_hover_text("Terrain must be a root object");
-        }
-        for primitive in Primitive::ALL {
-            make(ui, primitive.name(), NewObject::Primitive(primitive));
-        }
-    });
-    make(ui, "Volumetric Fog", NewObject::VolumetricFog);
+        Group(
+            "Lights",
+            vec![
+                make("Directional Light", NewObject::DirectionalLight),
+                make("Reflection Probe", NewObject::ReflectionProbe),
+                make("Point Light", NewObject::PointLight),
+                make("Spot Light", NewObject::SpotLight),
+            ],
+        ),
+        Group("3D", models),
+        make("Volumetric Fog", NewObject::VolumetricFog),
+    ];
     if parent.is_empty() && !has_environment {
-        make(ui, "Environment", NewObject::Environment);
+        items.push(make("Environment", NewObject::Environment));
     }
+    items
 }
 
 struct TreeContext<'a> {
+    materials: &'a crate::materials::MaterialLibrary,
     scene: &'a EditorScene,
     icons: &'a IconCache,
     children: &'a HashMap<Option<&'a str>, Vec<&'a SceneObject>>,
@@ -478,44 +487,49 @@ impl TreeContext<'_> {
                 Some(object.id.clone()),
             ));
         }
-        response.context_menu(|ui| {
-            if ui.button("Rename").clicked() {
-                commands.push(Command::BeginRename(
-                    object.id.clone(),
-                    object.display_name().to_owned(),
-                ));
-            }
-            create_menu(
-                ui,
-                &object.id,
+        commands.extend(super::context_menu::show(&response, || {
+            use super::context_menu::Entry::*;
+            let id = &object.id;
+            let mut items = vec![
+                Item(
+                    "Rename",
+                    Command::BeginRename(id.clone(), object.display_name().to_owned()),
+                ),
+                Separator,
+            ];
+            items.extend(create_menu(
+                self.materials,
+                id,
                 self.scene
                     .view()
                     .objects
                     .iter()
                     .any(|o| o.environment.is_some()),
-                commands,
-            );
+            ));
             if !part {
-                if ui.button("Duplicate").clicked() {
-                    commands.push(Command::Duplicate(object.id.clone()));
-                }
-                if ui.button("Delete").clicked() {
-                    commands.push(Command::Delete(object.id.clone()));
-                }
-            }
-            ui.separator();
-            if instance.is_none() && !part && ui.button("Create Prefab").clicked() {
-                commands.push(Command::CreatePrefab(object.id.clone()));
+                items.extend([
+                    Separator,
+                    Item("Duplicate", Command::Duplicate(id.clone())),
+                    Item("Delete", Command::Delete(id.clone())),
+                ]);
             }
             if let Some(instance) = instance {
-                if ui.button("Unpack").clicked() {
-                    commands.push(Command::Unpack(object.id.clone()));
-                }
-                if ui.button("Open Prefab").clicked() {
-                    commands.push(Command::OpenPrefab(instance.prefab.as_str().to_owned()));
-                }
+                items.extend([
+                    Separator,
+                    Item("Unpack", Command::Unpack(id.clone())),
+                    Item(
+                        "Open Prefab",
+                        Command::OpenPrefab(instance.prefab.as_str().to_owned()),
+                    ),
+                ]);
+            } else if !part {
+                items.extend([
+                    Separator,
+                    Item("Create Prefab", Command::CreatePrefab(id.clone())),
+                ]);
             }
-        });
+            items
+        }));
     }
 }
 
@@ -539,8 +553,8 @@ fn apply(state: &mut EditorState, command: Command, rows: &Rows) {
         Command::CreateFromAsset(path, parent) => {
             // Корневой объект появляется в центре вида, дочерний — в начале координат родителя.
             let position = match parent {
-                Some(_) => [0.0; 3],
-                None => state.camera.target.to_array(),
+                Some(_) => Default::default(),
+                None => crate::viewport::placement::scene_position(state.camera.target),
             };
             state.create_from_asset(&path, parent.as_deref(), position);
         }
@@ -578,7 +592,7 @@ fn apply(state: &mut EditorState, command: Command, rows: &Rows) {
         Command::Unpack(id) => {
             state.edit_scene(|scene| scene.unpack(&id));
         }
-        Command::OpenPrefab(path) => state.action(Action::OpenScene(Some(path))),
+        Command::OpenPrefab(path) => state.action(Action::OpenAsset(path)),
     }
 }
 

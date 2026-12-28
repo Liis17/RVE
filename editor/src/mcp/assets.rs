@@ -191,7 +191,8 @@ fn call_file_tool(app: &mut EditorApp, tool: &str, arguments: &Value) -> Result<
             let input = required_string(arguments, "path")?;
             let content = required_string(arguments, "content")?;
             let destination = paths::resolve_write_path(&root, input)?;
-            fs::write(&destination, content).map_err(|error| format!("{input}: {error}"))?;
+            crate::scene_edit::write_atomic(&destination, content.as_bytes())
+                .map_err(|error| format!("{input}: {error}"))?;
             json!({"path": normalized_path(&root, &destination)?})
         }
         "rename_asset" => {
@@ -339,6 +340,18 @@ fn import_files(root: &Path, arguments: &Value) -> Result<Value, String> {
 
 /// Разрешён только обычный файл известного типа ассета, не ссылка и не junction.
 fn check_import_source(source: &Path) -> Result<String, String> {
+    let name = check_source_file(source)?;
+    if AssetKind::of(&name) == AssetKind::Other {
+        return Err(format!(
+            "{}: file type is not an importable asset",
+            source.display()
+        ));
+    }
+    Ok(name)
+}
+
+/// Имя обычного файла; ссылки и junction отклоняются.
+pub(crate) fn check_source_file(source: &Path) -> Result<String, String> {
     let display = source.display();
     let name = source
         .file_name()
@@ -353,9 +366,6 @@ fn check_import_source(source: &Path) -> Result<String, String> {
     }
     if !metadata.is_file() {
         return Err(format!("{display} is not a file"));
-    }
-    if AssetKind::of(name) == AssetKind::Other {
-        return Err(format!("{display}: file type is not an importable asset"));
     }
     Ok(name.to_owned())
 }
@@ -477,7 +487,7 @@ fn ensure_terrain_assets_clean(app: &mut EditorApp, path: &str) -> Result<(), St
     Ok(())
 }
 
-fn virtual_asset_path(root: &Path, file: &Path) -> Result<String, String> {
+pub(crate) fn virtual_asset_path(root: &Path, file: &Path) -> Result<String, String> {
     let assets = paths::resolve_assets_directory(root, "")?;
     let relative = file
         .strip_prefix(assets)
@@ -508,7 +518,7 @@ fn extension(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -807,6 +817,36 @@ mod tests {
     }
 
     #[test]
+    fn write_text_file_creates_replaces_and_survives_a_failed_write() {
+        let mut fixture = TempProject::new();
+        let state = std::mem::replace(&mut fixture.state, EditorState::new(None));
+        let mut app = EditorApp::new_for_mcp_tests_with_state(state);
+        let file = app
+            .mcp_state_mut()
+            .project
+            .as_ref()
+            .unwrap()
+            .root
+            .join("Assets/a.txt");
+        let mut write = |content: &str| {
+            call_file_tool(
+                &mut app,
+                "write_text_file",
+                &json!({"path": "a.txt", "content": content}),
+            )
+        };
+        write("first").unwrap();
+        write("second").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
+
+        // Каталог на месте временного файла не даёт начать запись.
+        fs::create_dir(file.with_file_name("a.txt.rve-tmp")).unwrap();
+        let error = write("third").unwrap_err();
+        assert!(error.starts_with("a.txt: "), "{error}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
+    }
+
+    #[test]
     fn rename_never_overwrites_an_existing_target() {
         let mut fixture = TempProject::new();
         let state = std::mem::replace(&mut fixture.state, EditorState::new(None));
@@ -841,6 +881,11 @@ mod tests {
         fs::create_dir_all(root.join("Assets/terrains/Island.chunks")).unwrap();
         fs::write(root.join("Assets/terrains/Island.rveterrain"), "manifest").unwrap();
         fs::write(
+            root.join("Assets/terrains/Island.rveterraingen"),
+            "settings",
+        )
+        .unwrap();
+        fs::write(
             root.join("Assets/terrains/Island.chunks/chunk.bin"),
             "chunk",
         )
@@ -863,6 +908,23 @@ mod tests {
         );
         assert!(!root.join("Assets/terrains/Island.rveterrain").exists());
         assert!(!root.join("Assets/terrains/Island.chunks").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("Assets/terrains/Coast.rveterraingen")).unwrap(),
+            "settings"
+        );
+        call_file_tool(
+            &mut app,
+            "delete_asset",
+            &json!({"path":"terrains/Coast.rveterrain"}),
+        )
+        .unwrap();
+        for extension in ["rveterrain", "chunks", "rveterraingen"] {
+            assert!(
+                !root
+                    .join(format!("Assets/terrains/Coast.{extension}"))
+                    .exists()
+            );
+        }
     }
 
     #[test]

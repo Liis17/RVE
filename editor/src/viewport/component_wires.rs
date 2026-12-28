@@ -76,13 +76,11 @@ pub fn camera(
     {
         let tangent = (settings.fov_deg.to_radians() * 0.5).tan();
         if tangent.is_finite() && tangent > 0.0 {
-            // Keep the complete shape of the preview, but cap its maximum visible extent.
             let x = tangent * aspect.max(1.0);
             let y = tangent / aspect.min(1.0);
-            let distance = settings.far.min(3.0 / x.max(y).max(1.0));
-            let near = (settings.near / settings.far * distance).max(distance * 0.035);
-            let near = b.quad(near, near * x, near * y);
-            let far = b.quad(distance, distance * x, distance * y);
+            let plane = |d| b.quad(d, d * x, d * y);
+            let near = plane(settings.near);
+            let far = plane(settings.far);
             loop_edges(&near, &mut out);
             loop_edges(&far, &mut out);
             out.extend(near.into_iter().zip(far).map(|(a, b)| [a, b]));
@@ -118,6 +116,45 @@ pub fn directional(world: Mat4, selected: bool) -> Vec<Segment> {
         ]);
     }
     out
+}
+
+pub fn probe(
+    world: Mat4,
+    probe: engine_scene::ReflectionProbeComponent,
+    inner: bool,
+) -> Vec<Segment> {
+    use engine_scene::ReflectionProbeComponent::{Box, Sphere};
+    let inset = |blend| if inner { blend } else { 0.0 };
+    match probe {
+        Box {
+            mut size,
+            blend_distance,
+        } => {
+            for (side, axis) in size
+                .iter_mut()
+                .zip([world.x_axis, world.y_axis, world.z_axis])
+            {
+                *side -= 2.0 * inset(blend_distance) / axis.truncate().length();
+                if !side.is_finite() || *side <= 0.0 {
+                    return Vec::new();
+                }
+            }
+            fog(world, size)
+        }
+        Sphere {
+            radius,
+            blend_distance,
+        } => {
+            let radius = radius * world.x_axis.truncate().length() - inset(blend_distance);
+            let mut out = Vec::new();
+            if radius.is_finite() && radius > 0.0 {
+                for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+                    loop_edges(&circle(world.w_axis.truncate(), a, b, radius), &mut out);
+                }
+            }
+            out
+        }
+    }
 }
 
 pub fn point(world: Mat4, range: f32, selected: bool) -> Vec<Segment> {
@@ -180,9 +217,90 @@ pub fn fog(world: Mat4, size: [f32; 3]) -> Vec<Segment> {
     out
 }
 
+pub fn decal(world: Mat4, size: [f32; 3]) -> Vec<Segment> {
+    let mut edges = fog(world, size);
+    let point = |x, z| world.transform_point3(Vec3::new(x * size[0], 0.0, z * size[2]));
+    let tip = point(0.0, -0.75);
+    edges.extend([
+        [point(0.0, 0.0), tip],
+        [tip, point(-0.1, -0.6)],
+        [tip, point(0.1, -0.6)],
+    ]);
+    edges
+}
+
+/// Отрезок рождения частиц вдоль локальной X и направление вылета (+Y) из его центра.
+pub fn particle_segment(world: Mat4, length: f32) -> Vec<Segment> {
+    let end = |side: f32| world.transform_point3(Vec3::X * (length * 0.5 * side));
+    let center = world.w_axis.truncate();
+    let mut out = vec![[end(-1.0), end(1.0)]];
+    if let Some(up) = world.transform_vector3(Vec3::Y).try_normalize() {
+        out.push([center, center + up * 0.5]);
+    }
+    out
+}
+
+/// Линия между точками клинка следа.
+pub fn blade(world: Mat4, start: [f32; 3], end: [f32; 3]) -> Vec<Segment> {
+    vec![[start, end].map(|point| world.transform_point3(Vec3::from_array(point)))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_blend_uses_world_units_for_both_shapes() {
+        use engine_scene::ReflectionProbeComponent::{Box, Sphere};
+        let world = Mat4::from_scale(Vec3::new(2., 1., 1.));
+        let bounds = Box {
+            size: [2., 4., 6.],
+            blend_distance: 0.5,
+        };
+        let inner = probe(world, bounds, true);
+        assert_eq!(inner.len(), 12);
+        assert_eq!(
+            inner.iter().flatten().copied().reduce(Vec3::max),
+            Some(Vec3::new(1.5, 1.5, 2.5))
+        );
+        let sphere = Sphere {
+            radius: 2.,
+            blend_distance: 0.5,
+        };
+        let rings = probe(Mat4::from_scale(Vec3::splat(2.)), sphere, true);
+        assert_eq!(rings.len(), 3 * STEPS);
+        assert!(
+            rings
+                .iter()
+                .flatten()
+                .all(|v| (v.length() - 3.5).abs() < 1e-5)
+        );
+    }
+
+    #[test]
+    fn particle_segment_follows_the_object_axes() {
+        let world = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0))
+            * Mat4::from_scale(Vec3::new(3.0, 2.0, 1.0));
+        let segments = particle_segment(world, 2.0);
+        assert_eq!(
+            segments[0],
+            [Vec3::new(-2.0, 2.0, 3.0), Vec3::new(4.0, 2.0, 3.0)]
+        );
+        assert_eq!(
+            segments[1],
+            [Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.5, 3.0)]
+        );
+    }
+
+    #[test]
+    fn decal_box_and_arrow_follow_parent_scale_and_rotation() {
+        let world = Mat4::from_scale(Vec3::new(2., 1., 3.))
+            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let edges = decal(world, [2., 4., 6.]);
+        assert_eq!(edges.len(), 15);
+        assert!(edges[0][0].abs_diff_eq(Vec3::new(-6., -2., 3.), 0.001));
+        assert!(edges[12][1].abs_diff_eq(Vec3::new(-9., 0., 0.), 0.001));
+    }
 
     #[test]
     fn fog_box_has_twelve_edges_that_follow_scale_and_position() {
@@ -193,6 +311,21 @@ mod tests {
         let points = || edges.iter().flatten().copied();
         assert_eq!(points().reduce(Vec3::min), Some(Vec3::new(-1.0, 0.0, 0.0)));
         assert_eq!(points().reduce(Vec3::max), Some(Vec3::new(3.0, 4.0, 6.0)));
+    }
+
+    #[test]
+    fn selected_camera_uses_the_full_projection_in_portrait_and_landscape() {
+        let settings = ProjectionSettings {
+            near: 0.25,
+            far: 275.0,
+            fov_deg: 90.0,
+        };
+        for (aspect, x, y) in [(2.0, 550.0, 275.0), (0.5, 275.0, 550.0)] {
+            let edges = camera(Mat4::IDENTITY, settings, aspect, true);
+            assert_eq!(edges[12][0].z, -0.25);
+            assert!(edges[16][0].abs_diff_eq(Vec3::new(-x, -y, -275.0), 0.001));
+            assert_eq!(camera(Mat4::IDENTITY, settings, aspect, false).len(), 12);
+        }
     }
 
     #[test]

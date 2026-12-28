@@ -9,25 +9,38 @@ pub mod audio_zone;
 pub mod camera;
 pub mod camera_settings;
 pub mod color_lut;
+pub mod decal;
 pub mod document;
 pub mod fog;
+pub mod reflection_probe;
+pub use reflection_probe::{
+    ProbeBlend, ReflectionProbeComponent, ReflectionProbeInstance, select_probes,
+};
+pub mod joint;
 pub mod light;
 pub mod material_asset;
 pub(crate) mod material_slots_serde;
 pub mod mix_asset;
+pub mod navigation;
 pub mod network;
 pub mod params;
 pub mod particles;
 pub mod physics_material;
+pub mod position;
 pub mod post_process;
 pub mod prefab;
+pub mod ribbon;
 pub mod shader_asset;
 pub mod sound_asset;
+pub mod spline;
 pub mod terrain;
+pub mod trail;
 pub mod transform;
 pub mod ui_canvas;
+pub mod view;
 pub mod wind;
 pub mod world;
+pub use navigation::SceneNavigation;
 pub use wind::SceneWind;
 
 /// Версия крейта, заданная в `Cargo.toml`.
@@ -59,10 +72,12 @@ pub use audio_zone::{
     MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
     MAX_AUDIO_ZONE_RULES, audio_zone_problem,
 };
+pub use decal::{DecalComponent, DecalInstance};
 pub use fog::{
     FogQuality, FogQualityMode, MAX_FOG_ANISOTROPY, MAX_FOG_EXTENT, MIN_FOG_EXTENT,
     VolumetricFogComponent, volumetric_fog_problem,
 };
+pub use joint::{JointComponent, JointType, joint_problem};
 pub use light::ShadowSettings;
 pub use material_asset::{
     LitValues, MaterialAsset, MaterialAssetError, ResolvedAlpha, ResolvedMaterialAsset,
@@ -78,12 +93,16 @@ pub use network::{
     NetworkIdentityComponent, NetworkTransformComponent, PeerId, SERVER_PEER_ID, scene_net_id,
 };
 pub use particles::{
-    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_PARTICLE_CURVE_KEYS,
-    ParticleBlendMode, ParticleBurstComponent, ParticleCollisionComponent,
+    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_MESH_PARTICLE_CAPACITY,
+    MAX_PARTICLE_CURVE_KEYS, ParticleBlendMode, ParticleBurstComponent, ParticleCollisionComponent,
     ParticleColorKeyComponent, ParticleEmitterComponent, ParticleFlipbookComponent,
-    ParticleShapeComponent, ParticleSizeKeyComponent,
+    ParticleRenderMode, ParticleShapeComponent, ParticleSizeKeyComponent,
 };
 pub use physics_material::{CombineMode, PhysicsMaterialError, PhysicsMaterialSettings};
+pub use ribbon::{
+    MAX_TRAIL_POINTS, SplineMeshComponent, TrailRendererComponent, TrailSource,
+    spline_mesh_problem, trail_problem,
+};
 pub use shader_asset::{
     MAX_NUMERIC_SHADER_PROPERTIES, MAX_TEXTURE_SHADER_PROPERTIES, ShaderAsset, ShaderAssetError,
     ShaderColorSpace, ShaderLighting, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
@@ -95,8 +114,16 @@ pub use sound_asset::{
     SoundEventCatalog, SoundLayerNode, SoundModifiers, SoundNode, SoundParameter, SoundRandomNode,
     SoundSwitchCase, SoundSwitchNode, evaluate_curve,
 };
+pub use spline::{
+    MAX_SPLINE_POINTS, SplineComponent, SplineError, SplineKind, SplinePoint, SplineSample,
+    SplineSample64, SplineSection, catmull_rom_segment, segment_point, spline_problem,
+};
 pub use terrain::{TerrainComponent, TerrainInstance};
+pub use trail::{TrailCommand, TrailPoint, TrailState, trail_alpha};
 pub use ui_canvas::UiCanvasComponent;
+pub use view::{ViewEye, WorldCamera, matrix_in_view};
+
+pub use engine_core::position::{ViewOrigin, WorldPoint, WorldPosition};
 
 pub use camera_settings::{
     AntiAliasing, CameraColorSettings, CameraRenderSettings, CameraSettings, CameraSettingsError,
@@ -104,29 +131,31 @@ pub use camera_settings::{
 };
 pub use color_lut::{CubeLut, CubeLutError, MAX_CUBE_LUT_SIZE, MIN_CUBE_LUT_SIZE};
 pub use document::{
-    CameraComponent, CameraCursor, CharacterControllerComponent, ColliderComponent, ColliderShape,
-    DirectionalLightComponent, EnvironmentComponent, HeavyScript, LAYER_COUNT, LOD_HYSTERESIS,
-    LiteScript, LodGroup, LodLevel, MAX_LOD_LEVELS, MAX_SCREEN_SHADER_PARAMS, MAX_SCREEN_SHADERS,
-    MaterialAlphaMode, MaterialOverride, MeshRenderer, ParamValue, PointLightComponent,
-    ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SceneAsset, SceneDocument,
-    SceneError, SceneObject, SceneTransform, ScreenShaderRef, ScreenShaderStage,
-    SpotLightComponent,
+    CameraComponent, CameraCursor, CcdMode, CharacterControllerComponent, ColliderComponent,
+    ColliderShape, DirectionalLightComponent, EnvironmentComponent, HeavyScript, LAYER_COUNT,
+    LOD_HYSTERESIS, LiteScript, LodGroup, LodLevel, LodMode, MAX_LOD_LEVELS,
+    MAX_SCREEN_SHADER_PARAMS, MAX_SCREEN_SHADERS, MaterialAlphaMode, MaterialOverride,
+    MeshRenderer, ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent,
+    RigidBodyKind, SceneAsset, SceneDocument, SceneError, SceneObject, SceneTransform,
+    ScreenShaderRef, ScreenShaderStage, SpotLightComponent,
 };
 pub use params::{ComponentKind, ParamKind, ParamSchema, ParamSpec};
+pub use position::{PRECISION_TOLERANCE_M, ScenePosition};
 pub use post_process::{
     AmbientOcclusionQuality, AmbientOcclusionSettings, BloomSettings, ChromaticAberrationSettings,
     ColorGradingSettings, DepthOfFieldSettings, ExposureMode, ExposureSettings, FilmGrainSettings,
-    MotionBlurSettings, PostProcessError, PostProcessSettings, TonemappingSettings,
+    MotionBlurSettings, PostProcessError, PostProcessSettings, SsrSettings, TonemappingSettings,
     VignetteSettings, resolve_post_process,
 };
 pub use prefab::{
     Expansion, HeavyParamsOverride, LiteParamsOverride, MeshRendererOverride, ObjectOrigin,
     PrefabInstance, PrefabOverride, PrefabTemplate, TransformOverride, apply_override, expand,
-    expand_without_overrides,
+    expand_without_overrides, precision_warnings,
 };
 pub use world::{
-    EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState,
-    LocalTransform, LodSelector, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance, ObjectEdit,
-    ObjectHandle, ParticleEmitterInstance, SceneFrame, SceneReplacement, SceneWarning,
-    SpawnOptions, World, WorldObject, quat_from_yxz_degrees, yxz_degrees_from_quat,
+    EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState, LocalPose,
+    LocalTransform, LodSelector, LodSphere, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance,
+    ObjectEdit, ObjectHandle, ParticleEmitterInstance, ParticleMeshInstance, SceneFrame,
+    SceneReplacement, SceneWarning, SpawnOptions, World, WorldObject, quat_from_yxz_degrees,
+    yxz_degrees_from_quat,
 };

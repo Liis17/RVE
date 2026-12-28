@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Trail">
+  <g fill="none" stroke="#718d56" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 19.5C11 18.5 17 13 19 4L13.5 6C12 12 9 16 3 19.5Z" fill="#3a5038"/>
+    <circle cx="18.5" cy="4.8" r="2.2" fill="#d9eac9"/>
+  </g>
+</svg>

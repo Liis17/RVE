@@ -137,7 +137,7 @@ fn cut_refuses_a_subtree_with_a_prefab_instance_that_the_copy_would_lose() {
     let parent = scene.create_object(&NewObject::Empty, None).unwrap();
     let prefab = VirtualPath::parse("/box.rveprefab").unwrap();
     scene
-        .create_object(&NewObject::Prefab(prefab, [0.0; 3]), Some(&parent))
+        .create_object(&NewObject::Prefab(prefab, [0.0; 3].into()), Some(&parent))
         .unwrap();
     scene.select(Some(&parent));
     let before = scene.document().clone();

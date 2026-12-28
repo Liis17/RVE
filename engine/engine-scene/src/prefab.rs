@@ -11,23 +11,32 @@ use crate::acoustics::{
 use crate::animation::{AnimatorComponent, validate_animator_fields};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
+use crate::decal::{DecalComponent, validate_decal};
 use crate::document::{
     CameraComponent, CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
     DocumentKind, EnvironmentComponent, MaterialAlphaMode, MaterialOverride, ParamValue,
     PointLightComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
-    SceneTransform, SpotLightComponent, mesh_collider_model, option_virtual_path_serde,
-    require_asset_path, require_extension, valid_ascii_name, validate_environment,
-    validate_material_override, validate_screen_shaders, virtual_path_serde,
+    SceneTransform, SpotLightComponent, TransformFields, mesh_collider_model,
+    option_virtual_path_serde, require_asset_path, require_extension, require_model_extension,
+    valid_ascii_name, validate_environment, validate_material_override, validate_screen_shaders,
+    virtual_path_serde,
 };
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
+use crate::joint::{JointComponent, joint_problem};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_transform,
 };
 use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
 use crate::physics_material::resolve_collider_material;
+use crate::position::ScenePosition;
+use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
+use crate::ribbon::{
+    SplineMeshComponent, TrailRendererComponent, validate_spline_mesh, validate_trail_renderer,
+};
+use crate::spline::{SplineComponent, spline_problem};
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
-use crate::world::topological_order;
+use crate::world::{SceneWarning, topological_order};
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -87,6 +96,8 @@ pub struct PrefabOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rigid_body: Option<RigidBodyComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_controller: Option<CharacterControllerComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<AudioSourceComponent>,
@@ -102,11 +113,21 @@ pub struct PrefabOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumetric_fog: Option<VolumetricFogComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_probe: Option<ReflectionProbeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decal: Option<DecalComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_transform: Option<NetworkTransformComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_canvas: Option<UiCanvasComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline: Option<SplineComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline_mesh: Option<SplineMeshComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_renderer: Option<TrailRendererComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<EnvironmentComponent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -116,15 +137,31 @@ pub struct PrefabOverride {
 }
 
 /// Частичная замена transform: заданные поля заменяются, остальные сохраняются.
+/// Позиция, как и в [`SceneTransform`], задаётся полем `position` или `position_parts`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "TransformFields", into = "TransformFields")]
 pub struct TransformOverride {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<ScenePosition>,
     pub rotation: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<[f32; 3]>,
+}
+
+impl TryFrom<TransformFields> for TransformOverride {
+    type Error = String;
+
+    fn try_from(fields: TransformFields) -> Result<Self, String> {
+        Ok(Self {
+            position: fields.position()?,
+            rotation: fields.rotation,
+            scale: fields.scale,
+        })
+    }
+}
+
+impl From<TransformOverride> for TransformFields {
+    fn from(value: TransformOverride) -> Self {
+        Self::new(value.position, value.rotation, value.scale)
+    }
 }
 
 /// Замена модели и текстуры; материал сливается по заданным полям.
@@ -229,6 +266,7 @@ fn expand_with(
     let flat = expander.flatten(document, skip_overrides)?;
     let expanded = SceneDocument {
         wind: document.wind,
+        navigation: document.navigation,
         assets: flat.assets,
         objects: flat.objects,
         instances: Vec::new(),
@@ -319,6 +357,34 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .ok_or("override rigid_body: у объекта нет rigid_body")?;
         *target = body;
     }
+    if let Some(joint) = &change.joint {
+        let target = object
+            .joint
+            .as_mut()
+            .ok_or("override joint: у объекта нет joint")?;
+        *target = joint.clone();
+    }
+    if let Some(spline) = &change.spline {
+        let target = object
+            .spline
+            .as_mut()
+            .ok_or("override spline: у объекта нет spline")?;
+        *target = spline.clone();
+    }
+    if let Some(mesh) = &change.spline_mesh {
+        let target = object
+            .spline_mesh
+            .as_mut()
+            .ok_or("override spline_mesh: у объекта нет spline_mesh")?;
+        *target = mesh.clone();
+    }
+    if let Some(trail) = &change.trail_renderer {
+        let target = object
+            .trail_renderer
+            .as_mut()
+            .ok_or("override trail_renderer: у объекта нет trail_renderer")?;
+        *target = trail.clone();
+    }
     if let Some(controller) = change.character_controller {
         let target = object
             .character_controller
@@ -374,6 +440,20 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override volumetric_fog: у объекта нет volumetric_fog")?;
         *target = fog;
+    }
+    if let Some(decal) = &change.decal {
+        let target = object
+            .decal
+            .as_mut()
+            .ok_or("override decal: у объекта нет decal")?;
+        *target = decal.clone();
+    }
+    if let Some(probe) = change.reflection_probe {
+        let target = object
+            .reflection_probe
+            .as_mut()
+            .ok_or("override reflection_probe: у объекта нет reflection_probe")?;
+        *target = probe;
     }
     if let Some(identity) = change.network_identity {
         let target = object
@@ -510,6 +590,26 @@ pub struct PrefabTemplate {
     pub(crate) instance_roots: Vec<usize>,
     /// Причина, по которой префаб нельзя заспавнить; `None`, если ограничений нет.
     spawn_rejection: Option<SceneError>,
+    precision_warning: Option<SceneWarning>,
+}
+
+/// Предупреждения о точности позиций за одну загрузку: раскрытая сцена и шаблоны для spawn.
+/// Шаблон, экземпляры которого уже вошли в предупреждение сцены (`instanced`), не повторяется.
+pub fn precision_warnings<'a>(
+    document: &SceneDocument,
+    templates: impl IntoIterator<Item = (&'a str, &'a PrefabTemplate)>,
+    instanced: &[VirtualPath],
+) -> Vec<SceneWarning> {
+    let scene = document.precision_warning();
+    let reported = |path: &str| {
+        scene.is_some() && instanced.iter().any(|instanced| instanced.as_str() == path)
+    };
+    let templates = templates
+        .into_iter()
+        .filter(|(path, _)| !reported(path))
+        .filter_map(|(_, template)| template.precision_warning().cloned())
+        .collect::<Vec<_>>();
+    scene.into_iter().chain(templates).collect()
 }
 
 impl PrefabTemplate {
@@ -525,6 +625,7 @@ impl PrefabTemplate {
     ) -> Result<Self, SceneError> {
         let document = SceneDocument {
             wind: None,
+            navigation: None,
             assets: vec![SceneAsset {
                 path: path.clone(),
                 archive: None,
@@ -553,6 +654,10 @@ impl PrefabTemplate {
         let expanded = expand(&document, &mut load)?.document;
         let label = expanded.source_label().to_owned();
         let spawn_rejection = spawn_rejection(&expanded.objects, &label);
+        let precision_warning = expanded.precision_warning().map(|mut warning| {
+            warning.object_id = local_id(&warning.object_id).to_owned();
+            warning
+        });
 
         let index_of = expanded
             .objects
@@ -597,7 +702,7 @@ impl PrefabTemplate {
                         .map(|parent| local_id(parent).to_owned()),
                     ..object.clone()
                 };
-                remap_object_param_refs(&mut object, |reference| {
+                remap_object_refs(&mut object, |reference| {
                     reference
                         .strip_prefix(TEMPLATE_INSTANCE)
                         .and_then(|rest| rest.strip_prefix('.'))
@@ -623,6 +728,7 @@ impl PrefabTemplate {
             root,
             instance_roots,
             spawn_rejection,
+            precision_warning,
         })
     }
 
@@ -632,6 +738,13 @@ impl PrefabTemplate {
     /// префаб нельзя использовать как экземпляр сцены.
     pub fn check_spawnable(&self) -> Result<(), SceneError> {
         self.spawn_rejection.clone().map_or(Ok(()), Err)
+    }
+
+    /// Предупреждение о точности позиций раскрытого префаба, посчитанное при [`Self::load`];
+    /// см. [`SceneDocument::precision_warning`]. Id объекта указан относительно корня, у корня
+    /// он пустой.
+    pub fn precision_warning(&self) -> Option<&SceneWarning> {
+        self.precision_warning.as_ref()
     }
 
     /// Читает `.rvephysmat` коллайдеров объектов шаблона и заполняет их разрешённые материалы.
@@ -758,7 +871,7 @@ pub(crate) fn validate_instances(
             if let Some(mesh) = &change.mesh_renderer {
                 if let Some(model) = &mesh.model {
                     require_asset_path(source, id, assets, model, "модель override")?;
-                    require_extension(source, id, model, "fbx", "модель override")?;
+                    require_model_extension(source, id, model, "модель override")?;
                 }
                 if let Some(texture) = &mesh.texture {
                     require_asset_path(source, id, assets, texture, "текстура override")?;
@@ -835,6 +948,18 @@ pub(crate) fn validate_instances(
                     "физический материал override",
                 )?;
             }
+            if let Some(problem) = change.joint.as_ref().and_then(joint_problem) {
+                return Err(SceneError::new(source, Some(id), problem));
+            }
+            if let Some(problem) = change.spline.as_ref().and_then(spline_problem) {
+                return Err(SceneError::new(source, Some(id), problem));
+            }
+            if let Some(mesh) = &change.spline_mesh {
+                validate_spline_mesh(source, id, assets, mesh)?;
+            }
+            if let Some(trail) = &change.trail_renderer {
+                validate_trail_renderer(source, id, assets, trail)?;
+            }
             if let Some(environment) = &change.environment {
                 validate_environment(source, id, assets, environment)?;
             }
@@ -858,6 +983,12 @@ pub(crate) fn validate_instances(
             }
             if let Some(fog) = &change.volumetric_fog {
                 validate_volumetric_fog(source, id, fog)?;
+            }
+            if let Some(decal) = &change.decal {
+                validate_decal(source, id, assets, decal)?;
+            }
+            if let Some(probe) = &change.reflection_probe {
+                validate_reflection_probe(source, id, probe)?;
             }
             if let Some(transform) = &change.network_transform {
                 validate_network_transform(source, id, transform)?;
@@ -915,7 +1046,7 @@ impl Expander<'_, '_> {
                 .map(|object| object.id.clone())
                 .collect::<HashSet<_>>();
             for object in &mut local {
-                remap_object_param_refs(object, |reference| {
+                remap_object_refs(object, |reference| {
                     local_ids
                         .contains(reference)
                         .then(|| map_id(&instance.id, &prefab.root, reference))
@@ -1036,6 +1167,7 @@ impl Expander<'_, '_> {
         let flat_instance_roots = flat.instance_roots;
         let checked = SceneDocument {
             wind: None,
+            navigation: None,
             assets: flat.assets,
             objects: flat.objects,
             instances: Vec::new(),
@@ -1062,7 +1194,8 @@ impl Expander<'_, '_> {
     }
 }
 
-fn remap_object_param_refs(
+/// Переносит ссылки на объекты в параметрах скриптов и соединении.
+pub(crate) fn remap_object_refs(
     object: &mut SceneObject,
     mut remap: impl FnMut(&str) -> Option<String>,
 ) {
@@ -1088,6 +1221,14 @@ fn remap_object_param_refs(
         for value in params.values_mut() {
             visit(value, remap);
         }
+    }
+    if let Some(connected) = object
+        .joint
+        .as_mut()
+        .and_then(|joint| joint.connected.as_mut())
+        && let Some(mapped) = remap(connected)
+    {
+        *connected = mapped;
     }
     for script in &mut object.lite_scripts {
         remap_params(&mut script.params, &mut remap);

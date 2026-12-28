@@ -521,7 +521,7 @@ pub fn restart_particles(&self, ctx: &mut Context<'_>) -> Result<(), ComponentEr
 
 ### Object::emit_particles
 
-Emits `count` particles at once (`1..=RVE_MAX_PARTICLE_BURST`).
+Emits `count` particles at once (`1..=RVE_MAX_PARTICLE_BURST`) from the object's place at the end of the current tick. See [a burst between two points](../../rendering/scene-controls.md#a-burst-between-two-points) for a line of debris.
 
 ```rust
 pub fn emit_particles(&self, ctx: &mut Context<'_>, count: u32) -> Result<(), ComponentError>;
@@ -631,7 +631,7 @@ pub fn set_fog(&self, ctx: &mut Context<'_>, state: &abi::RveFogState) -> Result
 
 ### Object::lod
 
-Reads LOD distances (at most `MAX_LOD_READ` levels) and the cull distance.
+Reads LOD distances (at most `MAX_LOD_READ` levels) and the cull distance. Returns `None` without a LOD group and for a group with `mode = "screen_size"`.
 
 ```rust
 pub fn lod(&self, ctx: &Context<'_>) -> Option<(Vec<f32>, Option<f32>)>;
@@ -643,7 +643,7 @@ pub fn lod(&self, ctx: &Context<'_>) -> Option<(Vec<f32>, Option<f32>)>;
 
 ### Object::set_lod
 
-Replaces the LOD distances (one per level) and the optional cull distance.
+Replaces the LOD distances (one per level) and the optional cull distance. A group with `mode = "screen_size"` returns `Rejected`.
 
 ```rust
 pub fn set_lod(&self, ctx: &mut Context<'_>, distances: &[f32], cull_distance: Option<f32>) -> Result<(), ComponentError>;

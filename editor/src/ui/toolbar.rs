@@ -29,20 +29,24 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     // Команды numpad забираются всегда: при модальном окне или вводе текста они отбрасываются.
     let view_commands = std::mem::take(&mut state.view_commands);
     // Модальное окно перекрывает указатель, но не клавиатуру: правки за ним запрещены.
-    if state.player_build_modal_open()
+    if state.editor_modal_open()
         || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.recovery_prompt.is_some()
         || state.apply_prompt.is_some()
+        || state.tree_pending_path.is_some()
         || state.console_open
     {
         return;
     }
-    if crate::ui_editor::shortcuts(ctx, state) {
+    if super::tree_editor::shortcuts(ctx, state) || crate::ui_editor::shortcuts(ctx, state) {
         return;
     }
     if ctx.input_mut(|input| input.consume_shortcut(&SAVE)) {
         state.action(Action::Save);
+    }
+    if state.asset_preview() {
+        return;
     }
     if ctx.input_mut(|input| input.consume_shortcut(&REDO_SHIFT)) {
         redo(state);
@@ -97,7 +101,8 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     if pressed(Key::R) {
         state.tool = GizmoTool::Scale;
     }
-    if pressed(Key::F) {
+    // В Play клавиша над Game принадлежит игре и не двигает камеру Scene.
+    if pressed(Key::F) && !(state.is_playing() && state.pointer_over_game()) {
         scene_view::focus_selection(state);
     }
     if pressed(Key::Delete) {
@@ -105,6 +110,14 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     }
     if pressed(Key::F2) {
         rename_selection(state);
+    }
+    if pressed(Key::Escape) && scene_view::spline_tools::active(state) {
+        scene_view::spline_tools::hide(state);
+        return;
+    }
+    if pressed(Key::Escape) && state.terrain_generate.session_open() {
+        state.terrain_generate.cancel_preview();
+        return;
     }
     if pressed(Key::Escape) && (state.terrain_tools.tool != 0 || state.terrain_chunk_editing) {
         scene_view::terrain_tools::hide(state);
@@ -137,14 +150,21 @@ pub fn rename_selection(state: &mut EditorState) {
 pub fn undo(state: &mut EditorState) {
     state.edit_scene(|scene| Ok(scene.undo()));
     state.gizmo_drag = None;
+    scene_view::spline_tools::cancel_drag(state);
 }
 
 pub fn redo(state: &mut EditorState) {
     state.edit_scene(|scene| Ok(scene.redo()));
     state.gizmo_drag = None;
+    scene_view::spline_tools::cancel_drag(state);
 }
 
+/// Удаляет выделенные объекты, а в режиме Edit Points — выбранную точку сплайна.
 pub fn delete_selection(state: &mut EditorState) {
+    if scene_view::spline_tools::active(state) {
+        scene_view::spline_tools::delete_selected(state);
+        return;
+    }
     state.edit_scene(|scene| scene.delete_selection());
 }
 
@@ -191,6 +211,7 @@ fn show_menus(
 ) {
     let has_project = state.project.is_some();
     let editing = has_project && !state.is_playing();
+    let editable = editing && !state.asset_preview();
     let has_selection = state
         .scene
         .as_ref()
@@ -230,7 +251,7 @@ fn show_menus(
             state.action(Action::Save);
         }
         if ui
-            .add_enabled(editing, egui::Button::new("Save As…"))
+            .add_enabled(editable, egui::Button::new("Save As…"))
             .clicked()
         {
             state.action(Action::SaveAs);
@@ -297,7 +318,7 @@ fn show_menus(
                 state.action(Action::Clipboard(command));
             }
         }
-        let can_change = editing && has_selection;
+        let can_change = editable && has_selection;
         if ui
             .add_enabled(can_change, egui::Button::new("Delete").shortcut_text("Del"))
             .clicked()
@@ -323,11 +344,12 @@ fn show_menus(
     }
     state.edit_menu_open = edit_menu_open;
     ui.menu_button("GameObject", |ui| {
-        ui.add_enabled_ui(editing, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
             let items = [
                 ("Create Empty", NewObject::Empty),
                 ("Camera", NewObject::Camera),
                 ("Directional Light", NewObject::DirectionalLight),
+                ("Reflection Probe", NewObject::ReflectionProbe),
                 ("Point Light", NewObject::PointLight),
                 ("Spot Light", NewObject::SpotLight),
                 ("Volumetric Fog", NewObject::VolumetricFog),
@@ -337,6 +359,15 @@ fn show_menus(
                 if ui.button(label).clicked() {
                     state.create_object(&kind, None);
                 }
+            }
+            let material = state.materials.decal_paths().into_iter().next();
+            if ui
+                .add_enabled(material.is_some(), egui::Button::new("Decal"))
+                .on_disabled_hover_text("Requires a built-in Lit material")
+                .clicked()
+                && let Some(path) = material
+            {
+                state.create_object(&NewObject::Decal(path), None);
             }
             let already_has_environment = state.scene.as_ref().is_some_and(|scene| {
                 scene
@@ -355,11 +386,12 @@ fn show_menus(
             ui.menu_button("Mesh", |ui| {
                 let models = state.assets_of_kind(crate::assets_fs::AssetKind::Model);
                 if models.is_empty() {
-                    ui.label("В Assets нет .fbx");
+                    ui.label("В Assets нет .fbx, .gltf, .glb и .rvetree");
                 }
                 for model in models {
                     if ui.button(&model).clicked() {
-                        let position = state.camera.target.to_array();
+                        let position =
+                            crate::viewport::placement::scene_position(state.camera.target);
                         state.create_from_asset(&model, None, position);
                         if let Some(id) = state.pending_frame.clone() {
                             state.name_new_object(id);
@@ -369,6 +401,30 @@ fn show_menus(
             });
         });
     });
+    ui.menu_button("Reflections", |ui| {
+        for (i, name) in ["Scene", "Game"].into_iter().enumerate() {
+            let status = &state.probes.status[i];
+            let label = if state.probes.requested[i] {
+                "Queued (open view)"
+            } else if status.stale {
+                "Stale"
+            } else if status.ready == 0 {
+                "Missing"
+            } else {
+                "Ready"
+            };
+            ui.label(format!("{name}: {label} ({})", status.ready));
+            if status.omitted > 0 {
+                ui.label(format!("Skipped: {}", status.omitted));
+            }
+            if let Some(error) = &status.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if ui.button(format!("Bake {name}")).clicked() {
+                state.probes.requested[i] = true;
+            }
+        }
+    });
     ui.menu_button("Window", |ui| {
         for tab in Tab::ALL {
             let open = is_open(dock, tab);
@@ -376,7 +432,12 @@ fn show_menus(
                 .add_enabled(!open, egui::Button::selectable(open, tab.title()))
                 .clicked()
             {
-                dock.push_to_first_leaf(tab);
+                if tab == Tab::TreeEditor {
+                    // Окно с превью открывается плавающим, а не вкладкой в первой панели.
+                    state.tree_editor_requested = true;
+                } else {
+                    dock.push_to_first_leaf(tab);
+                }
             }
         }
         ui.separator();
@@ -533,7 +594,10 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.add(snap_step(&mut snap.scale_step, "Scale ", ""));
     ui.separator();
     let playing = state.is_playing();
-    let bake_enabled = !playing && !state.pending_play && state.acoustic_bake_unavailable.is_none();
+    let bake_enabled = !state.asset_preview()
+        && !playing
+        && !state.pending_play
+        && state.acoustic_bake_unavailable.is_none();
     let bake_button = ui.add_enabled(
         bake_enabled,
         state.icons.button(ui, "bake-acoustics", "Bake acoustics"),

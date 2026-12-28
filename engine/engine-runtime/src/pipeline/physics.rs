@@ -10,11 +10,13 @@ pub(crate) fn apply_physics_step(
 ) -> Result<(), String> {
     if result.skipped_commands > 0 {
         log::warn!(
-            "[physics] отклонено команд коллайдера или тела: {}",
+            "[physics] отклонено команд коллайдера, тела или соединений: {}",
             result.skipped_commands
         );
     }
     sync.apply_physics_poses(world, &result.poses)
+        .map_err(|error| error.to_string())?;
+    sync.apply_lost_bodies(world, &result.lost)
         .map_err(|error| error.to_string())?;
     sync.record_interpolation(
         &result.poses,
@@ -23,6 +25,7 @@ pub(crate) fn apply_physics_step(
         result.interpolation_alpha,
     );
     scripts.set_physics_snapshot_with_sync(result.snapshot, sync);
+    sync.apply_joint_breaks(world, &result.events);
     scripts.queue_physics_events(result.events);
     Ok(())
 }
@@ -71,6 +74,12 @@ pub(crate) struct SpawnPhysics {
 }
 
 impl SpawnPhysics {
+    /// Возвращает тела объектам, которые выходили за границы мира и возвращены в него извне.
+    pub(crate) fn insert_returned(&mut self, sync: &mut PhysicsSceneSync, world: &mut World) {
+        let inserted = sync.insert_returned_objects(world, &self.geometry, &mut self.shapes);
+        self.changes.extend(inserted);
+    }
+
     /// Stages bodies for a replacement scene. The caller uses cloned bindings,
     /// so any rejection leaves the live scene and pending changes untouched.
     pub(crate) fn insert_scene_bodies(

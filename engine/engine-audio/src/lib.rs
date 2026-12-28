@@ -38,12 +38,12 @@ pub use acoustic_bake::{
     ACOUSTIC_BAKE_FORMAT_VERSION, AcousticBakeCancellation, AcousticBakeInputs,
     AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBakeShape, AcousticBakeStateKey,
     BakedAcoustics, BakedProbeBatch, acoustic_bake_sidecar_path, bake_acoustics,
-    bake_acoustics_to_file, load_validated_probe_batches, read_baked_acoustics_file,
-    select_baked_reverb_state, snapshot_acoustic_bake_inputs, validate_steam_audio_library,
-    write_baked_acoustics_atomic,
+    bake_acoustics_to_file, baked_acoustics_file_is_current, baked_acoustics_file_is_outdated,
+    load_validated_probe_batches, read_baked_acoustics_file, select_baked_reverb_state,
+    snapshot_acoustic_bake_inputs, validate_steam_audio_library, write_baked_acoustics_atomic,
 };
 pub use acoustic_scene::{
-    ACOUSTIC_GROUP_HYSTERESIS, AcousticGroupMode, AcousticShapeInstance,
+    ACOUSTIC_GROUP_HYSTERESIS, AcousticGroupMode, AcousticPlacement, AcousticShapeInstance,
     DEFAULT_ACOUSTIC_GROUP_MARGIN,
 };
 pub use bridge::AudioBridge;
@@ -56,13 +56,16 @@ use engine_resources::{ResourceHandle, ResourceRequest};
 use engine_scene::{
     AudioGroup, AudioGroupEffects, AudioRolloff, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME,
     MAX_MIX_SNAPSHOT_BYTES, MIX_SNAPSHOT_EXTENSION, MixSnapshot, SoundEvent, VoiceId,
-    evaluate_curve,
+    WorldPosition, evaluate_curve,
 };
 use flume::Selector;
 use flume::{Receiver, Sender, TrySendError};
 #[cfg(feature = "device")]
 use mixer::RetiredStream;
-use mixer::{MixerCommand, RETIRED_CAPACITY, Spatial, VOICE_SLOTS, group_index};
+use mixer::{
+    MixerCommand, RETIRED_CAPACITY, Spatial, VOICE_SLOTS, WorldListener, group_index,
+    position_from_meters, world_origin,
+};
 #[cfg(feature = "device")]
 use output::{Channels, Reconnect, Signals};
 #[cfg(feature = "device")]
@@ -308,6 +311,17 @@ impl AudioHandle {
         request: PlayRequest,
         position: [f32; 3],
     ) -> Result<(), AudioError> {
+        self.start(voice, path, request, position_from_meters(position))
+    }
+
+    /// Как [`AudioHandle::play_at`], с точной мировой позицией.
+    pub(crate) fn play_at_exact(
+        &self,
+        voice: VoiceId,
+        path: &str,
+        request: PlayRequest,
+        position: WorldPosition,
+    ) -> Result<(), AudioError> {
         self.start(voice, path, request, Some(position))
     }
 
@@ -324,7 +338,15 @@ impl AudioHandle {
         position: Option<[f32; 3]>,
     ) -> Result<(), AudioError> {
         self.play_event_with_mix(
-            voice, path, event, volume, fade_in, params, position, None, None,
+            voice,
+            path,
+            event,
+            volume,
+            fade_in,
+            params,
+            position.and_then(position_from_meters),
+            None,
+            None,
         )
     }
 
@@ -338,7 +360,7 @@ impl AudioHandle {
         volume: f32,
         fade_in: f32,
         params: BTreeMap<String, f32>,
-        position: Option<[f32; 3]>,
+        position: Option<WorldPosition>,
         mix_snapshot: Option<Arc<MixSnapshot>>,
         mix_error: Option<String>,
     ) -> Result<(), AudioError> {
@@ -347,7 +369,7 @@ impl AudioHandle {
         let emitter = lanes.allocate(voice, spatial)?;
         self.spatial.renew_lane(emitter);
         if let Some(position) = position {
-            self.spatial.set_emitter(emitter, position);
+            self.spatial.set_emitter_at(emitter, position);
         }
         let sent = self.send(Command::PlayEvent {
             voice,
@@ -399,14 +421,14 @@ impl AudioHandle {
         voice: VoiceId,
         path: &str,
         request: PlayRequest,
-        position: Option<[f32; 3]>,
+        position: Option<WorldPosition>,
     ) -> Result<(), AudioError> {
         let mut lanes = self.locked();
         let spatial = request.spatial.is_some();
         let emitter = lanes.allocate(voice, spatial)?;
         self.spatial.renew_lane(emitter);
         if let Some(position) = position {
-            self.spatial.set_emitter(emitter, position);
+            self.spatial.set_emitter_at(emitter, position);
         }
         let sent = self.send(Command::Play {
             voice,
@@ -502,15 +524,41 @@ impl AudioHandle {
 
     /// Пишет позицию излучателя голоса. Голос без слота (уже завершён) игнорируется.
     pub fn set_emitter(&self, voice: VoiceId, position: [f32; 3]) {
-        let lanes = self.locked();
-        if let Some(emitter) = lanes.slot_of(voice) {
-            self.spatial.set_emitter(emitter, position);
+        if let Some(position) = position_from_meters(position) {
+            self.set_emitter_exact(voice, position);
         }
+    }
+
+    pub(crate) fn set_emitter_exact(&self, voice: VoiceId, position: WorldPosition) {
+        let lanes = self.locked();
+        let jump = lanes
+            .slot_of(voice)
+            .is_some_and(|emitter| self.spatial.set_emitter_at(emitter, position));
+        drop(lanes);
+        self.wake_acoustics(jump);
     }
 
     /// Пишет позицию, правую и переднюю оси слушателя.
     pub fn set_listener(&self, position: [f32; 3], right: [f32; 3], forward: [f32; 3]) {
-        self.spatial.set_listener(position, right, forward);
+        if let Some(position) = position_from_meters(position) {
+            self.set_listener_exact(WorldListener {
+                position,
+                right,
+                forward,
+            });
+        }
+    }
+
+    pub(crate) fn set_listener_exact(&self, listener: WorldListener) {
+        let jump = self.spatial.set_listener_at(listener);
+        self.wake_acoustics(jump);
+    }
+
+    /// После скачка прежние результаты симуляции отброшены: новые нужны раньше срока.
+    fn wake_acoustics(&self, jump: bool) {
+        if jump {
+            let _ = self.acoustics.send(acoustics::AcousticCommand::Moved);
+        }
     }
 
     /// Replaces the acoustic geometry with this snapshot of shapes in world space. Changed,
@@ -532,7 +580,7 @@ impl AudioHandle {
             .send(acoustics::AcousticCommand::Geometry { shapes, probes });
     }
 
-    pub(crate) fn set_acoustic_baked_data(&self, bytes: Option<Vec<u8>>) {
+    pub(crate) fn set_acoustic_baked_data(&self, bytes: Vec<u8>) {
         let _ = self
             .acoustics
             .send(acoustics::AcousticCommand::BakedData(bytes));
@@ -558,11 +606,12 @@ impl AudioHandle {
     }
 
     /// After the world is replaced: every acoustic group returns to `auto` and materials are
-    /// read again.
+    /// read again. Results simulated for the previous world are dropped from now on.
     pub(crate) fn acoustic_world_replaced(&self) {
+        let generation = self.spatial.replace_scene();
         let _ = self
             .acoustics
-            .send(acoustics::AcousticCommand::WorldReplaced);
+            .send(acoustics::AcousticCommand::WorldReplaced(generation));
     }
 
     /// Забирает накопившиеся события. Вызывать из одного владельца.
@@ -1196,11 +1245,10 @@ fn event_request_gain(
     spatial: &Spatial,
     group_gain: f32,
 ) -> f32 {
-    let position = spatial.emitter(emitter).unwrap_or([0.0; 3]);
-    let listener = spatial.listener().unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+    let listener = spatial.listener().unwrap_or_default();
     audibility(
-        position,
-        listener,
+        listener.offset_to(spatial.emitter_at(emitter).unwrap_or_else(world_origin)),
+        listener.local(),
         request.spatial,
         request.spatial_blend,
         request.rolloff,
@@ -1995,14 +2043,14 @@ impl Core {
         };
         let position = self.position_frames(voice);
         let envelope = envelope_gain(&metadata.envelope, position, metadata.sample_rate);
-        let emitter = self.spatial.emitter(voice.emitter).unwrap_or([0.0; 3]);
-        let listener = self
+        let emitter = self
             .spatial
-            .listener()
-            .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+            .emitter_at(voice.emitter)
+            .unwrap_or_else(world_origin);
+        let listener = self.spatial.listener().unwrap_or_default();
         audibility(
-            emitter,
-            listener,
+            listener.offset_to(emitter),
+            listener.local(),
             voice.request.spatial,
             voice.request.spatial_blend,
             voice.request.rolloff,
@@ -2556,10 +2604,7 @@ impl Core {
         let mut transitions = self.immediate_transitions;
         self.immediate_transitions = 0;
         self.finish_elapsed_voices();
-        let listener = self
-            .spatial
-            .listener()
-            .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+        let listener = self.spatial.listener().unwrap_or_default();
         let candidates: Vec<_> = self
             .voices
             .iter()
@@ -2570,10 +2615,13 @@ impl Core {
                 }
                 let position = self.position_frames(voice);
                 let envelope = envelope_gain(&metadata.envelope, position, metadata.sample_rate);
-                let emitter = self.spatial.emitter(voice.emitter).unwrap_or([0.0; 3]);
+                let emitter = self
+                    .spatial
+                    .emitter_at(voice.emitter)
+                    .unwrap_or_else(world_origin);
                 let gain = audibility(
-                    emitter,
-                    listener,
+                    listener.offset_to(emitter),
+                    listener.local(),
                     voice.request.spatial,
                     voice.request.spatial_blend,
                     voice.request.rolloff,
@@ -2715,14 +2763,14 @@ impl Core {
         };
         let position = self.position_frames(voice);
         let envelope = envelope_gain(&metadata.envelope, position, metadata.sample_rate);
-        let emitter = self.spatial.emitter(voice.emitter).unwrap_or([0.0; 3]);
-        let listener = self
+        let emitter = self
             .spatial
-            .listener()
-            .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+            .emitter_at(voice.emitter)
+            .unwrap_or_else(world_origin);
+        let listener = self.spatial.listener().unwrap_or_default();
         let gain = audibility(
-            emitter,
-            listener,
+            listener.offset_to(emitter),
+            listener.local(),
             voice.request.spatial,
             voice.request.spatial_blend,
             voice.request.rolloff,

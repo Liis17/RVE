@@ -141,6 +141,7 @@ fn chooses_packed_only_when_archives_exist_and_allows_missing_loose_root() {
     fs::write(packed_root.path().join("same.bin"), b"loose").unwrap();
     let system = loose_system(packed_root.path());
     let handle = system.handle();
+    assert!(handle.is_packed());
     assert_eq!(
         handle.read_all("same.bin").unwrap().wait().unwrap(),
         b"packed"
@@ -151,6 +152,7 @@ fn chooses_packed_only_when_archives_exist_and_allows_missing_loose_root() {
     fs::write(loose_root.path().join("loose.data"), [0, 255, 7]).unwrap();
     let system = loose_system(loose_root.path());
     let handle = system.handle();
+    assert!(!handle.is_packed());
     assert_eq!(
         handle.read_all("loose.data").unwrap().wait().unwrap(),
         [0, 255, 7]
@@ -569,6 +571,7 @@ fn ready_request() -> ResourceRequest<Vec<u8>> {
         })
         .unwrap();
     ResourceRequest {
+        cancel: None,
         response: response_rx,
         admission: None,
         control,
@@ -905,6 +908,27 @@ fn overlapping_reads_on_one_archive_run_concurrently() {
     assert_eq!(second.wait().unwrap(), b"efghijkl");
     assert_eq!(disjoint.wait().unwrap(), b"mnop");
     assert!(reader.payload_reads.load(Ordering::Acquire) >= 3);
+}
+
+#[test]
+fn interrupted_scope_rejects_admission_without_poisoning_retained_handles() {
+    let root = TempDirectory::new();
+    fs::write(root.path().join("test"), b"data").unwrap();
+    let system = ResourceSystem::start(ResourceConfig {
+        root: root.path().to_owned(),
+        worker_count: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let cancel: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+    let handle = system.handle().interruptible(&cancel);
+    assert!(matches!(handle.stat("test"), Err(ResourceError::Cancelled)));
+    assert!(matches!(
+        handle.read_all("test"),
+        Err(ResourceError::Cancelled)
+    ));
+    drop(cancel);
+    assert_eq!(handle.read_all("test").unwrap().wait().unwrap(), b"data");
 }
 
 #[test]

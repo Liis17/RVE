@@ -84,3 +84,7 @@ Material.shader: Option<ShaderId>, `user_values: [[f32; 4]; 16]` и user_texture
 ## Сборка и ограничения
 
 Встроенные GLSL shaders компилируются engine-render/build.rs во время сборки. Пользовательские .rveshader компилирует naga GLSL frontend во время создания surface shader; Vulkan SDK и glslc не нужны. rve-build проверяет структуру .rveshader и зависимости материалов, но намеренно не зависит от engine-render и не компилирует пользовательский GLSL. Поэтому синтаксическая ошибка в body обнаруживается редактором/runtime при загрузке, а builder может упаковать её; потребитель заменит material на error material и запишет диагностику.
+
+## Текстуры Lit в релизе
+
+Текстуры встроенного Lit в релизе используют BC7 sRGB для base color и emissive, BC7 linear для metallic-roughness, BC4 для occlusion и BC5 для normal без отрицательного Z. Пользовательские свойства Surface продолжают читать исходные карты.

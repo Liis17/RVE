@@ -80,6 +80,7 @@ mod tests {
             discrete: true,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         }
     }
 
@@ -108,6 +109,7 @@ mod tests {
             discrete: false,
             suitable: false,
             reasons: vec!["Vulkan 1.3 is required".to_owned()],
+            bindless_unsupported: Vec::new(),
         }];
         let requirements = ProjectRequirements {
             min_ram_mb: 8192,

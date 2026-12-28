@@ -101,6 +101,20 @@ fn assert_cache_matches_full_recalc(world: &World, context: &str) {
             "{context}: вращение плотного индекса {index}"
         );
     }
+    for (index, object) in world.objects().iter().enumerate() {
+        let position = world.exact_world_position(object.handle);
+        assert!(position.is_some(), "{context}: точная позиция {index}");
+        assert_eq!(
+            position,
+            expected.exact_world_position(object.handle),
+            "{context}: точная позиция {index}"
+        );
+        assert_eq!(
+            position,
+            world.current_exact_world_position(object.handle),
+            "{context}: прямой расчёт точной позиции {index}"
+        );
+    }
 }
 
 /// Детерминированный LCG без новой зависимости (по образцу `engine-physics/src/broad.rs`).
@@ -258,7 +272,7 @@ fn randomized_mutations_keep_cache_equal_to_full_recalc() {
                     };
                     let options = SpawnOptions {
                         parent,
-                        position: Some(rng.point(10.0)),
+                        position: Some(rng.point(10.0).into()),
                         ..SpawnOptions::default()
                     };
                     spawn(&mut world, &bullet, options);
@@ -507,7 +521,7 @@ fn spawn_caches_new_objects_immediately_and_under_dirty_ancestor_after_recalc() 
         &bullet,
         SpawnOptions {
             parent: Some(root),
-            position: Some(Vec3::new(1.0, 0.0, 0.0)),
+            position: Some(Vec3::new(1.0, 0.0, 0.0).into()),
             ..SpawnOptions::default()
         },
     );

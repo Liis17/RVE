@@ -1,9 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Joint">
   <g fill="none" stroke="#718d56" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M4 18.9 10 13m2-2.1 6.4-6.4"/>
-    <circle cx="11.7" cy="12.3" r="4.1" fill="#3a5038"/>
-    <circle cx="11.7" cy="12.3" r="1.25" fill="#d9eac9" stroke="none"/>
-    <circle cx="4.1" cy="19" r="1.65" fill="#3a5038"/>
-    <circle cx="19" cy="5" r="1.65" fill="#3a5038"/>
+    <path d="M4.5 19.5 19.5 4.5"/>
+    <g fill="#3a5038">
+      <circle cx="4.5" cy="19.5" r="2"/>
+      <circle cx="19.5" cy="4.5" r="2"/>
+      <circle cx="12" cy="12" r="4.5"/>
+    </g>
+    <circle cx="12" cy="12" r="1.5" fill="#d9eac9" stroke="none"/>
   </g>
 </svg>

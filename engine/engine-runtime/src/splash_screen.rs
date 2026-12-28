@@ -208,6 +208,9 @@ fn draw(renderer: &mut Renderer, ui: &[UiPrimitive<'_>]) -> Result<(), String> {
         [0.0, 0.0, 0.0, 1.0],
     ];
     let frame = Frame {
+        origin: Default::default(),
+        light_positions: &[],
+        probe_draws: None,
         scene_time: 0.0,
         wind: Default::default(),
         clear_color: [0.0, 0.0, 0.0, 1.0],
@@ -230,8 +233,11 @@ fn draw(renderer: &mut Renderer, ui: &[UiPrimitive<'_>]) -> Result<(), String> {
         reset_history: false,
         particles: &[],
         particle_step: 0.0,
+        ribbons: Default::default(),
         terrains: &[],
         fog_volumes: &[],
+        decals: &[],
+        reflection_probes: &[],
     };
     renderer
         .render_frame(&frame)

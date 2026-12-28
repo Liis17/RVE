@@ -1,7 +1,7 @@
 use crate::error::BuildError;
 use engine_audio::{
     AcousticBakeCancellation, AcousticBakeInputs, AcousticBakeSettings, BakedAcoustics,
-    acoustic_bake_sidecar_path, bake_acoustics, read_baked_acoustics_file,
+    acoustic_bake_sidecar_path, bake_acoustics, baked_acoustics_file_is_current,
     snapshot_acoustic_bake_inputs, validate_steam_audio_library,
 };
 use engine_files::VirtualPath;
@@ -197,11 +197,8 @@ impl AcousticPreparer {
         input_hash: [u8; 32],
     ) -> Result<Option<PathBuf>, BuildError> {
         let path = self.cache_file(input_hash);
-        match read_baked_acoustics_file(&path) {
-            Ok(bytes) if BakedAcoustics::decode(&bytes, input_hash).is_ok() => Ok(Some(path)),
-            Ok(_) => Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+        match baked_acoustics_file_is_current(&path, input_hash) {
+            Ok(current) => Ok(current.then_some(path)),
             Err(error) => Err(BuildError::operational(format!(
                 "не удалось прочитать кеш акустики /{sidecar}: {error}"
             ))),
@@ -255,38 +252,23 @@ fn publish_cache_file(
     before_publish: impl FnOnce(),
 ) -> io::Result<()> {
     before_publish();
-    if cache_file_is_valid(path, input_hash)? {
+    if baked_acoustics_file_is_current(path, input_hash)? {
         return Ok(());
     }
     match atomic_replace_file(temp, path) {
         Ok(()) => Ok(()),
-        Err(_error) if cache_file_is_valid(path, input_hash)? => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn cache_file_is_valid(path: &Path, input_hash: [u8; 32]) -> io::Result<bool> {
-    match read_baked_acoustics_file(path) {
-        Ok(bytes) => Ok(BakedAcoustics::decode(&bytes, input_hash).is_ok()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(_error) if baked_acoustics_file_is_current(path, input_hash)? => Ok(()),
         Err(error) => Err(error),
     }
 }
 
 #[cfg(not(windows))]
-fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
 #[cfg(windows)]
-fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -337,12 +319,8 @@ fn current_sidecar(
         }
         Ok(_) => {
             let canonical_file = require_sidecar_file(assets_dir, path)?;
-            match read_baked_acoustics_file(&canonical_file) {
-                Ok(bytes) if BakedAcoustics::decode(&bytes, input_hash).is_ok() => {
-                    Ok(Some(canonical_file))
-                }
-                Ok(_) => Ok(None),
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+            match baked_acoustics_file_is_current(&canonical_file, input_hash) {
+                Ok(current) => Ok(current.then_some(canonical_file)),
                 Err(error) => Err(BuildError::operational(format!(
                     "не удалось прочитать запечённую акустику /{path}: {error}"
                 ))),
@@ -355,10 +333,13 @@ fn current_sidecar(
     }
 }
 
-fn require_sidecar_file(assets_dir: &Path, path: &VirtualPath) -> Result<PathBuf, BuildError> {
+pub(crate) fn require_sidecar_file(
+    assets_dir: &Path,
+    path: &VirtualPath,
+) -> Result<PathBuf, BuildError> {
     let file = assets_dir.join(path.as_str());
     let metadata = fs::symlink_metadata(&file)
-        .map_err(|error| BuildError::input(format!("запечённая акустика /{path}: {error}")))?;
+        .map_err(|error| BuildError::input(format!("ресурс /{path}: {error}")))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(BuildError::input(format!(
             "ресурс /{path} должен быть обычным файлом без symlink"
@@ -468,6 +449,7 @@ mod tests {
                 inputs.input_hash(),
                 vec![BakedProbeBatch {
                     state_key: AcousticBakeStateKey::from_bytes([7; 32]),
+                    origin: [0; 3],
                     data: vec![1, 2, 3],
                 }],
             )
@@ -579,6 +561,53 @@ mod tests {
     }
 
     #[test]
+    fn old_damaged_and_stale_files_are_baked_again_without_changing_the_sources() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-acoustic-old").unwrap();
+        create_project(root.path(), PROBE_SCENE, true);
+        let backend = TestBackend::valid();
+        let calls = || backend.bake_calls.load(Ordering::SeqCst);
+        let build =
+            || prepare_project_for_build_with_backend(root.path(), backend.clone()).unwrap();
+        let path = scene_path("/scenes/main.rveacoustics");
+        let cache = build().files[&path].clone();
+        assert_eq!(calls(), 1);
+        let good = fs::read(&cache).unwrap();
+        let mut old = good.clone();
+        old[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        let mut damaged = good.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+
+        // An obsolete file beside the scene stays as it is; the build takes the cached bake.
+        let sidecar = root.path().join("Assets/scenes/main.rveacoustics");
+        fs::write(&sidecar, &old).unwrap();
+        assert_eq!(build().files[&path], cache);
+        assert_eq!(calls(), 1);
+        assert_eq!(fs::read(&sidecar).unwrap(), old);
+
+        // An unusable cache is replaced, and the next build changes nothing.
+        for (index, bytes) in [&old[..], &damaged[..], &good[..good.len() / 2], &[][..]]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(&cache, bytes).unwrap();
+            build();
+            assert_eq!(calls(), index + 2);
+            assert_eq!(fs::read(&cache).unwrap(), good);
+            build();
+            assert_eq!(calls(), index + 2);
+        }
+        assert_eq!(fs::read(&sidecar).unwrap(), old);
+        let left = fs::read_dir(cache.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "temporary files are removed");
+
+        // A moved wall needs another bake.
+        let scene = root.path().join("Assets/scenes/main.rvescene");
+        fs::write(&scene, PROBE_SCENE.replace("-1.5", "-1.51")).unwrap();
+        assert_ne!(build().files[&path], cache);
+        assert_eq!(calls(), 6);
+    }
+
+    #[test]
     fn cache_publish_keeps_an_existing_result_available_to_a_competing_writer() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-acoustic-publish").unwrap();
         let input_hash = [11; 32];
@@ -586,6 +615,7 @@ mod tests {
             input_hash,
             vec![BakedProbeBatch {
                 state_key: AcousticBakeStateKey::from_bytes([7; 32]),
+                origin: [0; 3],
                 data: vec![1, 2, 3],
             }],
         )

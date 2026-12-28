@@ -19,11 +19,13 @@ void main() {
     if (pixel.x >= push_constants.sizes.z || pixel.y >= push_constants.sizes.w) {
         return;
     }
-    ivec2 last = push_constants.sizes.xy - ivec2(1);
+    ivec2 last = abs(push_constants.sizes.xy) - ivec2(1);
     ivec2 base = pixel * 2;
     float d0 = texelFetch(source_image, min(base, last), 0).r;
     float d1 = texelFetch(source_image, min(base + ivec2(1, 0), last), 0).r;
     float d2 = texelFetch(source_image, min(base + ivec2(0, 1), last), 0).r;
     float d3 = texelFetch(source_image, min(base + ivec2(1, 1), last), 0).r;
-    imageStore(destination_image, pixel, vec4(max(max(d0, d1), max(d2, d3)), 0.0, 0.0, 0.0));
+    // A negative source width selects the independent, nearest-depth SSR pyramid.
+    float depth = push_constants.sizes.x < 0 ? min(min(d0,d1),min(d2,d3)) : max(max(d0,d1),max(d2,d3));
+    imageStore(destination_image, pixel, vec4(depth, 0.0, 0.0, 0.0));
 }

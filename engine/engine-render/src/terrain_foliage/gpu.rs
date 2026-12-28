@@ -109,6 +109,15 @@ pub(crate) struct ScatterBuffers {
     _types: HostBuffer,
     counters: HostBuffer,
 }
+// Both arrays stay in GENERAL from clear through incremental uploads and sampling.
+fn scatter_images(foliage: vk::ImageView, heights: vk::ImageView) -> [vk::DescriptorImageInfo; 2] {
+    [foliage, heights].map(|view| {
+        vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL)
+    })
+}
+
 impl ScatterBuffers {
     pub(crate) fn new(renderer: &Renderer, terrain: &TerrainResource) -> Result<Self, RenderError> {
         let device = renderer.device()?;
@@ -186,19 +195,18 @@ impl ScatterBuffers {
                     .set_layouts(&layouts),
             )
         }?[0];
-        for (binding, view) in [
-            (0, terrain.chunk_foliage.view),
-            (1, terrain.chunk_heights.view),
-        ] {
-            let info = [vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for (binding, image) in
+            scatter_images(terrain.chunk_foliage.view, terrain.chunk_heights.view)
+                .into_iter()
+                .enumerate()
+        {
+            let info = [image];
             // SAFETY: images and pool outlive the set.
             unsafe {
                 device.update_descriptor_sets(
                     &[vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(binding)
+                        .dst_binding(binding as u32)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(&info)],
                     &[],
@@ -244,6 +252,7 @@ impl ScatterBuffers {
             buffers[2].buffer,
             buffers[1].buffer,
             terrain.foliage_parts.len(),
+            super::has_billboards(&terrain.foliage_types),
         )?;
         let card = super::card_gpu::CardSet::new(
             renderer,
@@ -380,6 +389,17 @@ pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &Sc
 mod tests {
     use super::*;
     use std::rc::Rc;
+    #[test]
+    fn terrain_scatter_samples_both_uploaded_arrays_in_general() {
+        use ash::vk::Handle;
+        let views = [1, 2].map(vk::ImageView::from_raw);
+        let images = scatter_images(views[0], views[1]);
+        assert_eq!(images.map(|i| i.image_view), views);
+        assert_eq!(
+            images.map(|i| i.image_layout),
+            [vk::ImageLayout::GENERAL; 2]
+        );
+    }
     #[test]
     fn dispatch_selection() {
         // Whole-tile truncation retains all three stages, with the prefix flag.

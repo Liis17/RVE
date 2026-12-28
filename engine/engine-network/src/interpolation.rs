@@ -76,7 +76,8 @@ impl Clock {
 /// очищается: объект телепортируется, а не скользит.
 pub(crate) fn push_sample(samples: &mut VecDeque<Sample>, sample: Sample, snap_distance: f32) {
     if let Some(last) = samples.back()
-        && (sample.pose.position - last.pose.position).length() > snap_distance
+        && crate::replication::separation(sample.pose.position, last.pose.position).length()
+            > f64::from(snap_distance)
     {
         samples.clear();
     }

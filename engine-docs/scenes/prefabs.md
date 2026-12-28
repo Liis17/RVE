@@ -45,6 +45,7 @@ Declare the file in `[[assets]]`, then add `[[instances]]` with required unique 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `position` | vec3 | inherited | Finite local XYZ coordinates |
+| `position_parts` | table | inherited | [Exact local coordinates](scene-files.md#precise-positions). Excludes `position` |
 | `rotation` | vec3 | inherited | Finite Euler degrees |
 | `scale` | vec3 | inherited | Finite local XYZ factors |
 
@@ -52,17 +53,19 @@ Declare the file in `[[assets]]`, then add `[[instances]]` with required unique 
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `model` | path | inherited | Declared FBX model |
+| `model` | path | inherited | Declared `.fbx`, `.gltf`, `.glb` or `.rvetree` model |
 | `texture` | path | inherited | Declared PNG image |
 | `material` | table | inherited | Merge [material fields](components.md) individually |
 | `materials` | paths | inherited | Replace all part assignments |
+
+A position override replaces all three axes. An override with only `rotation` or `scale` keeps the exact position of the prefab.
 
 Each `[[instances.overrides]]` needs a distinct `target` in prefab coordinates. Use the original root ID for the root. Missing targets or components fail expansion. Declare newly referenced assets in the containing document.
 
 - `name` replaces or clears the name. `transform` replaces only specified vectors.
 - `mesh_renderer` replaces specified `model`, `texture` or the complete `materials` list. Nested `material` merges individual properties.
-- `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `audio_source`, `audio_zone`, `acoustic_shape`, `acoustic_probes`, `animator`, `particle_emitter`, `volumetric_fog`, `network_identity`, `network_transform` and `ui_canvas` replace whole [components](components.md).
-- `lite_params` entries identify a script by `path` and `heavy_params` entries by `name`. Each merges its `params` keys. References authored inside a prefab must stay local and are remapped for each copy. Overrides can refer to the containing scene.
+- `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `joint`, `spline`, `spline_mesh`, `trail_renderer`, `audio_source`, `audio_zone`, `acoustic_shape`, `acoustic_probes`, `animator`, `particle_emitter`, `volumetric_fog`, `decal`, `network_identity`, `network_transform` and `ui_canvas` replace whole [components](components.md).
+- `lite_params` entries identify a script by `path` and `heavy_params` entries by `name`. Each merges its `params` keys. References authored inside a prefab must stay local and are remapped for each copy. Overrides can refer to the containing scene. The `connected` field of a `joint` follows the same rule.
 
 ### `lite_params` and `heavy_params`
 

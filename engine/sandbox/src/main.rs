@@ -11,23 +11,25 @@ use benchmark::{
 };
 use content::Content;
 use debug_overlay::DebugOverlay;
-use engine_assets::{ASSETS_DIR, AssetError, Assets, ModelAlphaMode};
+use engine_assets::{ASSETS_DIR, AssetError, Assets};
 use engine_core::Time;
 use engine_files::VirtualPath;
 use engine_project::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
 use engine_render::{
-    AlphaMode, AntiAliasing as RenderAntiAliasing, ColorLutId, DebugView, DrawCommand, DrawStats,
+    AntiAliasing as RenderAntiAliasing, ColorLutId, DebugView, DrawCommand, DrawStats,
     EnvironmentId, EnvironmentSource, Exposure, FogQuality, FogVolume, Frame, FrameCamera,
     FrameEnvironment, FrameProfile, FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode,
-    Material, MaterialId, MeshId, ParticleBlend, ParticleCollision, ParticleEmitterDesc,
-    ParticleEmitterFrame, ParticleShape, PostProcess, ProceduralSky, Renderer, RendererConfig,
-    TerrainVariationProjections, TextureColorSpace, TextureId, TextureRole,
+    Material, MaterialId, MeshId, ParticleBlend, ParticleBurst, ParticleCollision,
+    ParticleEmitterDesc, ParticleEmitterFrame, ParticleMeshFrame, ParticleMeshPart,
+    ParticleRenderMode, ParticleShape, ParticleSizeKey, PostProcess, ProceduralSky, Renderer,
+    RendererConfig, TerrainVariationProjections, TextureColorSpace, TextureId, TextureRole,
     Tonemapper as RenderTonemapper, ViewSettings,
 };
 use engine_resources::{ResourceConfig, ResourceHandle, ResourceSystem};
 use engine_scene::{
     AntiAliasing, CameraSettings, CubeLut, PostProcessSettings, Tonemapper, resolve_post_process,
 };
+use engine_scene_render::{model_alpha_mode, model_tree_surface};
 use engine_window::{PhysicalSize, Window, WindowConfig, WindowHandler, run};
 use glam::{Mat4, Vec3};
 use physics::{StepStats, StressPhysics};
@@ -40,11 +42,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use terrain_scene::{TerrainShowcase, TerrainTiling};
+use terrain_scene::{TerrainFarMode, TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--terrain-far all|mixed] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -62,11 +64,15 @@ struct Options {
     environment: Option<EnvironmentMode>,
     /// Показывать панель FPS, памяти и загрузки CPU/GPU.
     debug_overlay: bool,
+    /// Рисовать материалы обычным путём, даже если GPU поддерживает bindless.
+    no_bindless: bool,
     /// Альтернативный вид renderer; применяется к сцене terrain.
     debug_view: DebugView,
     terrain_tiling: TerrainTiling,
     terrain_variation_projections: TerrainVariationProjections,
     terrain_camera: TerrainCameraMode,
+    /// Рисовать чанки тирейна по дальним данным.
+    terrain_far: Option<TerrainFarMode>,
     /// Объём тумана поверх сцены с этим качеством.
     fog: Option<FogQuality>,
     capture_path: Option<PathBuf>,
@@ -95,10 +101,12 @@ where
     let mut texture = None;
     let mut environment = None;
     let mut debug_overlay = false;
+    let mut no_bindless = false;
     let mut debug_view = None;
     let mut terrain_tiling = None;
     let mut terrain_variation_projections = None;
     let mut terrain_camera = None;
+    let mut terrain_far = None;
     let mut fog = None;
     let mut capture_path = None;
     let mut benchmark_json = None;
@@ -187,6 +195,12 @@ where
                 }
                 debug_overlay = true;
             }
+            "--no-bindless" => {
+                if no_bindless {
+                    return Err("флаг --no-bindless указан повторно".to_owned());
+                }
+                no_bindless = true;
+            }
             "--debug-view" => {
                 if debug_view.is_some() {
                     return Err("флаг --debug-view указан повторно".to_owned());
@@ -257,6 +271,18 @@ where
                 terrain_camera = Some(
                     TerrainCameraMode::parse(&value)
                         .ok_or_else(|| format!("неизвестный режим --terrain-camera: {value}"))?,
+                );
+            }
+            "--terrain-far" => {
+                if terrain_far.is_some() {
+                    return Err("флаг --terrain-far указан повторно".to_owned());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "после --terrain-far требуется all или mixed".to_owned())?;
+                terrain_far = Some(
+                    TerrainFarMode::parse(&value)
+                        .ok_or_else(|| format!("неизвестный режим --terrain-far: {value}"))?,
                 );
             }
             "--capture" => {
@@ -357,12 +383,17 @@ where
         && (debug_view.is_some()
             || terrain_tiling.is_some()
             || terrain_variation_projections.is_some()
-            || terrain_camera.is_some())
+            || terrain_camera.is_some()
+            || terrain_far.is_some())
     {
         return Err(
-            "--debug-view, --terrain-tiling, --terrain-variation-projections и --terrain-camera доступны только с --scene terrain"
+            "--debug-view, --terrain-tiling, --terrain-variation-projections, --terrain-camera и --terrain-far доступны только с --scene terrain"
                 .to_owned(),
         );
+    }
+    // Камера flyover меняет высоты по сценарию, а дальние данные неизменны.
+    if terrain_far.is_some() && terrain_camera.unwrap_or_default() == TerrainCameraMode::Flyover {
+        return Err("--terrain-far требует --terrain-camera flat или slope".to_owned());
     }
     if resize_test && frames.is_some_and(|count| count < 120) {
         return Err("с --resize-test значение --frames должно быть не меньше 120".to_owned());
@@ -408,10 +439,12 @@ where
         texture,
         environment,
         debug_overlay,
+        no_bindless,
         debug_view: debug_view.unwrap_or(DebugView::Lit),
         terrain_tiling: terrain_tiling.unwrap_or_default(),
         terrain_variation_projections: terrain_variation_projections.unwrap_or_default(),
         terrain_camera: terrain_camera.unwrap_or_default(),
+        terrain_far,
         fog,
         capture_path,
         benchmark,
@@ -606,6 +639,7 @@ fn render_post_process(post: &PostProcessSettings, lut: Option<ColorLutId>) -> P
             focal_length_mm: dof.focal_length_mm,
             max_blur_px: dof.max_blur_px,
         },
+        ssr: engine_scene_render::ssr(post.ssr),
         motion_blur: engine_render::MotionBlur {
             enabled: motion.enabled,
             shutter_angle_deg: motion.shutter_angle_deg,
@@ -692,8 +726,11 @@ struct ResizeTest {
     complete: bool,
 }
 
-/// Процедурный аддитивный фонтан над кубом для ручной проверки путя частиц.
-fn create_particle_emitters(renderer: &mut Renderer) -> Result<Vec<ParticleEmitterFrame>, String> {
+/// Аддитивный фонтан, дым и обломки-меши из `debris` вдоль отрезка для ручной проверки частиц.
+fn create_particle_emitters(
+    renderer: &mut Renderer,
+    debris: ParticleMeshPart,
+) -> Result<Vec<ParticleEmitterFrame>, String> {
     let fountain = ParticleEmitterDesc {
         capacity: 8192,
         blend: ParticleBlend::Additive,
@@ -729,19 +766,62 @@ fn create_particle_emitters(renderer: &mut Renderer) -> Result<Vec<ParticleEmitt
         soft_distance: 0.5,
         ..ParticleEmitterDesc::default()
     };
+    let blocks = ParticleEmitterDesc {
+        render_mode: ParticleRenderMode::Mesh,
+        capacity: 512,
+        shape: ParticleShape::Segment {
+            length: 4.0,
+            angle: 0.5,
+        },
+        rate: 0.0,
+        bursts: vec![ParticleBurst {
+            time: 0.0,
+            count: 150,
+        }],
+        duration: 9.0,
+        lifetime: [7.0, 8.0],
+        speed: [2.0, 4.5],
+        size: [0.08, 0.2],
+        angular_velocity: [-8.0, 8.0],
+        gravity: [0.0, -9.8, 0.0],
+        size_over_life: vec![
+            ParticleSizeKey {
+                time: 0.85,
+                size: 1.0,
+            },
+            ParticleSizeKey {
+                time: 1.0,
+                size: 0.0,
+            },
+        ],
+        collision: Some(ParticleCollision {
+            restitution: 0.35,
+            friction: 0.3,
+            thickness: 0.0,
+        }),
+        ..ParticleEmitterDesc::default()
+    };
     [
-        (fountain, Vec3::new(0.0, 1.0, 0.0)),
-        (smoke, Vec3::new(-1.6, 0.5, 0.0)),
+        (fountain, Vec3::new(0.0, 1.0, 0.0), None),
+        (smoke, Vec3::new(-1.6, 0.5, 0.0), None),
+        (blocks, Vec3::new(0.0, -0.9, 1.6), Some(debris)),
     ]
     .into_iter()
-    .map(|(desc, position)| {
+    .map(|(desc, position, part)| {
         let emitter = renderer
             .create_particle_emitter(desc)
             .map_err(|error| format!("ошибка создания эмиттера частиц: {error}"))?;
         Ok(ParticleEmitterFrame {
             emitter,
+            position: engine_scene::WorldPoint::from_meters(position.to_array()),
             transform: Mat4::from_translation(position).to_cols_array_2d(),
             emitting: true,
+            mesh: part.map(|part| ParticleMeshFrame {
+                parts: vec![part],
+                visible: true,
+                wetness: None,
+                ripple_strength: None,
+            }),
         })
     })
     .collect()
@@ -967,9 +1047,11 @@ impl Sandbox {
     fn upload_content(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let mut texture_cache = HashMap::new();
         for mesh in &self.content.meshes {
-            let id = renderer
-                .create_mesh(&mesh.vertices, &mesh.indices)
-                .map_err(|error| format!("ошибка создания меша: {error}"))?;
+            let id = match &mesh.tree {
+                Some(tree) => renderer.create_tree_mesh(&mesh.vertices, tree, &mesh.indices),
+                None => renderer.create_mesh(&mesh.vertices, &mesh.indices),
+            }
+            .map_err(|error| format!("ошибка создания меша: {error}"))?;
             let base_color_texture = mesh
                 .material
                 .base_color_texture
@@ -1051,10 +1133,7 @@ impl Sandbox {
                     roughness: mesh.material.roughness,
                     emissive: mesh.material.emissive,
                     opacity: mesh.material.opacity,
-                    alpha_mode: match mesh.material.alpha_mode {
-                        ModelAlphaMode::Opaque => AlphaMode::Opaque,
-                        ModelAlphaMode::Blend => AlphaMode::Blend,
-                    },
+                    alpha_mode: model_alpha_mode(mesh.material.alpha_mode),
                     double_sided: mesh.material.double_sided,
                     base_color_texture,
                     metallic_roughness_texture,
@@ -1069,6 +1148,7 @@ impl Sandbox {
                     ripple_strength: 0.0,
                     normal_scale: mesh.material.normal_scale,
                     occlusion_strength: mesh.material.occlusion_strength,
+                    tree: model_tree_surface(&mesh.material),
                 })
                 .map_err(|error| format!("ошибка создания материала: {error}"))?;
             self.meshes.push((id, material_id, mesh.environment));
@@ -1113,6 +1193,7 @@ impl WindowHandler for Sandbox {
                 Some(BootstrapReflexMode::Off) | None => LowLatencyMode::Off,
             },
             pipeline_cache: self.pipeline_cache.clone(),
+            disable_bindless_materials: self.options.no_bindless,
             ..RendererConfig::default()
         };
         match Renderer::new(Arc::clone(&window), size.width, size.height, config) {
@@ -1122,27 +1203,33 @@ impl WindowHandler for Sandbox {
                 let api_major = (capabilities.api_version >> 22) & 0x7f;
                 let api_minor = (capabilities.api_version >> 12) & 0x3ff;
                 println!(
-                    "GPU: {} (vendor 0x{:04x}), Vulkan {}.{}, discrete: {}, tessellation: {}, transfer queue: {}",
+                    "GPU: {} (vendor 0x{:04x}), Vulkan {}.{}, discrete: {}, tessellation: {}, transfer queue: {}, bindless materials: {}",
                     capabilities.device_name,
                     capabilities.vendor_id,
                     api_major,
                     api_minor,
                     capabilities.discrete,
                     capabilities.tessellation_shader,
-                    capabilities.transfer_queue
+                    capabilities.transfer_queue,
+                    capabilities.bindless_materials
                 );
+                if let Err(error) = self.upload_content(&mut renderer) {
+                    self.failure = Some(error);
+                    return false;
+                }
                 if self.content.motion == Scene::Particles {
-                    match create_particle_emitters(&mut renderer) {
+                    let (mesh, material, _) = self.meshes[0];
+                    let debris = ParticleMeshPart {
+                        mesh,
+                        material: Some(material),
+                    };
+                    match create_particle_emitters(&mut renderer, debris) {
                         Ok(emitters) => self.particle_emitters = emitters,
                         Err(error) => {
                             self.failure = Some(error);
                             return false;
                         }
                     }
-                }
-                if let Err(error) = self.upload_content(&mut renderer) {
-                    self.failure = Some(error);
-                    return false;
                 }
                 if let Some(terrain) = self.terrain.as_mut()
                     && let Err(error) = terrain.upload(&mut renderer)
@@ -1277,12 +1364,16 @@ impl WindowHandler for Sandbox {
                 transforms
                     .iter()
                     .map(move |&(model, previous_model)| DrawCommand {
+                        position: None,
+                        layer: 0,
+                        is_static: false,
                         wetness: None,
                         ripple_strength: None,
                         mesh,
                         material: Some(material),
                         model,
                         previous_model: Some(previous_model),
+                        mesh_lod: 0,
                         lod_level: 0,
                         casts_shadow: true,
                         skin: None,
@@ -1342,6 +1433,7 @@ impl WindowHandler for Sandbox {
             .previous_elapsed
             .map_or(0.0, |previous| (elapsed - previous).max(0.0));
         let frame = Frame {
+            origin: engine_scene::ViewOrigin::Absolute,
             scene_time: self.time.elapsed().as_secs_f64(),
             wind: Default::default(),
             joint_palettes: &[],
@@ -1368,6 +1460,7 @@ impl WindowHandler for Sandbox {
             shadow_cascades: &shadow_cascades,
             light: self.content.light(scene_elapsed),
             lights: &local_lights,
+            light_positions: &[],
             local_light_shadows: &local_light_shadows,
             draws: &draws,
             overlay,
@@ -1389,7 +1482,11 @@ impl WindowHandler for Sandbox {
             particles: &self.particle_emitters,
             terrains: &terrain_frames,
             fog_volumes: fog_volumes.as_slice(),
+            decals: &[],
+            reflection_probes: &[],
+            probe_draws: None,
             particle_step,
+            ribbons: Default::default(),
         };
         renderer.set_latency_frame(frame_id);
         let status = renderer.render_frame(&frame);
@@ -1612,6 +1709,7 @@ fn main_after_vulkan_environment() -> ExitCode {
         match TerrainShowcase::new(
             options.terrain_tiling,
             options.terrain_variation_projections,
+            options.terrain_far,
         ) {
             Ok(terrain) => Some(terrain),
             Err(error) => {
@@ -1772,9 +1870,9 @@ fn physics_advances<E>(status: &Result<FrameStatus, E>) -> bool {
 mod tests {
     use super::{
         CameraSettings, Content, DebugView, EnvironmentMode, FogQuality, Options, ProfileSummary,
-        RESIZE_SIZE, RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainTiling,
-        TerrainVariationProjections, parse_args, physics_advances, validate_capture_path,
-        with_executable_directory,
+        RESIZE_SIZE, RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainFarMode,
+        TerrainTiling, TerrainVariationProjections, parse_args, physics_advances,
+        validate_capture_path, with_executable_directory,
     };
     use engine_assets::Assets;
     use engine_render::{DrawStats, FrameProfile, FrameStatus};
@@ -1793,6 +1891,32 @@ mod tests {
             None,
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn ssr_maps_all_camera_parameters() {
+        let post = engine_scene::PostProcessSettings {
+            ssr: engine_scene::SsrSettings {
+                enabled: true,
+                max_distance: 17.,
+                thickness: 0.03,
+                max_steps: 31,
+                roughness_cutoff: 0.42,
+            },
+            ..Default::default()
+        };
+
+        let mapped = super::render_post_process(&post, None);
+        assert_eq!(
+            mapped.ssr,
+            engine_render::Ssr {
+                enabled: true,
+                max_distance: 17.,
+                thickness: 0.03,
+                max_steps: 31,
+                roughness_cutoff: 0.42
+            }
+        );
     }
 
     #[test]
@@ -1957,6 +2081,13 @@ mod tests {
     }
 
     #[test]
+    fn no_bindless_flag_is_off_by_default_and_rejects_repetition() {
+        assert!(!parse_args(["--scene", "stress"]).unwrap().no_bindless);
+        assert!(parse_args(["--no-bindless"]).unwrap().no_bindless);
+        assert!(parse_args(["--no-bindless", "--no-bindless"]).is_err());
+    }
+
+    #[test]
     fn rejects_negative_overflowing_and_malformed_values() {
         for arguments in [
             vec!["--frames", "-1"],
@@ -2007,10 +2138,12 @@ mod tests {
             texture: None,
             environment: None,
             debug_overlay: false,
+            no_bindless: false,
             debug_view: DebugView::Lit,
             terrain_tiling: TerrainTiling::default(),
             terrain_variation_projections: TerrainVariationProjections::default(),
             terrain_camera: TerrainCameraMode::default(),
+            terrain_far: None,
             fog: None,
             capture_path: None,
             benchmark: None,
@@ -2110,6 +2243,8 @@ mod tests {
             "top",
             "--terrain-camera",
             "slope",
+            "--terrain-far",
+            "mixed",
             "--fog",
             "high",
             "--capture",
@@ -2124,6 +2259,7 @@ mod tests {
             TerrainVariationProjections::TopOnly
         );
         assert_eq!(terrain.terrain_camera, TerrainCameraMode::Slope);
+        assert_eq!(terrain.terrain_far, Some(TerrainFarMode::Mixed));
         assert_eq!(terrain.fog, Some(FogQuality::High));
         assert_eq!(
             terrain.capture_path.as_deref(),
@@ -2236,6 +2372,23 @@ mod tests {
                 "plain",
                 "--terrain-tiling",
                 "voronoi",
+            ],
+            vec!["--scene", "terrain", "--terrain-far", "all"],
+            vec!["--scene", "cube", "--terrain-far", "all"],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-camera",
+                "flat",
+                "--terrain-far",
+            ],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-camera",
+                "flat",
+                "--terrain-far",
+                "near",
             ],
             vec!["--scene", "terrain", "--terrain-camera"],
             vec!["--scene", "terrain", "--terrain-camera", "orbit"],

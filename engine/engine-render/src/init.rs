@@ -2,6 +2,19 @@
 
 use crate::*;
 
+/// Возможности Vulkan 1.2, которые включают Reflex и bindless-материалы.
+pub(crate) fn vulkan12_features(
+    low_latency: bool,
+    bindless: bool,
+) -> vk::PhysicalDeviceVulkan12Features<'static> {
+    vk::PhysicalDeviceVulkan12Features::default()
+        .timeline_semaphore(low_latency)
+        .shader_sampled_image_array_non_uniform_indexing(bindless)
+        .descriptor_binding_partially_bound(bindless)
+        .descriptor_binding_sampled_image_update_after_bind(bindless)
+        .descriptor_binding_update_unused_while_pending(bindless)
+}
+
 impl Renderer {
     /// Загружает Vulkan и создаёт renderer. Окно удерживается до уничтожения surface.
     pub fn new<W>(
@@ -45,6 +58,7 @@ impl Renderer {
             skybox_pipeline: None,
             shadow_pipeline: None,
             local_shadow_pipeline: None,
+            tree_pipelines: None,
             cluster_pipeline: None,
             cluster_pipeline_layout: None,
             skin_set_layout: None,
@@ -58,6 +72,8 @@ impl Renderer {
             filter_pipelines: None,
             ao_pipelines: None,
             occlusion_pipelines: None,
+            decals: Default::default(),
+            ssr: Default::default(),
             fog_pipelines: None,
             fog_noise: None,
             opaque_equal_pipeline: None,
@@ -72,6 +88,7 @@ impl Renderer {
             screen_shader_layout: None,
             overlay_pipeline_layout: None,
             overlay_pipeline: None,
+            ribbon_pipeline: None,
             ui_pipeline_layout: None,
             ui_pipeline: None,
             viewport_ui_pipeline: None,
@@ -84,6 +101,7 @@ impl Renderer {
             indirect_instancing: false,
             frame_set_layout: None,
             material_set_layout: None,
+            bindless: None,
             environment_set_layout: None,
             compute_set_layout: None,
             texture_set_layout: None,
@@ -104,6 +122,7 @@ impl Renderer {
             prefilter_pipeline: None,
             brdf_image: None,
             environments: Vec::new(),
+            probes: Default::default(),
             shadow_image: None,
             shadow_layout: vk::ImageLayout::UNDEFINED,
             local_shadow_image: None,
@@ -167,6 +186,7 @@ impl Renderer {
                 low_latency: false,
                 present_fence: false,
                 transfer_queue: false,
+                bindless_materials: false,
             },
             window,
         };
@@ -427,6 +447,18 @@ impl Renderer {
         } else {
             RetiredSwapchains::new(FRAMES_IN_FLIGHT)
         };
+        let bindless_materials =
+            !self.config.disable_bindless_materials && choice.bindless_unsupported.is_empty();
+        if bindless_materials {
+            log::info!("материалы: bindless-путь");
+        } else if self.config.disable_bindless_materials {
+            log::info!("материалы: обычный путь, bindless отключён настройкой");
+        } else {
+            log::info!(
+                "материалы: обычный путь, bindless недоступен: {}",
+                choice.bindless_unsupported.join(", ")
+            );
+        }
         self.capabilities = Capabilities {
             device_name: choice.device_name,
             vendor_id: choice.vendor_id,
@@ -439,6 +471,7 @@ impl Renderer {
             low_latency: false,
             present_fence: self.swapchain_maintenance.is_some(),
             transfer_queue: choice.transfer_queue_family_index.is_some(),
+            bindless_materials,
         };
         if let Some(maintenance) = self.swapchain_maintenance {
             log::debug!(
@@ -509,13 +542,24 @@ impl Renderer {
             .iter()
             .map(|name| name.as_ptr())
             .collect::<Vec<_>>();
+        // SAFETY: the selected physical device belongs to this instance.
+        let bc = unsafe {
+            self.instance()?
+                .get_physical_device_features(self.physical_device)
+        }
+        .texture_compression_bc
+            != 0;
         let features = vk::PhysicalDeviceFeatures::default()
+            .texture_compression_bc(bc)
             .tessellation_shader(self.capabilities.tessellation_shader)
             .fill_mode_non_solid(self.capabilities.wireframe)
+            // Color and motion vectors use different write masks and blend states.
+            .independent_blend(true)
             .shader_storage_image_extended_formats(true)
             .sampler_anisotropy(self.texture_sampler_anisotropy.is_some())
             .multi_draw_indirect(self.indirect_instancing)
-            .draw_indirect_first_instance(self.indirect_instancing);
+            .draw_indirect_first_instance(self.indirect_instancing)
+            .shader_sampled_image_array_dynamic_indexing(bindless_materials);
         let mut features_13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
@@ -524,8 +568,8 @@ impl Renderer {
                 .extended_dynamic_state(true);
         let mut present_id_features =
             vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
-        let mut timeline_features =
-            vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        // Одна структура на Reflex и bindless: повтор sType в pNext запрещён.
+        let mut features_12 = vulkan12_features(low_latency_ready, bindless_materials);
         let mut swapchain_maintenance_features =
             vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
                 .swapchain_maintenance1(self.swapchain_maintenance.is_some());
@@ -536,9 +580,10 @@ impl Renderer {
             .push_next(&mut features_13)
             .push_next(&mut extended_dynamic_state);
         if low_latency_ready {
-            device_info = device_info
-                .push_next(&mut present_id_features)
-                .push_next(&mut timeline_features);
+            device_info = device_info.push_next(&mut present_id_features);
+        }
+        if low_latency_ready || bindless_materials {
+            device_info = device_info.push_next(&mut features_12);
         }
         if self.swapchain_maintenance.is_some() {
             device_info = device_info.push_next(&mut swapchain_maintenance_features);

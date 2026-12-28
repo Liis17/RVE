@@ -224,7 +224,7 @@ fn set_heavy_scripts(root: &Path, dir: &str) -> Result<(), String> {
             path.display()
         ));
     }
-    fs::write(&path, updated).map_err(|error| format!("{}: {error}", path.display()))
+    crate::scene_edit::write_atomic(&path, updated.as_bytes())
 }
 
 /// Окно восстановления проекта, найденное при его открытии.
@@ -380,6 +380,18 @@ mod tests {
         assert_eq!(settings.heavy_scripts.as_deref(), Some("Scripts"));
         assert_eq!(settings.scenes.len(), 1);
         assert_eq!(inspect(&project.0).unwrap(), RepairPlan::default());
+    }
+
+    #[test]
+    fn failed_settings_write_keeps_the_project_file() {
+        let project = TempProject::new(SETTINGS);
+        // Каталог на месте временного файла не даёт начать запись.
+        fs::create_dir(project.0.join("project.rveproject.rve-tmp")).unwrap();
+        assert!(set_heavy_scripts(&project.0, "Scripts").is_err());
+        assert_eq!(
+            fs::read_to_string(project.0.join("project.rveproject")).unwrap(),
+            SETTINGS
+        );
     }
 
     #[test]

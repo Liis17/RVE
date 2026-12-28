@@ -27,7 +27,7 @@ use engine_assets::Model;
 use engine_files::VirtualPath;
 use engine_input::GamepadBackend;
 use engine_render::DebugView;
-use engine_scene::{AntiAliasing, CameraSettings, World};
+use engine_scene::{AntiAliasing, CameraSettings, ScenePosition, World};
 use engine_script::{ParamSchema, ScriptInterruptHandle, ScriptLibrary};
 use engine_terrain::{ChunkCoord, TerrainDesc};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +46,10 @@ pub enum Action {
     NewScene,
     /// `None` — выбрать файл в диалоге.
     OpenScene(Option<String>),
+    OpenAsset(String),
+    CloseAsset,
+    /// Сначала закрыть ресурс, затем отдельно проверить несохранённую сцену.
+    LeaveAsset(Box<Action>),
     OpenProject,
     /// Открыть проект из списка недавних.
     OpenProjectAt(PathBuf),
@@ -58,6 +62,8 @@ pub enum Action {
     SaveAs,
     BakeAcoustics,
     CancelAcousticBake,
+    /// Файл ресурса записан редактором: сцена обновляется, не дожидаясь watcher.
+    AssetSaved(String),
     /// Acoustic material was saved and may invalidate a scene bake.
     AcousticMaterialSaved(String),
     /// Сохранить в явно заданный путь без системного диалога.
@@ -183,6 +189,8 @@ pub struct SceneViewInfo {
     pub show_audio_zones: bool,
     /// Рисовать акустические формы и объёмы зондов всех объектов; выделенные — всегда.
     pub show_acoustics: bool,
+    /// Скрывает линии сплайнов; сплайн выделенного объекта рисуется всегда.
+    pub hide_splines: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -201,11 +209,13 @@ pub struct MaterialPreviewViewInfo {
 
 /// Раздельные заимствования состояния для подготовки кадра сцены.
 pub struct FrameParts<'a> {
+    pub compression: &'a mut crate::terrain_compression::Preview,
     pub world: &'a mut World,
     pub scene: &'a mut EditorScene,
     pub project: &'a OpenProject,
     pub materials: &'a MaterialLibrary,
     pub models: &'a mut HashMap<String, Arc<Model>>,
+    pub probes: &'a mut ProbeBakes,
     pub loader: &'a mut ModelLoader,
     pub log: &'a mut ConsoleLog,
     /// Мост аниматоров Play; `None` в режиме редактирования.
@@ -259,7 +269,65 @@ impl Default for PadTestSettings {
     }
 }
 
+#[derive(Default)]
+pub struct ProbeBakes {
+    scene: Option<(bool, u64)>,
+    pub inputs: Option<[u64; 4]>,
+    static_decals: Vec<engine_render::Decal>,
+    receivers: Vec<(engine_scene::ObjectHandle, u8)>,
+    pub requested: [bool; 2],
+    pub status: [engine_render::ProbeStatus; 2],
+}
+
+impl ProbeBakes {
+    // Play can change static projectors and receiver layers without editing the document.
+    pub fn sync_decals(
+        &mut self,
+        decals: &[engine_render::Decal],
+        frame: &engine_scene::SceneFrame,
+        world: &engine_scene::World,
+    ) -> bool {
+        // Перенос матрицы зависит от сектора камеры, место проектора задаёт точная позиция.
+        let projectors = decals.iter().filter(|d| d.is_static).map(|decal| {
+            let mut decal = *decal;
+            decal.model[3] = [0.0, 0.0, 0.0, 1.0];
+            decal
+        });
+        let mut changed = self.static_decals.iter().copied().ne(projectors.clone());
+        if changed {
+            self.static_decals.clear();
+            self.static_decals.extend(projectors);
+        }
+        if self.static_decals.is_empty() {
+            self.receivers.clear();
+            return changed;
+        }
+        let receivers = frame
+            .meshes
+            .iter()
+            .filter(|m| world.is_static(m.object) == Some(true))
+            .map(|m| (m.object, m.layer))
+            .chain(frame.terrains.iter().map(|t| (t.object, t.layer)));
+        if self.receivers.iter().copied().ne(receivers.clone()) {
+            self.receivers.clear();
+            self.receivers.extend(receivers);
+            changed = true;
+        }
+        changed
+    }
+
+    // The world owns the generation. Only the UI state is local to the editor.
+    pub fn sync_scene(&mut self, playing: bool, source: Option<u64>) {
+        let scene = source.map(|id| (playing, id));
+        if scene.is_none() || (self.scene.is_some() && self.scene != scene) {
+            *self = Self::default();
+        }
+        self.scene = scene;
+    }
+}
+
 pub struct EditorState {
+    pub probes: ProbeBakes,
     pub dock_pins: crate::layout::DockPins,
     /// Native alpha is effective and this frame has an open, split main dock.
     pub(crate) backdrop_dock_gaps: bool,
@@ -288,18 +356,26 @@ pub struct EditorState {
     /// Несохранённые сплешскрины проекта (вкладка Project Settings).
     pub project_splash: Option<crate::project_splash::ProjectSplashDraft>,
     pub scene: Option<EditorScene>,
+    pub viewer: Option<Box<crate::asset_viewer::Viewer>>,
     pub log: ConsoleLog,
     pub profile: EditorProfile,
     pub tool: GizmoTool,
     pub space: GizmoSpace,
     pub snap: SnapSettings,
     pub camera: EditorCamera,
+    pub scene_post_path: Option<String>,
+    pub scene_post: engine_scene::PostProcessSettings,
+    pub scene_post_search: String,
+    pub speed_scroll: bool,
+    pub speed_until: f64,
     /// Команды numpad для камеры Scene, ожидающие применения в начале кадра.
     pub view_commands: Vec<ViewCommand>,
     pub scroll_navigation: crate::gestures::ScrollNavigation,
     pub last_wheel_trackpad: bool,
     pub smart_zoom: bool,
     pub gizmo_drag: Option<GizmoDrag>,
+    /// Режим Edit Points сплайна выделенного объекта.
+    pub(crate) spline_edit: Option<crate::ui::scene_view::spline_tools::SplineEdit>,
     pub play: Option<PlaySession>,
     /// Сплешскрины перед сценой in-process Play; пока показ идёт, сессия не тикает.
     pub play_splash: Option<crate::play_splash::PlaySplash>,
@@ -316,6 +392,15 @@ pub struct EditorState {
     pub pad_preset: Option<crate::pad_preset_edit::PadPresetDocument>,
     /// Показать окно Pad Presets на следующем кадре.
     pub pad_preset_requested: bool,
+    /// Дерево, открытое в окне Tree Generator.
+    pub tree_document: Option<crate::tree_edit::TreeDocument>,
+    /// Дерево, которое откроется после вопроса о несохранённых правках текущего.
+    pub tree_pending_path: Option<String>,
+    /// Показать окно Tree Generator на следующем кадре.
+    pub tree_editor_requested: bool,
+    /// Фокус в окне Tree Generator: его горячие клавиши важнее команд сцены.
+    pub tree_editor_active: bool,
+    pub tree_preview: crate::tree_edit::TreePreview,
     pub pad_test: PadTestSettings,
     pub pad_wizard: Option<crate::pad_preset_edit::Wizard>,
     /// Тест пресета вне in-process Play держит сессию бэкенда: пады зарегистрированы, опрос идёт
@@ -387,16 +472,26 @@ pub struct EditorState {
     pub clipboard_has_objects: bool,
     pub edit_menu_open: bool,
     pub previews: PreviewCache,
+    pub project_previews: crate::previews::ProjectPreviews,
     /// Иконки папок для плиток панели Project.
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
-    pub(crate) scene_pick_lod: std::collections::HashMap<String, Option<usize>>,
+    pub(crate) pending_pick: Option<crate::ui::scene_view::ScenePick>,
+    /// Последний отправленный кадр Scene; `None`, пока её картинки нет.
+    pub(crate) shown_scene: Option<crate::viewport::render::ShownScene>,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
+    pub compression: crate::terrain_compression::Preview,
+    pub terrain_generate: crate::terrain_generate::TerrainGenerateManager,
+    pub terrain_geo_import: crate::terrain_geo_import::GeoImport,
+    /// Background bake of the open scene's navigation mesh.
+    pub nav_bake: crate::nav_bake::NavBake,
     pub terrain_chunk_editing: bool,
     pub terrain_tools: crate::ui::scene_view::terrain_tools::Settings,
+    /// Рамка превью генерации: место экземпляра тирейна и отрезки относительно него.
+    pub terrain_preview_segments: Vec<(engine_scene::WorldPoint, Vec<[glam::Vec3; 2]>)>,
     pub terrain_chunk_coord: [i32; 2],
     pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
     pub game_viewport_texture: Option<egui::TextureId>,
@@ -427,7 +522,7 @@ pub struct EditorState {
     /// Схемы `properties` lite-скриптов по пути; ошибка пишется в Console один раз.
     /// Кэшированные схемы читаются повторно после изменения исходного файла.
     pub lite_schemas: HashMap<String, Result<Option<ParamSchema>, String>>,
-    /// Фоновый разбор FBX для `models`.
+    /// Фоновый разбор моделей для `models`.
     pub model_loader: ModelLoader,
     /// Последняя ошибка компиляции экранного шейдера по пути `.glsl`; показывается в инспекторе.
     pub screen_shader_errors: HashMap<String, String>,
@@ -453,6 +548,14 @@ pub enum ProjectSettingsSubtab {
 }
 
 impl EditorState {
+    #[cfg(test)]
+    pub fn finish_terrain_job_for_tests(&mut self) {
+        self.terrain_generate
+            .finish_for_tests(self.scene.as_mut().unwrap());
+        self.terrain_generate.modal_slot = None;
+        self.terrain_generate.finish_tracking();
+    }
+
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
             dock_pins: Default::default(),
@@ -463,6 +566,7 @@ impl EditorState {
             ui_editor_active: false,
             ui_authoring: false,
             ui_editor_rect: None,
+            probes: ProbeBakes::default(),
             mcp_generation: 0,
             mcp_capture: None,
             png_encoder: crate::mcp::capture::PngEncoder::new(),
@@ -474,17 +578,24 @@ impl EditorState {
             project_splash: None,
             tags_layers: None,
             scene: None,
+            viewer: None,
             log: ConsoleLog::default(),
             profile: EditorProfile::default(),
             tool: GizmoTool::Move,
             space: GizmoSpace::Global,
             snap: SnapSettings::default(),
             camera: EditorCamera::default(),
+            scene_post_path: None,
+            scene_post: Default::default(),
+            scene_post_search: String::new(),
+            speed_scroll: false,
+            speed_until: 0.0,
             view_commands: Vec::new(),
             scroll_navigation: Default::default(),
             last_wheel_trackpad: false,
             smart_zoom: false,
             gizmo_drag: None,
+            spline_edit: None,
             play: None,
             play_splash: None,
             play_process: None,
@@ -493,6 +604,11 @@ impl EditorState {
             gamepads: None,
             pad_preset: None,
             pad_preset_requested: false,
+            tree_document: None,
+            tree_pending_path: None,
+            tree_editor_requested: false,
+            tree_editor_active: false,
+            tree_preview: Default::default(),
             pad_test: PadTestSettings::default(),
             pad_wizard: None,
             pad_test_session: false,
@@ -541,18 +657,25 @@ impl EditorState {
             clipboard_has_objects: false,
             edit_menu_open: false,
             previews: PreviewCache::default(),
+            project_previews: Default::default(),
             icons: IconCache::default(),
             viewport_texture: None,
             placement_preview_bounds: None,
-            scene_pick_lod: Default::default(),
+            pending_pick: None,
+            shown_scene: None,
             scene_material_drag: None,
             placement_preview: None,
             scene_view: SceneViewInfo {
                 show_grid: true,
                 ..Default::default()
             },
+            compression: Default::default(),
+            terrain_generate: Default::default(),
+            terrain_geo_import: Default::default(),
+            nav_bake: Default::default(),
             terrain_chunk_editing: false,
             terrain_tools: Default::default(),
+            terrain_preview_segments: Vec::new(),
             terrain_chunk_coord: [0, 0],
             selected_terrain_chunk: None,
             game_viewport_texture: None,
@@ -608,6 +731,7 @@ impl EditorState {
     pub fn enter_play(&mut self, session: PlaySession) {
         self.play = Some(session);
         self.gizmo_drag = None;
+        self.spline_edit = None;
         self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.hierarchy_rename_focus = None;
@@ -752,9 +876,10 @@ impl EditorState {
         false
     }
 
-    /// Курсор над изображением сцены: ввод Play-режима относится к игре.
-    pub fn pointer_over_view(&self) -> bool {
-        self.scene_view.hovered || self.game_view.hovered
+    /// Курсор над Game: ввод Play-режима относится к игре. Полёт камеры Scene держит ввод у себя,
+    /// даже если курсор ушёл на Game.
+    pub fn pointer_over_game(&self) -> bool {
+        self.game_view.hovered && !self.scene_camera_flying
     }
 
     pub fn action(&mut self, action: Action) {
@@ -804,6 +929,9 @@ impl EditorState {
                         self.log.error(error);
                         self.camera_settings_error_revision = Some(revision);
                     }
+                    if let Some((_, previous)) = &self.edit_world {
+                        world.retain_probe_scene(previous);
+                    }
                     self.edit_world = Some((revision, world));
                 }
                 Err(error) => {
@@ -832,11 +960,13 @@ impl EditorState {
             .map(|object| object.id.clone());
         let scene = self.scene.as_mut()?;
         Some(FrameParts {
+            compression: &mut self.compression,
             world,
             scene,
             project: self.project.as_ref()?,
             materials: &self.materials,
             models: &mut self.models,
+            probes: &mut self.probes,
             loader: &mut self.model_loader,
             log: &mut self.log,
             animation,
@@ -911,9 +1041,16 @@ impl EditorState {
             self.log.error("Назначьте камере ресурс .camerasettings");
             return;
         };
-        let Some(mut settings) = self.camera_settings_for(id) else {
-            self.log.error(format!("камера {id:?} не найдена в мире"));
-            return;
+        // The world projection can include a per-camera far plane. Never write it to a shared asset.
+        let Some(project) = &self.project else { return };
+        let mut settings = match project.read_text(path.as_str()).and_then(|source| {
+            CameraSettings::parse(path.as_str(), &source).map_err(|error| error.to_string())
+        }) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.log.error(error);
+                return;
+            }
         };
         settings.render.anti_aliasing = anti_aliasing;
         self.save_camera_settings(&path, settings);
@@ -951,7 +1088,7 @@ impl EditorState {
             .unwrap_or_default();
         if let Some(world) = self.world_mut() {
             for handle in handles {
-                let _ = world.set_camera_settings(handle, settings);
+                let _ = world.set_camera_asset_settings(handle, settings);
             }
         }
         self.log.info(format!("Сохранены настройки камеры {path}"));
@@ -960,12 +1097,18 @@ impl EditorState {
 
     /// Сбрасывает данные, связанные с прежней сценой.
     pub fn scene_replaced(&mut self) {
+        self.probes = ProbeBakes::default();
         self.edit_world = None;
         self.camera_settings_error_revision = None;
         self.gizmo_drag = None;
+        self.spline_edit = None;
         self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.game_camera = None;
+        self.pending_pick = None;
+        self.shown_scene = None;
+        crate::ui::scene_view::terrain_tools::hide(self);
+        self.selected_terrain_chunk = None;
         self.pending_frame = None;
         self.inspected_asset = None;
         self.external_scene_prompt = None;
@@ -1004,6 +1147,8 @@ impl EditorState {
         }
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
+                self.probes = ProbeBakes::default();
+                self.edit_world = None;
                 self.log.info(format!(
                     "/{}: перечитана после изменения на диске",
                     path.as_str()
@@ -1046,6 +1191,8 @@ impl EditorState {
         }
         match scene.reload_from_disk(&text, &assets_root) {
             Ok(warnings) => {
+                self.probes = ProbeBakes::default();
+                self.edit_world = None;
                 for warning in warnings {
                     self.log.push(crate::console::LogLevel::Warn, warning);
                 }
@@ -1062,6 +1209,7 @@ impl EditorState {
     /// Список тяжёлых префабов относится к проекту, который открыт сейчас: при открытии другого
     /// проекта несохранённые правки прошлого списка не переносятся.
     pub fn project_replaced(&mut self) {
+        self.viewer = None;
         self.current_folder.clear();
         self.folder_history = Default::default();
         self.project_filter.clear();
@@ -1073,6 +1221,9 @@ impl EditorState {
         self.stop_pad_preset_test();
         self.steam_draft = None;
         self.pad_preset = None;
+        self.tree_document = None;
+        self.tree_pending_path = None;
+        self.tree_preview.clear();
         self.materials = MaterialLibrary::default();
         self.inspected_asset = None;
         self.material_preview_asset = None;
@@ -1084,12 +1235,35 @@ impl EditorState {
         self.build.is_some() || self.build_settings.is_some()
     }
 
-    /// Есть ли несохранённые правки сцены или списка тяжёлых префабов.
+    pub fn preview_modal_open(&self) -> bool {
+        self.project_previews.modal_open()
+            && self.recovery_prompt.is_none()
+            && !self.build_or_terrain_modal_open()
+    }
+
+    pub fn build_or_terrain_modal_open(&self) -> bool {
+        self.player_build_modal_open() || self.terrain_generate.modal_open()
+    }
+
+    pub fn editor_modal_open(&self) -> bool {
+        self.build_or_terrain_modal_open() || self.preview_modal_open()
+    }
+
+    /// Есть ли несохранённые правки сцены, UI-документа, дерева или списка тяжёлых префабов.
     pub fn has_unsaved_changes(&self) -> bool {
         self.ui_document
             .as_ref()
             .is_some_and(crate::ui_editor::CanvasEditor::is_dirty)
+            || self
+                .tree_document
+                .as_ref()
+                .is_some_and(crate::tree_edit::TreeDocument::is_dirty)
             || self.scene.as_ref().is_some_and(EditorScene::is_dirty)
+            || self
+                .viewer
+                .as_ref()
+                .and_then(|v| v.scene.as_ref())
+                .is_some_and(EditorScene::is_dirty)
             || self
                 .project_prefabs
                 .as_ref()
@@ -1103,6 +1277,13 @@ impl EditorState {
         {
             editor.save(project)?;
         }
+        if self
+            .tree_document
+            .as_ref()
+            .is_some_and(crate::tree_edit::TreeDocument::is_dirty)
+        {
+            crate::tree_edit::save(self)?;
+        }
         match self.project_prefabs.as_mut() {
             Some(prefabs) if prefabs.is_dirty() => prefabs.save(),
             _ => Ok(()),
@@ -1114,7 +1295,7 @@ impl EditorState {
         &mut self,
         change: impl FnOnce(&mut EditorScene) -> Result<T, String>,
     ) -> Option<T> {
-        if self.is_playing() {
+        if self.is_playing() || self.editor_modal_open() || self.asset_preview() {
             return None;
         }
         let scene = self.scene.as_mut()?;
@@ -1124,6 +1305,17 @@ impl EditorState {
                 self.log.error(error);
                 None
             }
+        }
+    }
+
+    /// Выводит предупреждение о точности позиций открытой сцены, не больше одного раза.
+    pub fn warn_scene_precision(&mut self) {
+        if let Some(warning) = self
+            .scene
+            .as_mut()
+            .and_then(EditorScene::take_precision_warning)
+        {
+            self.log.warn(warning.to_string());
         }
     }
 
@@ -1138,7 +1330,7 @@ impl EditorState {
             };
             match crate::primitive_assets::ensure_asset(&project.assets_dir, *primitive) {
                 Ok(path) => {
-                    self.create_object(&NewObject::Mesh(path, [0.0; 3]), parent);
+                    self.create_object(&NewObject::Mesh(path, [0.0; 3].into()), parent);
                     self.action(Action::RefreshTree);
                 }
                 Err(error) => self.log.error(error),
@@ -1158,14 +1350,23 @@ impl EditorState {
             }
             return;
         }
-        if let Some(id) = self.edit_scene(|scene| scene.create_object(kind, parent)) {
+        let root = self.viewer_root(parent);
+        if let Some(id) =
+            self.edit_scene(|scene| scene.create_object(kind, parent.or(root.as_deref())))
+        {
             self.name_new_object(id);
         }
     }
 
     /// Создаёт объект из перетащенного ресурса: модель, префаб или тирейн;
     /// `position` — локальная позиция.
-    pub fn create_from_asset(&mut self, path: &str, parent: Option<&str>, position: [f32; 3]) {
+    pub fn create_from_asset(
+        &mut self,
+        path: &str,
+        parent: Option<&str>,
+        position: impl Into<ScenePosition>,
+    ) {
+        let position = position.into();
         let asset_kind = AssetKind::of(path);
         if asset_kind == AssetKind::Terrain {
             let Ok(virtual_path) = VirtualPath::parse(path) else {
@@ -1204,7 +1405,7 @@ impl EditorState {
         }
         if !matches!(asset_kind, AssetKind::Model | AssetKind::Prefab) {
             self.log.error(format!(
-                "{path}: на сцену можно перетащить только .fbx, .rveprefab или .rveterrain"
+                "{path}: на сцену можно перетащить только .fbx, .gltf, .glb, .rvetree, .rveprefab или .rveterrain"
             ));
             return;
         }
@@ -1215,7 +1416,9 @@ impl EditorState {
                 } else {
                     NewObject::Mesh(path, position)
                 };
-                self.pending_frame = self.edit_scene(|scene| scene.create_object(&kind, parent));
+                let root = self.viewer_root(parent);
+                self.pending_frame =
+                    self.edit_scene(|scene| scene.create_object(&kind, parent.or(root.as_deref())));
             }
             Err(_) => self.log.error(format!("{path}: некорректный путь ресурса")),
         }
@@ -1299,6 +1502,11 @@ impl EditorState {
 
     /// Материал или шейдер, открытый в Inspector; остальные ресурсы в Material Preview не идут.
     pub fn inspected_material(&self) -> Option<&str> {
+        if let Some(viewer) = &self.viewer
+            && viewer.kind == AssetKind::Material
+        {
+            return Some(&viewer.path);
+        }
         self.inspected_asset
             .as_deref()
             .filter(|path| matches!(AssetKind::of(path), AssetKind::Material | AssetKind::Shader))
@@ -1345,7 +1553,7 @@ fn world_for_view(view: &engine_scene::SceneDocument) -> Result<World, engine_sc
 }
 
 /// Id скрытой камеры префаба в мире вида; документ его не содержит.
-const EDITOR_CAMERA_ID: &str = "__editor_camera";
+pub(crate) const EDITOR_CAMERA_ID: &str = "__editor_camera";
 
 /// Читает схему в отдельном Lua; chunk дольше `timeout` прерывается.
 fn read_lite_schema(
@@ -1444,6 +1652,56 @@ settings = "/cameras/problem.camerasettings"
         state
     }
 
+    #[test]
+    fn probe_inputs_track_static_decals_and_receiver_layers_in_play() {
+        let doc = engine_scene::SceneDocument::parse("scene",
+            "[[assets]]\npath='/box.fbx'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='box'\nstatic=true\n[objects.mesh_renderer]\nmodel='/box.fbx'").unwrap();
+        let mut world = World::from_document(&doc).unwrap();
+        let frame = world.build_frame().0;
+        let mut probes = ProbeBakes::default();
+        let mut decal = engine_render::Decal {
+            model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            position: Default::default(),
+            size: [1.; 3],
+            base_color: [1.; 3],
+            texture: None,
+            texture_scale: 1.,
+            layer_mask: u32::MAX,
+            is_static: false,
+        };
+        assert!(!probes.sync_decals(&[decal], &frame, &world));
+        decal.is_static = true;
+        assert!(probes.sync_decals(&[decal], &frame, &world));
+        assert!(!probes.sync_decals(&[decal], &frame, &world));
+        // Другой сектор камеры меняет только перенос матрицы, а сдвиг декали — её позицию.
+        decal.model[3][0] = -1024.0;
+        assert!(!probes.sync_decals(&[decal], &frame, &world));
+        decal.position = decal.position.translated([0.01, 0.0, 0.0]);
+        assert!(probes.sync_decals(&[decal], &frame, &world));
+        world.set_layer(frame.meshes[0].object, 31).unwrap();
+        let frame = world.build_frame().0;
+        assert!(probes.sync_decals(&[decal], &frame, &world));
+        assert!(probes.sync_decals(&[], &frame, &world));
+    }
+
+    #[test]
+    fn probe_bake_requests_do_not_cross_play_or_scene_changes() {
+        let mut state = state_with_scene();
+        state.probes.sync_scene(false, Some(10));
+        state.probes.requested = [true, false];
+        state.probes.sync_scene(false, Some(10));
+        assert!(state.probes.requested[0]);
+        state.probes.sync_scene(true, Some(12));
+        assert!(!state.probes.requested[0]);
+        state.probes.requested = [true, true];
+        state.probes.status[1].generation = 7;
+        state.probes.sync_scene(true, Some(13));
+        assert_eq!(state.probes.requested, [false, false]);
+        assert_eq!(state.probes.status[1].generation, 0);
+        state.scene_replaced();
+        assert!(state.probes.scene.is_none());
+    }
+
     fn state_with_scene() -> EditorState {
         let mut state = EditorState::new(None);
         state.scene = Some(EditorScene::new_untitled().unwrap());
@@ -1540,6 +1798,12 @@ settings = "/cameras/problem.camerasettings"
                 Some(VirtualPath::parse("/cameras/valid.camerasettings").unwrap()),
             )
         });
+        state.edit_scene(|scene| {
+            scene.edit_object("camera-a", None, |object| {
+                object.camera.as_mut().unwrap().far = Some(75.0);
+                Ok(())
+            })
+        });
         state.set_camera_anti_aliasing("camera-a", AntiAliasing::Taa);
 
         let settings = CameraSettings::parse(
@@ -1548,6 +1812,23 @@ settings = "/cameras/problem.camerasettings"
         )
         .unwrap();
         assert_eq!(settings.render.anti_aliasing, AntiAliasing::Taa);
+        assert_eq!(settings.projection.far, 250.0);
+        assert_eq!(
+            state
+                .camera_settings_for("camera-a")
+                .unwrap()
+                .projection
+                .far,
+            75.0
+        );
+        assert_eq!(
+            state
+                .camera_settings_for("camera-b")
+                .unwrap()
+                .projection
+                .far,
+            250.0
+        );
         assert_eq!(
             state
                 .camera_settings_for("camera-a")

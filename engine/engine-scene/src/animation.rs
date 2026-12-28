@@ -1,7 +1,7 @@
 //! Компонент `animator` сцены и запросы управления аниматором. Модуль хранит только схему:
 //! состояние проигрывания и загрузка клипов находятся в `engine-animation` и мосте runtime.
 
-use crate::document::{SceneError, SceneObject, require_asset_path, require_extension};
+use crate::document::{SceneError, SceneObject, require_asset_path};
 use crate::world::ObjectHandle;
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
@@ -259,7 +259,7 @@ pub(crate) fn validate_animator_fields(
     let mut clip_names = HashSet::new();
     for clip in &animator.clips {
         require_asset_path(source, id, asset_paths, clip, "клип")?;
-        require_extension(source, id, clip, "fbx", "клип анимации")?;
+        require_clip_extension(source, id, clip)?;
         let stem = clip_stem(clip);
         if !clip_names.insert(stem.to_ascii_lowercase()) {
             return Err(error(format!(
@@ -441,6 +441,33 @@ pub fn clip_stem(clip: &VirtualPath) -> &str {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or_default()
+}
+
+/// Клип читается из FBX или glTF; дерево анимаций не содержит.
+fn require_clip_extension(
+    source: &str,
+    object_id: &str,
+    clip: &VirtualPath,
+) -> Result<(), SceneError> {
+    let supported = Path::new(clip.as_str())
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["fbx", "gltf", "glb"]
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        });
+    if supported {
+        return Ok(());
+    }
+    Err(SceneError::new(
+        source,
+        Some(object_id),
+        format!(
+            "клип анимации /{} должен иметь расширение .fbx, .gltf или .glb",
+            clip.as_str()
+        ),
+    ))
 }
 
 fn is_identifier(value: &str) -> bool {
@@ -819,6 +846,19 @@ mod tests {
             let message = error_for(&fields);
             assert!(message.contains(expected), "{label}: {message}");
         }
+    }
+
+    #[test]
+    fn clips_accept_every_animated_model_format() {
+        let assets =
+            "[[assets]]\npath = \"/anims/walk.GLTF\"\n[[assets]]\npath = \"/anims/wave.glb\"\n";
+        let clips = "clips = [\"/anims/run.fbx\", \"/anims/walk.GLTF\", \"/anims/wave.glb\"]";
+        let document = parse(&format!("{assets}{}", source(clips))).unwrap();
+        let clips = &document.objects[1].animator.as_ref().unwrap().clips;
+        assert_eq!(clips.len(), 3);
+
+        let message = error_for("clips = [\"/anims/idle.png\"]");
+        assert!(message.contains(".gltf"), "{message}");
     }
 
     #[test]

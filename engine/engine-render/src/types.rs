@@ -18,6 +18,21 @@ pub struct Vertex {
     pub tangent: [f32; 4],
 }
 
+/// Данные ветра вершины дерева для [`Renderer::create_tree_mesh`], в пространстве модели.
+///
+/// Соприкасающиеся части дерева должны иметь в точке касания равный `bend`: лист — `bend`
+/// ветки у черешка, ветка — `bend` ствола у основания. Иначе на ветру они разойдутся.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TreeVertex {
+    /// Наибольшее смещение от изгиба ствола и ветки, метры (0 у корня).
+    pub bend: f32,
+    /// Наибольшее смещение от трепета листа, метры (0 у коры и у черешка).
+    pub flutter: f32,
+    /// Фаза трепета 0..1, одинаковая у вершин одного листа.
+    pub phase: f32,
+}
+
 /// Вершина 2D-оверлея, рисуемого поверх кадра в разрешении окна.
 ///
 /// `position` задаётся в физических пикселях от левого верхнего угла окна,
@@ -100,6 +115,10 @@ impl NormalMipChain {
     pub fn data(&self) -> &[u8] {
         &self.data
     }
+
+    pub(crate) fn into_data(self) -> Vec<u8> {
+        self.data
+    }
 }
 
 impl std::fmt::Debug for NormalMipChain {
@@ -122,6 +141,18 @@ pub enum AlphaMode {
     Mask { cutoff: f32 },
     /// Альфа смешивается с уже нарисованным цветом в порядке от дальнего к ближнему.
     Blend,
+}
+
+/// Поверхность встроенного шейдера деревьев.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TreeSurface {
+    /// Листья: нормаль одинакова с обеих сторон, мягкий диффуз и просвечивание.
+    /// `false` — кора: обычный Lit с ветром.
+    pub leaves: bool,
+    /// Выборка albedo ближайшим texel для пиксельных текстур.
+    pub pixelated: bool,
+    /// Сила просвечивания листа против света (0..=1); действует только у листьев.
+    pub translucency: f32,
 }
 
 /// Неизменяемые параметры материала, отсечение граней и необязательные текстуры.
@@ -161,6 +192,9 @@ pub struct Material {
     pub ripple_strength: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    /// Шейдер деревьев. Действует на меши [`Renderer::create_tree_mesh`], если `shader` не задан;
+    /// в остальных случаях материал рисуется как обычно.
+    pub tree: Option<TreeSurface>,
 }
 
 impl Default for Material {
@@ -190,26 +224,35 @@ impl Default for Material {
             ripple_strength: 0.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            tree: None,
         }
     }
 }
 
 /// Команда рисования меша.
 ///
-/// `model` переводит пространство модели в мировое и задаётся по столбцам.
+/// `model` переводит пространство модели в координаты кадра и задаётся по столбцам.
 /// `None` выбирает встроенный белый dielectric материал.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawCommand {
+    /// Receiver layer index (0..32).
+    pub layer: u8,
+    /// Объект с неизменным transform для запекания отражений.
+    pub is_static: bool,
     /// Per-instance Lit override: streamed each frame without rebuilding a GPU material.
     pub wetness: Option<f32>,
     pub ripple_strength: Option<f32>,
     pub mesh: MeshId,
     pub material: Option<MaterialId>,
     pub model: [[f32; 4]; 4],
-    /// Previous frame's world transform, or `None` to reuse `model`.
+    /// Точное мировое размещение для запекания отражений и листопада; `None` — его задаёт `model`.
+    pub position: Option<WorldPoint>,
+    /// Previous frame's transform in the coordinates of this frame, or `None` to reuse `model`.
     pub previous_model: Option<[[f32; 4]; 4]>,
     /// Selected mesh LOD; zero is the highest detail level.
     pub lod_level: u8,
+    /// Index stream within the mesh. Manual model switches always use stream zero.
+    pub mesh_lod: u8,
     /// Попадает ли меш в shadow map; на получение тени не влияет.
     pub casts_shadow: bool,
     /// Экземпляр skinning меша и палитра кадра; `None` для статического меша.
@@ -281,17 +324,42 @@ impl Default for DirectionalLight {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParticleEmitterId(pub(crate) usize);
 
-/// Эмиттер, который вид показывает в кадре.
+/// Часть модели, которую рисуют частицы: меш и его материал; `None` — материал по умолчанию.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ParticleEmitterFrame {
-    pub emitter: ParticleEmitterId,
-    /// Мировая матрица эмиттера (столбцы).
-    pub transform: [[f32; 4]; 4],
-    /// Рождение новых частиц; симуляция продолжается и при `false`.
-    pub emitting: bool,
+pub struct ParticleMeshPart {
+    pub mesh: MeshId,
+    pub material: Option<MaterialId>,
 }
 
-/// Camera matrices and world-space position for one rendered view.
+/// Модель частиц эмиттера `ParticleRenderMode::Mesh` в этом кадре.
+///
+/// Рисуются части с материалом Lit без альфа-смешивания, см. `Renderer::supports_particle_mesh`;
+/// остальные пропускаются. Skinned-меш рисуется в bind pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleMeshFrame {
+    pub parts: Vec<ParticleMeshPart>,
+    /// `false` скрывает частицы и их тени; симуляция продолжается.
+    pub visible: bool,
+    /// Как в [`DrawCommand`]: `None` наследует значение материала.
+    pub wetness: Option<f32>,
+    pub ripple_strength: Option<f32>,
+}
+
+/// Эмиттер, который вид показывает в кадре.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleEmitterFrame {
+    pub emitter: ParticleEmitterId,
+    /// Матрица эмиттера (столбцы). Место задаёт `position`, перенос матрицы не используется.
+    pub transform: [[f32; 4]; 4],
+    /// Точное мировое размещение: частицы живут в мире, а не в координатах вида.
+    pub position: WorldPoint,
+    /// Рождение новых частиц; симуляция продолжается и при `false`.
+    pub emitting: bool,
+    /// Модель частиц-мешей; у billboard-эмиттера не используется.
+    pub mesh: Option<ParticleMeshFrame>,
+}
+
+/// Camera matrices and position for one rendered view, relative to [`Frame::origin`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameCamera {
     /// World-to-view matrix, stored by columns. Clustering visible local lights
@@ -312,6 +380,29 @@ pub struct FrameEnvironment {
     pub skybox: bool,
 }
 
+/// Состояние последнего запекания конкретного вида.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProbeStatus {
+    pub generation: u64,
+    pub ready: usize,
+    pub omitted: usize,
+    pub stale: bool,
+    pub error: Option<String>,
+}
+
+/// CPU-описание с точным мировым центром. Ключ действует в пределах поколения сцены.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionProbe {
+    pub scene: u64,
+    pub key: u64,
+    pub center: WorldPoint,
+    /// Нормированные оси по столбцам.
+    pub axes: [[f32; 3]; 3],
+    pub half_extents: [f32; 3],
+    pub sphere: bool,
+    pub blend_distance: f32,
+}
+
 /// Описание кадра для [`Renderer::render_frame`].
 ///
 /// `camera` contains view and projection matrices with Y-up and Vulkan depth `[0, 1]`.
@@ -326,6 +417,9 @@ pub struct FrameEnvironment {
 /// `view` задаёт render scale, экспозицию, tonemapper и сглаживание.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
+    /// Точка отсчёта всех матриц и позиций `f32` кадра: камеры, моделей, света, теней, тумана,
+    /// декалей. Поля [`WorldPoint`] от неё не зависят.
+    pub origin: ViewOrigin,
     /// Elapsed scene time in seconds, used to animate surface effects. Use zero for stills.
     pub scene_time: f64,
     /// Global scene wind.
@@ -336,6 +430,9 @@ pub struct Frame<'a> {
     pub shadow_cascades: &'a [[[f32; 4]; 4]],
     pub light: DirectionalLight,
     pub lights: &'a [LocalLight],
+    /// Точные размещения `lights` в том же порядке для запекания отражений. Пустой срез — места
+    /// из `lights`.
+    pub light_positions: &'a [WorldPoint],
     /// Sparse point and spot shadow requests. Each entry refers to the same
     /// index in `lights`; omitted entries render that light without a shadow.
     pub local_light_shadows: &'a [LocalLightShadow],
@@ -357,6 +454,21 @@ pub struct Frame<'a> {
     pub terrains: &'a [TerrainFrame],
     /// Объёмы тумана вида; рисуются только при `DebugView::Lit`, ближайшие `MAX_FOG_VOLUMES`.
     pub fog_volumes: &'a [FogVolume],
+    /// Active projectors in stable compositing order, including off-camera bake inputs.
+    pub decals: &'a [Decal],
+    /// Ленты вида: полосы вдоль сплайнов и следы.
+    pub ribbons: RibbonFrame<'a>,
+    pub reflection_probes: &'a [ReflectionProbe],
+    /// Статические меши для запекания: уровень детализации выбран от центра зонда, а не камеры.
+    /// Нужны, пока [`Renderer::probe_bake_pending`]; `None` — запекание берёт `draws`.
+    pub probe_draws: Option<&'a [ProbeDraw]>,
+}
+
+/// Меш, который видит зонд `probe` ([`ReflectionProbe::key`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeDraw {
+    pub probe: u64,
+    pub draw: DrawCommand,
 }
 
 /// Настройки масштабирования и обработки цвета одного вида.

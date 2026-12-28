@@ -54,11 +54,11 @@ pub fn can_copy(state: &EditorState) -> bool {
 }
 
 pub fn can_cut(state: &EditorState) -> bool {
-    !state.is_playing() && can_copy(state)
+    !state.is_playing() && !state.asset_preview() && can_copy(state)
 }
 
 fn can_edit(state: &EditorState) -> bool {
-    !state.is_playing() && state.scene.is_some() && scene_is_target(state)
+    !state.is_playing() && !state.asset_preview() && state.scene.is_some() && scene_is_target(state)
 }
 
 /// Доступность пункта Paste по последней проверке буфера.

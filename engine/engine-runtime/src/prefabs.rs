@@ -11,19 +11,21 @@ use crate::module_host::ModuleHost;
 use crate::pipeline::ScriptControl;
 use crate::scene::{
     MaterialTextureSource, NormalChains, ObjectModel, ParticleSource, PreparedMaterialAssets,
-    ResolvedMaterial, available_height, load_prefab_template, model_geometry, normal_texture_role,
-    prepare_template, resolve_material, resolve_material_asset,
+    ResolvedMaterial, available_height, empty_model, load_prefab_template, model_geometry,
+    normal_texture_role, prepare_template, resolve_material, resolve_material_asset,
+    template_ribbon_paths,
 };
-use engine_assets::{Assets, Model, ModelMaterial, TextureData};
+use engine_assets::{Assets, Model, ModelMaterial, ModelMesh, TextureData};
 use engine_files::VirtualPath;
 use engine_physics::ModelGeometry;
 use engine_render::{
     MaterialId, MeshId, NormalMipChain, ParticleEmitterDesc, RenderError, Renderer, ShaderId,
-    SurfaceShaderSource, TextureColorSpace, TextureId, TextureRole, Vertex,
+    SurfaceShaderSource, TextureColorSpace, TextureId, TextureRole,
 };
 use engine_resources::ResourceHandle;
 use engine_scene::ObjectHandle;
 use engine_scene::{MIX_SNAPSHOT_EXTENSION, PrefabTemplate, SoundEventCatalog};
+use engine_scene_render::create_model_mesh;
 use flume::{Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -85,6 +87,7 @@ pub(crate) struct LoadedPrefab {
     pub levels: Vec<Option<ObjectModel>>,
     /// Эмиттеры объектов шаблона; элемент `i` относится к объекту `i`.
     pub particles: Vec<Option<ParticleSource>>,
+    pub decals: Vec<(usize, crate::scene::DecalSource)>,
 }
 
 /// Запросы к render thread, кроме управления окном.
@@ -151,6 +154,9 @@ pub(crate) enum ParticleRequest {
     Destroy(Vec<ObjectHandle>),
 }
 
+/// Материалы лент по объектам шаблона в порядке [`crate::scene::RibbonPaths`].
+type RibbonTemplates<Mt> = Vec<Option<[Option<Mt>; 2]>>;
+
 /// Готовый префаб: GPU-уровни шаблона по объектам и CPU-часть.
 #[derive(Debug)]
 pub(crate) struct PrefabReadyOf<M, Mt> {
@@ -159,6 +165,9 @@ pub(crate) struct PrefabReadyOf<M, Mt> {
     pub gpu: Vec<Vec<Vec<(M, Mt)>>>,
     /// Описания эмиттеров по объектам шаблона; их текстуры живут, пока токен не освобождён.
     pub particles: Vec<Option<ParticleEmitterDesc>>,
+    pub decals: Vec<(usize, engine_scene_render::DecalMaterial)>,
+    /// Материалы лент по объектам шаблона; пусто, если таких лент нет.
+    pub ribbons: RibbonTemplates<Mt>,
     pub cpu: PrefabCpu,
 }
 
@@ -199,16 +208,16 @@ pub(crate) trait GpuResources {
     type Material: Copy + Eq + Hash + Debug;
     type Shader: Copy + Eq + Hash + Debug;
 
-    fn create_mesh(
-        &mut self,
-        vertices: &[Vertex],
-        indices: &[u32],
-    ) -> Result<Self::Mesh, RenderError>;
+    fn create_mesh(&mut self, mesh: &ModelMesh) -> Result<Self::Mesh, RenderError>;
     fn create_texture(
         &mut self,
         texture: &TextureData,
         color_space: TextureColorSpace,
         role: TextureRole,
+    ) -> Result<Self::Texture, RenderError>;
+    fn create_lit(
+        &mut self,
+        t: &engine_assets::lit::LitTexture,
     ) -> Result<Self::Texture, RenderError>;
     /// Normal map из mip-цепочки, построенной при подготовке префаба.
     fn create_texture_from_chain(
@@ -238,8 +247,8 @@ impl GpuResources for Renderer {
     type Material = MaterialId;
     type Shader = ShaderId;
 
-    fn create_mesh(&mut self, vertices: &[Vertex], indices: &[u32]) -> Result<MeshId, RenderError> {
-        Renderer::create_mesh(self, vertices, indices)
+    fn create_mesh(&mut self, mesh: &ModelMesh) -> Result<MeshId, RenderError> {
+        create_model_mesh(self, mesh)
     }
 
     fn create_texture(
@@ -258,6 +267,12 @@ impl GpuResources for Renderer {
         )
     }
 
+    fn create_lit(
+        &mut self,
+        t: &engine_assets::lit::LitTexture,
+    ) -> Result<Self::Texture, RenderError> {
+        self.create_lit_texture(t)
+    }
     fn create_texture_from_chain(
         &mut self,
         chain: &NormalMipChain,
@@ -299,6 +314,7 @@ impl GpuResources for Renderer {
                 ripple_strength: resolved.ripple_strength,
                 normal_scale: resolved.normal_scale,
                 occlusion_strength: resolved.occlusion_strength,
+                tree: resolved.tree,
             },
         )
     }
@@ -330,6 +346,7 @@ impl GpuResources for Renderer {
 /// Ключ GPU-текстуры: текстура модели по индексу или текстура сцены по пути.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum TextureKey {
+    Cooked([u8; 32]),
     Model {
         model: String,
         index: usize,
@@ -387,6 +404,12 @@ enum UploadStep {
         level: usize,
         mesh: usize,
     },
+    /// Материал ленты объекта; `slot` — место в [`crate::scene::RibbonPaths`].
+    Ribbon {
+        object: usize,
+        slot: usize,
+        path: String,
+    },
 }
 
 /// Пары «меш и материал», которые рисуют один уровень объекта.
@@ -399,6 +422,7 @@ struct UploadJob<G: GpuResources> {
     /// уже завершены, поэтому частично загруженная модель никому не отдаётся.
     steps: Option<VecDeque<UploadStep>>,
     overrides: HashMap<(usize, usize), Draws<G>>,
+    ribbons: RibbonTemplates<G::Material>,
 }
 
 /// GPU-учёт тяжёлых префабов: очередь заданий, модели, текстуры и токены.
@@ -446,6 +470,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             token: TokenGpu::default(),
             steps: None,
             overrides: HashMap::new(),
+            ribbons: Vec::new(),
         });
         None
     }
@@ -568,6 +593,16 @@ impl<G: GpuResources> PrefabGpu<G> {
                 }));
             }
         }
+        let ribbons = template_ribbon_paths(&prefab.cpu.template);
+        job.ribbons = ribbons
+            .iter()
+            .map(|paths| paths.as_ref().map(|_| [None; 2]))
+            .collect();
+        for (object, paths) in ribbons.into_iter().enumerate() {
+            for (slot, path) in paths.into_iter().flatten().enumerate() {
+                steps.extend(path.map(|path| UploadStep::Ribbon { object, slot, path }));
+            }
+        }
         Ok(steps)
     }
 
@@ -589,8 +624,7 @@ impl<G: GpuResources> PrefabGpu<G> {
                             "CPU-модель отсутствует в таблице подготовленных ресурсов",
                         ))?;
                 let mesh = &model_cpu.meshes[index];
-                let vertices = gpu_vertices(mesh);
-                let mesh_id = gpu.create_mesh(&vertices, &mesh.indices)?;
+                let mesh_id = gpu.create_mesh(mesh)?;
                 let resolved = resolve_material(&mesh.material, None, None);
                 let sources = TextureSources {
                     model_path: &model,
@@ -709,6 +743,46 @@ impl<G: GpuResources> PrefabGpu<G> {
                 }
                 Ok(())
             }
+            UploadStep::Ribbon { object, slot, path } => {
+                let material = self.ribbon_material(gpu, &job.prefab, &mut job.token, &path)?;
+                if let Some(Some(materials)) = job.ribbons.get_mut(object) {
+                    materials[slot] = Some(material);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Материал ленты по `.rvemat`: ошибка файла даёт материал ошибки, как у слота меша.
+    fn ribbon_material(
+        &mut self,
+        gpu: &mut G,
+        prefab: &LoadedPrefab,
+        token: &mut TokenGpu<G>,
+        path: &str,
+    ) -> Result<G::Material, RenderError> {
+        let model = empty_model();
+        let sources = TextureSources {
+            model_path: "",
+            model: &model,
+            scene: &prefab.material_assets.textures,
+            chains: &prefab.material_assets.normal_chains,
+        };
+        let mut keys = Vec::new();
+        let built = resolve_prefab_material(prefab, path, &ModelMaterial::default(), None, None)
+            .map_err(RenderError::InvalidMaterial)
+            .and_then(|resolved| self.build_material(gpu, &resolved, &sources, token, &mut keys));
+        match built {
+            Ok(material) => {
+                token.materials.push(material);
+                token.textures.extend(keys);
+                Ok(material)
+            }
+            Err(error) => {
+                self.release_keys(gpu, &keys);
+                log::error!("[material] /{path}: {error}; используется материал ошибки");
+                self.error_material(gpu, token)
+            }
         }
     }
 
@@ -726,6 +800,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             base_color: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::LitMap::Base),
                 resolved.base_color_texture.as_ref(),
                 TextureColorSpace::Srgb,
                 TextureRole::Color,
@@ -734,6 +809,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             metallic_roughness: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::LitMap::MetallicRoughness),
                 resolved.metallic_roughness_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -742,6 +818,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             normal: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::LitMap::Normal),
                 resolved.normal_texture.as_ref(),
                 TextureColorSpace::Linear,
                 normal_texture_role(resolved),
@@ -750,6 +827,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             emissive: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::LitMap::Emissive),
                 resolved.emissive_texture.as_ref(),
                 TextureColorSpace::Srgb,
                 TextureRole::Color,
@@ -758,6 +836,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             occlusion: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::LitMap::Occlusion),
                 resolved.occlusion_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -766,6 +845,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             roughness: self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 resolved.roughness_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -774,6 +854,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             metallic: self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 resolved.metallic_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -782,6 +863,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             height: self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 available_height(resolved.height_texture.as_ref(), |path| {
                     sources.scene.contains_key(path)
                 }),
@@ -796,6 +878,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             user_textures[slot] = self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 Some(&MaterialTextureSource::Scene(source.path.clone())),
                 source.color_space,
                 TextureRole::Color,
@@ -888,10 +971,12 @@ impl<G: GpuResources> PrefabGpu<G> {
         Ok(material)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn acquire_slot(
         &mut self,
         gpu: &mut G,
         sources: &TextureSources<'_>,
+        map: Option<engine_assets::lit::LitMap>,
         source: Option<&MaterialTextureSource>,
         color_space: TextureColorSpace,
         role: TextureRole,
@@ -900,7 +985,23 @@ impl<G: GpuResources> PrefabGpu<G> {
         let Some(source) = source else {
             return Ok(None);
         };
+        if let Some((hash, t)) = sources.chains.cooked.get(sources.model_path, source, map) {
+            let key = TextureKey::Cooked(hash);
+            let shared = match self.textures.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(v) => v.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => v.insert(SharedTexture {
+                    id: gpu.create_lit(t)?,
+                    refs: 0,
+                }),
+            };
+            shared.refs += 1;
+            keys.push(key);
+            return Ok(Some(shared.id));
+        }
         let (key, data) = match source {
+            MaterialTextureSource::Cooked(_) => {
+                return Err(RenderError::InvalidState("missing cooked Lit texture"));
+            }
             MaterialTextureSource::Model(index) => {
                 let data = sources.model.textures.get(*index).ok_or_else(|| {
                     RenderError::InvalidTexture(format!(
@@ -957,6 +1058,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             prefab,
             token,
             mut overrides,
+            ribbons,
             ..
         } = job;
         let mut gpu_objects = Vec::with_capacity(prefab.levels.len());
@@ -995,6 +1097,8 @@ impl<G: GpuResources> PrefabGpu<G> {
             token: token_key,
             gpu: gpu_objects,
             particles: Vec::new(),
+            decals: Vec::new(),
+            ribbons,
             cpu,
         }))
     }
@@ -1115,19 +1219,6 @@ struct TextureSources<'a> {
     chains: &'a NormalChains,
 }
 
-fn gpu_vertices(mesh: &engine_assets::ModelMesh) -> Vec<Vertex> {
-    mesh.vertices
-        .iter()
-        .map(|vertex| Vertex {
-            position: vertex.position,
-            normal: vertex.normal,
-            uv: vertex.uv,
-            color: [1.0; 3],
-            tangent: vertex.tangent,
-        })
-        .collect()
-}
-
 fn report(result: Result<(), RenderError>) {
     if let Err(error) = result {
         log::warn!("освобождение GPU-ресурса префаба: {error}");
@@ -1174,6 +1265,9 @@ pub(crate) fn load_prefab(
     template
         .check_spawnable()
         .map_err(|error| LoadError::Failed(error.to_string()))?;
+    if let Some(warning) = template.precision_warning() {
+        log::warn!("[scene] {warning}");
+    }
     let sound_events = load_prefab_sound_events(resources, &template, &interrupted)?;
     let assets = Assets::with_resources(resources.clone());
     let prepared = prepare_template(
@@ -1209,6 +1303,7 @@ pub(crate) fn load_prefab(
         }),
         levels: prepared.levels,
         particles: prepared.particles,
+        decals: prepared.decals,
     })
 }
 
@@ -1526,6 +1621,7 @@ mod tests {
         materials_created: usize,
         texture_roles: Vec<TextureRole>,
         chains_created: usize,
+        cooked: usize,
         /// Карты roughness и metallic каждого созданного материала.
         lit_maps: Vec<(Option<u32>, Option<u32>)>,
         height_maps: Vec<(Option<u32>, f32, f32)>,
@@ -1546,7 +1642,7 @@ mod tests {
         type Material = u32;
         type Shader = u32;
 
-        fn create_mesh(&mut self, _: &[Vertex], _: &[u32]) -> Result<u32, RenderError> {
+        fn create_mesh(&mut self, _: &ModelMesh) -> Result<u32, RenderError> {
             self.created += 1;
             Ok(self.id())
         }
@@ -1563,6 +1659,11 @@ mod tests {
             Ok(self.id())
         }
 
+        fn create_lit(&mut self, _: &engine_assets::lit::LitTexture) -> Result<u32, RenderError> {
+            self.created += 1;
+            self.cooked += 1;
+            Ok(self.id())
+        }
         fn create_texture_from_chain(&mut self, _: &NormalMipChain) -> Result<u32, RenderError> {
             self.created += 1;
             self.chains_created += 1;
@@ -1632,6 +1733,7 @@ mod tests {
     /// Модель с `meshes` мешами; у каждого меша материал со ссылкой на текстуру модели.
     fn model(meshes: usize) -> Model {
         Model {
+            lods: Vec::new(),
             meshes: (0..meshes)
                 .map(|_| ModelMesh {
                     vertices: vec![
@@ -1645,7 +1747,9 @@ mod tests {
                     ],
                     indices: vec![0, 1, 2],
                     skin: None,
+                    tree: None,
                     material: ModelMaterial {
+                        lit_slots: [None; 5],
                         base_color: [1.0; 3],
                         metallic: 0.0,
                         roughness: 1.0,
@@ -1660,6 +1764,7 @@ mod tests {
                         occlusion_texture: None,
                         normal_scale: 1.0,
                         occlusion_strength: 1.0,
+                        tree: None,
                     },
                 })
                 .collect(),
@@ -1681,10 +1786,13 @@ mod tests {
         })
         .unwrap();
         let levels = vec![Some(ObjectModel {
+            lod_thresholds: Vec::new(),
+            leaf_collision_levels: Vec::new(),
             levels: models
                 .iter()
                 .map(|(path, _)| ((*path).to_owned(), overridden.then(|| "tex.png".to_owned())))
                 .collect(),
+            sphere: None,
             material: None,
             material_slots: Vec::new(),
             animated: false,
@@ -1725,6 +1833,7 @@ mod tests {
             }),
             levels,
             particles: Vec::new(),
+            decals: Vec::new(),
         }
     }
 
@@ -1863,6 +1972,43 @@ mod tests {
     }
 
     #[test]
+    fn ribbon_materials_are_uploaded_per_object_and_released_with_the_prefab() {
+        const TEXT: &str = "[[assets]]\npath = \"/materials/road.rvemat\"\n[[assets]]\npath = \"/materials/arc.rvemat\"\n[[objects]]\nid = \"root\"\n[[objects]]\nid = \"road\"\nparent = \"root\"\n[objects.spline]\npoints = [{ position = [0, 0, 0] }, { position = [1, 0, 0] }]\n[objects.spline_mesh]\nmaterial = \"/materials/road.rvemat\"\n[objects.trail_renderer]\nmaterial = \"/materials/arc.rvemat\"\n";
+        for fail in [false, true] {
+            let mut gpu = FakeGpu::default();
+            let mut state = PrefabGpu::default();
+            let load = token("prefabs/ribbons.rveprefab", 1);
+            let mut loaded = prefab(load.clone(), &[], false);
+            loaded.cpu.template = Arc::new(template_from(TEXT));
+            let broken = Err("разбор материала завершился ошибкой".to_owned());
+            let assets = &mut Arc::get_mut(&mut loaded.material_assets)
+                .unwrap()
+                .material_assets;
+            for path in ["materials/road.rvemat", "materials/arc.rvemat"] {
+                let asset = if fail {
+                    broken.clone()
+                } else {
+                    Ok(engine_scene::MaterialAsset::default())
+                };
+                assets.insert(path.to_owned(), asset);
+            }
+            state.submit(loaded);
+
+            let replies = run_to_completion(&mut state, &mut gpu);
+            let [PrefabReplyOf::Ready(ready)] = replies.as_slice() else {
+                panic!("материал ленты не должен прерывать загрузку префаба");
+            };
+            let [None, Some([Some(road), Some(arc)])] = ready.ribbons.as_slice() else {
+                panic!("материалы лежат у своего объекта: {:?}", ready.ribbons);
+            };
+            assert_eq!(road == arc, fail, "материал ошибки общий, обычные — свои");
+            assert!(gpu.live.contains(road) && gpu.live.contains(arc));
+            state.release(&mut gpu, &load);
+            assert!(gpu.live.is_empty(), "материалы лент освобождены");
+        }
+    }
+
+    #[test]
     fn lit_material_slot_uploads_separate_roughness_and_metallic_maps() {
         let mut gpu = FakeGpu::default();
         let mut state = PrefabGpu::default();
@@ -1969,6 +2115,45 @@ mod tests {
         assert!(gpu.live.is_empty());
     }
 
+    #[test]
+    fn cooked_maps_survive_retry_and_release_without_rgba() {
+        use engine_assets::lit::{LitMap, LitTexture};
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        for generation in 1..=2 {
+            let mut m = model(1);
+            m.textures.clear();
+            let mat = &mut m.meshes[0].material;
+            mat.base_color_texture = None;
+            mat.lit_slots[1] = Some(0);
+            mat.lit_slots[4] = Some(1);
+            let load = token("prefabs/maps.rveprefab", generation);
+            let mut loaded = prefab(load.clone(), &[("m.fbx", m)], false);
+            let c = &mut Arc::get_mut(&mut loaded.material_assets)
+                .unwrap()
+                .normal_chains
+                .cooked;
+            for (i, map) in [LitMap::MetallicRoughness, LitMap::Occlusion]
+                .into_iter()
+                .enumerate()
+            {
+                c.insert_test_model(
+                    "m.fbx",
+                    i,
+                    LitTexture::new(map, 1, 1, vec![0; map.block()]).unwrap(),
+                );
+            }
+            state.submit(loaded);
+            assert!(matches!(
+                run_to_completion(&mut state, &mut gpu).as_slice(),
+                [PrefabReplyOf::Ready(_)]
+            ));
+            state.release(&mut gpu, &load);
+            assert!(gpu.live.is_empty());
+        }
+        assert_eq!(gpu.cooked, 4);
+        assert!(gpu.texture_roles.is_empty());
+    }
     #[test]
     fn one_png_in_normal_and_metallic_roughness_slots_makes_two_textures() {
         let mut gpu = FakeGpu::default();

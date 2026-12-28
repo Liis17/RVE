@@ -26,6 +26,8 @@ pub(crate) fn resource_reply(prefab: LoadedPrefab) -> PrefabReply {
         token,
         gpu: Vec::new(),
         particles: Vec::new(),
+        decals: Vec::new(),
+        ribbons: Vec::new(),
         cpu,
     }))
 }
@@ -142,6 +144,7 @@ mod tests {
             material_assets: Arc::new(PreparedMaterialAssets::default()),
             levels: Vec::new(),
             particles: Vec::new(),
+            decals: Vec::new(),
         }
     }
 

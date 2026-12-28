@@ -1,8 +1,10 @@
 use crate::actions::{ActionFrame, ActionMutation, ActionValue};
-use crate::component_writes::{ComponentWrites, MAX_PARTICLE_COMMANDS_PER_CALL};
+use crate::component_writes::{
+    ComponentWrites, MAX_PARTICLE_COMMANDS_PER_CALL, MAX_TRAIL_COMMANDS_PER_CALL,
+};
 use crate::lifecycle::{
-    DestroyRequest, Lifecycle, ObjectState, PrefabKind, PrefabRequest, PrefabStatus, SpawnArgs,
-    SpawnRequest, check_spawn_request, prefab_display, prefab_key,
+    DestroyRequest, JointRequest, Lifecycle, ObjectState, PrefabKind, PrefabRequest, PrefabStatus,
+    SpawnArgs, SpawnRequest, check_spawn_request, joint_state, prefab_display, prefab_key,
 };
 use crate::lite::EventQueue;
 use crate::net::{MAX_NET_REQUESTS_PER_FRAME, NetObjectState, NetScriptState, networked_template};
@@ -19,21 +21,24 @@ use crate::types::{
 };
 use crate::ui::{UiJournal, UiScriptState};
 use engine_physics::{
-    BodyDesc, BodyHandle, BodyKind, CharacterHit, CharacterMoveResult, ColliderDesc,
-    PhysicsCommand, Pose, PrimitiveShape, QueryFilter, QueryHit, QueryOverrides, Ray, Shape,
-    character_controller_scaled, object_world_transform, primitive_collider_shape,
+    BodyDesc, BodyHandle, BodyKind, CharacterHit, CharacterMoveResult, ColliderDesc, ExactPose,
+    ExactPosition, ExactRay, GeometryError, PhysicsCommand, PrimitiveShape, QueryFilter, QueryHit,
+    QueryOverrides, Ray, Shape, character_controller_scaled, object_world_transform,
+    primitive_collider_shape,
 };
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
     AnimationMatch, AnimationRequest, AudioRequest, AudioSourceComponent, CameraSettings,
     CharacterControllerComponent, ColliderComponent, ColliderShape, ComponentKind,
-    DirectionalLightComponent, LAYER_COUNT, LocalTransform, MAX_MESSAGE_DEPTH,
-    MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS, NetMode, NetRequest,
-    NetTarget, ObjectEdit, ObjectHandle, ParamValue, PeerId, PointLightComponent,
-    PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SERVER_PEER_ID,
-    SpotLightComponent, World,
+    DirectionalLightComponent, JointComponent, LAYER_COUNT, LocalPose, LocalTransform, LodMode,
+    MAX_MESSAGE_DEPTH, MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS,
+    MAX_SPLINE_POINTS, NetMode, NetRequest, NetTarget, ObjectEdit, ObjectHandle, ParamValue,
+    PeerId, PointLightComponent, PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent,
+    RigidBodyKind, SERVER_PEER_ID, SplineComponent, SplineError, SplinePoint, SplineSample,
+    SpotLightComponent, TrailCommand, TrailSource, World, joint_problem, spline_mesh_problem,
+    spline_problem, trail_problem,
 };
-use glam::{EulerRot, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use mlua::{Function, Thread};
 
 /// Состояние одного слота экранного шейдера камеры в очереди транзакции.
@@ -311,6 +316,53 @@ pub(crate) enum QueueMessageError {
     InvalidValue,
 }
 
+/// Правка одной точки сплайна; индексы с нуля.
+#[derive(Clone, Copy)]
+pub(crate) enum SplinePointEdit {
+    /// Индекс, равный числу точек, добавляет точку в конец.
+    Insert(usize, SplinePoint),
+    Set(usize, SplinePoint),
+    Remove(usize),
+}
+
+/// Поля `spline_mesh`, которые меняет скрипт.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SplineMeshValues {
+    pub(crate) visible: bool,
+    pub(crate) width: f32,
+    pub(crate) color: [f32; 4],
+}
+
+/// Поля `trail_renderer`, которые меняет скрипт.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrailValues {
+    pub(crate) emitting: bool,
+    pub(crate) width: f32,
+    pub(crate) lifetime: f32,
+    pub(crate) fade_time: f32,
+    pub(crate) color: [f32; 4],
+}
+
+/// Место на кривой: доля `0..1` или метры от начала.
+#[derive(Clone, Copy)]
+pub(crate) enum SplineParameter {
+    T(f32),
+    Distance(f32),
+}
+
+pub(crate) fn query_ray(
+    origin: ExactPosition,
+    direction: Vec3,
+    max_distance: f32,
+) -> Result<ExactRay, GeometryError> {
+    let ray = Ray::new(Vec3::ZERO, direction, max_distance)?;
+    Ok(ExactRay {
+        origin,
+        direction: ray.direction,
+        max_distance,
+    })
+}
+
 /// Scratch state reused for each Lua or ABI lifecycle call.
 ///
 /// `world` is read during a callback and only borrowed mutably again after it returns. Lua keeps
@@ -318,10 +370,12 @@ pub(crate) enum QueueMessageError {
 /// this transaction is committed or discarded.
 pub(crate) struct ScriptTransaction {
     world: *const World,
+    pub(crate) contact_point64: Option<[f64; 3]>,
     pub(crate) self_object: Option<ObjectHandle>,
     writable: bool,
     source: String,
-    pending_transforms: HashMap<ObjectHandle, LocalTransform>,
+    /// Отложенные позы. Неизменённая ось сохраняет точную позицию предыдущей записи этого вызова.
+    pending_transforms: HashMap<ObjectHandle, LocalPose>,
     pending_camera_settings: HashMap<ObjectHandle, CameraSettings>,
     pending_post_process: HashMap<ObjectHandle, PostProcessSettings>,
     /// Состояние экранных шейдеров камер по (объект, слот); применяется на commit.
@@ -348,6 +402,10 @@ pub(crate) struct ScriptTransaction {
     pending_colliders: HashMap<ObjectHandle, ColliderComponent>,
     pending_rigid_bodies: HashMap<ObjectHandle, RigidBodyComponent>,
     pending_controllers: HashMap<ObjectHandle, CharacterControllerComponent>,
+    /// Соединения живых объектов; `None` удаляет соединение.
+    pending_joints: HashMap<ObjectHandle, Option<JointComponent>>,
+    /// Соединения с объектами, которые ещё не созданы; переходят в [`Lifecycle`] при коммите.
+    pending_joint_requests: Vec<JointRequest>,
     /// Изменения привязок физики (тип тела, контроллер), которые применяются после коммита.
     pending_bindings: HashMap<ObjectHandle, BindingUpdate>,
     pending_vertical: HashMap<ObjectHandle, f32>,
@@ -802,6 +860,7 @@ impl Default for ScriptTransaction {
     fn default() -> Self {
         Self {
             world: std::ptr::null(),
+            contact_point64: None,
             self_object: None,
             writable: false,
             source: String::new(),
@@ -830,6 +889,8 @@ impl Default for ScriptTransaction {
             pending_colliders: HashMap::new(),
             pending_rigid_bodies: HashMap::new(),
             pending_controllers: HashMap::new(),
+            pending_joints: HashMap::new(),
+            pending_joint_requests: Vec::new(),
             pending_bindings: HashMap::new(),
             pending_vertical: HashMap::new(),
             pending_action_mutations: Vec::with_capacity(2),
@@ -1111,6 +1172,7 @@ impl ScriptTransaction {
 
     pub(crate) fn begin(&mut self, init: ScriptTransactionInit<'_>) {
         self.world = init.world;
+        self.contact_point64 = None;
         self.self_object = init.self_object;
         self.writable = init.writable;
         self.action_frame = Some(init.actions);
@@ -1255,7 +1317,7 @@ impl ScriptTransaction {
             }
             if params
                 .position
-                .is_some_and(|position| !position.iter().all(|axis| axis.is_finite()))
+                .is_some_and(|position| !position.is_finite())
             {
                 return Err("clip position must be finite".to_owned());
             }
@@ -1608,7 +1670,7 @@ impl ScriptTransaction {
 
     pub(crate) fn physics_raycast(
         &self,
-        ray: Ray,
+        ray: ExactRay,
         include_triggers: bool,
         ignore: Option<ObjectHandle>,
     ) -> Result<Option<QueryHit>, String> {
@@ -1638,7 +1700,7 @@ impl ScriptTransaction {
         overrides = merge_enabled_overrides(overrides);
         snapshot
             .raycast_with_enabled_overrides(
-                &ray,
+                ray,
                 QueryFilter {
                     ignore: self_controller,
                     include_triggers,
@@ -1756,13 +1818,16 @@ impl ScriptTransaction {
             .and_then(|update| update.controller)
             .or(binding.character_controller)
             .ok_or_else(|| "object does not have a character controller".to_owned())?;
-        let mut transform = self
-            .local_transform(object)
+        let local = self
+            .pending_pose(object)
             .ok_or_else(|| "character object no longer exists".to_owned())?;
-        let rotation = Vec3::from_array(transform.rotation) * (std::f32::consts::PI / 180.0);
+        let rotation = local.transform().rotation_deg * (std::f32::consts::PI / 180.0);
         let rotation = Quat::from_euler(EulerRot::YXZ, rotation.y, rotation.x, rotation.z);
-        let pose = Pose::new(Vec3::from_array(transform.position), rotation)
-            .map_err(|error| error.to_string())?;
+        let position = local
+            .position()
+            .exact()
+            .ok_or_else(|| GeometryError::OutsideWorld.to_string())?;
+        let pose = ExactPose::new(position, rotation).map_err(|error| error.to_string())?;
         let (snapshot, mut overrides) = {
             let physics = self.physics.borrow();
             let snapshot = physics.shared_snapshot()?;
@@ -1785,8 +1850,11 @@ impl ScriptTransaction {
                 &overrides,
             )
             .map_err(|error| error.to_string())?;
-        transform.position = (Vec3::from_array(transform.position) + result.translation).to_array();
-        if !self.set_local_transform(object, transform) {
+        // Точная позиция меняется только на пройденный путь: привычные `f32` далеко округляются.
+        let position = position
+            .translated(result.translation.as_dvec3().to_array())
+            .ok_or_else(|| GeometryError::OutsideWorld.to_string())?;
+        if !self.stage_pose(object, local.with_position(position.into())) {
             return Err("could not stage character transform".to_owned());
         }
         self.pending_grounded.insert(object, result.grounded);
@@ -1919,6 +1987,7 @@ impl ScriptTransaction {
             desc.mass = rigid.mass;
             desc.linear_damping = rigid.linear_damping;
             desc.angular_damping = rigid.angular_damping;
+            desc.ccd = rigid.ccd;
             desc.gravity_scale = rigid.gravity_scale;
             desc.lock_rotation = rigid.lock_rotation;
         }
@@ -1929,6 +1998,8 @@ impl ScriptTransaction {
         self.pending_colliders.clear();
         self.pending_rigid_bodies.clear();
         self.pending_controllers.clear();
+        self.pending_joints.clear();
+        self.pending_joint_requests.clear();
         self.pending_bindings.clear();
         self.pending_vertical.clear();
     }
@@ -1936,7 +2007,8 @@ impl ScriptTransaction {
     fn has_component_writes(&self) -> bool {
         !(self.pending_colliders.is_empty()
             && self.pending_rigid_bodies.is_empty()
-            && self.pending_controllers.is_empty())
+            && self.pending_controllers.is_empty()
+            && self.pending_joints.is_empty())
     }
 
     /// Коллайдер с учётом заявок этого вызова.
@@ -2059,6 +2131,17 @@ impl ScriptTransaction {
         if let Ok(collider) = self.collider_component(object) {
             self.validate_body_candidate(object, &collider, Some(component))?;
         }
+        // Только уход из dynamic может оставить соединение без подвижного тела.
+        if component.kind != RigidBodyKind::Dynamic
+            && self.rigid_body_component(object)?.kind == RigidBodyKind::Dynamic
+        {
+            let mut kinds = self.pending_body_kinds();
+            kinds.insert(object, component.kind);
+            let world = self.world().ok_or("rigid body changes need a live world")?;
+            world
+                .check_joints(&self.pending_joints, &kinds)
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(binding) = binding {
             self.pending_physics_commands
                 .push(PhysicsCommand::SetBodyProperties {
@@ -2067,12 +2150,121 @@ impl ScriptTransaction {
                     mass: component.mass,
                     linear_damping: component.linear_damping,
                     angular_damping: component.angular_damping,
+                    ccd: component.ccd,
                     gravity_scale: component.gravity_scale,
                     lock_rotation: component.lock_rotation,
                 });
             self.pending_bindings.entry(object).or_default().kind = Some(kind);
         }
         self.pending_rigid_bodies.insert(object, component);
+        Ok(())
+    }
+
+    fn pending_body_kinds(&self) -> HashMap<ObjectHandle, RigidBodyKind> {
+        self.pending_rigid_bodies
+            .iter()
+            .map(|(object, body)| (*object, body.kind))
+            .collect()
+    }
+
+    /// Соединение объекта и его второй участник с учётом заявок этого вызова. У объекта, который
+    /// ещё не создан, это соединение, ожидающее создания.
+    pub(crate) fn joint_component(
+        &self,
+        object: ObjectHandle,
+    ) -> Option<(JointComponent, Option<ObjectHandle>)> {
+        let requested = |requests: &[JointRequest]| {
+            requests
+                .iter()
+                .find(|request| request.owner == object)
+                .map(|request| {
+                    let joint = request.joint.clone()?;
+                    Some((joint, request.connected))
+                })
+        };
+        if let Some(joint) = requested(&self.pending_joint_requests) {
+            return joint;
+        }
+        let pending = self.pending_joints.get(&object);
+        let world = self.world()?;
+        if pending.is_none() && world.is_reserved(object) {
+            return requested(&self.lifecycle.borrow().joints).flatten();
+        }
+        let joint = match pending {
+            Some(joint) => joint.clone(),
+            None => world.joint(object).cloned(),
+        }?;
+        let connected = joint.connected.as_deref().and_then(|id| world.handle(id));
+        Some((joint, connected))
+    }
+
+    /// Создаёт или заменяет соединение объекта; `connected = None` закрепляет его в мире. Если один из
+    /// объектов ещё не создан, соединение появится после spawn. Оба объекта не должны быть мёртвыми.
+    pub(crate) fn set_joint_component(
+        &mut self,
+        object: ObjectHandle,
+        connected: Option<ObjectHandle>,
+        mut joint: JointComponent,
+    ) -> Result<(), String> {
+        self.require_writable("joint changes")?;
+        if let Some(problem) = joint_problem(&joint) {
+            return Err(problem.to_owned());
+        }
+        if connected == Some(object) {
+            return Err("joint cannot connect an object to itself".to_owned());
+        }
+        let world = self.world().ok_or("joint changes need a live world")?;
+        if world.is_reserved(object) || connected.is_some_and(|other| world.is_reserved(other)) {
+            joint.connected = None;
+            let request = JointRequest {
+                owner: object,
+                connected,
+                joint: Some(joint),
+                source: self.source.clone(),
+            };
+            self.pending_joint_requests
+                .retain(|request| request.owner != object);
+            self.pending_joint_requests.push(request);
+            return Ok(());
+        }
+        joint.connected = match connected {
+            Some(other) => Some(
+                world
+                    .object(other)
+                    .ok_or("joint connected object no longer exists")?
+                    .id
+                    .clone(),
+            ),
+            None => None,
+        };
+        world
+            .check_joints(
+                &HashMap::from([(object, Some(joint.clone()))]),
+                &self.pending_body_kinds(),
+            )
+            .map_err(|error| error.to_string())?;
+        self.pending_joint_requests
+            .retain(|request| request.owner != object);
+        self.pending_joints.insert(object, Some(joint));
+        Ok(())
+    }
+
+    /// Удаляет соединение объекта, в том числе ожидающее spawn; без соединения ничего не делает.
+    /// У ещё не созданного объекта удаление ждёт spawn: соединение может быть в его префабе.
+    pub(crate) fn remove_joint_component(&mut self, object: ObjectHandle) -> Result<(), String> {
+        self.require_writable("joint changes")?;
+        self.pending_joint_requests
+            .retain(|request| request.owner != object);
+        if self.world().is_some_and(|world| world.is_reserved(object)) {
+            self.pending_joint_requests.push(JointRequest {
+                owner: object,
+                connected: None,
+                joint: None,
+                source: self.source.clone(),
+            });
+        } else {
+            self.pending_joints.insert(object, None);
+        }
         Ok(())
     }
 
@@ -2243,7 +2435,7 @@ impl ScriptTransaction {
     pub(crate) fn overlap_shape(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: ExactPose,
         filter: &ScriptQueryFilter,
     ) -> Result<Vec<ObjectHandle>, String> {
         let (snapshot, query, excluded, overrides) = self.query_parts(filter)?;
@@ -2267,13 +2459,13 @@ impl ScriptTransaction {
     /// Все первые попадания луча по коллайдерам, по возрастанию расстояния.
     pub(crate) fn raycast_all(
         &self,
-        ray: Ray,
+        ray: ExactRay,
         filter: &ScriptQueryFilter,
     ) -> Result<Vec<QueryHit>, String> {
         let (snapshot, query, excluded, overrides) = self.query_parts(filter)?;
         snapshot
             .raycast_all(
-                &ray,
+                ray,
                 query,
                 QueryOverrides {
                     excluded: &excluded,
@@ -2286,7 +2478,7 @@ impl ScriptTransaction {
     pub(crate) fn shape_cast(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: ExactPose,
         displacement: Vec3,
         skin: f32,
         filter: &ScriptQueryFilter,
@@ -2498,6 +2690,25 @@ impl ScriptTransaction {
 
     /// Ставит изменение мира в очередь. Цель должна быть живым объектом; состав правок
     /// проверяет коммит на копии мира, поэтому отказ отбрасывает весь вызов.
+    pub(crate) fn stage_world_position(&mut self, object: ObjectHandle, position: Vec3) -> bool {
+        let Some(world) = self.world() else {
+            return false;
+        };
+        let edit = match (
+            world.world_position(object),
+            world.current_exact_world_position(object),
+        ) {
+            (Some(shown), Some(exact)) => ObjectEdit::SetScriptWorldPosition {
+                object,
+                position,
+                shown,
+                exact,
+            },
+            _ => ObjectEdit::SetWorldPosition { object, position },
+        };
+        self.stage_edit(edit)
+    }
+
     pub(crate) fn stage_edit(&mut self, edit: ObjectEdit) -> bool {
         let target = match &edit {
             ObjectEdit::SetActive { object, .. }
@@ -2505,12 +2716,16 @@ impl ScriptTransaction {
             | ObjectEdit::SetTag { object, .. }
             | ObjectEdit::SetLayer { object, .. }
             | ObjectEdit::SetParent { object, .. }
+            | ObjectEdit::SetExactWorldPosition { object, .. }
+            | ObjectEdit::SetScriptWorldPosition { object, .. }
             | ObjectEdit::SetWorldPosition { object, .. }
             | ObjectEdit::SetWorldRotation { object, .. } => *object,
         };
         let moves = matches!(
             &edit,
             ObjectEdit::SetParent { .. }
+                | ObjectEdit::SetExactWorldPosition { .. }
+                | ObjectEdit::SetScriptWorldPosition { .. }
                 | ObjectEdit::SetWorldPosition { .. }
                 | ObjectEdit::SetWorldRotation { .. }
         );
@@ -2603,6 +2818,11 @@ impl ScriptTransaction {
                 .check_character_controller(*handle, controller)
                 .map_err(|error| error.to_string())?;
         }
+        if !self.pending_joints.is_empty() || !self.pending_rigid_bodies.is_empty() {
+            world
+                .check_joints(&self.pending_joints, &self.pending_body_kinds())
+                .map_err(|error| error.to_string())?;
+        }
         for edit in &self.pending_edits {
             match edit {
                 ObjectEdit::SetTag { object, .. } | ObjectEdit::SetLayer { object, .. } => {
@@ -2610,7 +2830,13 @@ impl ScriptTransaction {
                         return Err("script edited an unknown object".to_owned());
                     }
                 }
-                ObjectEdit::SetWorldPosition { object, position } => world
+                ObjectEdit::SetExactWorldPosition { object, position } => world
+                    .check_exact_world_position(*object, *position)
+                    .map_err(|error| error.to_string())?,
+                ObjectEdit::SetScriptWorldPosition {
+                    object, position, ..
+                }
+                | ObjectEdit::SetWorldPosition { object, position } => world
                     .check_world_position(*object, *position)
                     .map_err(|error| error.to_string())?,
                 ObjectEdit::SetWorldRotation {
@@ -2637,7 +2863,9 @@ impl ScriptTransaction {
             .pending_edits
             .iter()
             .filter_map(|edit| match edit {
-                ObjectEdit::SetWorldPosition { object, .. }
+                ObjectEdit::SetExactWorldPosition { object, .. }
+                | ObjectEdit::SetScriptWorldPosition { object, .. }
+                | ObjectEdit::SetWorldPosition { object, .. }
                 | ObjectEdit::SetWorldRotation { object, .. } => Some(*object),
                 _ => None,
             })
@@ -2657,9 +2885,9 @@ impl ScriptTransaction {
     /// Записывает заявки вызова в мир в порядке коммита: трансформы, камеры, активная камера,
     /// правки мира. Заявки не очищаются; очистку делает коммит после успешной записи.
     fn apply_world_writes(&self, world: &mut World) -> Result<(), String> {
-        for (handle, transform) in &self.pending_transforms {
+        for (handle, pose) in &self.pending_transforms {
             world
-                .set_local_transform(*handle, *transform)
+                .set_local_pose(*handle, *pose)
                 .map_err(|error| error.to_string())?;
         }
         for (handle, settings) in &self.pending_camera_settings {
@@ -2682,10 +2910,29 @@ impl ScriptTransaction {
                 .set_collider(*handle, collider.clone())
                 .map_err(|error| error.to_string())?;
         }
-        for (handle, body) in &self.pending_rigid_bodies {
+        // Прежние соединения не должны мешать смене вида тела, а новым нужны уже новые виды.
+        for handle in self.pending_joints.keys() {
+            world
+                .set_joint(*handle, None)
+                .map_err(|error| error.to_string())?;
+        }
+        // Сначала тела, которые становятся dynamic: соединение, верное после всех заявок, не должно
+        // отклонить промежуточный шаг. Порядок обхода карты не определён.
+        let (dynamic, other): (Vec<_>, Vec<_>) = self
+            .pending_rigid_bodies
+            .iter()
+            .partition(|(_, body)| body.kind == RigidBodyKind::Dynamic);
+        for (handle, body) in dynamic.into_iter().chain(other) {
             world
                 .set_rigid_body(*handle, *body)
                 .map_err(|error| error.to_string())?;
+        }
+        for (handle, joint) in &self.pending_joints {
+            if joint.is_some() {
+                world
+                    .set_joint(*handle, joint.clone())
+                    .map_err(|error| error.to_string())?;
+            }
         }
         for (handle, controller) in &self.pending_controllers {
             world
@@ -2734,6 +2981,26 @@ impl ScriptTransaction {
         for (handle, path) in &writes.mesh_material_path {
             world
                 .set_mesh_material_path(*handle, path.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        for (handle, spline) in &writes.splines {
+            world
+                .set_spline(*handle, spline.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        for (handle, mesh) in &writes.spline_meshes {
+            world
+                .set_spline_mesh(*handle, mesh.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        for (handle, trail) in &writes.trails {
+            world
+                .set_trail_renderer(*handle, trail.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        for (handle, command) in &writes.trail_commands {
+            world
+                .apply_trail_command(*handle, *command)
                 .map_err(|error| error.to_string())?;
         }
         for (handle, playing) in &writes.particles_playing {
@@ -2831,7 +3098,18 @@ impl ScriptTransaction {
             && writes
                 .audio_sources
                 .keys()
-                .all(|handle| has(handle, |object| object.audio_source.is_some()));
+                .all(|handle| has(handle, |object| object.audio_source.is_some()))
+            && writes
+                .spline_meshes
+                .keys()
+                .all(|handle| has(handle, |object| object.spline_mesh.is_some()))
+            && writes
+                .trails
+                .keys()
+                .chain(writes.trail_commands.iter().map(|(handle, _)| handle))
+                .all(|handle| has(handle, |object| object.trail_renderer.is_some()))
+            // Сплайн можно создать, поэтому нужен только живой объект.
+            && writes.splines.keys().all(|handle| has(handle, |_| true));
         if fits {
             Ok(())
         } else {
@@ -3140,6 +3418,46 @@ impl ScriptTransaction {
         self.scene_state = state;
     }
 
+    pub(crate) fn terrain_query(
+        &mut self,
+        handle: ObjectHandle,
+        x: f64,
+        z: f64,
+    ) -> Result<crate::terrain::TerrainQuery, rve_sdk::terrain::TerrainError> {
+        use rve_sdk::terrain::TerrainError;
+        if !x.is_finite() || !z.is_finite() {
+            return Err(TerrainError::InvalidPoint);
+        }
+        if self.object_access(handle) != ObjectState::Alive {
+            return Err(TerrainError::InvalidObject);
+        }
+        let object = self
+            .stored_object(handle)
+            .ok_or(TerrainError::InvalidObject)?;
+        let component = object.terrain.as_ref().ok_or(TerrainError::InvalidObject)?;
+        // Terrain components are immutable roots. Do not expose a previous scene during creation.
+        let snapshot = self
+            .writable()
+            .then(|| {
+                self.scene_state
+                    .borrow()
+                    .terrains
+                    .get(component.terrain.as_str())
+                    .cloned()
+            })
+            .flatten();
+        Ok(crate::terrain::TerrainQuery {
+            snapshot,
+            origin: object.exact_position.to_meters(),
+            x,
+            z,
+        })
+    }
+
+    pub(crate) fn navigation(&self) -> Option<crate::navigation::Navigation> {
+        self.scene_state.borrow().navigation.clone()
+    }
+
     /// Запрос загрузки сцены: путь должен быть объявлен и включён в проекте. Запрос последнего
     /// успешного вызова кадра отдаёт хост после конца кадра.
     pub(crate) fn request_scene_load(&mut self, path: &str) -> Result<(), String> {
@@ -3260,11 +3578,39 @@ impl ScriptTransaction {
     }
 
     pub(crate) fn local_transform(&self, handle: ObjectHandle) -> Option<ScriptTransform> {
+        self.pending_pose(handle)
+            .map(|pose| script_transform(pose.transform()))
+    }
+
+    /// Поза с учётом уже отложенных записей этого вызова.
+    pub(crate) fn position64(&self, handle: ObjectHandle, world: bool) -> Option<[f64; 3]> {
+        let point = if world {
+            self.world()?.current_exact_world_position(handle)?
+        } else {
+            self.pending_pose(handle)?.position().exact()?
+        };
+        Some(point.to_meters())
+    }
+
+    pub(crate) fn set_position64(
+        &mut self,
+        object: ObjectHandle,
+        position: engine_scene::WorldPosition,
+        world: bool,
+    ) -> bool {
+        if world {
+            self.stage_edit(ObjectEdit::SetExactWorldPosition { object, position })
+        } else {
+            self.pending_pose(object)
+                .is_some_and(|pose| self.stage_pose(object, pose.with_position(position.into())))
+        }
+    }
+
+    fn pending_pose(&self, handle: ObjectHandle) -> Option<LocalPose> {
         self.pending_transforms
             .get(&handle)
             .copied()
-            .or_else(|| self.world()?.local_transform(handle).copied())
-            .map(script_transform)
+            .or_else(|| self.world()?.local_pose(handle))
     }
 
     pub(crate) fn set_local_transform(
@@ -3272,12 +3618,18 @@ impl ScriptTransaction {
         handle: ObjectHandle,
         transform: ScriptTransform,
     ) -> bool {
+        let Some(pose) = self.pending_pose(handle) else {
+            return false;
+        };
+        self.stage_pose(handle, pose.with_transform(local_transform(transform)))
+    }
+
+    fn stage_pose(&mut self, handle: ObjectHandle, pose: LocalPose) -> bool {
         // Статический объект не двигается: отказ здесь не срывает остальные заявки вызова.
         if !self.writable || self.world().and_then(|world| world.is_static(handle)) != Some(false) {
             return false;
         }
-        self.pending_transforms
-            .insert(handle, local_transform(transform));
+        self.pending_transforms.insert(handle, pose);
         true
     }
 
@@ -3576,7 +3928,8 @@ impl ScriptTransaction {
         rumble: &mut Vec<GamepadRequest>,
         particle_commands: &mut Vec<ParticleCommand>,
     ) -> Result<Vec<ActionMutation>, String> {
-        let transforms_are_finite = self.pending_transforms.values().all(|transform| {
+        let transforms_are_finite = self.pending_transforms.values().all(|pose| {
+            let transform = pose.transform();
             transform
                 .position
                 .to_array()
@@ -3718,9 +4071,19 @@ impl ScriptTransaction {
         }
 
         // Запись мира идёт до lifecycle: при сбое discard освободит резервации spawn.
+        let previous_joints: Vec<_> = self
+            .pending_joints
+            .keys()
+            .map(|&owner| (owner, joint_state(world, owner)))
+            .collect();
         if let Err(message) = self.apply_world_writes(world) {
             self.discard();
             return Err(message);
+        }
+        for (owner, previous) in previous_joints {
+            self.lifecycle
+                .borrow_mut()
+                .joint_written(world, owner, previous);
         }
         self.pending_transforms.clear();
         self.pending_camera_settings.clear();
@@ -3756,6 +4119,7 @@ impl ScriptTransaction {
         self.pending_colliders.clear();
         self.pending_rigid_bodies.clear();
         self.pending_controllers.clear();
+        self.pending_joints.clear();
 
         if !self.pending_messages.is_empty() || self.overflowed_messages != 0 {
             let mut dropped = self.overflowed_messages;
@@ -3839,6 +4203,7 @@ impl ScriptTransaction {
         animation.append(&mut self.pending_animation);
         net.append(&mut self.pending_net);
         rumble.append(&mut self.pending_rumble);
+        self.contact_point64 = None;
         self.world = std::ptr::null();
         self.action_frame = None;
         Ok(std::mem::take(&mut self.pending_action_mutations))
@@ -3856,6 +4221,15 @@ impl ScriptTransaction {
                 lifecycle.pending_ids.insert(id, handle);
             }
             lifecycle.destroys.append(&mut self.pending_destroys);
+            // Новая запись соединения отменяет ожидающую заявку того же владельца.
+            lifecycle.joints.retain(|request| {
+                !self.pending_joints.contains_key(&request.owner)
+                    && !self
+                        .pending_joint_requests
+                        .iter()
+                        .any(|pending| pending.owner == request.owner)
+            });
+            lifecycle.joints.append(&mut self.pending_joint_requests);
             for request in self.pending_prefab_requests.drain(..) {
                 lifecycle.apply_prefab_request(request);
             }
@@ -3976,6 +4350,7 @@ impl ScriptTransaction {
         self.pending_dialog_reads.clear();
         self.pending_animation.clear();
         self.pending_net.clear();
+        self.contact_point64 = None;
         self.world = std::ptr::null();
         self.action_frame = None;
     }
@@ -4021,10 +4396,10 @@ fn physics_command_is_finite(command: PhysicsCommand) -> bool {
     match command {
         PhysicsCommand::SetVelocity { velocity, .. } => velocity.is_finite(),
         PhysicsCommand::AddImpulse { impulse, point, .. } => {
-            impulse.is_finite() && point.is_none_or(Vec3::is_finite)
+            impulse.is_finite() && point.is_none_or(ExactPosition::is_finite)
         }
         PhysicsCommand::AddForce { force, point, .. } => {
-            force.is_finite() && point.is_none_or(Vec3::is_finite)
+            force.is_finite() && point.is_none_or(ExactPosition::is_finite)
         }
         PhysicsCommand::Teleport { pose, .. } | PhysicsCommand::KinematicTarget { pose, .. } => {
             pose.position.is_finite() && pose.rotation.is_finite()
@@ -4177,13 +4552,21 @@ impl ScriptTransaction {
         Some((intensity, sky))
     }
 
-    /// Дистанции уровней LOD и дистанция отсечения (с учётом заявок); `None` без `lod_group`.
+    /// Дистанции уровней LOD и дистанция отсечения (с учётом заявок); `None` без `lod_group`
+    /// и для группы с `mode = "screen_size"`: дистанций у неё нет.
     pub(crate) fn lod_distances(&self, handle: ObjectHandle) -> Option<(Vec<f32>, Option<f32>)> {
         let group = self.stored_object(handle)?.lod_group.as_ref()?;
+        if group.mode != LodMode::Distance {
+            return None;
+        }
         Some(match self.component_writes.lod.get(&handle) {
             Some((distances, cull)) => (distances.clone(), *cull),
             None => (
-                group.levels.iter().map(|level| level.distance).collect(),
+                group
+                    .levels
+                    .iter()
+                    .filter_map(|level| level.distance)
+                    .collect(),
                 group.cull_distance,
             ),
         })
@@ -4407,6 +4790,257 @@ impl ScriptTransaction {
         Ok(())
     }
 
+    /// Сплайн с учётом заявок этого вызова.
+    pub(crate) fn spline(&self, handle: ObjectHandle) -> Option<&SplineComponent> {
+        match self.component_writes.splines.get(&handle) {
+            Some(pending) => pending.as_ref(),
+            None => self.stored_object(handle)?.spline.as_ref(),
+        }
+    }
+
+    /// Создаёт, заменяет или удаляет (`None`) сплайн живого объекта.
+    pub(crate) fn stage_spline(
+        &mut self,
+        handle: ObjectHandle,
+        spline: Option<SplineComponent>,
+    ) -> Result<(), String> {
+        self.require_writable("spline changes")?;
+        if let Some(problem) = spline.as_ref().and_then(spline_problem) {
+            return Err(problem);
+        }
+        self.component_writes.splines.insert(handle, spline);
+        Ok(())
+    }
+
+    /// Правит одну точку сплайна. Отказ ничего не меняет.
+    pub(crate) fn stage_spline_point(
+        &mut self,
+        handle: ObjectHandle,
+        edit: SplinePointEdit,
+    ) -> Result<(), String> {
+        self.require_writable("spline changes")?;
+        let count = self
+            .spline(handle)
+            .ok_or("object has no spline")?
+            .points
+            .len();
+        let (in_range, point) = match edit {
+            SplinePointEdit::Insert(index, point) => (index <= count, Some(point)),
+            SplinePointEdit::Set(index, point) => (index < count, Some(point)),
+            SplinePointEdit::Remove(index) => (index < count, None),
+        };
+        if !in_range {
+            return Err(format!(
+                "spline point index is out of range: the spline has {count} points"
+            ));
+        }
+        if matches!(edit, SplinePointEdit::Insert(..)) && count >= MAX_SPLINE_POINTS {
+            return Err(format!(
+                "spline cannot have more than {MAX_SPLINE_POINTS} points"
+            ));
+        }
+        if point.is_some_and(|point| point.non_finite_field().is_some()) {
+            return Err("spline point must contain finite numbers".to_owned());
+        }
+        if !self.component_writes.splines.contains_key(&handle) {
+            let current = self.spline(handle).cloned();
+            self.component_writes.splines.insert(handle, current);
+        }
+        if let Some(Some(spline)) = self.component_writes.splines.get_mut(&handle) {
+            match edit {
+                SplinePointEdit::Insert(index, point) => spline.points.insert(index, point),
+                SplinePointEdit::Set(index, point) => spline.points[index] = point,
+                SplinePointEdit::Remove(index) => {
+                    spline.points.remove(index);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Лента сплайна с учётом заявок этого вызова; `None` без компонента.
+    pub(crate) fn spline_mesh(&self, handle: ObjectHandle) -> Option<SplineMeshValues> {
+        let mesh = match self.component_writes.spline_meshes.get(&handle) {
+            Some(pending) => pending,
+            None => self.stored_object(handle)?.spline_mesh.as_ref()?,
+        };
+        Some(SplineMeshValues {
+            visible: mesh.visible,
+            width: mesh.width,
+            color: mesh.color,
+        })
+    }
+
+    pub(crate) fn stage_spline_mesh(
+        &mut self,
+        handle: ObjectHandle,
+        values: SplineMeshValues,
+    ) -> Result<(), String> {
+        self.require_writable("spline mesh changes")?;
+        let mut mesh = self
+            .stored_object(handle)
+            .and_then(|object| object.spline_mesh.clone())
+            .ok_or("object has no spline_mesh")?;
+        mesh.visible = values.visible;
+        mesh.width = values.width;
+        mesh.color = values.color;
+        if let Some(problem) = spline_mesh_problem(&mesh) {
+            return Err(problem);
+        }
+        self.component_writes.spline_meshes.insert(handle, mesh);
+        Ok(())
+    }
+
+    /// Настройки следа с учётом заявок этого вызова; `None` без компонента.
+    pub(crate) fn trail(&self, handle: ObjectHandle) -> Option<TrailValues> {
+        let trail = match self.component_writes.trails.get(&handle) {
+            Some(pending) => pending,
+            None => self.stored_object(handle)?.trail_renderer.as_ref()?,
+        };
+        Some(TrailValues {
+            emitting: trail.emitting,
+            width: trail.width,
+            lifetime: trail.lifetime,
+            fade_time: trail.fade_time,
+            color: trail.color,
+        })
+    }
+
+    /// Выключение `emitting` ставит разрыв в очередь команд: повторное включение в том же вызове
+    /// не должно соединить участки.
+    pub(crate) fn stage_trail(
+        &mut self,
+        handle: ObjectHandle,
+        values: TrailValues,
+    ) -> Result<(), String> {
+        self.require_writable("trail changes")?;
+        let mut trail = self
+            .stored_object(handle)
+            .and_then(|object| object.trail_renderer.clone())
+            .ok_or("object has no trail_renderer")?;
+        trail.emitting = values.emitting;
+        trail.width = values.width;
+        trail.lifetime = values.lifetime;
+        trail.fade_time = values.fade_time;
+        trail.color = values.color;
+        if let Some(problem) = trail_problem(&trail) {
+            return Err(problem);
+        }
+        if !values.emitting && self.trail(handle).is_some_and(|current| current.emitting) {
+            self.push_trail_command(handle, TrailCommand::Break)?;
+        }
+        self.component_writes.trails.insert(handle, trail);
+        Ok(())
+    }
+
+    /// Ставит команду следу в очередь этого вызова. Выключенный след точку молча пропускает.
+    pub(crate) fn stage_trail_command(
+        &mut self,
+        handle: ObjectHandle,
+        command: TrailCommand,
+    ) -> Result<(), String> {
+        self.require_writable("trail changes")?;
+        let emitting = self
+            .trail(handle)
+            .ok_or("object has no trail_renderer")?
+            .emitting;
+        if matches!(command, TrailCommand::AddPoint { .. }) {
+            let source = self
+                .stored_object(handle)
+                .and_then(|object| object.trail_renderer.as_ref())
+                .map(|trail| trail.source);
+            if source != Some(TrailSource::Points) {
+                return Err("trail points need trail_renderer.source = \"points\"".to_owned());
+            }
+            if self.active_in_hierarchy(handle) != Some(true) {
+                return Err("trail points need an active object".to_owned());
+            }
+            if !emitting {
+                return Ok(());
+            }
+        }
+        self.push_trail_command(handle, command)
+    }
+
+    fn push_trail_command(
+        &mut self,
+        handle: ObjectHandle,
+        command: TrailCommand,
+    ) -> Result<(), String> {
+        let commands = &mut self.component_writes.trail_commands;
+        if commands.len() >= MAX_TRAIL_COMMANDS_PER_CALL {
+            return Err(format!(
+                "too many trail commands in one call (limit {MAX_TRAIL_COMMANDS_PER_CALL})"
+            ));
+        }
+        commands.push((handle, command));
+        Ok(())
+    }
+
+    /// Длина сплайна в мире; `None` без компонента или точек. Правки сплайна из этого вызова видны,
+    /// матрица объекта — по последнему коммиту мира, как в `world_position`.
+    pub(crate) fn spline_length(&self, handle: ObjectHandle) -> Result<Option<f32>, String> {
+        self.query_spline(handle, SplineComponent::length)
+    }
+
+    pub(crate) fn sample_spline(
+        &self,
+        handle: ObjectHandle,
+        parameter: SplineParameter,
+    ) -> Result<Option<SplineSample>, String> {
+        self.query_spline(handle, |spline, matrix| match parameter {
+            SplineParameter::T(t) => spline.sample(matrix, t),
+            SplineParameter::Distance(distance) => spline.sample_distance(matrix, distance),
+        })
+    }
+
+    pub(crate) fn sample_spline64(
+        &self,
+        handle: ObjectHandle,
+        parameter: SplineParameter,
+    ) -> Result<Option<engine_scene::SplineSample64>, String> {
+        let Some(spline) = self.spline(handle) else {
+            return Ok(None);
+        };
+        let Some((origin, basis)) = self
+            .world()
+            .and_then(|world| world.current_exact_frame(handle))
+        else {
+            return Ok(None);
+        };
+        let matrix = glam::DMat4::from_mat3(basis);
+        let sample = match parameter {
+            SplineParameter::T(t) => spline.sample64(matrix, t),
+            SplineParameter::Distance(distance) => spline.sample_distance64(matrix, distance),
+        }
+        .map_err(|error| error.to_string())?;
+        sample
+            .map(|mut sample| {
+                sample.position += glam::DVec3::from_array(origin.to_meters());
+                engine_scene::WorldPosition::from_meters(sample.position.to_array())
+                    .ok_or_else(|| SplineError::NonFiniteResult.to_string())?;
+                Ok(sample)
+            })
+            .transpose()
+    }
+
+    fn query_spline<T>(
+        &self,
+        handle: ObjectHandle,
+        query: impl FnOnce(&SplineComponent, Mat4) -> Result<Option<T>, SplineError>,
+    ) -> Result<Option<T>, String> {
+        let Some(spline) = self.spline(handle) else {
+            return Ok(None);
+        };
+        let Some(matrix) = self
+            .world()
+            .and_then(|world| world.current_world_matrix(handle))
+        else {
+            return Ok(None);
+        };
+        query(spline, matrix).map_err(|error| error.to_string())
+    }
+
     /// Общее качество тумана с учётом заявки этого вызова.
     pub(crate) fn fog_quality(&self) -> engine_scene::FogQuality {
         self.component_writes
@@ -4508,7 +5142,14 @@ impl ScriptTransaction {
     ) -> Result<(), String> {
         self.require_writable("LOD changes")?;
         let Some((levels, _)) = self.lod_distances(handle) else {
-            return Err("object has no lod_group".to_owned());
+            let has_group = self
+                .stored_object(handle)
+                .is_some_and(|object| object.lod_group.is_some());
+            return Err(if has_group {
+                "lod_group in screen_size mode has no distances".to_owned()
+            } else {
+                "object has no lod_group".to_owned()
+            });
         };
         if levels.len() != distances.len() {
             return Err(format!(

@@ -2,6 +2,34 @@
 
 use super::*;
 
+pub(super) fn update_scripts_and_animation(
+    scripts: &mut ScriptHost,
+    world: &mut World,
+    animation: &mut AnimationBridge,
+    frame_time: ScriptFrameTime,
+) {
+    scripts.update_frame_with_animation(world, frame_time, |scripts, world| {
+        animation.apply(scripts.drain_animation_requests());
+        let events = animation.advance(frame_time.dt);
+        let mut finished = Vec::new();
+        let mut markers = Vec::new();
+        for event in events {
+            match event {
+                AnimationEvent::Finished { object, motion } => finished.push((object, motion)),
+                AnimationEvent::Marker {
+                    object,
+                    motion,
+                    clip,
+                    marker,
+                } => markers.push((object, motion, clip, marker)),
+            }
+        }
+        scripts.queue_animation_events(world, finished);
+        scripts.set_animation_matches(animation.matches());
+        markers
+    });
+}
+
 pub(crate) fn start_scripts(
     modules: &mut ModuleHost,
     world: World,
@@ -65,6 +93,7 @@ pub(crate) fn scripts_thread(
         save_schema,
         enabled_scenes,
         sources,
+        navigation,
         sound_events,
         input_settings,
         spatializer,
@@ -138,6 +167,7 @@ pub(crate) fn scripts_thread(
     };
     scripts.set_audio_spatializer(spatializer);
     scripts.set_fog_quality(fog_quality);
+    scripts.set_navigation_map(navigation);
     if let Some(path) = save_path
         && let Err(error) = scripts.load_save_file(&path, &save_schema)
     {
@@ -181,12 +211,15 @@ pub(crate) fn scripts_thread(
         return;
     }
     let mut physics_client = physics_client;
+    let mut terrain_worker = None;
+    let mut moving = None;
     let mut physics_sync = None;
     match (physics_client.as_mut(), physics_initialization) {
         (Some(_), Some(initialization)) => {
             let prepared = match prebuilt_physics.take() {
                 Some((sync, shapes)) => {
                     spawn_physics.shapes = shapes;
+                    spawn_physics.shapes.take_streamed_chunks();
                     Ok(sync)
                 }
                 None => PhysicsSceneSync::new(&world, initialization.bindings),
@@ -290,8 +323,11 @@ pub(crate) fn scripts_thread(
     }
     let mut published_cursor = None;
     set_initial_cursor(&mut scripts, &world, &cursor, &mut published_cursor);
+    scripts.set_terrains(gpu_scene.script_terrains());
     scripts.start(&mut world, start_time);
+    // Команды тика получают матрицы в его конце, затем ждут снимка в `particle_queue`.
     let mut particle_commands = scripts.drain_particle_commands();
+    let mut particle_queue = ParticleCommandQueue::default();
     print_script_events(scripts.drain_events());
     publish_script_cursor(&scripts, &cursor, &mut published_cursor);
     let mut audio = audio.map(|(handle, resources)| {
@@ -306,6 +342,8 @@ pub(crate) fn scripts_thread(
     let mut animation = build_animation(&world, &gpu_scene);
     // История выбора LOD активной камеры для гистерезиса между кадрами.
     let mut lod_selector = LodSelector::default();
+    let mut probe_inputs = ProbeInputs::default();
+    let mut ribbons = RibbonBuilder::default();
     drop_mismatched_skins(&world, &mut gpu_scene, &animation);
     animation.apply(scripts.drain_animation_requests());
     let mut spawned_roots = apply_world_changes(
@@ -343,6 +381,9 @@ pub(crate) fn scripts_thread(
         timings.publish_if_due(Instant::now());
         if frame_limit.is_some_and(|limit| frame_number >= limit) {
             break;
+        }
+        if !gpu_scene.terrain_streams.is_empty() {
+            scripts.set_terrains(gpu_scene.script_terrains());
         }
         let mut stop_after_physics = false;
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
@@ -388,6 +429,9 @@ pub(crate) fn scripts_thread(
             match received {
                 Ok(PhysicsWait::Idle) => {}
                 Ok(PhysicsWait::Step(result)) => {
+                    if !gpu_scene.terrain_streams.is_empty() {
+                        moving = Some(result.snapshot.moving_bounds().collect());
+                    }
                     if let Err(error) = apply_physics_step(&mut scripts, &mut world, sync, result) {
                         status.record_failure(format!("ошибка синхронизации физики: {error}"));
                         let _ = render_tx.send(RenderControl::Shutdown);
@@ -577,7 +621,7 @@ pub(crate) fn scripts_thread(
         scripts.set_input(input_frame);
         platform.before_update(&mut scripts);
         let update_started = Instant::now();
-        scripts.update_frame(&mut world, frame_time);
+        update_scripts_and_animation(&mut scripts, &mut world, &mut animation, frame_time);
         platform.after_update(&mut scripts);
         if scripts.take_quit_request() {
             break;
@@ -607,7 +651,10 @@ pub(crate) fn scripts_thread(
                 }
                 Ok(Some(upload)) => scene_switch.accept(SceneUploadReply {
                     generation: upload.generation,
-                    result: Ok(Box::default()),
+                    result: Ok(Box::new(GpuSceneTable {
+                        full_terrains: upload.assets.full_terrains(),
+                        ..Default::default()
+                    })),
                 }),
                 // Устаревшее поколение уже заменено более новым запросом; его результат отброшен.
                 Ok(None) => {}
@@ -626,25 +673,7 @@ pub(crate) fn scripts_thread(
         if let Some(audio) = audio.as_mut() {
             audio.apply(scripts.drain_audio_requests(), &world);
         }
-        animation.apply(scripts.drain_animation_requests());
         particle_commands.extend(scripts.drain_particle_commands());
-        let events = animation.advance(dt);
-        let mut finished = Vec::new();
-        let mut markers = Vec::new();
-        for event in events {
-            match event {
-                AnimationEvent::Finished { object, motion } => finished.push((object, motion)),
-                AnimationEvent::Marker {
-                    object,
-                    motion,
-                    clip,
-                    marker,
-                } => markers.push((object, motion, clip, marker)),
-            }
-        }
-        scripts.queue_animation_events(&world, finished);
-        scripts.queue_animation_markers(&world, markers);
-        scripts.set_animation_matches(animation.matches());
         log_animation_warnings(&mut animation);
         let world_changes_started = Instant::now();
         net::apply(&mut network, &mut world, &mut scripts);
@@ -692,9 +721,14 @@ pub(crate) fn scripts_thread(
         let sync_started = Instant::now();
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
             let mut commands = scripts.drain_physics_commands();
+            spawn_physics.insert_returned(sync, &mut world);
+            let mut changes = std::mem::take(&mut spawn_physics.changes);
             match sync.sync_world_commands(&mut world) {
                 Ok(world_commands) => {
                     commands.extend(world_commands);
+                    // Соединения сверяются после всех вставок и удалений тел этого кадра.
+                    let client = scripts.network_mode() == NetMode::Client;
+                    changes.extend(sync.sync_joints(&world, client));
                     for warning in sync.take_warnings() {
                         log::warn!("[physics] привязка не обновлена: {warning}");
                     }
@@ -706,7 +740,16 @@ pub(crate) fn scripts_thread(
                 }
             }
             commands.append(&mut spawn_physics.velocities);
-            let changes = std::mem::take(&mut spawn_physics.changes);
+            if let Err(error) = crate::terrain_stream::Worker::sync(
+                &mut terrain_worker,
+                &gpu_scene,
+                sync,
+                &mut changes,
+            ) {
+                status.record_failure(format!("terrain streaming: {error}"));
+                let _ = render_tx.send(RenderControl::Shutdown);
+                break;
+            }
             if let Err(error) = client.step_with_changes(dt, changes, commands) {
                 // Остановка выставляет interrupt до Shutdown физики: шаг, отправленный уже
                 // после выхода сервера, — ожидаемое завершение, а не сбой.
@@ -723,6 +766,9 @@ pub(crate) fn scripts_thread(
             sync_started.elapsed(),
         );
         if background {
+            world.recalculate_world_matrices();
+            world.advance_trails(dt);
+            particle_queue.push_tick(&world, particle_commands.drain(..));
             next_background_tick = now.saturating_add(interval);
             continue;
         }
@@ -738,6 +784,8 @@ pub(crate) fn scripts_thread(
             break;
         }
         let (scene_frame, warnings) = world.build_frame();
+        world.advance_trails(dt);
+        particle_queue.push_tick(&world, particle_commands.drain(..));
         timings.record(
             script_phase::LOOP,
             script_phase::BUILD_FRAME,
@@ -758,6 +806,13 @@ pub(crate) fn scripts_thread(
         let ui_paint = scripts.ui_mut().paint();
         timings.record(script_phase::LOOP, script_phase::UI, ui_started.elapsed());
         let snapshot_started = Instant::now();
+        let terrain_output = terrain_worker
+            .as_ref()
+            .map(|worker| worker.update(&scene_frame, moving.take()));
+        timings.terrain.clone_from(&terrain_output);
+        let origin = scene_frame.world_camera.origin();
+        let scene_frame = scene_frame.into_view(origin);
+        let probe_draws = probe_inputs.collect(&scene_frame, &world, &gpu_scene);
         let made = make_snapshot(
             scene_frame,
             &world,
@@ -767,9 +822,15 @@ pub(crate) fn scripts_thread(
             scripts.fog_quality(),
         )
         .map(|mut snapshot| {
+            snapshot.terrain_output = terrain_output;
+            snapshot.probe_draws = probe_draws;
+            probe_inputs.finish(&mut snapshot);
             snapshot.sim_time = sim_time;
-            snapshot.particle_commands = std::mem::take(&mut particle_commands);
+            snapshot.particle_commands = std::mem::take(&mut particle_queue);
             snapshot.ui = ui_paint;
+            snapshot.ribbons = Arc::new(ribbons.build(&world, |object| {
+                gpu_scene.ribbons.get(&object).copied().unwrap_or_default()
+            }));
             snapshot.screen_shaders.time = screen_shader_time(sim_time);
             snapshot
         });
@@ -822,6 +883,7 @@ pub(crate) fn scripts_thread(
         }
     }
 
+    drop(terrain_worker);
     scripts.destroy(
         &mut world,
         ScriptTime {

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Prefab">
-  <g fill="none" stroke="#947eb1" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m12 3.4 7.4 4.2v4l-3.2 1.8v4l-7.4 4.1-5.4-3.1V9.6l5.3-3Z" fill="#514467"/>
-    <path d="m5 10.2 4.2 2.4 5.4-3.1m-5.4 3.1v5.7" stroke="#eadbff"/>
-    <path d="m9 6.8 5.6 2.9 4.6-2.2"/>
+  <g transform="translate(0 .75)" fill="none" stroke="#947eb1" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 2 16.33 4.5v5l4.33 2.5v5L16.33 19.5 12 17l-4.33 2.5L3.34 17v-5l4.33-2.5v-5Z" fill="#514467"/>
+    <path d="M7.67 9.5 12 12l4.33-2.5M12 12v5"/>
+    <path d="M7.67 4.5 12 7l4.33-2.5M12 7v5M3.34 12l4.33 2.5L12 12l4.33 2.5 4.33-2.5M7.67 14.5v5M16.33 14.5v5" stroke="#eadbff"/>
   </g>
 </svg>

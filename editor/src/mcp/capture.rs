@@ -11,9 +11,8 @@ use crate::app::EditorApp;
 use crate::console::LogLevel;
 use crate::state::EditorState;
 use engine_mcp::{Permission, ToolCall, ToolResult, ToolSpec};
-use engine_render::{CaptureTicket, CapturedImage, RenderError};
-use engine_scene::camera::Camera;
-use engine_scene::{CameraSettings, PostProcessSettings, ScreenShaderRef, World};
+use engine_render::{CaptureTicket, CapturedImage};
+use engine_scene::{CameraSettings, PostProcessSettings, ScreenShaderRef, World, WorldCamera};
 use flume::{TryRecvError, TrySendError};
 use serde_json::{Value, json};
 use std::ops::RangeInclusive;
@@ -111,6 +110,10 @@ pub(crate) struct CaptureJob {
 }
 
 impl CaptureJob {
+    pub(crate) fn ticket(&self) -> Option<CaptureTicket> {
+        self.plan.ticket
+    }
+
     /// Задача ещё в фазе Rendering: участвует в отрисовке кадра и держит GPU-ресурсы.
     pub(crate) fn rendering(&self) -> bool {
         self.phase.rendering()
@@ -336,7 +339,7 @@ pub(crate) struct OffscreenFrame {
 
 /// Камера и настройки кадра, выбранные render для вида задачи.
 pub(crate) struct CaptureCamera {
-    pub(crate) camera: Camera,
+    pub(crate) camera: WorldCamera,
     pub(crate) settings: CameraSettings,
     pub(crate) post: PostProcessSettings,
     /// Вид Scene: постобработка и DebugView панели Scene, без сетки в списке отрисовки.
@@ -440,7 +443,7 @@ fn advance(app: &mut EditorApp, job: &mut CaptureJob, env: &Environment) -> bool
 
 /// Фаза Rendering: готовый readback переводится в Encoding, если поколение совпало.
 fn advance_rendering(app: &mut EditorApp, job: &mut CaptureJob, env: &Environment) -> bool {
-    match take_ready(app, job.plan.ticket) {
+    match app.take_capture(job.plan.ticket) {
         Some(Ok(image)) if env.generation == job.plan.generation => {
             match begin_encoding(app, job, image) {
                 Ok(()) => false,
@@ -563,7 +566,7 @@ fn note_presented(plan: &mut CapturePlan) {
 pub(crate) fn object_camera(world: &World, id: &str) -> Option<CaptureCamera> {
     let handle = world.handle(id)?;
     Some(CaptureCamera {
-        camera: world.camera_of(handle)?,
+        camera: world.world_camera_of(handle)?,
         settings: world.camera_settings(handle).copied().unwrap_or_default(),
         post: world.post_process(handle).cloned().unwrap_or_default(),
         scene_like: false,
@@ -764,20 +767,6 @@ fn abort_reason(plan: &CapturePlan, env: &Environment) -> Option<String> {
     None
 }
 
-fn take_ready(
-    app: &mut EditorApp,
-    ticket: Option<CaptureTicket>,
-) -> Option<Result<CapturedImage, RenderError>> {
-    let (renderer, _) = app.mcp_capture_gpu()?;
-    let mut ready = None;
-    for (done, result) in renderer.take_captures() {
-        if Some(done) == ticket {
-            ready = Some(result);
-        }
-    }
-    ready
-}
-
 /// Отменяет задачу: освобождает то, что держит её фаза, и отвечает ошибкой с причиной.
 fn abort(app: &mut EditorApp, job: &mut CaptureJob, reason: &str) {
     release_phase(app, job);
@@ -804,6 +793,7 @@ fn release_phase(app: &mut EditorApp, job: &mut CaptureJob) {
 fn release(app: &mut EditorApp, plan: &mut CapturePlan) {
     let offscreen = plan.is_offscreen();
     let ticket = plan.ticket.take();
+    let _ = app.take_capture(ticket);
     let Some((renderer, scene)) = app.mcp_capture_gpu() else {
         return;
     };
