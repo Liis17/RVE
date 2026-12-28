@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "blake3",
  "engine-assets",
