@@ -933,6 +933,16 @@ impl ScriptHost {
         self.physics.borrow_mut().queue_events(events);
     }
 
+    /// One-shot interests from successful controller calls. No movement is replayed.
+    pub fn drain_terrain_requests(&mut self) -> Vec<(engine_physics::WorldBounds, u32)> {
+        self.physics
+            .borrow_mut()
+            .terrain_requests
+            .drain()
+            .map(|(_, v)| v)
+            .collect()
+    }
+
     /// Drains commands committed by successful script callbacks.
     pub fn drain_physics_commands(&mut self) -> Vec<PhysicsCommand> {
         self.physics.borrow_mut().drain_commands()

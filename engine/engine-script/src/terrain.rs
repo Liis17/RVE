@@ -6,6 +6,12 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub enum TerrainSnapshot {
     Full(Arc<Terrain>),
+    Regional {
+        coverage: engine_terrain::TerrainCoverage<'static>,
+        chunks: Arc<BTreeMap<ChunkCoord, Arc<TerrainChunk>>>,
+        leaves: Arc<BTreeMap<ChunkCoord, Arc<engine_terrain::TerrainFarChunk>>>,
+        stale: Arc<BTreeSet<ChunkCoord>>,
+    },
     Streaming {
         far: Arc<TerrainFar>,
         chunks: Arc<BTreeMap<ChunkCoord, Arc<TerrainChunk>>>,
@@ -39,6 +45,28 @@ impl TerrainSnapshot {
                 )
                 .ok_or(TerrainMiss::Outside)?;
                 let chunk = t.chunk(p.coord());
+                (p, chunk)
+            }
+            Self::Regional {
+                coverage,
+                chunks,
+                stale,
+                ..
+            } => {
+                let desc = coverage.description();
+                let p = SurfacePoint::locate_exact(
+                    origin,
+                    x,
+                    z,
+                    desc.cell_size,
+                    desc.height_step,
+                    |c| coverage.contains(c),
+                )
+                .ok_or(TerrainMiss::Outside)?;
+                if stale.contains(&p.coord()) {
+                    return Err(TerrainMiss::NotLoaded);
+                }
+                let chunk = chunks.get(&p.coord()).map(Arc::as_ref);
                 (p, chunk)
             }
             Self::Streaming { far, chunks, stale } => {
@@ -91,6 +119,12 @@ impl TerrainSnapshot {
         let (point, chunk) = self.locate(origin, x, z)?;
         if let Some(chunk) = chunk {
             return point.exact(chunk).ok_or(TerrainMiss::NotLoaded);
+        }
+        if allow_approximate && let Self::Regional { leaves, .. } = self {
+            return leaves
+                .get(&point.coord())
+                .and_then(|c| point.approximate(c))
+                .ok_or(TerrainMiss::NotLoaded);
         }
         if allow_approximate && let Self::Streaming { far, .. } = self {
             return far

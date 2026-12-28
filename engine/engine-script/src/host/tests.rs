@@ -687,6 +687,50 @@ return Script
 }
 
 #[test]
+fn regional_character_request_commits_once_and_rolls_back_with_callback() {
+    for rollback in [false, true] {
+        let mut world = world(
+            "[[assets]]\npath='/move.lua'\n[[objects]]\nid='player'\n[[objects.lite_scripts]]\npath='/move.lua'\n",
+        );
+        let player = world.handle("player").unwrap();
+        let controller = CharacterController::new(0.25, 0.5, 0., 45., 0., 0.01, 1.).unwrap();
+        let mut physics = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let body = physics
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::IDENTITY,
+                ColliderDesc::new(controller.capsule().unwrap()),
+            ))
+            .unwrap();
+        physics.set_pending_regions(engine_physics::PendingRegions::new(vec![
+            engine_physics::WorldBounds {
+                min: glam::DVec3::new(2., -1., -1.),
+                max: glam::DVec3::new(5., 1., 1.),
+            },
+        ]));
+        let bindings = [PhysicsSceneBinding {
+            object: player,
+            body,
+            kind: BodyKind::Kinematic,
+            character_controller: Some(controller),
+        }];
+        let fail = if rollback { "error('rollback')" } else { "" };
+        let lua = format!(
+            "local s={{}}; function s:on_update() rve.find('player'):move({{x=3,y=0,z=0}}) {fail} end; return s"
+        );
+        let mut host =
+            ScriptHost::load(&world, "scene", &sources(&[("move.lua", &lua)]), None).unwrap();
+        host.set_physics_snapshot(physics.query_snapshot().unwrap(), &bindings);
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        let requests = host.drain_terrain_requests();
+        assert_eq!(requests.len(), usize::from(!rollback));
+        assert!(host.drain_terrain_requests().is_empty());
+        assert!(host.drain_physics_commands().is_empty());
+        assert_eq!(world.local_transform(player).unwrap().position.x, 0.);
+    }
+}
+
+#[test]
 fn character_move_and_set_transform_follow_callback_order() {
     let mut world = world(
         r#"

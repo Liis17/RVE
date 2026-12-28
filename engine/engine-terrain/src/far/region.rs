@@ -52,20 +52,30 @@ impl TerrainDesc {
 }
 
 /// Immutable membership independent of residency. One sorted coordinate per declared chunk.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerrainCoverage<'a> {
-    desc: &'a TerrainDesc,
-    coords: Box<[ChunkCoord]>,
+    desc: std::sync::Arc<std::borrow::Cow<'a, TerrainDesc>>,
+    coords: std::sync::Arc<[ChunkCoord]>,
 }
 
 impl<'a> TerrainCoverage<'a> {
     pub fn description(&self) -> &TerrainDesc {
-        self.desc
+        &self.desc
     }
     pub fn new(desc: &'a TerrainDesc) -> Result<Self, TerrainError> {
+        Self::build(std::borrow::Cow::Borrowed(desc))
+    }
+    pub fn owned(desc: TerrainDesc) -> Result<TerrainCoverage<'static>, TerrainError> {
+        TerrainCoverage::build(std::borrow::Cow::Owned(desc))
+    }
+    fn build(desc: std::borrow::Cow<'a, TerrainDesc>) -> Result<Self, TerrainError> {
         desc.validate()?;
         let mut coords = desc.chunks.clone().into_boxed_slice();
         coords.sort_unstable_by_key(|&c| (FarRegionCoord::of(c), c));
-        Ok(Self { desc, coords })
+        Ok(Self {
+            desc: desc.into(),
+            coords: coords.into(),
+        })
     }
 
     /// Suitable for the membership callback of `SurfacePoint::locate_exact`.
@@ -153,12 +163,12 @@ impl<'a> TerrainCoverage<'a> {
                     file_len,
                     content_hash: chunk.content_hash(),
                 };
-                chunks.push(far_interior(self.desc, &chunk, source));
+                chunks.push(far_interior(&self.desc, &chunk, source));
             }
         }
         validate_borders(borders.iter().map(|(&c, b)| (c, b)), |c| borders.get(&c))?;
         for chunk in &mut chunks {
-            write_border_normals(self.desc, chunk, |c, x, z| borders.get(&c)?.height_q(x, z));
+            write_border_normals(&self.desc, chunk, |c, x, z| borders.get(&c)?.height_q(x, z));
         }
         let far = TerrainFar::from_records(self.desc.cell_size, self.desc.height_step, chunks)?;
         encode(region, far)
@@ -203,7 +213,7 @@ impl<'a> TerrainCoverage<'a> {
             ));
         }
         Ok(FarRegionHeader {
-            desc: self.desc,
+            desc: &self.desc,
             coords,
             file_len,
             prefix: bytes[..HEADER - 32].try_into().unwrap(),

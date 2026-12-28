@@ -205,6 +205,7 @@ fn gpu_limits_preflight_rounded_tables_two_views_max_shadows_and_checkerboard() 
     }
     for x in [0., 8100.] {
         let c = cut(Query {
+            foliage_distance: 0.,
             pages: &pages,
             view: terrain::TerrainView {
                 origin: [0.; 3].into(),
@@ -348,6 +349,7 @@ fn terrain_hierarchy_synthetic_fixed_window() {
                 lod_base_distance: 64.,
             };
             let c = cut(Query {
+                foliage_distance: 0.,
                 pages: &pages,
                 view: v,
                 cap: budget.block_cap(16, 1, 1),
@@ -549,6 +551,7 @@ fn moving_window_reclaims_entire_branches_and_recovers_full_after_return() {
                 })
                 .collect();
             let c = cut(Query {
+                foliage_distance: 0.,
                 pages: &pages,
                 full: &full.active_keys().collect(),
                 history: &BTreeSet::new(),
@@ -618,4 +621,43 @@ fn root_window_preserves_other_views_and_rejects_stale_or_unbounded_input() {
     assert!(Window::new(&[b], budget, &pool, &full, [(a, false)].into_iter()).is_err());
     let empty = Window::new(&[], budget, &pool, &full, std::iter::empty()).unwrap();
     assert!(empty.pages.is_empty() && empty.full.is_empty());
+}
+
+#[test]
+fn ordered_window_funds_near_full_chain_before_other_views_and_retires_subsets() {
+    let budget = TerrainHierarchyBudget {
+        slots: 6,
+        reserve: 1,
+        ..Default::default()
+    };
+    let mut pool = TerrainSlotPool::new(6);
+    let mut full = TerrainSlotPool::new(2);
+    let mut wanted: Vec<_> = (0..=4)
+        .rev()
+        .map(|level| (key(-1, level), level == 0))
+        .collect();
+    wanted.push((key(32, 4), false));
+    let make = |w: &[TerrainDemand], p: &TerrainSlotPool<Key>, f: &TerrainSlotPool| {
+        Window::ordered(w, budget, p, f, w.iter().copied())
+            .unwrap()
+            .target(w, p, f, budget, 2)
+    };
+    let t = make(&wanted, &pool, &full);
+    assert_eq!(t.full, BTreeSet::from([[-1, 0]]));
+    assert_eq!(t.dropped, 1);
+    assert_eq!(t.pages.len(), 5);
+    assert!(Window::ordered(&wanted[1..], budget, &pool, &full, std::iter::empty()).is_err());
+    stage_slots(&mut pool, &t.pages, 0, 1).unwrap();
+    stage_slots(&mut full, &t.full, 0, 1).unwrap();
+    let moved = [wanted[0], wanted[5]];
+    let t = make(&moved, &pool, &full);
+    assert_eq!(t.pages, BTreeSet::from([moved[0].0, moved[1].0]));
+    assert!(t.full.is_empty());
+    stage_slots(&mut pool, &t.pages, 3, 2).unwrap();
+    assert_eq!(pool.free_count(), 0);
+    let partial = make(&wanted, &pool, &full);
+    assert_eq!(partial.pages, t.pages);
+    assert!(partial.full.is_empty());
+    pool.reclaim(3, 2);
+    assert_eq!(make(&wanted, &pool, &full).full.len(), 1);
 }

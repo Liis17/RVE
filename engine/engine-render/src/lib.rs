@@ -110,8 +110,9 @@ pub use terrain::{
     TerrainPreviewStep, TerrainTileVariation, TerrainVariationProjections, average_srgb_rgba8,
 };
 pub use terrain_gpu::{
-    PreparedTerrainChunk, PreparedTerrainPage, TerrainChunkFormat, TerrainHierarchyBudget,
-    TerrainHierarchyConfig, TerrainHierarchyUsage, TerrainPageData,
+    PreparedTerrainChunk, PreparedTerrainPage, TerrainChunkFormat, TerrainDemand,
+    TerrainHierarchyBudget, TerrainHierarchyConfig, TerrainHierarchyUsage, TerrainPageData,
+    TerrainPublication,
 };
 use terrain_gpu::{
     TerrainDrawBatch, TerrainFrameSource, TerrainResource, TerrainSystem, TerrainViewDraws,

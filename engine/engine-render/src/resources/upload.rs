@@ -566,8 +566,26 @@ impl Renderer {
         let batch = self.pending_upload.take().ok_or(RenderError::InvalidState(
             "upload batch отсутствует после submit",
         ))?;
+        let owner = batch.terrain_owner;
+        let serial = batch.serial;
         self.in_flight_uploads.push(batch);
+        if let Some(id) = owner {
+            self.finish_page_upload(id, serial)
+        }
         Ok(())
+    }
+
+    pub(crate) fn retryable_page_upload(&self, e: &RenderError) -> bool {
+        self.pending_upload.as_ref().is_some_and(|b| {
+            b.terrain_owner.is_some()
+                && !b.recording
+                && b.transfer.as_ref().is_none_or(|t| !t.recording)
+        }) && matches!(
+            e,
+            RenderError::Vulkan(
+                vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            )
+        )
     }
 
     pub(crate) fn flush_upload_serial(&mut self, serial: u64) -> Result<(), RenderError> {
@@ -1101,6 +1119,7 @@ pub(crate) struct UploadBatch {
     pub(crate) staging: HostBuffer,
     pub(crate) capacity: usize,
     pub(crate) cursor: usize,
+    pub(crate) terrain_owner: Option<TerrainId>,
     pub(crate) serial: u64,
     pub(crate) oversized: bool,
     pub(crate) recording: bool,
@@ -1168,6 +1187,7 @@ impl UploadBatch {
             staging,
             capacity,
             cursor: 0,
+            terrain_owner: None,
             serial,
             oversized,
             recording: true,

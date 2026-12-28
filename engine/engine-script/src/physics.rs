@@ -17,6 +17,7 @@ pub(crate) struct PhysicsScriptState {
     vertical: HashMap<ObjectHandle, f32>,
     enabled_overrides: HashMap<BodyHandle, bool>,
     degraded_reported: HashSet<ObjectHandle>,
+    pub(crate) terrain_requests: HashMap<BodyHandle, (engine_physics::WorldBounds, u32)>,
     commands: Vec<PhysicsCommand>,
     events: Vec<PhysicsEvent>,
 }

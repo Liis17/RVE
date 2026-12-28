@@ -51,10 +51,10 @@ pub use query::{
 };
 pub use ray::{Ray, RayHit, raycast};
 pub use scene::{
-    ModelGeometry, ModelMesh, ObjectWorldTransform, PhysicsSceneBinding, PhysicsSceneBody,
-    PhysicsSceneDesc, PhysicsSceneError, PhysicsSceneSync, PhysicsSceneSyncError, ShapeCache,
-    TerrainChunkShape, character_capsule_shape, character_controller_scaled, joint_kind,
-    object_world_transform, primitive_collider_shape,
+    MAX_TERRAIN_BODIES, ModelGeometry, ModelMesh, ObjectWorldTransform, PhysicsSceneBinding,
+    PhysicsSceneBody, PhysicsSceneDesc, PhysicsSceneError, PhysicsSceneSync, PhysicsSceneSyncError,
+    ShapeCache, TerrainChunkShape, character_capsule_shape, character_controller_scaled,
+    joint_kind, object_world_transform, primitive_collider_shape,
 };
 pub use shape::{Aabb, MassProperties, Pose, Shape};
 pub use thread::{

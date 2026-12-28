@@ -119,6 +119,21 @@ pub fn input_hash_with_far<'a>(
     inputs: NavInputs<'a>,
     far: &dyn Fn(&str) -> Option<&'a TerrainFar>,
 ) -> Result<[u8; 32], NavSceneError> {
+    input_hash_with_digests(inputs, &|path| {
+        let far = far(path)?;
+        Some(terrain_hash(
+            far.cell_size(),
+            far.height_step(),
+            far.chunks().iter().map(|c| (c.coord(), *c.heights_hash())),
+        ))
+    })
+}
+
+/// The supplied digests include the grid steps and globally ordered height hashes.
+pub fn input_hash_with_digests(
+    inputs: NavInputs<'_>,
+    digest_for: &dyn Fn(&str) -> Option<[u8; 32]>,
+) -> Result<[u8; 32], NavSceneError> {
     let world = inputs.world;
     let settings = world.navigation().ok_or(NavSceneError::Disabled)?;
     let models = model_index(inputs.models);
@@ -164,12 +179,8 @@ pub fn input_hash_with_far<'a>(
             let digest = match terrain_hashes.get(path) {
                 Some(digest) => *digest,
                 None => {
-                    let digest = if let Some(far) = far(path) {
-                        terrain_hash(
-                            far.cell_size(),
-                            far.height_step(),
-                            far.chunks().iter().map(|c| (c.coord(), *c.heights_hash())),
-                        )
+                    let digest = if let Some(digest) = digest_for(path) {
+                        digest
                     } else {
                         let terrain = find_terrain(inputs, object, path)?;
                         terrain_hash(
@@ -382,7 +393,8 @@ fn model_hash(model: &ModelGeometry) -> [u8; 32] {
 }
 
 /// Хеш рельефа без слоёв и растительности: они не меняют столкновения.
-fn terrain_hash(
+/// Supply entries sorted by ChunkCoord, across all regions.
+pub fn terrain_hash(
     cell_size: f64,
     height_step: f64,
     chunks: impl Iterator<Item = (ChunkCoord, [u8; 32])>,

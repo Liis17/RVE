@@ -184,6 +184,16 @@ impl CharacterController {
         )
     }
 
+    pub fn terrain_reach(
+        &self,
+        origin: ExactPosition,
+        displacement: Vec3,
+    ) -> Result<crate::WorldBounds, CharacterError> {
+        let mut reach = collider_bounds(&self.capsule()?, ExactPose::new(origin, Quat::IDENTITY)?)?;
+        reach.min.y -= f64::from(self.snap_distance);
+        Ok(reach.swept(displacement))
+    }
+
     /// Moves a capsule while applying script-staged collider enabled states.
     pub fn move_capsule_with_enabled_overrides(
         &self,
@@ -203,11 +213,10 @@ impl CharacterController {
         let shape = self.capsule()?;
         // Земли под незагруженным чанком ещё нет: персонаж ждёт её на месте. Опора объявляется,
         // чтобы скрипт не накапливал скорость падения за время ожидания.
-        let mut reach = collider_bounds(&shape, ExactPose::new(origin, Quat::IDENTITY)?)?;
-        reach.min.y -= f64::from(self.snap_distance);
+        let reach = self.terrain_reach(origin, displacement)?;
         if snapshot
             .pending_regions()
-            .overlaps(reach.swept(displacement))
+            .overlaps_layers(reach, snapshot.collision_layer_mask(body))
         {
             return Ok(CharacterMoveResult {
                 translation: Vec3::ZERO,

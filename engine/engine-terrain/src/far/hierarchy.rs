@@ -26,7 +26,7 @@ impl FarTileKey {
 /// Each generation pins coverage, the full source hashes, compressed L0 (including
 /// the neighbour-derived normals) and the canonical layer averages together.
 pub struct FarHierarchy<'a> {
-    coverage: &'a TerrainCoverage<'a>,
+    coverage: TerrainCoverage<'a>,
     regions: BTreeMap<FarRegionCoord, [u8; 32]>,
     materials: Vec<[f32; 4]>,
     revision: Arc<()>,
@@ -99,6 +99,15 @@ impl<'a> FarHierarchy<'a> {
         indices: impl IntoIterator<Item = &'i FarRegionIndex>,
         means: &[[f32; 3]],
     ) -> Result<Self, TerrainError> {
+        Self::open(coverage, indices.into_iter().map(Ok), means)
+    }
+
+    /// Consumes and releases one verified index at a time.
+    pub fn open<I: std::borrow::Borrow<FarRegionIndex>>(
+        coverage: &TerrainCoverage<'a>,
+        indices: impl IntoIterator<Item = Result<I, TerrainError>>,
+        means: &[[f32; 3]],
+    ) -> Result<Self, TerrainError> {
         let desc = coverage.description();
         if means.len() != desc.layers.len()
             || means.iter().flatten().any(|v| !(0.0..=1.0).contains(v))
@@ -107,6 +116,8 @@ impl<'a> FarHierarchy<'a> {
         }
         let mut regions = BTreeMap::new();
         for index in indices {
+            let owned = index?;
+            let index = owned.borrow();
             let region = FarRegionCoord::of(index.entries()[0].coord);
             if index.steps != [desc.cell_size, desc.height_step]
                 || !index
@@ -133,13 +144,23 @@ impl<'a> FarHierarchy<'a> {
             .map(|(&[r, g, b], layer)| [r, g, b, layer.roughness])
             .collect();
         Ok(Self {
-            coverage,
+            coverage: coverage.clone(),
             regions,
             materials,
             revision: Arc::new(()),
         })
     }
 
+    pub fn coverage(&self) -> &TerrainCoverage<'a> {
+        &self.coverage
+    }
+    pub fn check_index(&self, index: &FarRegionIndex) -> Result<(), TerrainError> {
+        let region = FarRegionCoord::of(index.entries()[0].coord);
+        if self.regions.get(&region) != Some(&index.digest) {
+            return Err(invalid("stale far region"));
+        }
+        Ok(())
+    }
     pub fn description(&self) -> &TerrainDesc {
         self.coverage.description()
     }

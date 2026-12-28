@@ -42,6 +42,7 @@ fn forest(coords: impl IntoIterator<Item = [i32; 2]>) -> Pages {
 
 fn select_world(pages: &Pages, view: TerrainView, cap: usize) -> Cut {
     cut(Query {
+        foliage_distance: 0.,
         pages,
         view,
         cap,
@@ -58,6 +59,7 @@ fn partial_pages_preserve_the_parent_then_refine_together_and_use_hysteresis() {
     let leaf = pages.remove(&Key::at(b, 0)).unwrap();
     let full = BTreeSet::from([a, b]);
     let first = cut(Query {
+        foliage_distance: 0.,
         pages: &pages,
         view: view(0., 0.),
         cap: 1000,
@@ -67,6 +69,7 @@ fn partial_pages_preserve_the_parent_then_refine_together_and_use_hysteresis() {
     assert!(first.full.is_empty() && first.blocks.iter().all(|b| b.key.level == 1));
     pages.insert(Key::at(b, 0), leaf);
     let near = cut(Query {
+        foliage_distance: 0.,
         pages: &pages,
         view: view(128., 0.),
         cap: 1000,
@@ -76,6 +79,7 @@ fn partial_pages_preserve_the_parent_then_refine_together_and_use_hysteresis() {
     assert_eq!(near.full, full);
     let again = |x, history: &BTreeSet<_>| {
         cut(Query {
+            foliage_distance: 0.,
             pages: &pages,
             view: view(x, 0.),
             cap: 1000,
@@ -624,6 +628,7 @@ fn empty_neighbor_does_not_suppress_full_or_morph_its_edge() {
         let mut pages = forest([left, other]);
         pages.retain(|k, _| k.level == 4 || k.origin()[0] < 16);
         let c = cut(Query {
+            foliage_distance: 0.,
             pages: &pages,
             view: view(4094., 128.),
             cap: 8192,
@@ -775,4 +780,18 @@ fn diagonal_at_middle_of_sparse_edge_keeps_nested_material() {
     assert_eq!(a.flags, 2);
     assert_eq!(material_input(a, [64., 32.], |_| [0.; 10]).1, 1.);
     assert_eq!(material_input(a, [64., 0.], |_| [0.; 10]).1, 0.);
+}
+#[test]
+fn regional_grass_keeps_full_coverage_beyond_four_lod_distances() {
+    let pages = forest([[0, 0]]);
+    let requested = BTreeSet::from([[0, 0]]);
+    let result = cut(Query {
+        foliage_distance: 1000.,
+        pages: &pages,
+        view: view(960., 128.),
+        cap: 10000,
+        full: &requested,
+        history: &Default::default(),
+    });
+    assert_eq!(result.full, requested);
 }

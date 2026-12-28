@@ -8,45 +8,127 @@ use crate::WorldBounds;
 /// чанка с наименьшей и наибольшей высотой его поверхности.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingRegions(Arc<PendingRegionIndex>);
+use engine_terrain::ChunkCoord;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct PendingRegionIndex {
-    /// По возрастанию `min.x`.
-    regions: Vec<WorldBounds>,
-    max_width: f64,
+    fixed: Vec<WorldBounds>,
+    streams: Vec<PendingGrid>,
+    all: OnceLock<Vec<WorldBounds>>,
+}
+impl PartialEq for PendingRegionIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.fixed == other.fixed && self.streams == other.streams
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct PendingGrid {
+    pub coverage: Arc<[(ChunkCoord, WorldBounds)]>,
+    pub origin: crate::ExactPosition,
+    pub layer: u32,
+    pub installed: BTreeSet<ChunkCoord>,
+    pub ranges: Arc<BTreeMap<ChunkCoord, [f64; 2]>>,
+}
+impl PendingGrid {
+    fn bounds(&self, c: ChunkCoord, mut rect: WorldBounds) -> Option<WorldBounds> {
+        if self.installed.contains(&c) {
+            return None;
+        }
+        if let Some([low, high]) = self.ranges.get(&c) {
+            rect.min.y = *low;
+            rect.max.y = *high;
+        }
+        Some(rect.translated(self.origin))
+    }
+    fn overlaps(&self, b: WorldBounds) -> bool {
+        // Compare in world space, with exactly the same outward rounding as regions().
+        let cells = &self.coverage;
+        let mut i = cells.partition_point(|(_, r)| r.translated(self.origin).max.x < b.min.x);
+        while let Some(&(c, r)) = cells.get(i) {
+            if r.translated(self.origin).min.x > b.max.x {
+                break;
+            }
+            let column = &cells[i..];
+            let column = &column[..column.partition_point(|(p, _)| p.x == c.x)];
+            let start = column.partition_point(|(_, r)| r.translated(self.origin).max.z < b.min.z);
+            if column[start..]
+                .iter()
+                .take_while(|(_, r)| r.translated(self.origin).min.z <= b.max.z)
+                .any(|&(p, r)| self.bounds(p, r).is_some_and(|r| r.overlaps(b)))
+            {
+                return true;
+            }
+            i += column.len();
+        }
+        false
+    }
 }
 
 impl PendingRegions {
     pub fn new(mut regions: Vec<WorldBounds>) -> Self {
-        regions.sort_unstable_by(|a, b| {
-            (a.min.x.total_cmp(&b.min.x)).then_with(|| a.min.z.total_cmp(&b.min.z))
-        });
-        let max_width = regions
-            .iter()
-            .map(|region| region.max.x - region.min.x)
-            .fold(0.0, f64::max);
-        Self(Arc::new(PendingRegionIndex { regions, max_width }))
+        sort(&mut regions);
+        Self(Arc::new(PendingRegionIndex {
+            fixed: regions,
+            ..Default::default()
+        }))
     }
-
+    pub(crate) fn streamed(streams: Vec<PendingGrid>) -> Self {
+        Self(Arc::new(PendingRegionIndex {
+            streams,
+            ..Default::default()
+        }))
+    }
     pub fn regions(&self) -> &[WorldBounds] {
-        &self.0.regions
+        if self.0.streams.is_empty() {
+            return &self.0.fixed;
+        }
+        self.0.all.get_or_init(|| {
+            let mut all: Vec<_> = self
+                .0
+                .streams
+                .iter()
+                .flat_map(|g| g.coverage.iter().filter_map(|&(c, r)| g.bounds(c, r)))
+                .collect();
+            sort(&mut all);
+            all
+        })
     }
-
     pub fn is_empty(&self) -> bool {
-        self.0.regions.is_empty()
+        self.0.fixed.is_empty()
+            && self
+                .0
+                .streams
+                .iter()
+                .all(|g| g.installed.len() == g.coverage.len())
     }
-
-    /// Пересекает ли `bounds` хотя бы одну область по XZ и по диапазону высот.
     pub fn overlaps(&self, bounds: WorldBounds) -> bool {
-        let regions = &self.0.regions;
-        // Одно ulp ширины закрывает округление min.x + ширина.
-        let first = bounds.min.x - self.0.max_width.next_up();
-        let start = regions.partition_point(|region| region.min.x < first);
-        regions[start..]
-            .iter()
-            .take_while(|region| region.min.x <= bounds.max.x)
-            .any(|region| region.overlaps(bounds))
+        self.overlaps_layers(bounds, u32::MAX)
     }
+    pub fn overlaps_layers(&self, b: WorldBounds, mask: u32) -> bool {
+        self.0
+            .fixed
+            .iter()
+            .take_while(|r| r.min.x <= b.max.x)
+            .any(|r| r.overlaps(b))
+            || self
+                .0
+                .streams
+                .iter()
+                .any(|g| mask & (1 << g.layer) != 0 && g.overlaps(b))
+    }
+}
+fn sort(regions: &mut [WorldBounds]) {
+    regions.sort_unstable_by(|a, b| {
+        a.min
+            .x
+            .total_cmp(&b.min.x)
+            .then_with(|| a.min.z.total_cmp(&b.min.z))
+    })
 }
 
 #[cfg(test)]

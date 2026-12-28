@@ -449,6 +449,7 @@ pub(crate) struct Body {
     /// Dynamic-тело удержано над ожидающей областью: весь подшаг оно ведёт себя как static, а
     /// `linear_velocity` и `angular_velocity` хранят скорость, с которой оно продолжит движение.
     pub(crate) held: bool,
+    held_bounds: Option<WorldBounds>,
 }
 
 impl Body {
@@ -783,6 +784,7 @@ impl PhysicsWorld {
                 valid_pose: pose,
                 pending_refresh: true,
                 held: false,
+                held_bounds: None,
             },
         );
         self.next_body_id = self.next_body_id.max(handle.0.saturating_add(1));
@@ -987,6 +989,8 @@ impl PhysicsWorld {
                     } else {
                         0.0
                     },
+                    asleep: body.sleeping,
+                    held_bounds: body.held_bounds,
                     layer: body.layer,
                 })
             })
@@ -1068,10 +1072,19 @@ impl PhysicsWorld {
                         None => body.collider_aabb()?,
                     };
                     let velocity = body.linear_velocity + self.gravity * (body.gravity_scale * dt);
-                    self.pending_regions.overlaps(aabb.swept(velocity * dt))
+                    let mask = (0..PHYSICS_LAYER_COUNT as u32)
+                        .filter(|&other| layers_collide(&self.collision_matrix, body.layer, other))
+                        .fold(0, |m, l| m | (1 << l));
+                    let swept = aabb.swept(velocity * dt);
+                    let blocked = self.pending_regions.overlaps_layers(swept, mask);
+                    body.held_bounds = blocked.then_some(swept);
+                    blocked
                 };
             if body.held && !held {
                 released.push(body.handle);
+            }
+            if !held {
+                body.held_bounds = None;
             }
             body.held = held;
         }
