@@ -81,6 +81,13 @@ pub(crate) struct Block {
     pub offset: [u32; 2],
     pub range: usize,
 }
+impl Block {
+    pub(crate) fn packed_lod(self) -> i32 {
+        i32::from(self.patch.level)
+            | (i32::from(matches!(self.patch.kind, TerrainPatchKind::Quarter(_))) << 8)
+            | (i32::from(self.flags) << 9)
+    }
+}
 #[derive(Default)]
 pub(crate) struct Cut {
     pub blocks: Vec<Block>,
@@ -133,37 +140,65 @@ fn select(
     }
 }
 
-fn owner(sources: &Sources, c: [i32; 2]) -> Option<Key> {
+// Every retained branch has a root. Its mask remains authoritative even
+// while only part of the branch has arrived.
+fn live(pages: &Pages, c: [i32; 2]) -> bool {
+    pages.get(&Key::at(c, 4)).is_some_and(|root| {
+        root.rows[c[1].rem_euclid(16) as usize] & (1 << c[0].rem_euclid(16)) != 0
+    })
+}
+
+fn owner(sources: &Sources, pages: &Pages, c: [i32; 2]) -> Option<Key> {
+    if !live(pages, c) {
+        return None;
+    }
     (0..=4)
         .map(|l| Key::at(c, l))
         .find(|k| sources.contains_key(k))
 }
 
-/// Four edges, then the four corners in x+2*z order. On the finer side
-/// each coarser contact covers an entire edge or touches one of its ends.
-fn contacts(key: Key) -> [[i32; 2]; 8] {
+/// Maximum adjacent source level and the four edge / four corner shader bits.
+/// A diagonal can touch the middle of a sparse edge. Check each occupied
+/// boundary chunk against the three possible neighbours across that edge.
+fn contacts(key: Key, sources: &Sources, pages: &Pages) -> (Option<u8>, u8) {
     let [x, z] = key.origin();
     let n = 1 << key.level;
-    [
-        [x - 1, z],
-        [x + n, z],
-        [x, z - 1],
-        [x, z + n],
-        [x - 1, z - 1],
-        [x + n, z - 1],
-        [x - 1, z + n],
-        [x + n, z + n],
-    ]
-}
-
-fn coarser(key: Key, sources: &Sources) -> impl Iterator<Item = (usize, Key)> + '_ {
-    contacts(key)
-        .into_iter()
-        .enumerate()
-        .filter_map(move |(i, c)| {
-            let other = owner(sources, c)?;
-            (other.level > key.level || (sources[&key] && !sources[&other])).then_some((i, other))
-        })
+    let full = sources[&key];
+    let mut level = None;
+    let mut bits = 0;
+    for i in 0..n {
+        for (edge, inner, delta, corners) in [
+            (0, [x, z + i], [-1, 0], [4, 6]),
+            (1, [x + n - 1, z + i], [1, 0], [5, 7]),
+            (2, [x + i, z], [0, -1], [4, 5]),
+            (3, [x + i, z + n - 1], [0, 1], [6, 7]),
+        ] {
+            if !live(pages, inner) {
+                continue;
+            }
+            for offset in -1..=1 {
+                let mut c = [inner[0] + delta[0], inner[1] + delta[1]];
+                c[usize::from(edge < 2)] += offset;
+                let Some(other) = owner(sources, pages, c) else {
+                    continue;
+                };
+                if other.level <= key.level && (!full || sources[&other]) {
+                    continue;
+                }
+                level = level.max(Some(other.level));
+                if (0..n).contains(&(i + offset)) {
+                    bits |= 1 << edge;
+                }
+                if i == 0 && offset <= 0 {
+                    bits |= 1 << corners[0];
+                }
+                if i == n - 1 && offset >= 0 {
+                    bits |= 1 << corners[1];
+                }
+            }
+        }
+    }
+    (level, bits)
 }
 
 fn prune(key: Key, sources: &mut Sources) {
@@ -174,7 +209,7 @@ fn prune(key: Key, sources: &mut Sources) {
     }
 }
 
-fn balance(sources: &mut Sources) {
+fn balance(sources: &mut Sources, pages: &Pages) {
     // Revisit the frontier after every wave. A forced ancestor may touch a
     // previously balanced finer tile on the opposite side.
     let mut queue: VecDeque<_> = sources.keys().copied().collect();
@@ -182,7 +217,7 @@ fn balance(sources: &mut Sources) {
         if !sources.contains_key(&key) {
             continue;
         }
-        let Some(level) = coarser(key, sources).map(|(_, k)| k.level).max() else {
+        let Some(level) = contacts(key, sources, pages).0 else {
             continue;
         };
         if level <= key.level + 1 && !(sources[&key] && level > 0) {
@@ -201,7 +236,7 @@ fn balance(sources: &mut Sources) {
                 [x + i, z - 1],
                 [x + i, z + n],
             ] {
-                if let Some(k) = owner(sources, c) {
+                if let Some(k) = owner(sources, pages, c) {
                     queue.push_back(k);
                 }
             }
@@ -209,19 +244,30 @@ fn balance(sources: &mut Sources) {
     }
 }
 
-fn flags(key: Key, sources: &Sources) -> u8 {
-    let mut bits = 0;
-    for (i, _) in coarser(key, sources) {
-        bits |= 1 << i;
-        bits |= match i {
-            0 => 0x50,
-            1 => 0xa0,
-            2 => 0x30,
-            3 => 0xc0,
-            _ => 0,
-        };
-    }
-    bits
+// A patch can straddle several chunks. Only the live intervals of its
+// common edge participate in splitting and edge modes.
+fn live_edge(
+    pages: &Pages,
+    p: TerrainPatch,
+    edge: TerrainEdge,
+    start: i32,
+    end: i32,
+) -> impl Iterator<Item = (i32, i32)> + '_ {
+    let (axis, fixed) = match edge {
+        TerrainEdge::West => (0, p.x0),
+        TerrainEdge::East => (0, p.x1()),
+        TerrainEdge::North => (1, p.z0),
+        TerrainEdge::South => (1, p.z1()),
+    };
+    (start.div_euclid(256)..=(end - 1).div_euclid(256)).filter_map(move |i| {
+        let mut c = [i; 2];
+        c[axis] = (fixed - 1).div_euclid(256);
+        if !live(pages, c) {
+            return None;
+        }
+        c[axis] = fixed.div_euclid(256);
+        live(pages, c).then_some((start.max(i * 256), end.min((i + 1) * 256)))
+    })
 }
 
 type Address = (u8, i32, i32);
@@ -260,7 +306,13 @@ fn split(p: TerrainPatch) -> [TerrainPatch; 4] {
     })
 }
 
-fn patches(sources: &Sources, view: TerrainView, cap: usize, coarse: bool) -> Option<Patches> {
+fn patches(
+    sources: &Sources,
+    pages: &Pages,
+    view: TerrainView,
+    cap: usize,
+    coarse: bool,
+) -> Option<Patches> {
     let mut out = Patches::new();
     for (&key, &full) in sources {
         let [x, z] = key.origin();
@@ -273,7 +325,9 @@ fn patches(sources: &Sources, view: TerrainView, cap: usize, coarse: bool) -> Op
             side: 256 << key.level,
             edge_modes: 0,
         }];
-        let lod = TerrainChunkLod::new([x, z], |c| owner(sources, c).is_some_and(|k| !sources[&k]));
+        let lod = TerrainChunkLod::new([x, z], |c| {
+            owner(sources, pages, c).is_some_and(|k| !sources[&k])
+        });
         while let Some(p) = stack.pop() {
             let min = if full {
                 lod.min_level([p.x0, p.z0], p.side)
@@ -320,6 +374,8 @@ fn patches(sources: &Sources, view: TerrainView, cap: usize, coarse: bool) -> Op
         for c in sides(p) {
             if let Some(b) = across(&out, p, c)
                 && out[&b].1.level > p.level + 1
+                && let Some((ea, _, start, end)) = edge_overlap(p, out[&b].1)
+                && live_edge(pages, p, ea, start, end).next().is_some()
             {
                 if out.len() + 3 > cap {
                     return None;
@@ -344,14 +400,16 @@ fn patches(sources: &Sources, view: TerrainView, cap: usize, coarse: bool) -> Op
             }
             let (_, other) = out[&b];
             let (ea, eb, start, end) = edge_overlap(p, other)?;
-            for (addr, edge, mode) in [
-                (a, ea, TerrainEdgeMode::Larger),
-                (b, eb, TerrainEdgeMode::Smaller),
-            ] {
-                let patch = &mut out.get_mut(&addr)?.1;
-                for segment in 0..patch.edge_segment_count() {
-                    if segment_overlaps(*patch, edge, segment, start, end) {
-                        set_edge_mode(patch, edge, segment, mode);
+            for (start, end) in live_edge(pages, p, ea, start, end) {
+                for (addr, edge, mode) in [
+                    (a, ea, TerrainEdgeMode::Larger),
+                    (b, eb, TerrainEdgeMode::Smaller),
+                ] {
+                    let patch = &mut out.get_mut(&addr)?.1;
+                    for segment in 0..patch.edge_segment_count() {
+                        if segment_overlaps(*patch, edge, segment, start, end) {
+                            set_edge_mode(patch, edge, segment, mode);
+                        }
                     }
                 }
             }
@@ -462,15 +520,19 @@ pub(crate) fn cut(query: Query<'_>) -> Cut {
                 &mut stats,
             );
         }
-        balance(&mut sources);
+        balance(&mut sources, query.pages);
         if scale == 0. {
             count = sources.len();
         }
-        let Some(patches) = patches(&sources, query.view, query.cap, scale == 0.) else {
+        let Some(patches) = patches(&sources, query.pages, query.view, query.cap, scale == 0.)
+        else {
             continue;
         };
         let mut cut = Cut::default();
-        let meta: BTreeMap<_, _> = sources.keys().map(|&k| (k, flags(k, &sources))).collect();
+        let meta: BTreeMap<_, _> = sources
+            .keys()
+            .map(|&k| (k, contacts(k, &sources, query.pages).1))
+            .collect();
         for (&key, &full) in &sources {
             if full {
                 cut.full.insert(key.coord);

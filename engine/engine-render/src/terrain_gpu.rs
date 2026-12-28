@@ -860,7 +860,8 @@ impl Renderer {
         frame_slot: usize,
         capture: bool,
     ) -> Result<Vec<TerrainViewDraws>, RenderError> {
-        let (cuts, active) = prepare_cuts(&mut self.terrains.resources, sources, capture)?;
+        let PreparedCuts { cuts, active, keys } =
+            prepare_cuts(&mut self.terrains.resources, sources, capture)?;
         if !capture {
             self.prepare_scatter_resources(active, frame_slot)?;
         }
@@ -875,7 +876,7 @@ impl Renderer {
         self.terrains.used_resources.fill(false);
         let index_ranges = self.terrains.index_ranges;
         let mut output = Vec::with_capacity(sources.len());
-        for source in sources {
+        for (source, instances) in sources.iter().zip(keys) {
             let mut view_draws = TerrainViewDraws::new(self)?;
             let mut plan = decals::Plan::new(self, source);
             view_draws
@@ -884,12 +885,7 @@ impl Renderer {
             view_draws
                 .local_shadows
                 .resize_with(source.local_shadow_matrices.len(), Vec::new);
-            for (terrain_frame, instance_key) in source
-                .frame
-                .terrains
-                .iter()
-                .zip(instances(source, &self.terrains.resources))
-            {
+            for (terrain_frame, instance_key) in source.frame.terrains.iter().zip(instances) {
                 let TerrainSystem {
                     resources,
                     patch_records,

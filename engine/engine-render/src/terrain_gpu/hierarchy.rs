@@ -924,14 +924,6 @@ impl UploadBatch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct InstanceKey(TemporalViewId, [u64; 3], u8, bool, bool, usize);
-pub(super) fn instances(
-    source: &TerrainFrameSource<'_, '_>,
-    resources: &[Option<TerrainResource>],
-) -> Vec<InstanceKey> {
-    instance_keys(source.view, source.frame.terrains, |id| {
-        resources[id.0].as_ref().unwrap().hierarchy.is_some()
-    })
-}
 fn instance_keys(
     view: TemporalViewId,
     terrains: &[TerrainFrame],
@@ -1023,11 +1015,17 @@ fn camera_height(r: &TerrainResource, h: &Hierarchy, view: terrain::TerrainView)
     0.
 }
 
+pub(super) struct PreparedCuts {
+    pub cuts: Cuts,
+    pub active: Active,
+    pub keys: Vec<Vec<InstanceKey>>,
+}
+
 pub(super) fn prepare_cuts(
     resources: &mut [Option<TerrainResource>],
     sources: &[TerrainFrameSource<'_, '_>],
     capture: bool,
-) -> Result<(Cuts, Active), RenderError> {
+) -> Result<PreparedCuts, RenderError> {
     let mut totals = BTreeMap::new();
     for source in sources {
         for t in source.frame.terrains {
@@ -1049,13 +1047,12 @@ pub(super) fn prepare_cuts(
     }
     let mut cuts = Cuts::new();
     let mut active = Active::new();
+    let mut keys = Vec::with_capacity(sources.len());
     for source in sources {
-        for (t, instance) in source
-            .frame
-            .terrains
-            .iter()
-            .zip(instances(source, resources))
-        {
+        let instances = instance_keys(source.view, source.frame.terrains, |id| {
+            resources[id.0].as_ref().unwrap().hierarchy.is_some()
+        });
+        for (t, &instance) in source.frame.terrains.iter().zip(&instances) {
             let r = resources[t.id.0].as_ref().unwrap();
             let drawable = r
                 .foliage_types
@@ -1112,6 +1109,7 @@ pub(super) fn prepare_cuts(
                 .or_default()
                 .push((instance, drawable && full));
         }
+        keys.push(instances);
     }
     if !capture {
         for r in resources.iter_mut().flatten() {
@@ -1136,7 +1134,7 @@ pub(super) fn prepare_cuts(
             stats.dropped_roots += cut.stats.dropped_roots;
         }
     }
-    Ok((cuts, active))
+    Ok(PreparedCuts { cuts, active, keys })
 }
 
 pub(super) fn block_ranges() -> [TerrainIndexRange; 5] {
@@ -1211,14 +1209,7 @@ impl DrawContext<'_> {
             let range = ranges[b.range];
             let first_instance = self.records.len() as u32;
             self.records.push(TerrainPatchGpu {
-                range: [
-                    p.x0,
-                    p.z0,
-                    p.side as i32,
-                    i32::from(p.level)
-                        | (i32::from(matches!(p.kind, terrain::TerrainPatchKind::Quarter(_))) << 8)
-                        | (i32::from(b.flags) << 9),
-                ],
+                range: [p.x0, p.z0, p.side as i32, b.packed_lod()],
                 draw: [table, p.edge_modes, b.offset[0], b.offset[1]],
             });
             // Derive the decal list from the exact record being appended. No

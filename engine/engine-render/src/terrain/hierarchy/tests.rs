@@ -21,6 +21,13 @@ fn page(rows: [u16; 16]) -> Arc<Page> {
     })
 }
 
+fn dense_roots() -> Pages {
+    let all = page([u16::MAX; 16]);
+    [[-1, -1], [-1, 0], [0, -1], [0, 0]]
+        .map(|c| (Key::at(c, 4), all.clone()))
+        .into()
+}
+
 fn forest(coords: impl IntoIterator<Item = [i32; 2]>) -> Pages {
     let mut rows = BTreeMap::new();
     for coord in coords {
@@ -90,9 +97,10 @@ fn diagonal_coarsening_propagates_to_fixed_point_and_marks_t_contacts() {
         }
     }
     s.insert(Key::at([0, 0], 4), false);
-    balance(&mut s);
-    assert_eq!(owner(&s, [-1, -1]).unwrap().level, 3);
-    assert_eq!(owner(&s, [-9, -9]).unwrap().level, 2);
+    let pages = dense_roots();
+    balance(&mut s, &pages);
+    assert_eq!(owner(&s, &pages, [-1, -1]).unwrap().level, 3);
+    assert_eq!(owner(&s, &pages, [-9, -9]).unwrap().level, 2);
     for (&a, &full) in &s {
         for (&b, &other_full) in &s {
             let touch = a
@@ -106,11 +114,11 @@ fn diagonal_coarsening_propagates_to_fixed_point_and_marks_t_contacts() {
             }
         }
     }
-    let diagonal = owner(&s, [-1, -1]).unwrap();
-    assert_eq!(flags(diagonal, &s) & 128, 128);
+    let diagonal = owner(&s, &pages, [-1, -1]).unwrap();
+    assert_eq!(contacts(diagonal, &s, &pages).1 & 128, 128);
     let k = Key::at([-1, 1], 0);
     let t = Sources::from([(k, false), (Key::at([0, 0], 1), false)]);
-    assert_eq!(flags(k, &t) & 0xa2, 0xa2);
+    assert_eq!(contacts(k, &t, &pages).1 & 0xa2, 0xa2);
 }
 
 #[test]
@@ -125,7 +133,7 @@ fn indexed_patch_edges_and_balance_agree_with_pairwise_oracle() {
         for z in [-2, 0] {
             sources.insert(Key::at([0, z], 1), false);
         }
-        let chosen = patches(&sources, view(eye[0], eye[1]), 5000, false).unwrap();
+        let chosen = patches(&sources, &dense_roots(), view(eye[0], eye[1]), 5000, false).unwrap();
         for (k, p) in chosen.values() {
             let min = if sources[k] { 0 } else { k.level + 2 };
             assert!((min..=k.level + 4).contains(&p.level));
@@ -240,7 +248,7 @@ fn shared_edges_have_identical_position_bits_at_every_source_transition() {
                 cell_size: 0.3,
                 ..view(origin.base[0], origin.base[2])
             };
-            let leaves = patches(&s, v, 4096, false).unwrap();
+            let leaves = patches(&s, &dense_roots(), v, 4096, false).unwrap();
             // Build two independently addressed edge arrays. The fine source
             // contains intermediate heights absent from the coarse grid.
             let spacing = if rank == 0 { 1 } else { 4 << fine.level };
@@ -337,30 +345,228 @@ fn hierarchy_material_samples_nested_endpoints_before_ranking_or_normal_recovery
     );
     assert!(frag.contains("if (b <= 0.0) return fine"));
     assert!(frag.contains("ivec2(ceil(grid)) * stride"));
-    // The interior 1 in [0,1,0] must not survive on the shared edge.
-    for stride in [2, 4] {
-        for morph in [0f32, 0.5, 1.] {
-            for f in [0.25f32, 0.5, 0.75] {
-                let x = f * (1. - morph);
-                let fine = 1. - (2. * x - 1.).abs();
-                let mut fetches = BTreeSet::new();
-                let mut sample = |i| {
-                    fetches.insert(i);
-                    [0., 1., 0., 1., 0.][i]
+    assert!(frag.contains("terrain_contact(in_terrain_lod >> 9u"));
+    for (bit, distance) in [
+        "pos.x",
+        "end.x",
+        "pos.y",
+        "end.y",
+        "length(pos)",
+        "length(vec2(end.x, pos.y))",
+        "length(vec2(pos.x, end.y))",
+        "length(end)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(frag.contains(&format!(
+            "(mask & {}u) != 0u) d = min(d, {distance})",
+            1 << bit
+        )));
+    }
+}
+
+// CPU mirror of terrain_contact, terrain_bilinear and terrain_input. The
+// caller supplies the local texture and can reject any non-local access.
+fn material_input(
+    block: Block,
+    pos: [f32; 2],
+    mut node: impl FnMut([usize; 2]) -> [f32; 10],
+) -> ([f32; 10], f32) {
+    let [x, z] = pos;
+    let (side, width, stride) = if block.full {
+        (256., 32., 4.)
+    } else {
+        (64., 16., 2.)
+    };
+    let mask = (block.packed_lod() as u32 | 0x80000000) >> 9;
+    let distances = [
+        x,
+        side - x,
+        z,
+        side - z,
+        x.hypot(z),
+        (side - x).hypot(z),
+        x.hypot(side - z),
+        (side - x).hypot(side - z),
+    ];
+    let d = distances
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, v)| v)
+        .fold(width, f32::min);
+    let t = d / width;
+    let b = 1. - t * t * (3. - 2. * t);
+    let mix =
+        |a: [f32; 10], b: [f32; 10], t: f32| std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t);
+    let mut sample = |step: f32| {
+        let grid = pos.map(|v| v / step);
+        let [l, u] = grid.map(|v| (v.floor() * step) as usize);
+        let [r, v] = grid.map(|v| (v.ceil() * step) as usize);
+        assert!(r <= side as usize && v <= side as usize);
+        let top = mix(node([l, u]), node([r, u]), grid[0].fract());
+        let bottom = mix(node([l, v]), node([r, v]), grid[0].fract());
+        mix(top, bottom, grid[1].fract())
+    };
+    let input = if b == 0. {
+        sample(1.)
+    } else if b == 1. {
+        sample(stride)
+    } else {
+        mix(sample(1.), sample(stride), b)
+    };
+    (input, b)
+}
+
+#[test]
+fn material_transition_matches_permuted_palettes_and_baked_t_junctions() {
+    // Full -> L0 and both halves of every finer edge meeting a coarse one.
+    let pages = dense_roots();
+    let palette = [5, 1, 6, 0, 7, 2, 4, 3];
+    let reversed = [3, 4, 2, 7, 0, 6, 1, 5];
+    let mean = |p: [u8; 8], s: [f32; 10]| {
+        let color = p
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| s[i] * (id as f32 / 8.))
+            .sum::<f32>();
+        [color, 1. - color]
+    };
+    let normal = |v: [f32; 10]| [v[8], (1. - v[8] * v[8] - v[9] * v[9]).max(0.).sqrt(), v[9]];
+    let bake = |v: [f32; 10]| {
+        let [c, r] = mean(palette, v);
+        let mut packed = v;
+        packed[0] = srgb_to_linear(((1.055 * c.powf(1. / 2.4) - 0.055) * 255.).round() / 255.);
+        packed[1] = (r * 255.).round() / 255.;
+        packed
+    };
+    for level in 0u8..=4 {
+        let coarse = Key::at([0, 0], level);
+        let full = level == 0;
+        let half = level.saturating_sub(1);
+        let stride = if full { 4 } else { 2 };
+        let side = if full { 256 } else { 64 };
+        for row in 0..=i32::from(!full) {
+            let fine = Key::at([-1, row << half], half);
+            let sources = Sources::from([(fine, full), (coarse, false)]);
+            let leaves = patches(&sources, &pages, view(0., 0.), 4096, false).unwrap();
+            let block = |k| Block {
+                key: k,
+                full: sources[&k],
+                flags: contacts(k, &sources, &pages).1,
+                patch: leaves.values().find(|(key, _)| *key == k).unwrap().1,
+                range: 0,
+                offset: [0; 2],
+            };
+            let a = block(fine);
+            let b = block(coarse);
+            assert_eq!(a.flags, 0xa2);
+            assert_eq!(b.flags, 0);
+            let offset = row as usize * 32;
+            let weights = |j: usize, p: [u8; 8]| {
+                let bytes = if j.is_multiple_of(2) {
+                    [0, 100, 60, 40, 25, 15, 10, 5]
+                } else {
+                    [0, 5, 10, 15, 25, 40, 60, 100]
                 };
-                let nested = sample(0) * (1. - x) + sample(stride) * x;
-                assert_eq!(nested, 0.);
-                assert_eq!(fetches, BTreeSet::from([0, stride]));
-                if morph < 1. {
-                    assert!(fine > nested);
+                let mut s = [0.; 10];
+                for i in 0..8 {
+                    s[i] = bytes[p[i] as usize] as f32 / 255.;
                 }
-                let weight = [1. - x, x];
-                let mean = weight[0] * 0.1 + weight[1] * 0.7;
-                let rgba = [0.1f32, 0.7].map(|v| {
-                    srgb_to_linear(((1.055 * v.powf(1. / 2.4) - 0.055) * 255.).round() / 255.)
-                });
-                let coarse = rgba[1] * weight[1] + rgba[0] * weight[0];
-                assert!((mean - coarse).abs() < 0.005);
+                s[8] = if j.is_multiple_of(2) { -0.5 } else { 0.25 };
+                s[9] = 0.125;
+                s
+            };
+            for morph in [0., 0.5, 1.] {
+                for f in [0.25, 0.5, 0.75] {
+                    let z = 2. + f * (1. - morph);
+                    let pos = [side as f32, z * stride as f32];
+                    let mut reads = BTreeSet::new();
+                    let (left, blend) = material_input(a, pos, |[x, j]| {
+                        reads.insert([x, j]);
+                        if !j.is_multiple_of(stride) {
+                            let mut spike = [0.; 10];
+                            spike[3] = 1.;
+                            spike[8] = 1.;
+                            return spike;
+                        }
+                        let v = weights(offset + j / stride, palette);
+                        if level > 1 { bake(v) } else { v }
+                    });
+                    assert_eq!(blend, 1.);
+                    assert!(reads.iter().all(|&[x, j]| x == side && j % stride == 0));
+                    assert_eq!(left[3], 0.); // 0,1,0 counterexample
+                    let (right, other) = material_input(b, [0., offset as f32 + z], |[x, j]| {
+                        assert_eq!(x, 0);
+                        if full {
+                            weights(j, reversed)
+                        } else {
+                            bake(weights(j, palette))
+                        }
+                    });
+                    assert_eq!(other, 0.);
+                    assert_eq!(normal(left), normal(right));
+                    if full {
+                        assert_eq!(
+                            select_top_terrain_layers(palette, left[..8].try_into().unwrap()),
+                            select_top_terrain_layers(reversed, right[..8].try_into().unwrap())
+                        );
+                    } else {
+                        let expected = if level == 1 {
+                            mean(palette, left)
+                        } else {
+                            [left[0], left[1]]
+                        };
+                        assert!((expected[0] - right[0]).abs() < 0.005);
+                        assert!((expected[1] - right[1]).abs() < 0.002);
+                    }
+                }
+            }
+        }
+    }
+    // Diagonal alone activates the corner, not the entire adjacent edge.
+    let k = Key::at([-1, -1], 0);
+    let sources = Sources::from([(k, true), (Key::at([0, 0], 0), false)]);
+    let a = Block {
+        key: k,
+        full: true,
+        flags: contacts(k, &sources, &pages).1,
+        patch: patches(&sources, &pages, view(0., 0.), 4096, false)
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .1,
+        range: 0,
+        offset: [0; 2],
+    };
+    assert_eq!(a.flags, 128);
+    for (pos, want) in [([256., 256.], 1.), ([256., 240.], 0.5), ([256., 220.], 0.)] {
+        let (_, b) = material_input(a, pos, |_| [0.; 10]);
+        assert_eq!(b, want);
+    }
+}
+
+#[test]
+fn sparse_contact_at_last_chunk_of_edge_balances_without_a_first_chunk() {
+    let a = Key::at([12, 0], 2);
+    let b = Key::at([16, 0], 4);
+    for z in [1, 2, 3] {
+        let pages = forest([[15, 3], [16, z]]);
+        let mut s = Sources::from([(a, false), (b, false)]);
+        balance(&mut s, &pages);
+        assert_eq!(
+            owner(&s, &pages, [15, 3]).unwrap().level,
+            if z == 1 { 2 } else { 3 }
+        );
+        let spans = patches(&s, &pages, view(4096., 900.), 1000, false).unwrap();
+        for (key, p) in spans.values() {
+            assert!(p.level >= key.level + 2);
+            if key == &b && p.x0 == 4096 && z != 3 {
+                for i in 0..p.edge_segment_count() {
+                    assert_eq!(edge_mode(*p, TerrainEdge::West, i), TerrainEdgeMode::Same);
+                }
             }
         }
     }
@@ -379,12 +585,48 @@ fn indexed_full_and_l0_selection_matches_legacy_quarters() {
             v,
             &mut reference,
         );
-        let mut actual: Vec<_> = patches(&sources, v, 2048, false)
+        let mut actual: Vec<_> = patches(&sources, &dense_roots(), v, 2048, false)
             .unwrap()
             .into_values()
             .map(|(_, p)| p)
             .collect();
         actual.sort();
         assert_eq!(actual, reference);
+    }
+}
+
+#[test]
+fn empty_neighbor_does_not_suppress_full_or_morph_its_edge() {
+    let left = [15, 0];
+    for (other, expected) in [([31, 15], true), ([16, 0], false), ([16, 1], false)] {
+        let mut pages = forest([left, other]);
+        pages.retain(|k, _| k.level == 4 || k.origin()[0] < 16);
+        let c = cut(Query {
+            pages: &pages,
+            view: view(4094., 128.),
+            cap: 8192,
+            history: &BTreeSet::new(),
+            full: &BTreeSet::from([left]),
+        });
+        assert_eq!(c.full.contains(&left), expected, "neighbor {other:?}");
+        let near: Vec<_> = c.blocks.iter().filter(|b| b.key.origin()[0] < 16).collect();
+        assert!(!near.is_empty());
+        if expected {
+            assert!(near.iter().all(|b| b.full && b.flags == 0));
+            assert!(
+                near.iter()
+                    .any(|b| b.patch.x1() == 4096 && b.patch.level == 0)
+            );
+            for b in near.iter().filter(|b| b.patch.x1() == 4096) {
+                for segment in 0..b.patch.edge_segment_count() {
+                    assert_eq!(
+                        edge_mode(b.patch, TerrainEdge::East, segment),
+                        TerrainEdgeMode::Same
+                    );
+                }
+            }
+        } else {
+            assert!(near.iter().all(|b| b.key.level == 3 && b.flags != 0));
+        }
     }
 }
