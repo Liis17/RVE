@@ -430,7 +430,7 @@ pub(crate) fn scripts_thread(
                 Ok(PhysicsWait::Idle) => {}
                 Ok(PhysicsWait::Step(result)) => {
                     if !gpu_scene.terrain_streams.is_empty() {
-                        moving = Some(result.snapshot.moving_bounds().collect());
+                        moving = Some(result.snapshot.terrain_demand().collect());
                     }
                     if let Err(error) = apply_physics_step(&mut scripts, &mut world, sync, result) {
                         status.record_failure(format!("ошибка синхронизации физики: {error}"));
@@ -677,6 +677,7 @@ pub(crate) fn scripts_thread(
         log_animation_warnings(&mut animation);
         let world_changes_started = Instant::now();
         net::apply(&mut network, &mut world, &mut scripts);
+        let previous_generation = scene_switch.committed_generation();
         for (path, error) in scene_switch.apply(SceneCommit {
             world: &mut world,
             scripts: &mut scripts,
@@ -694,6 +695,9 @@ pub(crate) fn scripts_thread(
             sequence: frame_number,
         }) {
             scripts.report_scene_failure(&path, &error);
+        }
+        if scene_switch.committed_generation() != previous_generation {
+            moving = None;
         }
         print_script_events(scripts.drain_events());
         spawned_roots.extend(apply_world_changes(
@@ -719,6 +723,20 @@ pub(crate) fn scripts_thread(
             &mut published_catalog_generation,
         );
         let sync_started = Instant::now();
+        if physics_sync.is_none()
+            && let Err(e) = crate::terrain_stream::Worker::sync(
+                &mut terrain_worker,
+                &gpu_scene,
+                None,
+                &mut Vec::new(),
+                None,
+                Default::default(),
+            )
+        {
+            status.record_failure(format!("terrain streaming: {e}"));
+            let _ = render_tx.send(RenderControl::Shutdown);
+            break;
+        }
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
             let mut commands = scripts.drain_physics_commands();
             spawn_physics.insert_returned(sync, &mut world);
@@ -740,11 +758,19 @@ pub(crate) fn scripts_thread(
                 }
             }
             commands.append(&mut spawn_physics.velocities);
+            let requests =
+                scripts.drain_terrain_controllers(if gpu_scene.terrain_streams.is_empty() {
+                    &[]
+                } else {
+                    sync.bindings()
+                });
             if let Err(error) = crate::terrain_stream::Worker::sync(
                 &mut terrain_worker,
                 &gpu_scene,
-                sync,
+                Some(sync),
                 &mut changes,
+                moving.take(),
+                requests,
             ) {
                 status.record_failure(format!("terrain streaming: {error}"));
                 let _ = render_tx.send(RenderControl::Shutdown);
@@ -766,6 +792,9 @@ pub(crate) fn scripts_thread(
             sync_started.elapsed(),
         );
         if background {
+            if let Some(worker) = &terrain_worker {
+                worker.update(&world.build_frame().0);
+            }
             world.recalculate_world_matrices();
             world.advance_trails(dt);
             particle_queue.push_tick(&world, particle_commands.drain(..));
@@ -808,7 +837,7 @@ pub(crate) fn scripts_thread(
         let snapshot_started = Instant::now();
         let terrain_output = terrain_worker
             .as_ref()
-            .map(|worker| worker.update(&scene_frame, moving.take()));
+            .map(|worker| worker.update(&scene_frame));
         timings.terrain.clone_from(&terrain_output);
         let origin = scene_frame.world_camera.origin();
         let scene_frame = scene_frame.into_view(origin);

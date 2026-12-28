@@ -112,7 +112,11 @@ impl Renderer {
         let fence_wait = fence_started.elapsed();
         let uploads_started = Instant::now();
         self.poll_uploads()?;
-        self.flush_uploads()?;
+        if let Err(e) = self.flush_uploads()
+            && !self.retryable_page_upload(&e)
+        {
+            return Err(e);
+        }
         self.complete_frame_slot(frame_slot);
         environment_set =
             self.prepare_probes(TemporalViewId::Screen, frame, frame_slot, environment_set)?;

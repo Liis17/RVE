@@ -79,6 +79,16 @@ pub struct QueryBodyState {
     pub mass: f32,
 }
 
+/// Demand from a moving collider. Held bounds include the actual substep sweep.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainMotion {
+    pub bounds: WorldBounds,
+    pub velocity: Vec3,
+    pub mask: u32,
+    pub dynamic: bool,
+    pub held: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryError {
     Geometry(GeometryError),
@@ -156,6 +166,8 @@ pub(crate) struct QueryCollider {
     pub(crate) body_kind: BodyKind,
     pub(crate) body_velocity: Vec3,
     pub(crate) mass: f32,
+    pub(crate) asleep: bool,
+    pub(crate) held_bounds: Option<WorldBounds>,
     pub(crate) layer: u32,
 }
 
@@ -168,6 +180,8 @@ pub(crate) struct QueryColliderDesc {
     pub(crate) body_kind: BodyKind,
     pub(crate) body_velocity: Vec3,
     pub(crate) mass: f32,
+    pub(crate) asleep: bool,
+    pub(crate) held_bounds: Option<WorldBounds>,
     pub(crate) layer: u32,
 }
 
@@ -183,6 +197,8 @@ impl QueryCollider {
             body_kind: desc.body_kind,
             body_velocity: desc.body_velocity,
             mass: desc.mass,
+            asleep: desc.asleep,
+            held_bounds: desc.held_bounds,
             layer: desc.layer,
         })
     }
@@ -313,7 +329,7 @@ impl QuerySnapshot {
 
     /// Маска слоёв, с которыми тело `body` сталкивается по матрице мира. Пара фильтруется в обе
     /// стороны, как в шаге физики. Тело вне снимка не ограничивает запрос.
-    pub(crate) fn collision_layer_mask(&self, body: BodyHandle) -> u32 {
+    pub fn collision_layer_mask(&self, body: BodyHandle) -> u32 {
         let Some(layer) = self
             .body_index
             .get(&body)
@@ -332,6 +348,23 @@ impl QuerySnapshot {
     }
 
     /// AABB и линейная скорость включённых dynamic- и kinematic-коллайдеров, включая персонажей.
+    pub fn terrain_motion(&self) -> impl Iterator<Item = (WorldBounds, Vec3, u32)> + '_ {
+        self.terrain_demand()
+            .map(|m| (m.bounds, m.velocity, m.mask))
+    }
+
+    pub fn terrain_demand(&self) -> impl Iterator<Item = TerrainMotion> + '_ {
+        self.colliders
+            .iter()
+            .filter(|c| c.enabled && !c.asleep && c.body_kind != BodyKind::Static)
+            .map(|c| TerrainMotion {
+                bounds: c.held_bounds.unwrap_or(c.bounds),
+                velocity: c.body_velocity,
+                mask: self.collision_layer_mask(c.body),
+                dynamic: c.body_kind == BodyKind::Dynamic,
+                held: c.held_bounds.is_some(),
+            })
+    }
     pub fn moving_bounds(&self) -> impl Iterator<Item = (WorldBounds, Vec3)> + '_ {
         self.colliders
             .iter()

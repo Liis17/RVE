@@ -124,7 +124,10 @@ fn select(
         } else {
             1.
         };
-    let refine = d < threshold && d < limit;
+    // A requested full slot may carry grass beyond the geometric LOD threshold.
+    let has_full =
+        d < query.foliage_distance && query.full.iter().any(|&c| Key::at(c, key.level) == key);
+    let refine = (has_full || d < threshold) && d < limit;
     if key.level == 0 {
         sources.insert(key, refine && query.full.contains(&key.coord));
         return;
@@ -460,6 +463,7 @@ fn blocks(block: Block, rows: [u16; 16], out: &mut Vec<Block>, cap: usize) -> Op
 pub(crate) struct Query<'a> {
     pub pages: &'a Pages,
     pub full: &'a BTreeSet<[i32; 2]>,
+    pub foliage_distance: f32,
     pub view: TerrainView,
     pub history: &'a BTreeSet<Key>,
     pub cap: usize,

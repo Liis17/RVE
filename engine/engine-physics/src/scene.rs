@@ -249,16 +249,41 @@ impl PhysicsSceneDesc {
     /// AABB и линейная скорость включённых dynamic- и kinematic-тел, как
     /// [`QuerySnapshot::moving_bounds`](crate::QuerySnapshot::moving_bounds), но до построения мира.
     pub fn moving_bounds(&self) -> impl Iterator<Item = (WorldBounds, Vec3)> + '_ {
-        self.bodies.iter().filter_map(|body| {
+        self.moving_bounds_for_layer(None)
+    }
+
+    /// Initial streaming demand for a terrain instance before the first query snapshot.
+    pub fn moving_bounds_for_layer(
+        &self,
+        layer: Option<u32>,
+    ) -> impl Iterator<Item = (WorldBounds, Vec3)> + '_ {
+        self.terrain_demand_for_layer(layer)
+            .map(|m| (m.bounds, m.velocity))
+    }
+    pub fn terrain_demand_for_layer(
+        &self,
+        layer: Option<u32>,
+    ) -> impl Iterator<Item = crate::query::TerrainMotion> + '_ {
+        self.bodies.iter().filter_map(move |body| {
             let desc = &body.desc;
-            if desc.kind == BodyKind::Static || !desc.collider.enabled {
+            if desc.kind == BodyKind::Static
+                || !desc.collider.enabled
+                || layer.is_some_and(|l| {
+                    l as usize >= PHYSICS_LAYER_COUNT
+                        || desc.layer as usize >= PHYSICS_LAYER_COUNT
+                        || !crate::world::layers_collide(&self.collision_matrix, desc.layer, l)
+                })
+            {
                 return None;
             }
             let pose = desc.pose.offset(desc.collider.offset);
-            Some((
-                collider_bounds(&desc.collider.shape, pose).ok()?,
-                Vec3::ZERO,
-            ))
+            Some(crate::query::TerrainMotion {
+                bounds: collider_bounds(&desc.collider.shape, pose).ok()?,
+                velocity: Vec3::ZERO,
+                mask: u32::MAX,
+                dynamic: desc.kind == BodyKind::Dynamic,
+                held: false,
+            })
         })
     }
 
@@ -344,6 +369,7 @@ pub struct PhysicsSceneSync {
     streamed_objects: Vec<(ObjectHandle, StreamedTerrainObject)>,
     /// Загруженные чанки подгружаемых тирейнов по virtual path: из них строятся тела каждого
     /// нового экземпляра.
+    terrain_ranges: HashMap<String, Arc<BTreeMap<ChunkCoord, [f64; 2]>>>,
     streamed_chunks: HashMap<String, BTreeMap<ChunkCoord, TerrainChunkShape>>,
     last_synced: Vec<ExactPose>,
     // The public constructor permits multiple bodies to write one object; preserve
@@ -408,6 +434,7 @@ impl PhysicsSceneSync {
             terrain_bindings: HashMap::new(),
             terrain_objects: HashMap::new(),
             streamed_objects: Vec::new(),
+            terrain_ranges: HashMap::new(),
             streamed_chunks: HashMap::new(),
             last_synced,
             next_body,
@@ -651,8 +678,11 @@ impl PhysicsSceneSync {
                             .get(&terrain.path)
                             .into_iter()
                             .flat_map(BTreeMap::values)
+                            .take(MAX_TERRAIN_BODIES - terrain_count)
                             .map(|chunk| (chunk.coord, terrain.template.body(chunk)))
                             .collect();
+                        let chunks: Vec<_> = chunks;
+                        terrain_count += chunks.len();
                         streamed.push((object, terrain));
                         chunks
                     }
@@ -739,6 +769,7 @@ impl PhysicsSceneSync {
     /// Начинает подгружаемые тирейны новой сцены: чанки прежней сцены забываются, начальные чанки
     /// переходят сюда из `cache`. Вызывается, когда объектов прежних тирейнов уже нет.
     pub fn start_streamed_terrains(&mut self, cache: &mut ShapeCache) {
+        self.terrain_ranges.clear();
         self.streamed_chunks = cache.take_streamed_chunks();
     }
 
@@ -749,36 +780,118 @@ impl PhysicsSceneSync {
         path: &str,
         chunks: Vec<TerrainChunkShape>,
     ) -> Result<Vec<BodyChange>, PhysicsSceneSyncError> {
-        let mut changes = Vec::new();
-        let loaded = self.streamed_chunks.entry(path.to_owned()).or_default();
-        for chunk in chunks {
-            if loaded.contains_key(&chunk.coord) {
+        self.replace_terrain_chunks(path, &[], chunks, None)
+    }
+
+    /// Stage all validation and handle allocation before removing an existing support.
+    pub fn replace_terrain_chunks(
+        &mut self,
+        path: &str,
+        remove: &[ChunkCoord],
+        chunks: Vec<TerrainChunkShape>,
+        ranges: Option<Arc<BTreeMap<ChunkCoord, [f64; 2]>>>,
+    ) -> Result<Vec<BodyChange>, PhysicsSceneSyncError> {
+        let mut next = self.next_body;
+        let mut staged = Vec::new();
+        let mut seen = HashSet::new();
+        let removed: HashSet<_> = remove.iter().copied().collect();
+        let mut count = self.reserved_terrain_bodies();
+        let instances: Vec<_> = self
+            .streamed_objects
+            .iter()
+            .filter(|(_, t)| t.path == path)
+            .collect();
+        for (object, _) in &instances {
+            count -= self.terrain_bindings[object]
+                .iter()
+                .filter(|(c, _)| removed.contains(c))
+                .count();
+        }
+        for chunk in &chunks {
+            if !seen.insert(chunk.coord) {
                 continue;
             }
-            for (object, terrain) in &self.streamed_objects {
-                if terrain.path != path {
+            for (object, t) in &instances {
+                if !removed.contains(&chunk.coord)
+                    && self.terrain_bindings[object]
+                        .iter()
+                        .any(|(c, _)| *c == chunk.coord)
+                {
                     continue;
                 }
-                let desc = terrain.template.body(&chunk);
+                count += 1;
+                if count > MAX_TERRAIN_BODIES {
+                    return Err(PhysicsSceneError::TerrainBodyLimit { requested: count }.into());
+                }
+                let desc = t.template.body(chunk);
                 desc.validate().map_err(PhysicsSceneError::from)?;
-                let handle = BodyHandle(self.next_body);
-                self.next_body = self
-                    .next_body
+                staged.push((*object, chunk.coord, BodyHandle(next), desc));
+                next = next
                     .checked_add(1)
                     .ok_or(PhysicsSceneSyncError::BodyHandleOverflow)?;
-                self.terrain_bindings
-                    .entry(*object)
-                    .or_default()
-                    .push((chunk.coord, handle));
-                self.terrain_objects.insert(handle, *object);
-                changes.push(BodyChange::Insert { handle, desc });
             }
-            loaded.insert(chunk.coord, chunk);
         }
-        if !changes.is_empty() {
+        let mut changes = self.remove_terrain_chunks(path, remove);
+        changes.retain(|c| !matches!(c, BodyChange::PendingRegions(_)));
+        self.next_body = next;
+        let loaded = self.streamed_chunks.entry(path.to_owned()).or_default();
+        for chunk in chunks {
+            loaded.entry(chunk.coord).or_insert(chunk);
+        }
+        for (object, c, handle, desc) in staged {
+            self.terrain_bindings
+                .entry(object)
+                .or_default()
+                .push((c, handle));
+            self.terrain_objects.insert(handle, object);
+            changes.push(BodyChange::Insert { handle, desc });
+        }
+        let refresh = ranges.is_some();
+        if let Some(ranges) = ranges {
+            self.terrain_ranges.insert(path.to_owned(), ranges);
+        }
+        if refresh || !changes.is_empty() {
             changes.push(self.pending_change());
         }
         Ok(changes)
+    }
+
+    pub fn streamed_shape_coords(&self, path: &str) -> impl Iterator<Item = ChunkCoord> + '_ {
+        self.streamed_chunks
+            .get(path)
+            .into_iter()
+            .flat_map(|v| v.keys().copied())
+    }
+    pub fn terrain_instances<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> impl Iterator<Item = ([f64; 3], u32)> + 'a {
+        self.streamed_objects
+            .iter()
+            .filter(move |(_, t)| t.path == path)
+            .map(|(_, t)| (t.template.origin.to_meters().to_array(), t.template.layer))
+    }
+
+    /// Capacity after accounting for all other paths, and the bindings actually shared by every instance.
+    pub fn terrain_residency(&self, path: &str) -> (usize, std::collections::BTreeSet<ChunkCoord>) {
+        let mut n = 0;
+        let mut free = MAX_TERRAIN_BODIES - self.reserved_terrain_bodies();
+        let mut shared = std::collections::BTreeSet::new();
+        for (o, t) in &self.streamed_objects {
+            if t.path != path {
+                continue;
+            }
+            let bindings = &self.terrain_bindings[o];
+            free += bindings.len();
+            if n == 0 {
+                shared.extend(bindings.iter().map(|(c, _)| *c));
+            } else {
+                let installed: HashSet<_> = bindings.iter().map(|(c, _)| *c).collect();
+                shared.retain(|c| installed.contains(c));
+            }
+            n += 1;
+        }
+        (free.checked_div(n).unwrap_or(0), shared)
     }
 
     /// Снимает чанки подгружаемого тирейна `path` у всех экземпляров; их области снова ожидают.
@@ -815,36 +928,26 @@ impl PhysicsSceneSync {
         changes
     }
 
-    /// Тела чанков с учётом ещё не загруженных чанков подгружаемых объектов.
     fn reserved_terrain_bodies(&self) -> usize {
-        self.terrain_bindings
-            .iter()
-            .map(|(object, bodies)| {
-                self.streamed_objects
-                    .iter()
-                    .find(|(streamed, _)| streamed == object)
-                    .map_or(bodies.len(), |(_, terrain)| terrain.regions.len())
-            })
-            .sum()
+        self.terrain_bindings.values().map(Vec::len).sum()
     }
-
     fn pending_change(&self) -> BodyChange {
-        let regions = self
-            .streamed_objects
-            .iter()
-            .flat_map(|(_, terrain)| {
-                let loaded = self.streamed_chunks.get(&terrain.path);
-                let origin = terrain.template.origin;
-                terrain
-                    .regions
-                    .iter()
-                    .filter(move |(coord, _)| {
-                        loaded.is_none_or(|loaded| !loaded.contains_key(coord))
-                    })
-                    .map(move |(_, region)| region.translated(origin))
-            })
-            .collect();
-        BodyChange::PendingRegions(PendingRegions::new(regions))
+        BodyChange::PendingRegions(PendingRegions::streamed(
+            self.streamed_objects
+                .iter()
+                .map(|(o, t)| crate::pending::PendingGrid {
+                    coverage: t.regions.clone(),
+                    origin: t.template.origin,
+                    layer: t.template.layer,
+                    installed: self.terrain_bindings[o].iter().map(|(c, _)| *c).collect(),
+                    ranges: self
+                        .terrain_ranges
+                        .get(&t.path)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        ))
     }
 
     /// Снимает привязки объектов и возвращает `Remove` для их тел. Объекты без привязки
@@ -1375,7 +1478,7 @@ impl TerrainBodies {
     fn body_count(&self) -> usize {
         match self {
             Self::Full(chunks) => chunks.len(),
-            Self::Streamed(terrain) => terrain.regions.len(),
+            Self::Streamed(_) => 0,
         }
     }
 }
@@ -1398,6 +1501,28 @@ impl ShapeCache {
         self.terrains
             .insert(path.to_owned(), CachedTerrain::Full(chunks));
         Ok(())
+    }
+
+    /// Occupancy is known before the first height page arrives.
+    pub fn insert_regional_terrain(&mut self, path: &str, desc: &TerrainDesc) {
+        let mut regions: Vec<_> = desc
+            .chunks
+            .iter()
+            .map(|&c| {
+                let [x, z] = chunk_origin(c, desc.cell_size);
+                let [u, v] = chunk_origin(ChunkCoord::new(c.x + 1, c.z + 1), desc.cell_size);
+                (
+                    c,
+                    WorldBounds {
+                        min: DVec3::new(x, f64::NEG_INFINITY, z),
+                        max: DVec3::new(u, f64::INFINITY, v),
+                    },
+                )
+            })
+            .collect();
+        regions.sort_unstable_by_key(|(c, _)| *c);
+        self.terrains
+            .insert(path.to_owned(), CachedTerrain::Streamed(regions.into()));
     }
 
     /// Регистрирует тирейн, чьи чанки придут через `PhysicsSceneSync::insert_terrain_chunks`.
@@ -3257,6 +3382,93 @@ mod tests {
     }
 
     #[test]
+    fn regional_terrain_tracks_real_capacity_late_activation_and_y_without_expanding_coverage() {
+        let terrain = terrain_fixture(0);
+        let mut descriptor = terrain.desc().clone();
+        descriptor.chunks = (0..5000).map(|x| ChunkCoord::new(x, 0)).collect();
+        let mut cache = ShapeCache::default();
+        cache.insert_regional_terrain(GROUND, &descriptor);
+        let mut scene = terrain_scene(2, true);
+        let second = scene.handle("terrain1").unwrap();
+        scene.set_active(second, false).unwrap();
+        let (driver, mut sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut cache)
+            .unwrap();
+        let snapshot = driver.world().query_snapshot().unwrap();
+        let unknown = snapshot.pending_regions();
+        let point = |x, y| crate::WorldBounds {
+            min: glam::DVec3::new(x, y, 1.),
+            max: glam::DVec3::new(x, y, 1.),
+        };
+        assert!(unknown.overlaps(point(1., 10000.)));
+        assert!(!unknown.overlaps_layers(point(1., 10000.), 2));
+        assert!(!unknown.overlaps(point(-1., 0.)));
+        let c = ChunkCoord::new(0, 0);
+        let changes = sync
+            .replace_terrain_chunks(GROUND, &[], vec![], Some(Arc::new([(c, [-1., 1.])].into())))
+            .unwrap();
+        let known = pending(&changes);
+        assert!(!known.overlaps(point(1., 10000.)));
+        assert!(!known.overlaps(point(1., -10000.)));
+        assert!(known.overlaps(point(1., 0.)));
+        assert!(unknown.overlaps(point(1., 10000.)));
+        sync.insert_terrain_chunks(GROUND, vec![chunk_shape(&terrain, 0)])
+            .unwrap();
+        scene.set_active(second, true).unwrap();
+        let changes = sync
+            .insert_objects(&scene, &[second], &[], &mut cache)
+            .unwrap();
+        assert_eq!(sync.terrain_residency(GROUND), (2048, [c].into()));
+        assert!(!pending(&changes).overlaps(point(1., 0.)));
+        assert!(pending(&changes).overlaps(point(256., 0.)));
+        let old = sync.terrain_bindings.clone();
+        sync.next_body = u64::MAX;
+        assert!(
+            sync.replace_terrain_chunks(GROUND, &[c], vec![chunk_shape(&terrain, 1)], None)
+                .is_err()
+        );
+        assert_eq!(sync.terrain_bindings, old);
+    }
+
+    #[test]
+    fn regional_terrain_registers_a_late_instance_when_no_body_slots_remain() {
+        let terrain = terrain_fixture(0);
+        let mut cache = streamed_cache(&terrain);
+        cache.set_streamed_chunks(
+            GROUND,
+            vec![chunk_shape(&terrain, 0), chunk_shape(&terrain, 1)],
+        );
+        let mut scene = terrain_scene(2049, true);
+        let late = scene.handle("terrain2048").unwrap();
+        scene.set_active(late, false).unwrap();
+        let (_, mut sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut cache)
+            .unwrap();
+        assert_eq!(sync.terrain_objects.len(), 4096);
+        scene.set_active(late, true).unwrap();
+        let changes = sync
+            .insert_objects(&scene, &[late], &[], &mut cache)
+            .unwrap();
+        assert!(sync.terrain_bindings[&late].is_empty());
+        assert_eq!(pending(&changes).regions().len(), 2);
+        assert!(
+            sync.insert_terrain_chunks(GROUND, vec![chunk_shape(&terrain, 1)])
+                .is_err()
+        );
+        assert_eq!(sync.terrain_objects.len(), 4096);
+        let changes = sync
+            .replace_terrain_chunks(
+                GROUND,
+                &[ChunkCoord::new(0, 0)],
+                vec![chunk_shape(&terrain, 1)],
+                None,
+            )
+            .unwrap();
+        assert_eq!(pending(&changes).regions().len(), 2049);
+        assert_eq!(sync.terrain_objects.len(), 2049);
+    }
+
+    #[test]
     fn streamed_terrain_bodies_match_the_full_ones_chunk_by_chunk() {
         let terrain = terrain_fixture(1);
         let scene = terrain_scene(2, true);
@@ -3403,7 +3615,10 @@ mod tests {
              [[objects]]\nid='lift'\n[objects.collider]\n[objects.rigid_body]\nkind='kinematic'\n\
              [[objects]]\nid='wall'\n[objects.collider]\n",
         );
-        let desc = desc(&scene, &[]);
+        let mut desc = desc(&scene, &[]);
+        desc.collision_matrix[7] = 0;
+        assert_eq!(desc.moving_bounds_for_layer(Some(7)).count(), 0);
+        assert_eq!(desc.moving_bounds_for_layer(Some(0)).count(), 2);
         let before = desc.moving_bounds().collect::<Vec<_>>();
         let (driver, _) = desc.build().unwrap();
         let after = driver.world().query_snapshot().unwrap();

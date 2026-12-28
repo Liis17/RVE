@@ -80,6 +80,14 @@ pub struct TerrainPageData<'a> {
     /// Required only at L0.
     pub leaf: Option<TerrainFarChunkData<'a>>,
 }
+/// Ordered from providers to dependants. The flag requests the full slot for L0.
+pub type TerrainDemand = (Key, bool);
+pub enum TerrainPublication {
+    Busy(Vec<PreparedTerrainPage>),
+    Pending,
+    Installed(Vec<TerrainDemand>),
+}
+
 pub struct PreparedTerrainPage {
     revision: Arc<()>,
     format: Arc<TerrainChunkFormat>,
@@ -93,6 +101,10 @@ fn invalid(message: &str) -> RenderError {
 }
 
 impl PreparedTerrainPage {
+    pub fn demand(&self) -> TerrainDemand {
+        (self.key, self.full.is_some())
+    }
+
     /// The producer must pin all inputs to the same snapshot and verify the
     /// full source hash. Independently check every shared sample after packing.
     pub fn new(
@@ -241,6 +253,36 @@ struct Publication {
     new_full: Vec<([i32; 2], TerrainChunk)>,
     refused: usize,
     dropped_roots: usize,
+}
+
+fn initial_publication<T>(
+    state: &mut T,
+    mut pages: Vec<PreparedTerrainPage>,
+    mut publish: impl FnMut(&mut T, Vec<PreparedTerrainPage>) -> Result<TerrainPublication, RenderError>,
+    mut wait: impl FnMut(&mut T) -> Result<(), RenderError>,
+    resume: impl FnOnce(&mut T) -> Result<TerrainPublication, RenderError>,
+) -> Result<Vec<TerrainDemand>, RenderError> {
+    loop {
+        match publish(state, pages)? {
+            TerrainPublication::Busy(returned) => {
+                wait(state)?;
+                pages = returned;
+            }
+            TerrainPublication::Pending => {
+                return match resume(state)? {
+                    TerrainPublication::Installed(actual) => Ok(actual),
+                    _ => Err(invalid("initial terrain upload stalled")),
+                };
+            }
+            TerrainPublication::Installed(actual) => return Ok(actual),
+        }
+    }
+}
+
+impl Publication {
+    fn confirm(pending: &mut Option<Self>, serial: u64) -> Option<Self> {
+        pending.take_if(|p| p.serial == serial)
+    }
 }
 
 impl TerrainResource {
@@ -568,15 +610,77 @@ impl Renderer {
             }
             return Err(error);
         }
-        let r = self.terrain_resource_mut(id)?;
-        let mut p = r.hierarchy.as_mut().unwrap().pending.take().unwrap();
+        Ok(())
+    }
+
+    /// All successful submissions, including the ordinary frame flush, go through this hook.
+    pub(crate) fn install_submitted_pages(&mut self, id: TerrainId, serial: u64) {
+        let Ok(r) = self.terrain_resource_mut(id) else {
+            return;
+        }; // retired with this serial
+        let Some(h) = r.hierarchy.as_mut() else {
+            return;
+        };
+        let Some(mut p) = Publication::confirm(&mut h.pending, serial) else {
+            return;
+        };
         // Old data may have been drawn again while submission was pending.
         p.slots
             .extend_retirement(p.prior_retired[0], r.last_read_frame_serial);
         p.full_slots
             .extend_retirement(p.prior_retired[1], r.last_read_frame_serial);
         r.install(p);
-        Ok(())
+    }
+
+    fn installed_pages(&self, id: TerrainId) -> Result<TerrainPublication, RenderError> {
+        let r = self.terrain_resource(id)?;
+        Ok(TerrainPublication::Installed(
+            r.hierarchy()?
+                .pages
+                .keys()
+                .map(|&k| (k, k.level == 0 && r.slots.active_slot(k.coord).is_some()))
+                .collect(),
+        ))
+    }
+
+    pub fn resume_terrain_window(
+        &mut self,
+        id: TerrainId,
+    ) -> Result<TerrainPublication, RenderError> {
+        match self.retry_terrain_pages(id) {
+            Ok(()) => self.installed_pages(id),
+            Err(e) if self.retryable_page_upload(&e) => Ok(TerrainPublication::Pending),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// During scene creation only, staging may still be occupied by material uploads.
+    /// Each Busy retry must first submit a sealed batch or reclaim a fence.
+    pub fn publish_initial_terrain_window(
+        &mut self,
+        id: TerrainId,
+        desired: &[TerrainDemand],
+        updates: Vec<PreparedTerrainPage>,
+    ) -> Result<Vec<TerrainDemand>, RenderError> {
+        initial_publication(
+            self,
+            updates,
+            |renderer, pages| renderer.publish_terrain_window(id, desired, pages),
+            Self::wait_for_terrain_staging,
+            |renderer| {
+                renderer.retry_terrain_pages(id)?;
+                renderer.installed_pages(id)
+            },
+        )
+    }
+
+    pub fn publish_terrain_window(
+        &mut self,
+        id: TerrainId,
+        desired: &[TerrainDemand],
+        updates: Vec<PreparedTerrainPage>,
+    ) -> Result<TerrainPublication, RenderError> {
+        self.publish_pages(id, [0.; 2], &[], Some(desired), updates)
     }
 
     /// Publish a delta for the union of all views' desired L4 roots. Supply the
@@ -592,8 +696,28 @@ impl Renderer {
         roots: &[Key],
         updates: Vec<PreparedTerrainPage>,
     ) -> Result<(), RenderError> {
+        match self.publish_pages(id, eye, roots, None, updates)? {
+            TerrainPublication::Installed(_) => Ok(()),
+            TerrainPublication::Busy(_) => Err(invalid("hierarchy staging budget busy")),
+            TerrainPublication::Pending => self.retry_terrain_pages(id),
+        }
+    }
+
+    fn publish_pages(
+        &mut self,
+        id: TerrainId,
+        eye: [f64; 2],
+        roots: &[Key],
+        desired: Option<&[TerrainDemand]>,
+        updates: Vec<PreparedTerrainPage>,
+    ) -> Result<TerrainPublication, RenderError> {
+        if let Err(e) = self.flush_uploads() {
+            if self.retryable_page_upload(&e) {
+                return Ok(TerrainPublication::Busy(updates));
+            }
+            return Err(e);
+        }
         self.retry_terrain_pages(id)?;
-        self.flush_uploads()?;
         self.poll_uploads()?;
         let serial = self.next_upload_serial;
         let frame = self.completed_frame_generation;
@@ -613,29 +737,45 @@ impl Renderer {
                 return Err(invalid("foreign revision or duplicate page"));
             }
         }
-        let window = Window::new(
-            roots,
-            budget,
-            &h.slots,
-            &r.slots,
-            incoming
-                .iter()
-                .map(|(&key, page)| (key, page.full.is_some())),
-        )?;
+        let window = if let Some(desired) = desired {
+            Window::ordered(
+                desired,
+                budget,
+                &h.slots,
+                &r.slots,
+                incoming
+                    .iter()
+                    .map(|(&key, page)| (key, page.full.is_some())),
+            )?
+        } else {
+            Window::new(
+                roots,
+                budget,
+                &h.slots,
+                &r.slots,
+                incoming
+                    .iter()
+                    .map(|(&key, page)| (key, page.full.is_some())),
+            )?
+        };
         let mut slots = h.slots.clone();
         let mut full_slots = r.slots.clone();
         slots.reclaim(frame, upload);
         full_slots.reclaim(frame, upload);
         let prior_retired = [slots.retired_count(), full_slots.retired_count()];
-        let target = resident(
-            &window.pages,
-            &window.full,
-            eye,
-            budget,
-            h.full_slots,
-            &slots,
-            &full_slots,
-        );
+        let target = if let Some(desired) = desired {
+            window.target(desired, &slots, &full_slots, budget, h.full_slots)
+        } else {
+            resident(
+                &window.pages,
+                &window.full,
+                eye,
+                budget,
+                h.full_slots,
+                &slots,
+                &full_slots,
+            )
+        };
         for (&key, update) in &incoming {
             if let Some(old) = h.pages.get(&key)
                 && (old.rows != update.page.rows
@@ -678,12 +818,15 @@ impl Renderer {
         };
         if len == 0 {
             self.terrain_resource_mut(id)?.install(p);
-            return Ok(());
+            return self.installed_pages(id);
         }
         let capacity = upload_batch_capacity(len, self.upload_alignment)
             .ok_or_else(|| invalid("staging overflow"))?;
         if capacity > budget.staging_bytes.saturating_sub(self.staging_in_use()) {
-            return Err(invalid("hierarchy staging budget busy"));
+            if capacity > budget.staging_bytes {
+                return Err(invalid("publication exceeds staging budget"));
+            }
+            return Ok(TerrainPublication::Busy(incoming.into_values().collect()));
         }
         let next = serial
             .checked_add(1)
@@ -742,9 +885,10 @@ impl Renderer {
         h.usage.pending = added.len();
         h.usage.full_pending = add_full.len();
         h.pending = Some(p);
+        batch.terrain_owner = Some(id);
         self.pending_upload = Some(batch);
         self.next_upload_serial = next;
-        self.retry_terrain_pages(id)
+        self.resume_terrain_window(id)
     }
 }
 
@@ -791,6 +935,91 @@ struct Window {
 }
 
 impl Window {
+    fn ordered(
+        desired: &[TerrainDemand],
+        budget: TerrainHierarchyBudget,
+        pool: &TerrainSlotPool<Key>,
+        full_pool: &TerrainSlotPool,
+        incoming: impl Iterator<Item = TerrainDemand>,
+    ) -> Result<Self, RenderError> {
+        if desired.len() > 2 * budget.slots as usize {
+            return Err(invalid("terrain demand exceeds budget"));
+        }
+        let mut wants = BTreeMap::new();
+        let mut pages = BTreeSet::new();
+        let mut full = BTreeSet::new();
+        for &(k, f) in desired {
+            if k.level > 4
+                || (f && k.level != 0)
+                || k.coord.iter().any(|v| !(-32768..=32767).contains(v))
+                || (k.level < 4 && !wants.contains_key(&Key::at(k.origin(), k.level + 1)))
+                || wants.insert(k, f).is_some()
+            {
+                return Err(invalid("invalid terrain demand or missing ancestor"));
+            }
+            if pool.active_slot(k).is_some() {
+                pages.insert(k);
+            }
+            if f && full_pool.active_slot(k.coord).is_some() {
+                full.insert(k.coord);
+            }
+        }
+        for (k, f) in incoming {
+            if wants.get(&k).is_none_or(|&want| f && !want) {
+                return Err(invalid("page outside terrain demand"));
+            }
+            pages.insert(k);
+            if f {
+                full.insert(k.coord);
+            }
+        }
+        Ok(Self { pages, full })
+    }
+
+    fn target(
+        &self,
+        desired: &[TerrainDemand],
+        pool: &TerrainSlotPool<Key>,
+        full_pool: &TerrainSlotPool,
+        budget: TerrainHierarchyBudget,
+        full_slots: usize,
+    ) -> Target {
+        let mut free = pool.free_count();
+        let mut spare = full_pool.free_count();
+        let mut pages = BTreeSet::new();
+        let mut full = BTreeSet::new();
+        let mut dropped = 0;
+        for &(k, f) in desired {
+            if !self.pages.contains(&k) {
+                continue;
+            }
+            let new = pool.active_slot(k).is_none();
+            if pages.len() >= (budget.slots - budget.reserve) as usize
+                || (new && free == 0)
+                || (k.level < 4 && !pages.contains(&Key::at(k.origin(), k.level + 1)))
+            {
+                dropped += usize::from(k.level == 4);
+                continue;
+            }
+            pages.insert(k);
+            free -= usize::from(new);
+            let new = full_pool.active_slot(k.coord).is_none();
+            if f && self.full.contains(&k.coord)
+                && full.len() < full_slots - budget.full_reserve as usize
+                && (!new || spare > 0)
+            {
+                full.insert(k.coord);
+                spare -= usize::from(new);
+            }
+        }
+        Target {
+            refused: self.pages.len() - pages.len() - dropped + self.full.len() - full.len(),
+            pages,
+            full,
+            dropped,
+        }
+    }
+
     fn new(
         roots: &[Key],
         budget: TerrainHierarchyBudget,
@@ -1148,6 +1377,12 @@ pub(super) fn prepare_cuts(
                     h.history.get(&instance).unwrap_or(&empty)
                 };
                 let mut selected = cut(Query {
+                    foliage_distance: r
+                        .foliage_types
+                        .iter()
+                        .filter(|ty| ty.kind.is_some())
+                        .map(|ty| ty.max_distance)
+                        .fold(0., f32::max),
                     pages: &h.pages,
                     full: &r.chunks.keys().copied().collect(),
                     view,

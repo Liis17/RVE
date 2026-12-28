@@ -394,6 +394,7 @@ pub(crate) struct ScriptTransaction {
     physics: Rc<RefCell<PhysicsScriptState>>,
     physics_phase_dt: Option<f32>,
     physics_fixed_dt: Option<f32>,
+    pending_terrain: std::collections::HashMap<BodyHandle, (engine_physics::WorldBounds, u32)>,
     pending_physics_commands: Vec<PhysicsCommand>,
     pending_grounded: HashMap<ObjectHandle, bool>,
     pending_collider_enabled: HashMap<BodyHandle, bool>,
@@ -882,6 +883,7 @@ impl Default for ScriptTransaction {
             physics: Rc::new(RefCell::new(PhysicsScriptState::default())),
             physics_phase_dt: None,
             physics_fixed_dt: None,
+            pending_terrain: Default::default(),
             pending_physics_commands: Vec::new(),
             pending_grounded: HashMap::new(),
             pending_collider_enabled: HashMap::new(),
@@ -1188,6 +1190,7 @@ impl ScriptTransaction {
         self.pending_active_camera = None;
         self.pending_messages.clear();
         self.pending_warnings.clear();
+        self.pending_terrain.clear();
         self.pending_physics_commands.clear();
         self.pending_grounded.clear();
         self.pending_collider_enabled.clear();
@@ -1856,6 +1859,16 @@ impl ScriptTransaction {
             .ok_or_else(|| GeometryError::OutsideWorld.to_string())?;
         if !self.stage_pose(object, local.with_position(position.into())) {
             return Err("could not stage character transform".to_owned());
+        }
+        let reach = controller
+            .terrain_reach(pose.position, displacement)
+            .map_err(|e| e.to_string())?;
+        let mask = snapshot.collision_layer_mask(binding.body);
+        if snapshot.pending_regions().overlaps_layers(reach, mask) {
+            self.pending_terrain
+                .entry(binding.body)
+                .and_modify(|v| v.0 = v.0.union(reach))
+                .or_insert((reach, mask));
         }
         self.pending_grounded.insert(object, result.grounded);
         if result.degraded && self.physics.borrow_mut().first_degraded_move(object) {
@@ -4110,6 +4123,14 @@ impl ScriptTransaction {
         self.physics
             .borrow_mut()
             .apply_binding_updates(std::mem::take(&mut self.pending_bindings));
+        for (body, (reach, mask)) in self.pending_terrain.drain() {
+            self.physics
+                .borrow_mut()
+                .terrain_requests
+                .entry(body)
+                .and_modify(|v| v.0 = v.0.union(reach))
+                .or_insert((reach, mask));
+        }
         self.physics.borrow_mut().commit(
             physics_commands,
             std::mem::take(&mut self.pending_grounded),
@@ -4330,6 +4351,7 @@ impl ScriptTransaction {
         self.pending_active_camera = None;
         self.pending_messages.clear();
         self.pending_warnings.clear();
+        self.pending_terrain.clear();
         self.pending_physics_commands.clear();
         self.pending_grounded.clear();
         self.pending_collider_enabled.clear();
