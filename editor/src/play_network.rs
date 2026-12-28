@@ -78,19 +78,22 @@ pub struct PlayNetworkPlan {
 
 impl PlayNetworkForm {
     /// Проверяет параметры и готовит настройки потока. `Offline` не требует ничего и даёт `None`.
+    /// `scene_hash` вызывается только для Host и Client: он хеширует высоты тирейна.
     /// Ошибки возвращаются до любого открытия сокета.
     pub fn plan(
         &self,
         settings: &NetworkSettings,
         protocol_id: [u8; 32],
-        scene_hash: [u8; 32],
+        scene_hash: impl FnOnce() -> Result<[u8; 32], String>,
     ) -> Result<Option<PlayNetworkPlan>, String> {
         match self.mode {
             PlayNetworkMode::Offline => Ok(None),
             _ if !settings.enabled => Err(NETWORK_DISABLED_HINT.to_owned()),
-            PlayNetworkMode::Host => self.host_plan(settings, protocol_id, scene_hash).map(Some),
+            PlayNetworkMode::Host => self
+                .host_plan(settings, protocol_id, scene_hash()?)
+                .map(Some),
             PlayNetworkMode::Client => self
-                .client_plan(settings, protocol_id, scene_hash)
+                .client_plan(settings, protocol_id, scene_hash()?)
                 .map(Some),
         }
     }
@@ -410,7 +413,7 @@ mod tests {
     }
 
     fn plan_error(form: &PlayNetworkForm, settings: &NetworkSettings) -> String {
-        match form.plan(settings, PROTOCOL, SCENE) {
+        match form.plan(settings, PROTOCOL, || Ok(SCENE)) {
             Ok(_) => panic!("план должен быть отклонён"),
             Err(error) => error,
         }
@@ -419,7 +422,7 @@ mod tests {
     #[test]
     fn offline_needs_no_network_settings_and_builds_no_plan() {
         let plan = form(PlayNetworkMode::Offline)
-            .plan(&settings(false), PROTOCOL, SCENE)
+            .plan(&settings(false), PROTOCOL, || Ok(SCENE))
             .unwrap();
         assert!(plan.is_none());
     }
@@ -435,7 +438,7 @@ mod tests {
     #[test]
     fn host_uses_the_project_port_when_the_field_is_empty() {
         let plan = form(PlayNetworkMode::Host)
-            .plan(&settings(true), PROTOCOL, SCENE)
+            .plan(&settings(true), PROTOCOL, || Ok(SCENE))
             .unwrap()
             .unwrap();
         match plan.config.role {
@@ -464,7 +467,7 @@ mod tests {
             ..form(PlayNetworkMode::Host)
         };
         let plan = host
-            .plan(&settings(true), PROTOCOL, SCENE)
+            .plan(&settings(true), PROTOCOL, || Ok(SCENE))
             .unwrap()
             .unwrap();
         match plan.config.role {
@@ -520,7 +523,7 @@ mod tests {
     #[test]
     fn client_plan_pins_the_fingerprint_or_skips_the_pin_explicitly() {
         let pinned = client("127.0.0.1:7777", FINGERPRINT, false)
-            .plan(&settings(true), PROTOCOL, SCENE)
+            .plan(&settings(true), PROTOCOL, || Ok(SCENE))
             .unwrap()
             .unwrap();
         match pinned.config.role {
@@ -540,7 +543,7 @@ mod tests {
         assert_eq!(pinned.bridge.mode, engine_scene::network::NetMode::Client);
 
         let insecure = client("127.0.0.1:7777", "", true)
-            .plan(&settings(true), PROTOCOL, SCENE)
+            .plan(&settings(true), PROTOCOL, || Ok(SCENE))
             .unwrap()
             .unwrap();
         match insecure.config.role {
@@ -563,7 +566,7 @@ mod tests {
             ..form(PlayNetworkMode::Host)
         };
         let plan = secret
-            .plan(&settings(true), PROTOCOL, SCENE)
+            .plan(&settings(true), PROTOCOL, || Ok(SCENE))
             .unwrap()
             .unwrap();
         match plan.config.role {
@@ -574,7 +577,7 @@ mod tests {
         assert!(!plan.summary.contains("hunter2"));
 
         let open = form(PlayNetworkMode::Host)
-            .plan(&settings(true), PROTOCOL, SCENE)
+            .plan(&settings(true), PROTOCOL, || Ok(SCENE))
             .unwrap()
             .unwrap();
         match open.config.role {

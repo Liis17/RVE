@@ -63,6 +63,27 @@ pub(crate) struct Start<'a> {
 }
 
 impl Initial {
+    pub(crate) fn network_shape(
+        &self,
+        coord: ChunkCoord,
+    ) -> Result<TerrainChunkShape, engine_physics::PhysicsSceneError> {
+        use engine_physics::PhysicsSceneError::MissingTerrain;
+        let path = &self.source.files[&coord];
+        let bytes = self
+            .reader
+            .read_all(path)
+            .and_then(|request| request.wait())
+            .map_err(|error| MissingTerrain(format!("{path}: {error}")))?;
+        let chunk = engine_terrain::TerrainChunk::decode(&bytes, coord)
+            .map_err(|error| MissingTerrain(format!("{path}: {error}")))?;
+        if chunk.content_hash() != self.source.hashes[&coord] {
+            return Err(MissingTerrain(format!(
+                "{path}: чанк не соответствует дальним данным"
+            )));
+        }
+        TerrainChunkShape::from_chunk(&chunk, &self.source.desc)
+    }
+
     pub fn load(
         resources: &ResourceHandle,
         manifest: &VirtualPath,

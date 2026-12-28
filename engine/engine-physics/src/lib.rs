@@ -54,7 +54,7 @@ pub use scene::{
     ModelGeometry, ModelMesh, ObjectWorldTransform, PhysicsSceneBinding, PhysicsSceneBody,
     PhysicsSceneDesc, PhysicsSceneError, PhysicsSceneSync, PhysicsSceneSyncError, ShapeCache,
     TerrainChunkShape, character_capsule_shape, character_controller_scaled, joint_kind,
-    object_world_transform, primitive_collider_shape,
+    object_world_transform, primitive_collider_shape, terrain_digest, terrain_digest_with,
 };
 pub use shape::{Aabb, MassProperties, Pose, Shape};
 pub use thread::{
