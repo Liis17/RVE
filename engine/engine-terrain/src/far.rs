@@ -1,4 +1,10 @@
-//! Far terrain data: a derived `far.rvetfar` file with every fourth vertex of every chunk.
+//! Derived far terrain data with every fourth vertex of each chunk.
+
+mod region;
+pub use region::{
+    FAR_REGION_SIDE, FarRegionCoord, FarRegionEntry, FarRegionHeader, FarRegionIndex,
+    TerrainCoverage,
+};
 
 use crate::chunk::VERTEX_COUNT;
 use crate::coord::vertex_offset;
@@ -14,7 +20,7 @@ use std::collections::BTreeMap;
 pub const FAR_VERTEX_STEP: usize = 4;
 /// Vertices along one side of a far chunk.
 pub const FAR_CHUNK_VERTICES: usize = CHUNK_CELLS / FAR_VERTEX_STEP + 1;
-/// Maximum number of chunks in one far data file.
+/// Maximum number of chunks in one v1 far data file.
 pub const MAX_FAR_CHUNKS: usize = 1024;
 
 const MAGIC: &[u8; 4] = b"RVTF";
@@ -109,6 +115,73 @@ impl TerrainFarChunk {
     /// Length of the encoded chunk file this record was built from.
     pub fn file_len(&self) -> u64 {
         self.file_len
+    }
+
+    fn write_prefix(&self, payload: &mut Vec<u8>) {
+        payload.extend_from_slice(&self.coord.x.to_le_bytes());
+        payload.extend_from_slice(&self.coord.z.to_le_bytes());
+        payload.extend_from_slice(&self.min_q.to_le_bytes());
+        payload.extend_from_slice(&self.max_q.to_le_bytes());
+        payload.extend_from_slice(&self.base.to_le_bytes());
+        payload.extend_from_slice(&self.palette);
+    }
+
+    fn write_grid(&self, payload: &mut Vec<u8>) {
+        for height in &self.heights {
+            payload.extend_from_slice(&height.to_le_bytes());
+        }
+        for normal in &self.normals {
+            payload.extend_from_slice(&normal.map(|value| value as u8));
+        }
+        for weights in &self.weights {
+            payload.extend_from_slice(weights);
+        }
+    }
+
+    fn validate_record(&self) -> Result<(), TerrainError> {
+        validate_weights(&self.palette, &self.weights).map_err(invalid)?;
+        let (low, high) = self
+            .heights
+            .iter()
+            .fold((u16::MAX, 0), |(low, high), height| {
+                (low.min(*height), high.max(*height))
+            });
+        if low != 0
+            || self.min_q > self.base
+            || i64::from(self.base) + i64::from(high) > i64::from(self.max_q)
+        {
+            return Err(invalid("chunk heights leave the stored range"));
+        }
+        Ok(())
+    }
+
+    /// Compares shared L0 vertices (heights, normals and weights by layer ID).
+    /// The records must be distinct edge or corner neighbours on the same grid.
+    pub fn validate_seam(&self, other: &Self) -> Result<(), TerrainError> {
+        const LAST: usize = FAR_CHUNK_VERTICES - 1;
+        let dx = i64::from(other.coord.x) - i64::from(self.coord.x);
+        let dz = i64::from(other.coord.z) - i64::from(self.coord.z);
+        if dx.abs().max(dz.abs()) != 1 {
+            return Err(invalid("expected neighbouring far chunks"));
+        }
+        let (dx, dz) = (dx as i32, dz as i32);
+        // Local ranges of the shared vertices on each axis.
+        let (xs, zs) = (shared_axis(dx, LAST), shared_axis(dz, LAST));
+        for (ax, bx) in xs {
+            for (az, bz) in zs.clone() {
+                if !self.same_vertex(
+                    az * FAR_CHUNK_VERTICES + ax,
+                    other,
+                    bz * FAR_CHUNK_VERTICES + bx,
+                ) {
+                    return Err(TerrainError::SeamMismatch {
+                        a: self.coord,
+                        b: other.coord,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn layer_weight(&self, index: usize, layer_id: u8) -> u8 {
@@ -216,24 +289,11 @@ impl TerrainFar {
     pub fn encode(&self) -> Result<Vec<u8>, TerrainError> {
         let mut payload = Vec::with_capacity(self.chunks.len() * RECORD_LEN);
         for chunk in &self.chunks {
-            payload.extend_from_slice(&chunk.coord.x.to_le_bytes());
-            payload.extend_from_slice(&chunk.coord.z.to_le_bytes());
-            payload.extend_from_slice(&chunk.min_q.to_le_bytes());
-            payload.extend_from_slice(&chunk.max_q.to_le_bytes());
-            payload.extend_from_slice(&chunk.base.to_le_bytes());
-            payload.extend_from_slice(&chunk.palette);
+            chunk.write_prefix(&mut payload);
             payload.extend_from_slice(&chunk.content_hash);
             payload.extend_from_slice(&chunk.heights_hash);
             payload.extend_from_slice(&chunk.file_len.to_le_bytes());
-            for height in &chunk.heights {
-                payload.extend_from_slice(&height.to_le_bytes());
-            }
-            for normal in &chunk.normals {
-                payload.extend_from_slice(&normal.map(|value| value as u8));
-            }
-            for weights in &chunk.weights {
-                payload.extend_from_slice(weights);
-            }
+            chunk.write_grid(&mut payload);
         }
         let compressed = zstd::bulk::compress(&payload, 3)
             .map_err(|error| TerrainError::InvalidFarFile(error.to_string()))?;
@@ -281,7 +341,7 @@ impl TerrainFar {
             .as_chunks::<RECORD_LEN>()
             .0
             .iter()
-            .map(|record| read_record(record))
+            .map(|record| read_record(record, None))
             .collect();
         Self::from_records(cell_size, height_step, chunks)
     }
@@ -305,19 +365,7 @@ impl TerrainFar {
             return Err(invalid("chunk coordinates are not sorted or repeat"));
         }
         for chunk in &chunks {
-            validate_weights(&chunk.palette, &chunk.weights).map_err(invalid)?;
-            let (low, high) = chunk
-                .heights
-                .iter()
-                .fold((u16::MAX, 0), |(low, high), height| {
-                    (low.min(*height), high.max(*height))
-                });
-            if low != 0
-                || chunk.min_q > chunk.base
-                || i64::from(chunk.base) + i64::from(high) > i64::from(chunk.max_q)
-            {
-                return Err(invalid("chunk heights leave the stored range"));
-            }
+            chunk.validate_record()?;
         }
         let far = Self {
             cell_size,
@@ -329,29 +377,13 @@ impl TerrainFar {
     }
 
     fn validate_edges(&self) -> Result<(), TerrainError> {
-        const LAST: usize = FAR_CHUNK_VERTICES - 1;
         for chunk in &self.chunks {
             for (dx, dz) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
                 let Some(other) = offset_coord(chunk.coord, dx, dz).and_then(|c| self.chunk(c))
                 else {
                     continue;
                 };
-                // Local ranges of the shared vertices on each axis.
-                let (xs, zs) = (shared_axis(dx, LAST), shared_axis(dz, LAST));
-                for (ax, bx) in xs {
-                    for (az, bz) in zs.clone() {
-                        if !chunk.same_vertex(
-                            az * FAR_CHUNK_VERTICES + ax,
-                            other,
-                            bz * FAR_CHUNK_VERTICES + bx,
-                        ) {
-                            return Err(TerrainError::SeamMismatch {
-                                a: chunk.coord,
-                                b: other.coord,
-                            });
-                        }
-                    }
-                }
+                chunk.validate_seam(other)?;
             }
         }
         Ok(())
@@ -404,16 +436,10 @@ impl<'a> TerrainFarBuilder<'a> {
         {
             return Err(TerrainError::ChunkMissing(*coord));
         }
-        for (&coord, (_, border)) in &self.chunks {
-            for (dx, dz) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
-                if let Some(other) = offset_coord(coord, dx, dz)
-                    && let Some((_, other_border)) = self.chunks.get(&other)
-                    && border.seam(dx, dz) != other_border.seam(-dx, -dz)
-                {
-                    return Err(TerrainError::SeamMismatch { a: coord, b: other });
-                }
-            }
-        }
+        validate_borders(
+            self.chunks.iter().map(|(&c, (_, border))| (c, border)),
+            |coord| self.chunks.get(&coord).map(|(_, border)| border),
+        )?;
         let mut chunks = Vec::with_capacity(self.chunks.len());
         for (far, _) in self.chunks.values() {
             let mut far = far.clone();
@@ -469,6 +495,23 @@ struct ChunkBorder {
     /// Heights on the edges themselves: columns x = 0, x = 256, rows z = 0, z = 256.
     edges: [Vec<i64>; 4],
     seams: BTreeMap<(i32, i32), blake3::Hash>,
+}
+
+fn validate_borders<'a>(
+    borders: impl Iterator<Item = (ChunkCoord, &'a ChunkBorder)>,
+    get: impl Fn(ChunkCoord) -> Option<&'a ChunkBorder>,
+) -> Result<(), TerrainError> {
+    for (coord, border) in borders {
+        for (dx, dz) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+            if let Some(other) = offset_coord(coord, dx, dz)
+                && let Some(other_border) = get(other)
+                && border.seam(dx, dz) != other_border.seam(-dx, -dz)
+            {
+                return Err(TerrainError::SeamMismatch { a: coord, b: other });
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ChunkBorder {
@@ -691,21 +734,38 @@ impl Reader<'_> {
     }
 }
 
-fn read_record(bytes: &[u8]) -> TerrainFarChunk {
+// V1 stores the source metadata inline. V2 supplies it from the verified index.
+fn read_record(bytes: &[u8], indexed: Option<(TerrainFarSource, [u8; 32])>) -> TerrainFarChunk {
     let mut reader = Reader(bytes);
     let coord = ChunkCoord::new(
         i32::from_le_bytes(reader.take()),
         i32::from_le_bytes(reader.take()),
     );
+    let min_q = i32::from_le_bytes(reader.take());
+    let max_q = i32::from_le_bytes(reader.take());
+    let base = i32::from_le_bytes(reader.take());
+    let palette = reader.take();
+    let (source, heights_hash) = indexed.unwrap_or_else(|| {
+        let content_hash = reader.take();
+        let heights_hash = reader.take();
+        let file_len = u64::from_le_bytes(reader.take());
+        (
+            TerrainFarSource {
+                file_len,
+                content_hash,
+            },
+            heights_hash,
+        )
+    });
     TerrainFarChunk {
         coord,
-        min_q: i32::from_le_bytes(reader.take()),
-        max_q: i32::from_le_bytes(reader.take()),
-        base: i32::from_le_bytes(reader.take()),
-        palette: reader.take(),
-        content_hash: reader.take(),
-        heights_hash: reader.take(),
-        file_len: u64::from_le_bytes(reader.take()),
+        min_q,
+        max_q,
+        base,
+        palette,
+        content_hash: source.content_hash,
+        heights_hash,
+        file_len: source.file_len,
         heights: (0..FAR_VERTEX_COUNT)
             .map(|_| u16::from_le_bytes(reader.take()))
             .collect(),
