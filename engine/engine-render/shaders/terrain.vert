@@ -122,7 +122,12 @@ int terrain_edge_mode(uint edge_modes, int edge, int segment) {
 
 int terrain_height(uint chunk_slot, ivec2 local_cell) {
     int layer = int(terrain_chunk_table.chunks[chunk_slot].layer);
-    // Far chunks store every fourth vertex and are drawn with steps of at least four cells.
+    int source = terrain_chunk_table.chunks[chunk_slot].far;
+    if (terrain_push.anchor.w != 0 && source != 0) {
+        // R32_UINT carries the bit pattern of the absolute signed quantum.
+        return int(texelFetch(usampler2DArray(terrain_far_heights, terrain_chunk_sampler),
+            ivec3(local_cell >> (source + 1), layer), 0).r);
+    }
     uint stored = terrain_chunk_table.chunks[chunk_slot].far != 0
         ? texelFetch(
             usampler2DArray(terrain_far_heights, terrain_chunk_sampler),
@@ -164,7 +169,8 @@ void main() {
     int level = patch_range.w & 255;
     bool quarter = (patch_range.w & 256) != 0;
     ivec2 offset = ivec2(patch_draw.zw);
-    ivec2 grid = ivec2(in_grid) - offset;
+    bool hierarchy = terrain_push.anchor.w != 0;
+    ivec2 grid = ivec2(in_grid) + (hierarchy ? offset : -offset);
     int grid_width = quarter ? 8 : 16;
     int step = 1 << level;
     ivec2 local_cell = patch_range.xy - chunk_origin + grid * step;
@@ -188,12 +194,11 @@ void main() {
     }
     int edge_mode = edge < 0 ? 0 : terrain_edge_mode(patch_draw.y, edge, segment);
     vec3 current_world = terrain_world_position(chunk_origin + local_cell, q);
-    int target_q = terrain_height(chunk_slot, patch_range.xy - chunk_origin + target_grid * step);
-    vec3 target_world = terrain_world_position(
-        patch_range.xy + target_grid * step,
-        target_q
-    );
-    if (target_grid != grid && level < 4 && edge_mode != 2) {
+    int target_q = q;
+    vec3 target_world = current_world;
+    if (target_grid != grid && level < (hierarchy ? 8 : 4) && edge_mode != 2) {
+        target_q = terrain_height(chunk_slot, patch_range.xy - chunk_origin + target_grid * step);
+        target_world = terrain_world_position(patch_range.xy + target_grid * step, target_q);
         if (edge_mode == 1) {
             morph = 1.0;
         } else {
@@ -216,17 +221,15 @@ void main() {
     } else {
         world_position = mix(current_world, target_world, morph);
     }
-    vec3 local_position = vec3(
-        float(local_cell.x) * terrain_push.origin_cell_size.w,
-        float(q - chunk_base) * terrain_push.height_lod_camera_shadow.x,
-        float(local_cell.y) * terrain_push.origin_cell_size.w
-    );
-    ivec2 target_local = patch_range.xy - chunk_origin + target_grid * step;
-    local_position += vec3(
-        float(target_local.x - local_cell.x) * terrain_push.origin_cell_size.w,
-        float(target_q - q) * terrain_push.height_lod_camera_shadow.x,
-        float(target_local.y - local_cell.y) * terrain_push.origin_cell_size.w
-    ) * morph;
+    // Coarse pages have no triplanar material and no bounded q-base span.
+    float local_y = 0.0;
+    if (terrain_chunk_table.chunks[chunk_slot].far <= 1) {
+        local_y = float(q - chunk_base) * terrain_push.height_lod_camera_shadow.x
+            + float(target_q - q) * terrain_push.height_lod_camera_shadow.x * morph;
+    }
+    vec2 local_xz = vec2(local_cell) * terrain_push.origin_cell_size.w
+        + vec2((target_grid - grid) * step) * terrain_push.origin_cell_size.w * morph;
+    vec3 local_position = vec3(local_xz.x, local_y, local_xz.y);
 
 #ifdef TERRAIN_SHADOW
 #ifdef LOCAL_SHADOW
@@ -251,7 +254,7 @@ void main() {
     out_world_position = world_position;
     out_tangent = vec4(0.0);
     out_terrain_local_position = local_position;
-    out_terrain_lod = uint(level);
+    out_terrain_lod = hierarchy ? uint(patch_range.w) | 0x80000000u : uint(level);
     out_terrain_chunk_slot = chunk_slot;
 #endif
 }

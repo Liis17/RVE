@@ -313,7 +313,9 @@ impl Renderer {
                 .resources
                 .get_mut(terrain_id.0)
                 .and_then(Option::as_mut)
+                && terrain.last_read_frame_serial != self.submission_generation
             {
+                terrain.commit_terrain_cut();
                 terrain.last_read_frame_serial = self.submission_generation;
             }
         }

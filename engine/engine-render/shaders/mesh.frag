@@ -994,12 +994,62 @@ TerrainLayerSurface terrain_layer_projection(
     return result;
 }
 
+// Channel 0 is geometric XZ, 1 is weights 0..3 or baked sRGB/roughness,
+// 2 is weights 4..7. Every fetch stays in this source's own image layer.
+vec4 terrain_node(bool far_grid, int channel, ivec3 p) {
+    if (far_grid) {
+        if (channel == 0) return texelFetch(sampler2DArray(terrain_far_normals, terrain_chunk_sampler), p, 0);
+        if (channel == 1) return texelFetch(sampler2DArray(terrain_far_weights_0, terrain_chunk_sampler), p, 0);
+        return texelFetch(sampler2DArray(terrain_far_weights_1, terrain_chunk_sampler), p, 0);
+    }
+    if (channel == 0) return texelFetch(sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler), p, 0);
+    if (channel == 1) return texelFetch(sampler2DArray(terrain_chunk_weights_0, terrain_chunk_sampler), p, 0);
+    return texelFetch(sampler2DArray(terrain_chunk_weights_1, terrain_chunk_sampler), p, 0);
+}
+
+vec4 terrain_bilinear(bool far_grid, int channel, vec2 pos, int layer, int stride) {
+    vec2 grid = pos / float(stride);
+    ivec2 lo = ivec2(floor(grid)) * stride;
+    // At an exact edge ceil == floor, so no lookup crosses into a hole.
+    ivec2 hi = ivec2(ceil(grid)) * stride;
+    vec2 f = fract(grid);
+    return mix(
+        mix(terrain_node(far_grid, channel, ivec3(lo, layer)),
+            terrain_node(far_grid, channel, ivec3(hi.x, lo.y, layer)), f.x),
+        mix(terrain_node(far_grid, channel, ivec3(lo.x, hi.y, layer)),
+            terrain_node(far_grid, channel, ivec3(hi, layer)), f.x), f.y);
+}
+
+vec4 terrain_input(bool far_grid, int channel, vec2 pos, int layer, float b) {
+    if (b >= 1.0) return terrain_bilinear(far_grid, channel, pos, layer, far_grid ? 2 : 4);
+    vec4 fine = terrain_bilinear(far_grid, channel, pos, layer, 1);
+    if (b <= 0.0) return fine;
+    vec4 coarse = terrain_bilinear(far_grid, channel, pos, layer, far_grid ? 2 : 4);
+    return mix(fine, coarse, b);
+}
+
+float terrain_contact(uint mask, vec2 pos, float side, float width) {
+    vec2 end = vec2(side) - pos;
+    float d = width;
+    if ((mask & 1u) != 0u) d = min(d, pos.x);
+    if ((mask & 2u) != 0u) d = min(d, end.x);
+    if ((mask & 4u) != 0u) d = min(d, pos.y);
+    if ((mask & 8u) != 0u) d = min(d, end.y);
+    if ((mask & 16u) != 0u) d = min(d, length(pos));
+    if ((mask & 32u) != 0u) d = min(d, length(vec2(end.x, pos.y)));
+    if ((mask & 64u) != 0u) d = min(d, length(vec2(pos.x, end.y)));
+    if ((mask & 128u) != 0u) d = min(d, length(end));
+    return 1.0 - smoothstep(0.0, width, d);
+}
+
 Surface terrain_surface() {
     // Keep derivatives uniform: every terrain texture is sampled with textureGrad below.
     vec3 local_dx = dFdx(in_terrain_local_position);
     vec3 local_dy = dFdy(in_terrain_local_position);
     uint chunk_slot = in_terrain_chunk_slot;
-    bool far_chunk = terrain_chunk_table.chunks[chunk_slot].far != 0;
+    int source = terrain_chunk_table.chunks[chunk_slot].far;
+    bool hierarchy = (in_terrain_lod & 0x80000000u) != 0u;
+    bool far_chunk = source != 0;
     // Texels are chunk vertices: 257 with a step of one cell or 65 with a step of four.
     float vertex_spacing = terrain_push.origin_cell_size.w * (far_chunk ? 4.0 : 1.0);
     float vertex_count = far_chunk ? 65.0 : 257.0;
@@ -1010,7 +1060,16 @@ Surface terrain_surface() {
     vec2 encoded_normal;
     vec4 first_weights;
     vec4 second_weights;
-    if (far_chunk) {
+    float contact = 0.0;
+    if (hierarchy) {
+        vec2 pos = clamp(weight_position / float(1 << max(source - 1, 0)), vec2(0.0), vec2(vertex_count - 1.0));
+        contact = terrain_contact(in_terrain_lod >> 9u, pos, vertex_count - 1.0, far_chunk ? 16.0 : 32.0);
+        int layer = int(terrain_chunk_table.chunks[chunk_slot].layer);
+        encoded_normal = terrain_input(far_chunk, 0, pos, layer, contact).rg;
+        first_weights = terrain_input(far_chunk, 1, pos, layer, contact);
+        second_weights = vec4(0.0);
+        if (source <= 1) second_weights = terrain_input(far_chunk, 2, pos, layer, contact);
+    } else if (far_chunk) {
         encoded_normal = textureLod(
             sampler2DArray(terrain_far_normals, terrain_chunk_sampler), chunk_uv, 0.0
         ).rg;
@@ -1040,6 +1099,20 @@ Surface terrain_surface() {
         vec3(encoded_normal.x, normal_y, encoded_normal.y),
         vec3(0.0, 1.0, 0.0)
     );
+    Surface result;
+    result.uv = in_uv;
+    result.position = in_world_position + frame.view_origin.xyz;
+    result.opacity = 1.0;
+    result.geometric_normal = geometric_normal;
+    result.normal = geometric_normal;
+    result.metallic = 0.0;
+    result.occlusion = 1.0;
+    result.emissive = vec3(0.0);
+    if (source > 1) {
+        result.albedo = first_weights.rgb;
+        result.roughness = first_weights.a;
+        return result;
+    }
     float weights[8] = float[8](
         first_weights.r, first_weights.g, first_weights.b, first_weights.a,
         second_weights.r, second_weights.g, second_weights.b, second_weights.a
@@ -1066,6 +1139,22 @@ Surface terrain_surface() {
         palette_slots[insertion] = uint(slot);
         ordered_weights[insertion] = weights[slot];
         count += 1;
+    }
+    vec4 mean = vec4(0.0);
+    float simplified = 0.0;
+    if (hierarchy) {
+        for (int i = 0; i < count; ++i) {
+            TerrainLayerGpu material = terrain_layer_params.terrain_layers[layers[i]];
+            mean += vec4(material.mean_albedo.rgb, material.roughness) * ordered_weights[i];
+        }
+        float d = length(vec3(in_world_position.xz - frame.local_light_params.yw, terrain_push.height_lod_camera_shadow.z));
+        float base = terrain_push.height_lod_camera_shadow.y;
+        simplified = max(smoothstep(4.0 * base, 8.0 * base, d), far_chunk ? contact : 0.0);
+        if (simplified >= 1.0) {
+            result.albedo = mean.rgb;
+            result.roughness = mean.a;
+            return result;
+        }
     }
     uint selected_layers[4];
     uint selected_palette_slots[4];
@@ -1136,17 +1225,10 @@ Surface terrain_surface() {
         normal += layer_normal[index] * final_weights[index];
         roughness += layer_roughness[index] * final_weights[index];
     }
-    Surface result;
-    result.uv = in_uv;
-    result.position = in_world_position + frame.view_origin.xyz;
-    result.albedo = albedo;
-    result.opacity = 1.0;
-    result.geometric_normal = geometric_normal;
+    result.albedo = mix(albedo, mean.rgb, simplified);
     result.normal = terrain_normalize3(normal);
-    result.metallic = 0.0;
-    result.roughness = roughness;
-    result.occlusion = 1.0;
-    result.emissive = vec3(0.0);
+    if (simplified > 0.0) result.normal = terrain_normalize3(mix(result.normal, geometric_normal, simplified));
+    result.roughness = mix(roughness, mean.a, simplified);
     return result;
 }
 #endif
@@ -1480,7 +1562,7 @@ void main() {
     float geometric_light_dot = dot(geometric_normal, directional_light);
     if (debug_view == 4) {
 #ifdef TERRAIN
-        vec3 color = lod_color(in_terrain_lod)
+        vec3 color = lod_color(in_terrain_lod & 255u)
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
 #elif defined(BILLBOARD_TRANSITION)
         vec3 color = lod_color(uint(card_push.list_offset >= FAR_RANGE))

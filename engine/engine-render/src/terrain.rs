@@ -2,6 +2,7 @@
 //!
 //! This module has no Vulkan or engine-terrain dependency. The renderer's GPU path consumes
 //! these checked inputs; unit tests mirror the shader calculations below.
+pub(crate) mod hierarchy;
 
 use crate::resources::{upload_batch_capacity, upload_data_layout, upload_flush_required};
 use crate::{DEFAULT_UPLOAD_BATCH_CAPACITY, Frustum, LocalBounds, RenderError};
@@ -429,7 +430,7 @@ fn validate_chunk_coord(coord: [i32; 2]) -> Result<(), RenderError> {
     Ok(())
 }
 
-fn validate_palette(
+pub(crate) fn validate_palette(
     layer_count: usize,
     palette: &[u8; TERRAIN_PALETTE_SLOTS],
 ) -> Result<(), RenderError> {
@@ -449,7 +450,7 @@ fn validate_palette(
     Ok(())
 }
 
-fn validate_weights(
+pub(crate) fn validate_weights(
     palette: &[u8; TERRAIN_PALETTE_SLOTS],
     weights: impl Iterator<Item = u8>,
 ) -> Result<(), RenderError> {
@@ -481,14 +482,14 @@ pub(crate) fn validate_chunk_group_parts(
     height_step: f32,
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
 ) -> Result<(), RenderError> {
-    let mut coordinates = Vec::with_capacity(chunks.len());
+    let mut coordinates = std::collections::BTreeSet::new();
     for (coord, chunk) in chunks {
-        if coordinates.contains(coord) {
+        if !coordinates.insert(*coord) {
             return Err(invalid_terrain(
                 "chunk group contains a duplicate coordinate",
             ));
         }
-        coordinates.push(*coord);
+
         validate_chunk_parts(layer_count, height_step, *coord, chunk)?;
     }
     Ok(())
@@ -2267,13 +2268,13 @@ struct ActiveTerrainSlot {
 
 /// CPU mirror of terrain chunk-slot publication and deferred reuse.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TerrainSlotPool {
+pub(crate) struct TerrainSlotPool<K = [i32; 2]> {
     free: Vec<u32>,
-    active: BTreeMap<[i32; 2], ActiveTerrainSlot>,
+    active: BTreeMap<K, ActiveTerrainSlot>,
     retired: Vec<RetiredTerrainSlot>,
 }
 
-impl TerrainSlotPool {
+impl<K: Copy + Ord> TerrainSlotPool<K> {
     pub fn new(capacity: u32) -> Self {
         Self {
             free: (0..capacity).rev().collect(),
@@ -2282,11 +2283,15 @@ impl TerrainSlotPool {
         }
     }
 
-    pub fn active_slot(&self, coord: [i32; 2]) -> Option<u32> {
+    pub fn active_slot(&self, coord: K) -> Option<u32> {
         self.active.get(&coord).map(|slot| slot.slot)
     }
 
-    #[cfg(test)]
+    pub fn extend_retirement(&mut self, from: usize, frame: u64) {
+        for slot in &mut self.retired[from..] {
+            slot.frame_serial = slot.frame_serial.max(frame);
+        }
+    }
     pub fn retired_count(&self) -> usize {
         self.retired.len()
     }
@@ -2318,7 +2323,7 @@ impl TerrainSlotPool {
     #[cfg(test)]
     pub fn set_group(
         &mut self,
-        coordinates: &[[i32; 2]],
+        coordinates: &[K],
         last_read_frame_serial: u64,
         upload_serial: u64,
         record_upload: impl FnOnce() -> Result<(), RenderError>,
@@ -2334,8 +2339,8 @@ impl TerrainSlotPool {
 
     pub fn set_remove_group(
         &mut self,
-        removals: &[[i32; 2]],
-        coordinates: &[[i32; 2]],
+        removals: &[K],
+        coordinates: &[K],
         last_read_frame_serial: u64,
         upload_serial: u64,
         record_upload: impl FnOnce(&[u32]) -> Result<(), RenderError>,
@@ -2386,7 +2391,7 @@ impl TerrainSlotPool {
 
     pub fn remove_group(
         &mut self,
-        coordinates: &[[i32; 2]],
+        coordinates: &[K],
         last_read_frame_serial: u64,
     ) -> Result<(), RenderError> {
         validate_unique_coordinates(coordinates)?;
@@ -2409,9 +2414,12 @@ impl TerrainSlotPool {
     }
 }
 
-pub(crate) fn validate_unique_coordinates(coordinates: &[[i32; 2]]) -> Result<(), RenderError> {
-    for (index, coordinate) in coordinates.iter().enumerate() {
-        if coordinates[..index].contains(coordinate) {
+pub(crate) fn validate_unique_coordinates<K: Copy + Ord>(
+    coordinates: &[K],
+) -> Result<(), RenderError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for &coordinate in coordinates {
+        if !seen.insert(coordinate) {
             return Err(invalid_terrain(
                 "chunk group contains a duplicate coordinate",
             ));

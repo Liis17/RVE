@@ -140,6 +140,7 @@ impl Renderer {
         format: vk::Format,
         [w, h]: [u32; 2],
         data: &[u8],
+        staging_limit: Option<usize>,
     ) -> Result<u64, RenderError> {
         let levels = mip_level_count(w, h);
         let mut len = 0;
@@ -168,6 +169,29 @@ impl Renderer {
             .iter()
             .map(|(_, _, bytes, _)| bytes.next_multiple_of(4))
             .sum();
+        if let Some(limit) = staging_limit {
+            let needs_batch = self.pending_upload.as_ref().is_none_or(|b| {
+                upload_flush_required(
+                    b.oversized,
+                    b.cursor,
+                    b.capacity,
+                    padded,
+                    self.upload_alignment,
+                )
+            });
+            if needs_batch {
+                self.poll_uploads()?;
+                let capacity =
+                    upload_batch_capacity(padded, self.upload_alignment).ok_or_else(|| {
+                        RenderError::InvalidTerrain("terrain array staging overflow".into())
+                    })?;
+                if capacity > limit.saturating_sub(self.staging_in_use()) {
+                    return Err(RenderError::InvalidTerrain(
+                        "terrain layer staging budget busy".into(),
+                    ));
+                }
+            }
+        }
         self.reserve_image_upload(padded)?;
         let batch = self.pending_upload.as_mut().expect("reserved image upload");
         let (base, end) = upload_data_layout(batch.cursor, padded, self.upload_alignment)
@@ -496,7 +520,7 @@ impl Renderer {
         }
         let mut wait_infos = Vec::new();
         if let Some(transfer) = batch.transfer.as_mut() {
-            if !transfer.submitted {
+            submit_transfer_once(&mut transfer.submitted, || {
                 let command_infos = [vk::CommandBufferSubmitInfo::default()
                     .command_buffer(transfer.command_buffer)
                     .device_mask(0)];
@@ -513,8 +537,8 @@ impl Renderer {
                 {
                     log::info!("first upload batch submitted to transfer queue family {family}");
                 }
-                transfer.submitted = true;
-            }
+                Ok(())
+            })?;
             wait_infos.push(
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(transfer.semaphore)
@@ -566,6 +590,39 @@ impl Renderer {
         self.retired.upload_completed(self.completed_upload_serial);
         Ok(())
     }
+}
+
+fn submit_transfer_once(
+    submitted: &mut bool,
+    submit: impl FnOnce() -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    if !*submitted {
+        submit()?;
+        *submitted = true;
+    }
+    Ok(())
+}
+
+#[test]
+fn terrain_retry_never_signals_the_same_transfer_semaphore_twice() {
+    let mut submitted = false;
+    let mut calls = 0;
+    let mut graphics = 0;
+    let mut attempt = || {
+        submit_transfer_once(&mut submitted, || {
+            calls += 1;
+            Ok(())
+        })?;
+        graphics += 1;
+        if graphics == 1 {
+            Err(RenderError::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(attempt().is_err());
+    attempt().unwrap();
+    assert_eq!((calls, graphics), (1, 2));
 }
 
 pub(crate) fn completed_upload_count<E>(

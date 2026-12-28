@@ -1,0 +1,395 @@
+use super::*;
+
+fn key(x: i32, level: u8) -> Key {
+    Key::at([x, 0], level)
+}
+
+#[test]
+fn hierarchy_slots_hold_both_generations_through_retry_and_reclaim() {
+    let root = key(0, 4);
+    let next = key(16, 4);
+    let mut active = TerrainSlotPool::new(3);
+    active.set_group(&[root], 0, 5, || Ok(())).unwrap();
+    let mut pending = active.clone();
+    // A failed recorder quarantines its destination until upload completion.
+    assert!(
+        pending
+            .set_remove_group(&[root], &[next], 7, 8, |_| Err(invalid("recording")))
+            .is_err()
+    );
+    assert_eq!(pending.active_slot(root), Some(0));
+    assert_eq!(pending.free_after_reclaim(100, 7), 1);
+    assert_eq!(pending.free_after_reclaim(100, 8), 2);
+    pending
+        .set_remove_group(&[root], &[next], 7, 9, |_| Ok(()))
+        .unwrap();
+    // Simulate successful transfer, failed graphics and a later frame on old data.
+    assert_eq!(active.active_slot(root), Some(0));
+    assert_eq!(active.active_slot(next), None);
+    pending.extend_retirement(0, 10);
+    active = pending;
+    assert_eq!(active.active_slot(root), None);
+    assert_eq!(active.active_slot(next), Some(1));
+    assert_eq!(active.free_after_reclaim(9, 9), 1);
+    assert_eq!(active.free_after_reclaim(10, 4), 1);
+    assert_eq!(active.free_after_reclaim(10, 9), 2);
+}
+
+#[test]
+fn residency_prioritizes_roots_before_children_and_admits_teleports_in_reserve() {
+    let budget = TerrainHierarchyBudget {
+        slots: 6,
+        reserve: 1,
+        ..Default::default()
+    };
+    let mut pool = TerrainSlotPool::new(6);
+    let full = TerrainSlotPool::new(2);
+    let roots: BTreeSet<_> = (0..6).map(|i| key(i * 16, 4)).collect();
+    let mut keys = roots.clone();
+    keys.extend((0..4).map(|level| key(0, level)));
+    let first = resident(&keys, &BTreeSet::new(), [0., 0.], budget, 2, &pool, &full);
+    assert_eq!(first.dropped, 1);
+    assert_eq!(first.refused, 4);
+    assert_eq!(first.pages, roots.iter().take(5).copied().collect());
+    pool.set_group(
+        &first.pages.into_iter().collect::<Vec<_>>(),
+        0,
+        1,
+        || Ok(()),
+    )
+    .unwrap();
+    keys.extend((10..16).map(|i| key(i * 16, 4)));
+    let moved = resident(&keys, &BTreeSet::new(), [245., 0.], budget, 2, &pool, &full);
+    assert!(moved.pages.contains(&key(240, 4)));
+    assert_eq!(moved.pages.len(), 5);
+    assert_eq!(moved.pages.difference(&roots).count(), 1);
+}
+
+#[test]
+fn instance_history_and_scatter_keys_survive_order_changes_and_distinguish_views() {
+    let frame = |x| TerrainFrame {
+        origin: WorldPoint::from_meters([x, 0., 0.]),
+        id: TerrainId(4),
+        layer: 1,
+        compressed_preview: false,
+        casts_shadow: true,
+    };
+    let a = frame(1.);
+    let b = frame(2000.);
+    let screen = TemporalViewId::Screen;
+    let viewport = TemporalViewId::Viewport(ViewportId(4));
+    let before = instance_keys(screen, &[a, b], |_| true);
+    let after = instance_keys(screen, &[b, a], |_| true);
+    assert_eq!(before, [after[1], after[0]]);
+    let other = instance_keys(viewport, &[b, a], |_| true);
+    let buffers: BTreeMap<_, _> = before
+        .iter()
+        .chain(&other)
+        .enumerate()
+        .map(|(n, &k)| ((0, k), n))
+        .collect();
+    assert_eq!(buffers.len(), 4);
+    assert_eq!(buffers[&(0, after[0])], 1);
+    let actions =
+        scatter_resource_actions(&buffers, 0, after.iter().chain(&other).map(|&k| (k, true)));
+    assert!(
+        actions
+            .iter()
+            .all(|(_, a)| *a == terrain_foliage::gpu::ResourceAction::Reuse)
+    );
+    let repeated = instance_keys(screen, &[a, a], |_| true);
+    assert_ne!(repeated[0], repeated[1]);
+    let single = |t, enabled| instance_keys(screen, &[t], |_| enabled)[0];
+    assert_eq!(single(a, false), single(b, false));
+    assert_ne!(single(a, true), single(b, true));
+}
+
+#[test]
+fn gpu_limits_preflight_rounded_tables_two_views_max_shadows_and_checkerboard() {
+    let mut b = TerrainHierarchyBudget {
+        slots: 32,
+        reserve: 4,
+        patch_bytes: 1_000_000,
+        ..Default::default()
+    };
+    let bytes = b.check(8, 800_000, 0).unwrap();
+    assert_eq!(b.patch_bytes, 524288);
+    let passes = 2 * terrain_foliage::cull::MAX_PASSES;
+    let cap = b.block_cap(8, 2, passes);
+    assert!((128..256).contains(&cap));
+    assert!((cap * 32 * passes).next_power_of_two() <= 800_000);
+    let rows = std::array::from_fn(|i| if i % 2 == 0 { 0xaaaa } else { 0x5555 });
+    let mut pages = Pages::new();
+    for x in [0, 16] {
+        pages.insert(
+            key(x, 4),
+            Arc::new(Page {
+                rows,
+                heights: vec![0; N].into(),
+                range: [0; 2],
+                table: Default::default(),
+            }),
+        );
+    }
+    for x in [0., 8100.] {
+        let c = cut(Query {
+            pages: &pages,
+            view: terrain::TerrainView {
+                origin: [0.; 3].into(),
+                camera: [x, 0., 0.],
+                cell_size: 1.,
+                height_step: 1.,
+                height_above_terrain: 0.,
+                lod_base_distance: 64.,
+            },
+            cap,
+            full: &BTreeSet::new(),
+            history: &BTreeSet::new(),
+        });
+        assert_eq!((c.blocks.len(), c.stats.dropped_roots), (128, 1));
+    }
+    for mut bad in [
+        TerrainHierarchyBudget {
+            full_reserve: 0,
+            ..b
+        },
+        TerrainHierarchyBudget {
+            gpu_bytes: bytes - 1,
+            ..b
+        },
+        TerrainHierarchyBudget {
+            scratch_bytes: 1,
+            ..b
+        },
+        TerrainHierarchyBudget {
+            staging_bytes: (64 << 20) - 1,
+            ..b
+        },
+    ] {
+        assert!(bad.check(8, 800_000, 0).is_err());
+    }
+    assert_eq!(upload_batch_capacity(STRIDE, 4), Some(64 << 20));
+    assert!(b.check(8, 128, 0).is_err());
+}
+
+#[test]
+fn storage_formats_and_live_index_ranges_preserve_signed_quanta() {
+    let (_, indices, _) = terrain_patch_mesh();
+    for (i, r) in block_ranges().iter().enumerate() {
+        let n = 16 >> i;
+        let first = r.first_index as usize;
+        let tris = &indices[first..first + r.index_count as usize];
+        assert_eq!(tris.len(), n * n * 6);
+        assert!(
+            tris.iter()
+                .all(|&v| usize::from(v % 17) <= n && usize::from(v / 17) <= n)
+        );
+    }
+    let revision = Arc::new(());
+    let format = Arc::new(TerrainChunkFormat::new(&TerrainDesc::default()));
+    let mut grid = vec![i32::MIN; N];
+    grid[N - 1] = i32::MAX;
+    let data = TerrainPageData {
+        revision: &revision,
+        key: key(0, 4),
+        rows: [u16::MAX; 16],
+        range: [i32::MIN, i32::MAX],
+        heights: &grid,
+        normals: &[[0; 2]; N],
+        rgba: &[[0; 4]; N],
+        leaf: None,
+    };
+    let page = PreparedTerrainPage::new(&format, data, None).unwrap();
+    for i in [0, N - 1] {
+        let u = u32::from_ne_bytes(page.bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(u as i32, grid[i]);
+    }
+    let mut rows = [0; 16];
+    rows[0] = 2;
+    assert!(key(-32768, 4).validate(rows).is_ok());
+    rows[0] = 1;
+    assert!(key(-32768, 4).validate(rows).is_err());
+    assert!(
+        Key {
+            level: 4,
+            coord: [i32::MIN, 0]
+        }
+        .validate(rows)
+        .is_err()
+    );
+}
+
+#[test]
+fn terrain_hierarchy_synthetic_fixed_window() {
+    // Grid spacing 1 vs 16 chunks, identical square query of +/-32 chunks.
+    // Lookup cost excludes construction of the persistent coverage index.
+    for sparse in [false, true] {
+        for side in [32, 64, 128] {
+            let step = if sparse { 16 } else { 1 };
+            let world: BTreeSet<_> = (-side / 2..side / 2)
+                .flat_map(|x| (-side / 2..side / 2).map(move |z| [x * step, z * step]))
+                .collect();
+            let mut masks = BTreeMap::new();
+            let mut visited = 0;
+            for x in -32..32 {
+                for &coord in world.range([x, -32]..[x, 32]) {
+                    visited += 1;
+                    for l in 0..=4 {
+                        let k = Key::at(coord, l);
+                        let [a, b] = k.origin();
+                        masks.entry(k).or_insert([0u16; 16])[(coord[1] - b) as usize] |=
+                            1 << (coord[0] - a);
+                    }
+                }
+            }
+            let budget = TerrainHierarchyBudget::default();
+            let target = resident(
+                &masks.keys().copied().collect(),
+                &BTreeSet::new(),
+                [0., 0.],
+                budget,
+                16,
+                &TerrainSlotPool::new(budget.slots),
+                &TerrainSlotPool::new(16),
+            );
+            let pages: Pages = target
+                .pages
+                .into_iter()
+                .map(|key| {
+                    (
+                        key,
+                        Arc::new(Page {
+                            rows: masks[&key],
+                            range: [0; 2],
+                            heights: vec![0; N].into(),
+                            table: Default::default(),
+                        }),
+                    )
+                })
+                .collect();
+            let v = terrain::TerrainView {
+                origin: [0.; 3].into(),
+                camera: [0., 0., 0.],
+                cell_size: 1.,
+                height_step: 1.,
+                height_above_terrain: 0.,
+                lod_base_distance: 64.,
+            };
+            let c = cut(Query {
+                pages: &pages,
+                view: v,
+                cap: budget.block_cap(16, 1, 1),
+                history: &BTreeSet::new(),
+                full: &BTreeSet::new(),
+            });
+            assert!(c.stats.visited <= pages.len() && pages.len() <= 480);
+            assert!(
+                c.blocks.iter().any(|b| b.key.level == 0),
+                "camera remained at a root"
+            );
+            let region_count = if sparse {
+                world.len()
+            } else {
+                world.len() / 256
+            };
+            let ram = world.len() * 8
+                + region_count * 40
+                + pages.len() * (size_of::<Page>() + 4 * N)
+                + c.blocks.len() * size_of::<Block>();
+            let gpu = budget.slots as usize * N * 18
+                + 16 * (257 * 257 * 12 + 256 * 256 * 2)
+                + FRAMES_IN_FLIGHT
+                    * ((16 + budget.slots as usize) * TERRAIN_CHUNK_TABLE_ENTRY_SIZE
+                        + (32 * c.blocks.len()).next_power_of_two());
+            println!(
+                "synthetic sparse={sparse} chunks={} queried={visited} resident={} visits={} records={} RAM={ram} GPU={gpu}",
+                world.len(),
+                pages.len(),
+                c.stats.visited,
+                c.blocks.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_validation_distinguishes_holes_from_shared_live_vertices() {
+    let mut parent = Page {
+        rows: [0; 16],
+        range: [-200000, 200000],
+        heights: vec![0; N].into(),
+        table: Default::default(),
+    };
+    let mut child = Page {
+        rows: [0; 16],
+        range: [-10, 10],
+        heights: vec![0; N].into(),
+        table: Default::default(),
+    };
+    parent.rows[8] = 1 << 8;
+    child.rows[0] = 1;
+    let key = Key::at([-8, -8], 3);
+    let idx = 32 * 65 + 32;
+    parent.heights[idx] = 1;
+    assert!(validate_child(&parent, key, &child).is_err());
+    child.heights[0] = 1;
+    parent.heights[N - 1] = 5;
+    validate_child(&parent, key, &child).unwrap();
+    child.rows[0] = 3;
+    assert!(validate_child(&parent, key, &child).is_err());
+    child.rows[0] = 1;
+    child.range[1] = 200001;
+    assert!(validate_child(&parent, key, &child).is_err());
+}
+
+#[test]
+fn decal_runs_follow_exact_page_set_range_and_instance() {
+    use ash::vk::Handle;
+    let mut draws = Vec::new();
+    let sequence = [
+        (1, 0, None),
+        (1, 0, None),
+        (2, 0, None),
+        (2, 0, Some(3)),
+        (2, 0, Some(3)),
+        (2, 1, Some(3)),
+        (2, 1, Some(3)),
+    ];
+    for (i, (set, range, list)) in sequence.into_iter().enumerate() {
+        let block = block_ranges()[range];
+        let start = if i == 6 { draws.len() } else { 0 };
+        append_draw(
+            &mut draws,
+            start,
+            TerrainDrawBatch {
+                decal_list: list,
+                descriptor_set: vk::DescriptorSet::from_raw(set),
+                first_index: block.first_index,
+                index_count: block.index_count,
+                first_instance: 12 + i as u32,
+                instance_count: 1,
+                push_constants: TerrainPushConstants {
+                    origin_cell_size: [0.; 4],
+                    height_lod_camera_shadow: [0.; 4],
+                    anchor: [0; 4],
+                },
+            },
+        );
+    }
+    assert_eq!(
+        draws
+            .iter()
+            .map(|d| (d.first_instance, d.instance_count))
+            .collect::<Vec<_>>(),
+        [(12, 2), (14, 1), (15, 2), (17, 1), (18, 1)]
+    );
+    for d in draws {
+        for i in d.first_instance..d.first_instance + d.instance_count {
+            let (set, range, list) = sequence[(i - 12) as usize];
+            assert_eq!(
+                (d.descriptor_set.as_raw(), d.first_index, d.decal_list),
+                (set, block_ranges()[range].first_index, list)
+            );
+        }
+    }
+}
