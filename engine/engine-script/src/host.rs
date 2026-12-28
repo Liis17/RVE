@@ -933,6 +933,34 @@ impl ScriptHost {
         self.physics.borrow_mut().queue_events(events);
     }
 
+    /// One-shot interests from successful controller calls. No movement is replayed.
+    pub fn drain_terrain_requests(&mut self) -> Vec<(engine_physics::WorldBounds, u32)> {
+        self.physics
+            .borrow_mut()
+            .terrain_requests
+            .drain()
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Keep each sweep tied to a live, enabled controller even when the
+    /// worker consumes a later tick before processing this one.
+    pub fn drain_terrain_controllers(
+        &mut self,
+        bindings: &[PhysicsSceneBinding],
+    ) -> HashMap<engine_physics::BodyHandle, Option<(engine_physics::WorldBounds, u32)>> {
+        let mut physics = self.physics.borrow_mut();
+        let mut requests = std::mem::take(&mut physics.terrain_requests);
+        bindings
+            .iter()
+            .filter(|b| {
+                b.character_controller.is_some()
+                    && physics.collider_enabled(b.body).unwrap_or(false)
+            })
+            .map(|b| (b.body, requests.remove(&b.body)))
+            .collect()
+    }
+
     /// Drains commands committed by successful script callbacks.
     pub fn drain_physics_commands(&mut self) -> Vec<PhysicsCommand> {
         self.physics.borrow_mut().drain_commands()
@@ -1389,6 +1417,7 @@ impl ScriptHost {
             replacement.added, planned.added,
             "scene replacement must assign the handles planned on the copy"
         );
+        self.physics.borrow_mut().terrain_requests.clear();
         self.cancel_requests_of(world, &previous_name, &doomed, &doomed_ids);
         self.forget_despawned(&replacement.removed);
         self.rename_script_sources(&previous_name, scene_name);

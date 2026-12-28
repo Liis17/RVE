@@ -490,6 +490,44 @@ impl TerrainChunk {
     }
 }
 
+/// Full resolution fingerprints for active physics shapes, independent of CPU residency.
+#[derive(Clone, Debug)]
+pub struct TerrainSeams {
+    coord: ChunkCoord,
+    edges: [[u8; 32]; 9],
+}
+
+impl TerrainSeams {
+    pub fn new(chunk: &TerrainChunk) -> Self {
+        Self {
+            coord: chunk.coord(),
+            edges: std::array::from_fn(|i| {
+                if i == 4 {
+                    [0; 32]
+                } else {
+                    *seam_hash(chunk, (i % 3) as i32 - 1, (i / 3) as i32 - 1).as_bytes()
+                }
+            }),
+        }
+    }
+    pub fn validate(&self, other: &Self) -> Result<(), TerrainError> {
+        let (dx, dz) = (
+            i64::from(other.coord.x) - i64::from(self.coord.x),
+            i64::from(other.coord.z) - i64::from(self.coord.z),
+        );
+        if (-1..=1).contains(&dx) && (-1..=1).contains(&dz) {
+            let i = (4 + dx + 3 * dz) as usize;
+            if self.edges[i] != other.edges[8 - i] {
+                return Err(TerrainError::SeamMismatch {
+                    a: self.coord,
+                    b: other.coord,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Heights next to the chunk edges and a digest of every shared edge and corner.
 struct ChunkBorder {
     /// Columns x = 1 and x = 255, then rows z = 1 and z = 255.

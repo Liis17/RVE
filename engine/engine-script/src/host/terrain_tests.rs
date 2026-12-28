@@ -265,3 +265,55 @@ fn replacement_keeps_old_data_until_destroy_and_failure_does_not_clear_it() {
     host.update(&mut w, 1. / 60., ScriptTime::default());
     assert!(messages(&mut host).contains(&"lua missing".into()));
 }
+
+#[test]
+fn regional_snapshot_uses_manifest_owner_before_residency_in_distant_worlds() {
+    use crate::TerrainMiss;
+    let left = ChunkCoord::new(-1, 0);
+    let right = ChunkCoord::new(0, 0);
+    let mut desc = ground().desc().clone();
+    desc.chunks = vec![right, left];
+    let coverage = engine_terrain::TerrainCoverage::owned(desc.clone()).unwrap();
+    let terrain = Terrain::new(desc).unwrap();
+    let far = far_grid(&terrain);
+    let view = |stale: bool, available: bool| TerrainSnapshot::Regional {
+        coverage: coverage.clone(),
+        chunks: Arc::new([(right, Arc::new(terrain.chunk(right).unwrap().clone()))].into()),
+        leaves: Arc::new(if available {
+            [(left, Arc::new(far.chunk(left).unwrap().clone()))].into()
+        } else {
+            Default::default()
+        }),
+        stale: Arc::new(if stale {
+            [left].into()
+        } else {
+            Default::default()
+        }),
+    };
+    for x in [-10_000_000., 10_000_000.] {
+        let origin = [x, 3., 0.];
+        assert_eq!(
+            view(false, true).sample_exact(origin, x, 1., false),
+            Err(TerrainMiss::NotLoaded)
+        );
+        assert!(
+            view(false, true)
+                .sample_exact(origin, x, 1., true)
+                .unwrap()
+                .approximate
+        );
+        assert!(view(false, true).is_loaded_exact(origin, x + 0.01, 1.));
+        assert_eq!(
+            view(false, false).sample_exact(origin, x, 1., true),
+            Err(TerrainMiss::NotLoaded)
+        );
+        assert_eq!(
+            view(true, true).sample_exact(origin, x, 1., true),
+            Err(TerrainMiss::NotLoaded)
+        );
+        assert_eq!(
+            view(false, true).sample_exact(origin, x, 300., true),
+            Err(TerrainMiss::Outside)
+        );
+    }
+}

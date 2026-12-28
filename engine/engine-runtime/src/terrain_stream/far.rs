@@ -15,6 +15,7 @@ pub(super) fn load(
     manifest: &VirtualPath,
     desc: &TerrainDesc,
     interrupted: &dyn Fn() -> bool,
+    rebuild: bool,
 ) -> Result<Files, LoadError> {
     let mut paths = BTreeMap::new();
     let mut sizes = BTreeMap::new();
@@ -40,8 +41,11 @@ pub(super) fn load(
             .and_then(|r| r.wait())
             .map_err(|e| format!("{name}: {e}"))
     };
-    let cached = read(&path)
-        .and_then(|bytes| TerrainFar::decode(&bytes).map_err(|e| format!("{path}: {e}")));
+    let cached = if rebuild {
+        Err(format!("{path}: stale initial chunk hash"))
+    } else {
+        read(&path).and_then(|bytes| TerrainFar::decode(&bytes).map_err(|e| format!("{path}: {e}")))
+    };
     if interrupted() {
         return Err(LoadError::Interrupted);
     }
