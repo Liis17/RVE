@@ -76,6 +76,61 @@ pub(crate) struct Start<'a> {
 }
 
 impl Initial {
+    /// Read one full source independently of the render window and installed shapes.
+    /// The digest owns its index cache, so I/O neither locks nor mutates worker state.
+    pub(crate) fn network_shape(
+        &self,
+        coord: ChunkCoord,
+        indices: &mut regional::IndexCache,
+    ) -> Result<TerrainChunkShape, engine_physics::PhysicsSceneError> {
+        use engine_physics::PhysicsSceneError::MissingTerrain;
+        let manifest = VirtualPath::parse(&self.source.path)
+            .map_err(|e| MissingTerrain(format!("/{}: {e}", self.source.path)))?;
+        let file = TerrainDesc::chunk_path(&manifest, coord)
+            .map_err(|e| MissingTerrain(format!("/{}: {e}", self.source.path)))?;
+        let path = format!("/{}", file.as_str());
+        let missing = || MissingTerrain(path.clone());
+        let (len, hash) = if let Some((hierarchy, _)) = &self.hierarchy {
+            let index = indices
+                .get(&self.reader, &manifest, hierarchy, coord)
+                .map_err(|e| MissingTerrain(format!("{path}: {}", e.message())))?;
+            let entry = index.entry(coord).ok_or_else(missing)?;
+            (entry.file_len, entry.content_hash)
+        } else {
+            let entry = self
+                .far
+                .as_ref()
+                .and_then(|far| far.chunk(coord))
+                .ok_or_else(missing)?;
+            (entry.file_len(), *entry.content_hash())
+        };
+        let read_error = |e| MissingTerrain(format!("{path}: {e}"));
+        let size = self
+            .reader
+            .stat(&path)
+            .and_then(|r| r.wait())
+            .map_err(read_error)?
+            .size;
+        if size != len || len > 2 << 20 {
+            return Err(MissingTerrain(format!("{path}: invalid full file length")));
+        }
+        let bytes = self
+            .reader
+            .read_range(&path, 0..len)
+            .and_then(|r| r.wait())
+            .map_err(read_error)?;
+        let invalid = |e| MissingTerrain(format!("{path}: {e}"));
+        let chunk = engine_terrain::TerrainChunk::decode(&bytes, coord).map_err(invalid)?;
+        if bytes.len() as u64 != len || chunk.content_hash() != hash {
+            return Err(MissingTerrain(format!(
+                "{path}: чанк не соответствует дальним данным"
+            )));
+        }
+        self.source.desc.validate_chunk(&chunk).map_err(invalid)?;
+        TerrainChunkShape::from_chunk(&chunk, &self.source.desc)
+            .map_err(|e| MissingTerrain(format!("{path}: {e}")))
+    }
+
     pub fn load(
         resources: &ResourceHandle,
         manifest: &VirtualPath,

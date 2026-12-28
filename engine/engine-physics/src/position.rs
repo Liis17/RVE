@@ -33,6 +33,16 @@ impl ExactPosition {
         offset: DVec3::ZERO,
     };
 
+    // Для сетевого дайджеста сохраняем точное смещение даже в далёком секторе.
+    pub(crate) fn append_bytes(self, bytes: &mut Vec<u8>) {
+        for sector in self.sector {
+            bytes.extend_from_slice(&sector.to_le_bytes());
+        }
+        for offset in self.offset.to_array() {
+            bytes.extend_from_slice(&(offset + 0.0).to_le_bytes());
+        }
+    }
+
     pub fn from_meters(meters: DVec3) -> Self {
         Self::ZERO.translated(meters)
     }

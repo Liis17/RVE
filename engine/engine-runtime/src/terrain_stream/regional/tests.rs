@@ -100,6 +100,33 @@ fn format(desc: &TerrainDesc) -> Arc<TerrainChunkFormat> {
     Arc::new(TerrainChunkFormat::for_hierarchy(&render))
 }
 #[test]
+fn regional_index_cache_bounds_network_reads_and_separates_revisions() {
+    let (desc, data) = make((0..17).map(|x| ChunkCoord::new(x * 16, 0)).collect());
+    let data = Arc::new(data);
+    let first = open(&desc, data.clone());
+    let second = open(&desc, data.clone());
+    let mut cache = IndexCache::default();
+    let get = |cache: &mut IndexCache, terrain: &Regional, coord| {
+        cache
+            .get(data.as_ref(), &manifest(), &terrain.hierarchy, coord)
+            .unwrap()
+    };
+    for &coord in &desc.chunks {
+        get(&mut cache, &first, coord);
+    }
+    assert_eq!(cache.entries.len(), 16);
+    let calls = data.calls.load(Ordering::Relaxed);
+    let coord = desc.chunks[16];
+    let a = get(&mut cache, &first, coord);
+    assert_eq!(data.calls.load(Ordering::Relaxed), calls);
+    let b = get(&mut cache, &second, coord);
+    assert!(!Arc::ptr_eq(&a, &b));
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(data.calls.load(Ordering::Relaxed), calls + 2);
+    assert!(first.full_indices.is_empty() && second.full_indices.is_empty());
+}
+
+#[test]
 fn regional_hash_uses_global_chunk_order_and_failed_root_does_not_poison_other_roots() {
     let c = ChunkCoord::new;
     let (desc, mut data) = make(vec![c(0, 17), c(1, 0), c(0, 0), c(-32767, 0), c(32767, 0)]);
@@ -240,6 +267,7 @@ fn regional_streaming_measurements() {
                             .map(|t| 42250 + usize::from(t.leaf().is_some()) * 50700)
                             .sum::<usize>()
                         + r.indices
+                            .entries
                             .iter()
                             .map(|(_, i)| i.entries().len() * 128)
                             .sum::<usize>();

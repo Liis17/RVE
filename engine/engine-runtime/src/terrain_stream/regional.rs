@@ -30,7 +30,7 @@ impl ReadError {
             _ => Self::Failed(format!("{path}: {error}")),
         }
     }
-    fn message(self) -> String {
+    pub(super) fn message(self) -> String {
         match self {
             Self::Busy => "resource queue full".into(),
             Self::Failed(e) | Self::Stale(e) => e,
@@ -90,13 +90,53 @@ fn index(
         .map_err(|e| err(e).into())
 }
 
+/// A network digest walks multiple terrain resources. Never reuse an index
+/// across revisions, even when the region coordinates coincide.
+#[derive(Default)]
+pub(crate) struct IndexCache {
+    revision: Option<Arc<()>>,
+    entries: VecDeque<(Region, Arc<FarRegionIndex>)>,
+}
+
+impl IndexCache {
+    pub(super) fn get(
+        &mut self,
+        reader: &dyn Reader,
+        manifest: &VirtualPath,
+        hierarchy: &FarHierarchy<'_>,
+        c: ChunkCoord,
+    ) -> Result<Arc<FarRegionIndex>, ReadError> {
+        if self
+            .revision
+            .as_ref()
+            .is_none_or(|rev| !Arc::ptr_eq(rev, hierarchy.revision()))
+        {
+            self.entries.clear();
+            self.revision = Some(hierarchy.revision().clone());
+        }
+        let r = Region::of(c);
+        let i = if let Some(pos) = self.entries.iter().position(|(v, _)| *v == r) {
+            self.entries.remove(pos).unwrap().1
+        } else {
+            let i = index(reader, manifest, hierarchy.coverage(), r)?;
+            hierarchy
+                .check_index(&i)
+                .map_err(|e| format!("{}: {e}", path(manifest, r)))?;
+            Arc::new(i)
+        };
+        self.entries.push_front((r, i.clone()));
+        self.entries.truncate(16);
+        Ok(i)
+    }
+}
+
 pub(super) struct Regional {
     pub hierarchy: Arc<FarHierarchy<'static>>,
     pub budget: TerrainHierarchyBudget,
     pub nav: Option<[u8; 32]>,
     pub reader: Arc<dyn Reader>,
     manifest: VirtualPath,
-    indices: VecDeque<(Region, Arc<FarRegionIndex>)>,
+    indices: IndexCache,
     pub full_indices: BTreeMap<ChunkCoord, Arc<FarRegionIndex>>,
     pub leaves: Arc<BTreeMap<ChunkCoord, Arc<TerrainFarChunk>>>,
     pub desired: Vec<TerrainDemand>,
@@ -182,7 +222,7 @@ impl Regional {
             nav,
             reader,
             manifest: manifest.clone(),
-            indices: VecDeque::new(),
+            indices: IndexCache::default(),
             full_indices: Default::default(),
             leaves: Default::default(),
             desired: Vec::new(),
@@ -209,25 +249,8 @@ impl Regional {
     }
 
     fn get_index(&mut self, c: ChunkCoord) -> Result<Arc<FarRegionIndex>, ReadError> {
-        let r = Region::of(c);
-        if let Some(pos) = self.indices.iter().position(|(v, _)| *v == r) {
-            let (_, i) = self.indices.remove(pos).unwrap();
-            self.indices.push_front((r, i.clone()));
-            return Ok(i);
-        }
-        let i = index(
-            self.reader.as_ref(),
-            &self.manifest,
-            self.hierarchy.coverage(),
-            r,
-        )?;
-        self.hierarchy
-            .check_index(&i)
-            .map_err(|e| format!("{}: {e}", path(&self.manifest, r)))?;
-        let i = Arc::new(i);
-        self.indices.push_front((r, i.clone()));
-        self.indices.truncate(16);
-        Ok(i)
+        self.indices
+            .get(self.reader.as_ref(), &self.manifest, &self.hierarchy, c)
     }
 
     pub fn check_full(&mut self, c: ChunkCoord) -> Result<(), ReadError> {
