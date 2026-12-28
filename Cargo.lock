@@ -4294,8 +4294,9 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.118.1"
+version = "0.119.0"
 dependencies = [
+ "arboard",
  "base64",
  "blake3",
  "drag",

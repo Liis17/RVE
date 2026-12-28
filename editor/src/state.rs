@@ -106,6 +106,8 @@ pub enum Action {
     OpenProjectUnrepaired,
     /// Закрыть окно восстановления проекта.
     CloseProjectRepair,
+    /// Команда буфера обмена из меню Edit или горячей клавиши.
+    Clipboard(crate::clipboard::ClipboardCommand),
 }
 
 /// Найденное при открытии сцены автосохранение.
@@ -466,6 +468,9 @@ pub struct EditorState {
     pub project_filter: String,
     /// Компонент, скопированный в Inspector для вставки в объекты.
     pub component_clipboard: Option<Component>,
+    /// При последнем открытии меню Edit в буфере обмена ОС были объекты сцены.
+    pub clipboard_has_objects: bool,
+    pub edit_menu_open: bool,
     pub previews: PreviewCache,
     pub project_previews: crate::previews::ProjectPreviews,
     /// Иконки папок для плиток панели Project.
@@ -649,6 +654,8 @@ impl EditorState {
             hierarchy_selection: Default::default(),
             project_filter: String::new(),
             component_clipboard: None,
+            clipboard_has_objects: false,
+            edit_menu_open: false,
             previews: PreviewCache::default(),
             project_previews: Default::default(),
             icons: IconCache::default(),

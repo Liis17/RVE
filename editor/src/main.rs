@@ -11,6 +11,7 @@ mod assets_fs;
 mod autosave;
 mod build;
 mod cli;
+mod clipboard;
 mod console;
 mod editor_session;
 mod external_editor;
