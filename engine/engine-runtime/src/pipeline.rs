@@ -119,6 +119,8 @@ pub(crate) struct FrameSnapshot {
     pub sequence: u64,
     /// Точка отсчёта вида: от неё отсчитаны камера, матрицы, свет и туман снимка.
     pub origin: ViewOrigin,
+    /// Render thread принял снимок из канала. Общий для всех копий снимка, см. `snapshot_delivered`.
+    pub taken: Arc<AtomicBool>,
     pub camera: Camera,
     pub active_camera: ObjectHandle,
     pub view: CameraSettings,
