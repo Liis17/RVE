@@ -1065,3 +1065,113 @@ fn broadcast_disconnects_a_slow_peer_and_still_reaches_the_others() {
         !disconnect_reasons(&w.clients[slow].events).is_empty()
     }));
 }
+
+#[test]
+fn v4_fragmented_snapshot_and_owner_updates_survive_memory_network_faults() {
+    use crate::replication::{
+        MASK_ALL, MASK_POSITION, Message, Pose, PoseCodec, SnapItem, StateItem, decode, encode,
+        snapshot_chunks,
+    };
+    use engine_scene::{WorldPosition, network::NetId};
+    let mut w = World::new(
+        1,
+        None,
+        Faults {
+            loss_permille: 200,
+            duplicate_permille: 100,
+            reorder: true,
+        },
+        9,
+    );
+    let idx = w.add_client(None, Some(w.fingerprint), PROTOCOL);
+    assert!(w.connect(idx));
+    let peer = w.clients[idx].client.local_peer().unwrap();
+    let codec = PoseCodec::new(0.01).unwrap();
+    let pose = |x: f64| Pose {
+        position: WorldPosition::from_meters([x, -x, x]).unwrap().into(),
+        ..Default::default()
+    };
+    let send = |w: &mut World, message: &Message| {
+        w.clients[idx]
+            .client
+            .send(Channel::Reliable, &encode(message, codec).unwrap())
+            .unwrap();
+    };
+    send(&mut w, &Message::ResyncRequest);
+    assert!(w.run_until(2000, |w| !messages(&w.server_events).is_empty()));
+    assert_eq!(
+        decode(&messages(&w.server_events)[0].1, codec).unwrap(),
+        Message::ResyncRequest
+    );
+
+    let items: Vec<_> = (1..=1500)
+        .map(|i| SnapItem::Object {
+            object: NetId::scene(i).unwrap(),
+            epoch: 0,
+            owner: Some(peer),
+            mask: MASK_ALL,
+            pose: pose(if i == 1 {
+                10_000_000.01
+            } else {
+                100_000_000. + f64::from(i) * 0.01
+            }),
+        })
+        .collect();
+    let mut chunks = snapshot_chunks(17, &items, codec).unwrap();
+    assert!(chunks.len() > 1 && chunks[0].len() > MAX_DATAGRAM);
+    chunks.push(encode(&Message::SnapshotEnd(17, chunks.len() as u32), codec).unwrap());
+    for part in &chunks {
+        w.server.send(peer, Channel::Reliable, part).unwrap();
+    }
+    assert!(
+        w.run_until(10000, |w| messages(&w.clients[idx].events).len()
+            == chunks.len())
+    );
+    let received = messages(&w.clients[idx].events);
+    let mut total = 0;
+    for (index, (channel, bytes)) in received.iter().enumerate() {
+        assert_eq!(*channel, Channel::Reliable);
+        assert_eq!(bytes, &chunks[index]);
+        match decode(bytes, codec).unwrap() {
+            Message::Snapshot(17, i, items) => {
+                assert_eq!(index, i as usize);
+                if i == 0 {
+                    let SnapItem::Object { pose: p, .. } = &items[0] else {
+                        panic!()
+                    };
+                    assert!((p.position.to_meters()[0] - 10_000_000.01).abs() < 0.00502);
+                }
+                total += items.len();
+            }
+            Message::SnapshotEnd(17, count) => assert_eq!(index, count as usize),
+            _ => panic!("unexpected snapshot frame"),
+        }
+    }
+    assert_eq!(total, items.len());
+    for tick in 1..=30 {
+        let message = Message::States {
+            generation: 17,
+            tick,
+            items: vec![StateItem {
+                object: NetId::scene(1).unwrap(),
+                epoch: 0,
+                mask: MASK_POSITION,
+                pose: pose(10_000_000.02),
+            }],
+        };
+        w.clients[idx]
+            .client
+            .send(Channel::State, &encode(&message, codec).unwrap())
+            .unwrap();
+        if w.run_until(10, |w| messages(&w.server_events).len() > 1) {
+            break;
+        }
+    }
+    let received = messages(&w.server_events);
+    let Message::States { items, .. } = decode(&received[1].1, codec).unwrap() else {
+        panic!()
+    };
+    assert_eq!(received[1].0, Channel::State);
+    assert!((items[0].pose.position.to_meters()[0] - 10_000_000.02).abs() < 0.00502);
+    assert!(w.sent_datagrams().all(|bytes| bytes.len() <= MAX_DATAGRAM));
+}

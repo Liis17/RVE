@@ -2313,7 +2313,7 @@ mod tests {
     fn spawn_one(world: &mut World, template: &PrefabTemplate, position: Vec3) -> ObjectHandle {
         let reserved = vec![world.reserve_object()];
         let options = SpawnOptions {
-            position: Some(position),
+            position: Some(position.into()),
             ..SpawnOptions::default()
         };
         world.spawn(reserved, template, options).unwrap()[0]

@@ -7,6 +7,7 @@ use crate::actions::{ActionMutation, ActionValue};
 use crate::lifecycle::{ObjectState, PrefabRequest, SpawnArgs};
 use crate::script_refs::normalize_script_key;
 use crate::transaction::ScreenShaderState;
+use crate::transaction::query_ray;
 use crate::transaction::{
     MAX_MESSAGE_NAME_BYTES, MAX_MESSAGE_TARGET_ID_BYTES, MessageValueBudget, QueueMessageError,
     ScriptObjectRef, ScriptTransaction, allocate_audio_mix_id, validate_acoustic_group_name,
@@ -21,7 +22,6 @@ use crate::ui_lua;
 use engine_console::CommandSpec;
 use engine_files::VirtualPath;
 use engine_nav::PathStatus;
-use engine_physics::Ray;
 use engine_project::InputActionKind;
 use engine_scene::{
     AmbientOcclusionQuality, AnimationRequest, AntiAliasing, AssetKind, AudioGroup, AudioRequest,
@@ -563,7 +563,20 @@ pub(crate) fn create_lua(
     let physics = lua.create_table()?;
     physics.set(
         "raycast",
-        physics_raycast_function(&lua, active_call.clone())?,
+        physics_raycast_function(&lua, active_call.clone(), false)?,
+    )?;
+    physics.set(
+        "raycast64",
+        physics_raycast_function(&lua, active_call.clone(), true)?,
+    )?;
+    let contact = active_call.clone();
+    physics.set(
+        "contact_point64",
+        lua.create_function(move |lua, ()| {
+            with_active_call(&contact, |tx| {
+                tx.contact_point64.map(|p| vector_table(lua, p)).transpose()
+            })
+        })?,
     )?;
     physics_api::add_query_functions(&lua, &physics, active_call.clone())?;
     rve.set("physics", physics)?;
@@ -2621,7 +2634,15 @@ fn spawn_args(
     let Some(options) = options else {
         return Ok(args);
     };
-    args.options.position = optional_vector(options, "position")?;
+    args.options.position = optional_vector(options, "position")?.map(Into::into);
+    if let Some(point) = options.get::<Option<Table>>("position64")? {
+        if args.options.position.is_some() {
+            return Err(LuaError::runtime(
+                "position and position64 are mutually exclusive",
+            ));
+        }
+        args.options.position = Some(read_point64(&point)?.into());
+    }
     args.options.rotation_deg = optional_vector(options, "rotation")?;
     args.options.scale = optional_vector(options, "scale")?;
     args.velocity = optional_vector(options, "velocity")?;
@@ -2916,56 +2937,71 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
     let audio = lua.create_table()?;
     let active_for_position = active_call.clone();
 
-    let play_active = active_call.clone();
-    audio.set(
-        "play",
-        lua.create_function(move |lua, (path, options): (String, Option<Table>)| {
-            let path = VirtualPath::parse(&path)
-                .map_err(|error| LuaError::runtime(format!("rve.audio.play: {error}")))?;
-            let mut params = ClipParams::default();
-            let event_params = if let Some(options) = options {
-                component_api::read_clip_spatial_options(lua, &options, &mut params)?;
-                if let Some(group) = options.get::<Option<String>>("group")? {
-                    params.group = audio_group(&group, false)?;
-                }
-                if let Some(volume) = options.get::<Option<Value>>("volume")? {
-                    params.volume = audio_volume(&volume, "rve.audio.play")?;
-                }
-                if let Some(looping) = options.get::<Option<bool>>("looping")? {
-                    params.looping = looping;
-                }
-                if let Some(position) = options.get::<Option<Table>>("position")? {
-                    params.position = Some(read_vector(&position, "rve.audio.play position")?);
-                }
-                if let Some(stream) = options.get::<Option<bool>>("stream")? {
-                    params.stream = stream;
-                }
-                if let Some(fade_in) = options.get::<Option<Value>>("fade_in")? {
-                    params.fade_in = audio_fade(&fade_in, "rve.audio.play")?;
-                }
-                match options.get::<Value>("params")? {
-                    Value::Nil => std::collections::BTreeMap::new(),
-                    Value::Table(table) => component_api::read_audio_event_params(&table)?,
-                    _ => return Err(LuaError::runtime("rve.audio.play params must be a table")),
-                }
-            } else {
-                std::collections::BTreeMap::new()
-            };
-            with_active_call(&play_active, |transaction| {
-                let voice = VoiceId::allocate();
-                transaction
-                    .stage_audio(AudioRequest::PlayClip {
-                        voice,
-                        path: path.clone(),
-                        params,
-                        event_params,
-                    })
-                    .map_err(LuaError::runtime)?;
-                Ok(voice.get() as i64)
-            })
-        })?,
-    )?;
-
+    for (name, precise) in [("play", false), ("play64", true)] {
+        let play_active = active_call.clone();
+        audio.set(
+            name,
+            lua.create_function(move |lua, (path, options): (String, Option<Table>)| {
+                let path = VirtualPath::parse(&path)
+                    .map_err(|error| LuaError::runtime(format!("rve.audio.play: {error}")))?;
+                let mut params = ClipParams::default();
+                let event_params = if let Some(options) = options {
+                    component_api::read_clip_spatial_options(lua, &options, &mut params)?;
+                    if let Some(group) = options.get::<Option<String>>("group")? {
+                        params.group = audio_group(&group, false)?;
+                    }
+                    if let Some(volume) = options.get::<Option<Value>>("volume")? {
+                        params.volume = audio_volume(&volume, "rve.audio.play")?;
+                    }
+                    if let Some(looping) = options.get::<Option<bool>>("looping")? {
+                        params.looping = looping;
+                    }
+                    if let Some(position) = options.get::<Option<Table>>("position")? {
+                        params.position = Some(if precise {
+                            read_point64(&position)?.into()
+                        } else {
+                            read_vector(&position, "rve.audio.play position")?.into()
+                        });
+                    }
+                    if let Some(point) = options.get::<Option<Table>>("position64")? {
+                        if params.position.is_some() {
+                            return Err(LuaError::runtime(
+                                "position and position64 are mutually exclusive",
+                            ));
+                        }
+                        params.position = Some(read_point64(&point)?.into());
+                    }
+                    if let Some(stream) = options.get::<Option<bool>>("stream")? {
+                        params.stream = stream;
+                    }
+                    if let Some(fade_in) = options.get::<Option<Value>>("fade_in")? {
+                        params.fade_in = audio_fade(&fade_in, "rve.audio.play")?;
+                    }
+                    match options.get::<Value>("params")? {
+                        Value::Nil => std::collections::BTreeMap::new(),
+                        Value::Table(table) => component_api::read_audio_event_params(&table)?,
+                        _ => {
+                            return Err(LuaError::runtime("rve.audio.play params must be a table"));
+                        }
+                    }
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+                with_active_call(&play_active, |transaction| {
+                    let voice = VoiceId::allocate();
+                    transaction
+                        .stage_audio(AudioRequest::PlayClip {
+                            voice,
+                            path: path.clone(),
+                            params,
+                            event_params,
+                        })
+                        .map_err(LuaError::runtime)?;
+                    Ok(voice.get() as i64)
+                })
+            })?,
+        )?;
+    }
     let stop_active = active_call.clone();
     audio.set(
         "stop",
@@ -3125,7 +3161,11 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
     )?;
     audio.set(
         "set_voice_position",
-        component_api::audio_set_voice_position(lua, &active_for_position)?,
+        component_api::audio_set_voice_position(lua, &active_for_position, false)?,
+    )?;
+    audio.set(
+        "set_voice_position64",
+        component_api::audio_set_voice_position(lua, &active_for_position, true)?,
     )?;
     Ok(audio)
 }
@@ -3476,6 +3516,35 @@ fn add_hierarchy_object_api(
         })?,
     )?;
 
+    for (world, get, set) in [
+        (false, "get_local_position64", "set_local_position64"),
+        (true, "get_world_position64", "set_world_position64"),
+    ] {
+        let call = active_call.clone();
+        object.set(
+            get,
+            lua.create_function(move |lua, _: MultiValue| {
+                with_active_call(&call, |tx| {
+                    tx.position64(handle, world)
+                        .map(|v| vector_table(lua, v))
+                        .transpose()
+                })
+            })?,
+        )?;
+        let call = active_call.clone();
+        object.set(
+            set,
+            lua.create_function(move |lua, args: MultiValue| {
+                let Some(Value::Table(table)) =
+                    method_arguments(lua, args, handle)?.into_iter().next()
+                else {
+                    return Err(LuaError::runtime(format!("{set} expects a vector table")));
+                };
+                let point = read_point64(&table)?;
+                with_active_call(&call, |tx| Ok(tx.set_position64(handle, point, world)))
+            })?,
+        )?;
+    }
     let position_call = active_call.clone();
     object.set(
         "get_world_position",
@@ -3502,10 +3571,7 @@ fn add_hierarchy_object_api(
             };
             let position = read_vector(&table, "set_world_position")?;
             with_active_call(&set_position_call, |transaction| {
-                Ok(transaction.stage_edit(ObjectEdit::SetWorldPosition {
-                    object: handle,
-                    position: Vec3::from_array(position),
-                }))
+                Ok(transaction.stage_world_position(handle, Vec3::from_array(position)))
             })
         })?,
     )?;
@@ -3754,7 +3820,40 @@ fn method_argument(mut arguments: MultiValue, name: &str) -> mlua::Result<Value>
     Ok(value)
 }
 
-fn physics_raycast_function(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Function> {
+fn query_origin(
+    table: &Table,
+    property: &str,
+    precise: bool,
+) -> mlua::Result<engine_physics::ExactPosition> {
+    if precise {
+        let point = read_xyz64(table)?;
+        engine_scene::WorldPosition::from_meters(point)
+            .ok_or_else(|| LuaError::runtime("position must be finite and within the world"))?;
+        Ok(engine_physics::ExactPosition::from_meters(
+            glam::DVec3::from_array(point),
+        ))
+    } else {
+        Ok(Vec3::from_array(read_vector(table, property)?).into())
+    }
+}
+
+fn hit_point(
+    lua: &Lua,
+    point: engine_physics::ExactPosition,
+    precise: bool,
+) -> mlua::Result<Table> {
+    if precise {
+        vector_table(lua, point.to_meters().to_array())
+    } else {
+        vector_table(lua, point.to_vec3().to_array())
+    }
+}
+
+fn physics_raycast_function(
+    lua: &Lua,
+    active_call: ActiveCall,
+    precise: bool,
+) -> mlua::Result<Function> {
     lua.create_function(
         move |lua,
               (origin, direction, max_distance, options): (
@@ -3763,7 +3862,7 @@ fn physics_raycast_function(lua: &Lua, active_call: ActiveCall) -> mlua::Result<
                   f64,
                   Option<Table>,
               )| {
-            let origin = Vec3::from_array(read_vector(&origin, "origin")?);
+            let origin=query_origin(&origin,"origin",precise)?;
             let direction = Vec3::from_array(read_vector(&direction, "direction")?);
             let max_distance = max_distance as f32;
             if !max_distance.is_finite() || max_distance < 0.0 {
@@ -3789,7 +3888,7 @@ fn physics_raycast_function(lua: &Lua, active_call: ActiveCall) -> mlua::Result<
             } else {
                 (false, None)
             };
-            let ray = Ray::new(origin, direction, max_distance)
+            let ray = query_ray(origin, direction, max_distance)
                 .map_err(|error| LuaError::runtime(error.to_string()))?;
             let hit = with_active_call(&active_call, |transaction| {
                 let ignore = ignore
@@ -3816,7 +3915,7 @@ fn physics_raycast_function(lua: &Lua, active_call: ActiveCall) -> mlua::Result<
                 return Ok(Option::<Table>::None);
             };
             result.set("object", object)?;
-            result.set("point", vector_table(lua, hit.point.to_vec3().to_array())?)?;
+            result.set("point", hit_point(lua,hit.point,precise)?)?;
             result.set("normal", vector_table(lua, hit.normal.to_array())?)?;
             result.set("distance", hit.distance as f64)?;
             Ok(Some(result))
@@ -5712,12 +5811,21 @@ impl UserData for TransformUserData {
     }
 }
 
-fn vector_table(lua: &Lua, value: [f32; 3]) -> mlua::Result<Table> {
+fn vector_table<T: Copy + Into<f64>>(lua: &Lua, value: [T; 3]) -> mlua::Result<Table> {
     let table = lua.create_table()?;
-    table.set("x", value[0] as f64)?;
-    table.set("y", value[1] as f64)?;
-    table.set("z", value[2] as f64)?;
+    table.set("x", value[0].into())?;
+    table.set("y", value[1].into())?;
+    table.set("z", value[2].into())?;
     Ok(table)
+}
+
+fn read_xyz64(table: &Table) -> mlua::Result<[f64; 3]> {
+    Ok([table.get("x")?, table.get("y")?, table.get("z")?])
+}
+
+fn read_point64(table: &Table) -> mlua::Result<engine_scene::WorldPosition> {
+    engine_scene::WorldPosition::from_meters(read_xyz64(table)?)
+        .ok_or_else(|| LuaError::runtime("position must be finite and within the world"))
 }
 
 fn read_vector(table: &Table, property: &str) -> mlua::Result<[f32; 3]> {
@@ -6053,37 +6161,48 @@ fn terrain_table(lua: &Lua, active: ActiveCall) -> mlua::Result<Table> {
 /// `rve.nav`: `find_path(from, to)` возвращает `{status, points}` либо `nil` и причину отказа.
 fn nav_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
     let nav = lua.create_table()?;
-    nav.set(
-        "find_path",
-        lua.create_function(move |lua, (from, to): (Table, Table)| {
-            let from = Vec3::from_array(read_vector(&from, "from")?);
-            let to = Vec3::from_array(read_vector(&to, "to")?);
-            let result = with_active_call(&active_call, |transaction| {
-                Ok(transaction.find_path(from, to))
-            })?;
-            let path = match result {
-                Ok(path) => path,
-                Err(failure) => {
-                    let reason = lua.create_string(failure.reason())?;
-                    return Ok((Value::Nil, Value::String(reason)));
+    for (name, precise) in [("find_path", false), ("find_path64", true)] {
+        let active_call = active_call.clone();
+        nav.set(
+            name,
+            lua.create_function(move |lua, (from, to): (Table, Table)| {
+                let result = if precise {
+                    let (from, to) = (read_xyz64(&from)?, read_xyz64(&to)?);
+                    with_active_call(&active_call, |tx| Ok(tx.find_path64(from, to)))?
+                } else {
+                    let from = Vec3::from_array(read_vector(&from, "from")?);
+                    let to = Vec3::from_array(read_vector(&to, "to")?);
+                    with_active_call(&active_call, |tx| Ok(tx.find_path(from, to)))?.map(|path| {
+                        engine_nav::NavPath {
+                            status: path.status,
+                            points: path.points.into_iter().map(|v| v.as_dvec3()).collect(),
+                        }
+                    })
+                };
+                let path = match result {
+                    Ok(path) => path,
+                    Err(failure) => {
+                        let reason = lua.create_string(failure.reason())?;
+                        return Ok((Value::Nil, Value::String(reason)));
+                    }
+                };
+                let table = lua.create_table()?;
+                table.set(
+                    "status",
+                    match path.status {
+                        PathStatus::Found => "complete",
+                        PathStatus::Partial => "partial",
+                    },
+                )?;
+                let points = lua.create_table()?;
+                for point in path.points {
+                    points.push(vector_table(lua, point.to_array())?)?;
                 }
-            };
-            let table = lua.create_table()?;
-            table.set(
-                "status",
-                match path.status {
-                    PathStatus::Found => "complete",
-                    PathStatus::Partial => "partial",
-                },
-            )?;
-            let points = lua.create_table()?;
-            for point in path.points {
-                points.push(vector_table(lua, point.to_array())?)?;
-            }
-            table.set("points", points)?;
-            Ok((Value::Table(table), Value::Nil))
-        })?,
-    )?;
+                table.set("points", points)?;
+                Ok((Value::Table(table), Value::Nil))
+            })?,
+        )?;
+    }
     Ok(nav)
 }
 

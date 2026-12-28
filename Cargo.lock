@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "blake3",
  "cpal",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "engine-network"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "blake3",
  "engine-core",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.50.0"
+version = "0.51.0"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -4365,7 +4365,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.41.0"
+version = "0.42.0"
 
 [[package]]
 name = "rve-server"

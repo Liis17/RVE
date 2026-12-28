@@ -6,6 +6,12 @@ Find paths over the navigation mesh baked for the current scene.
 
 Bake the [navigation mesh](../../scenes/navigation.md) first. A path is a list of world points on the surface; walk from one to the next in straight lines. On a small mesh the query returns its result in the same call. A [large mesh](../../scenes/navigation.md#concepts) is read in the background: until the answer is ready the query returns `"unavailable"`, and a later call with the same points returns the path. It works on the dedicated server.
 
+## Precise path points
+
+`rve.nav.find_path64(from, to)` takes two XYZ tables in metres. The result has the same `status` and `points` fields as `find_path`. Every path point retains double precision. Failures return `nil, reason`.
+
+The 256-point limit and complete and partial statuses still apply. For a streamed map, repeat the request with the same endpoints while the result is unavailable. A manually installed single-precision `NavGraph` always reports unavailable for this method. Use `find_path` for that graph.
+
 ## Reference
 
 ### `rve.nav.find_path`

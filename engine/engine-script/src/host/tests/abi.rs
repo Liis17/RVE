@@ -711,6 +711,8 @@ impl Script for Probe {
         contact: CollisionContact,
     ) {
         let id = other.id(ctx).expect("physics event object is readable");
+        let point = ctx.physics().contact_point64().unwrap();
+        assert!((point[0] - 10_000_000.01).abs() < 0.00002);
         ctx.log_info(format!(
             "abi collision:{id}:{}:{}",
             contact.point[0], contact.normal[0]
@@ -929,6 +931,7 @@ impl Script for SpawnDriver {
             0 => {
                 let options = rve_sdk::SpawnOptions::new()
                     .position([1.0, 0.0, 0.0])
+                    .position64([10_000_000.01, -10_000_000.01, 512.01])
                     .id("bolt")
                     .name("Bolt");
                 let bolt = ctx.spawn("prefabs/bolt.rveprefab", &options);
@@ -1578,7 +1581,9 @@ id = "second"
     host.queue_physics_events([engine_physics::PhysicsEvent::CollisionEnter {
         first: engine_physics::BodyHandle(101),
         second: engine_physics::BodyHandle(102),
-        point: glam::Vec3::X.into(),
+        point: engine_scene::WorldPosition::from_meters([10_000_000.01, 0., 0.])
+            .unwrap()
+            .into(),
         normal: glam::Vec3::X,
     }]);
 
@@ -1594,7 +1599,7 @@ id = "second"
     assert!(
         message_list(&mut host)
             .iter()
-            .any(|message| message == "abi collision:second:1:1")
+            .any(|message| message == "abi collision:second:10000000:1")
     );
 }
 
@@ -1840,7 +1845,7 @@ name = "AudioProbe"
             ..
         } => {
             assert_eq!(path.as_str(), "audio/hum.wav");
-            assert_eq!(params.position, Some([1.0, 0.0, 0.0]));
+            assert_eq!(params.position, Some([1.0, 0.0, 0.0].into()));
             *voice
         }
         other => panic!("ожидался PlayClip: {other:?}"),
@@ -4612,6 +4617,10 @@ fn abi_spawn_is_pending_then_applied_and_starts_before_messages() {
         "applied at the end of the phase"
     );
     assert_eq!(
+        world.exact_local_position(world.handle("bolt").unwrap()),
+        engine_scene::WorldPosition::from_meters([10_000_000.01, -10_000_000.01, 512.01])
+    );
+    assert_eq!(
         info_messages(&mut host),
         ["spawned=true", "pending=true alive=false", "sent=true"],
         "the pending handle reads as pending and the pending id accepts the message"
@@ -7195,7 +7204,7 @@ impl Script for WindProbe {
 #[test]
 fn abi34_wind_read_partial_update_and_atomic_validation() {
     let _guard = test_lock();
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 41);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 42);
     let mut world = world("[[objects]]\nid='wind'\n[[objects.heavy_scripts]]\nname='WindProbe'");
     let library = library();
     let mut host = load_host(&world, &library);

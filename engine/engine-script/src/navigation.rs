@@ -80,4 +80,29 @@ impl ScriptTransaction {
             Err(NavQueryError::Unavailable) => Err(NavFailure::Unavailable),
         }
     }
+
+    pub(crate) fn find_path64(
+        &self,
+        from: [f64; 3],
+        to: [f64; 3],
+    ) -> Result<engine_nav::NavPath, NavFailure> {
+        if [from, to]
+            .into_iter()
+            .any(|p| engine_scene::WorldPosition::from_meters(p).is_none())
+        {
+            return Err(NavFailure::Path(PathError::InvalidPoint));
+        }
+        let Some(Navigation::Map(map)) = self.writable().then(|| self.navigation()).flatten()
+        else {
+            return Err(NavFailure::Unavailable);
+        };
+        match map.find_path(glam::DVec3::from_array(from), glam::DVec3::from_array(to)) {
+            Ok(path) if path.points.len() > rve_sdk::abi::RVE_NAV_MAX_POINTS as usize => {
+                Err(NavFailure::Path(PathError::TooManyPoints))
+            }
+            Ok(path) => Ok(path),
+            Err(NavQueryError::Path(error)) => Err(NavFailure::Path(error)),
+            Err(NavQueryError::Unavailable) => Err(NavFailure::Unavailable),
+        }
+    }
 }

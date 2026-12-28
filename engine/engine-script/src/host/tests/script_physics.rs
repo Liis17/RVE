@@ -14,6 +14,7 @@ use glam::{Quat, Vec3};
 
 mod far;
 mod joints;
+mod precise;
 mod ribbons;
 
 const DT: f32 = 1.0 / 60.0;

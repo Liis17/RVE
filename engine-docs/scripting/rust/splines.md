@@ -8,6 +8,10 @@ See [splines](../../scenes/splines.md) for kinds, `t`, distance and limits. Poin
 
 Point indices start at 0. Edits are visible to later calls in the same callback. A query uses the object's current transform, including changes from callbacks that already finished. An object spawned in the same callback cannot be used yet.
 
+## Precise samples
+
+`Object::sample_spline64(ctx, t)` and `Object::sample_spline_distance64(ctx, distance)` return `Result<Option<SplineSample64>, SplineError>` with `position: [f64; 3]`. Sampling uses pending curve edits and the committed world transform, including parent rotation and scale. The absolute point is in metres. Control points, tangent, length, distance and parameter retain single precision.
+
 ## Reference
 
 ### Spline

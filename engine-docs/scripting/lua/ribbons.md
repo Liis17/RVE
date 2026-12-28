@@ -12,6 +12,10 @@ Wrong types, unknown fields, nonfinite numbers, values outside the limits and a 
 
 A color is a table with all four fields `r`, `g`, `b` and `a`.
 
+## Precise trail points
+
+Use `object:trail_add_point64(position, normal)` with an XYZ table in metres and a single-precision normal. This uses the same active-object and `points` source requirements as the original method.
+
 ## Reference
 
 ### `object:get_spline_mesh`

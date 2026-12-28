@@ -42,7 +42,7 @@ pub struct ClipParams {
     pub group: AudioGroup,
     pub volume: f32,
     pub looping: bool,
-    pub position: Option<[f32; 3]>,
+    pub position: Option<crate::ScenePosition>,
     pub follow: Option<ObjectHandle>,
     /// Доля 3D-микширования `0..=1`; `0` — 2D-клип, даже если задана позиция.
     pub spatial_blend: f32,
@@ -103,7 +103,10 @@ pub enum AudioRequest {
     /// `rve.audio.stop(id, fade)`; `fade` как у [`AudioRequest::StopSource`].
     StopVoice { voice: VoiceId, fade: f32 },
     /// `rve.audio.set_voice_position(id, pos)`: фиксирует излучатель и снимает слежение за объектом.
-    SetVoicePosition { voice: VoiceId, position: [f32; 3] },
+    SetVoicePosition {
+        voice: VoiceId,
+        position: crate::ScenePosition,
+    },
     /// Задаёт живой параметр звукового события.
     SetParam {
         voice: VoiceId,
@@ -883,7 +886,7 @@ mod clip_spatial_tests {
     fn position_and_follow_together_are_rejected() {
         let follow = ObjectHandle::from_abi(1).expect("живой хендл первого объекта");
         let both = ClipParams {
-            position: Some([1.0, 0.0, 0.0]),
+            position: Some([1.0, 0.0, 0.0].into()),
             follow: Some(follow),
             ..ClipParams::default()
         };
@@ -898,7 +901,7 @@ mod clip_spatial_tests {
         let follow = ObjectHandle::from_abi(1).expect("живой хендл первого объекта");
         assert!(!clip_is_spatial(&two_d()));
         let positioned = ClipParams {
-            position: Some([0.0; 3]),
+            position: Some([0.0; 3].into()),
             ..ClipParams::default()
         };
         assert!(clip_is_spatial(&positioned));
@@ -908,7 +911,7 @@ mod clip_spatial_tests {
         };
         assert!(clip_is_spatial(&followed));
         let positioned_flat = ClipParams {
-            position: Some([0.0; 3]),
+            position: Some([0.0; 3].into()),
             spatial_blend: 0.0,
             ..ClipParams::default()
         };

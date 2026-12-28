@@ -651,7 +651,40 @@ pub(super) unsafe extern "C" fn host_audio_set_voice_position(
                 }
                 context
                     .transaction
-                    .stage_audio(AudioRequest::SetVoicePosition { voice, position })
+                    .stage_audio(AudioRequest::SetVoicePosition {
+                        voice,
+                        position: position.into(),
+                    })
+            });
+        audio_result(context, result)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_set_voice_position64(
+    ctx: *mut c_void,
+    voice: u64,
+    position: *const [f64; 3],
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        if position.is_null() {
+            return audio_result(
+                context,
+                Err("set_voice_position received a null pointer".to_owned()),
+            );
+        }
+        // SAFETY: the position was checked non-null and is readable for this synchronous callback.
+        let position = unsafe { *position };
+        let result = VoiceId::from_raw(voice)
+            .ok_or_else(|| "set_voice_position expects a nonzero voice id".to_owned())
+            .and_then(|voice| {
+                let position = engine_scene::WorldPosition::from_meters(position)
+                    .ok_or("invalid voice position")?;
+                context
+                    .transaction
+                    .stage_audio(AudioRequest::SetVoicePosition {
+                        voice,
+                        position: position.into(),
+                    })
             });
         audio_result(context, result)
     })
@@ -667,7 +700,7 @@ fn clip_params_ex(
         return Err("clips cannot use the master audio group".to_owned());
     }
     let position = if params.has_position {
-        Some(params.position)
+        Some(params.position.into())
     } else {
         None
     };
@@ -967,10 +1000,47 @@ pub(super) unsafe extern "C" fn host_audio_pop_mix(ctx: *mut c_void, mix: u64) -
     })
 }
 
-pub(super) unsafe extern "C" fn host_audio_play_clip_params(
+pub(super) trait ClipInput {
+    fn clip(&self, tx: &mut ScriptTransaction) -> Result<ClipParams, String>;
+}
+
+impl ClipInput for RveAudioPlayExParams {
+    fn clip(&self, tx: &mut ScriptTransaction) -> Result<ClipParams, String> {
+        clip_params_ex(tx, self)
+    }
+}
+
+impl ClipInput for rve_sdk::abi::RveAudioPlayExParams64 {
+    fn clip(&self, tx: &mut ScriptTransaction) -> Result<ClipParams, String> {
+        let mut clip = clip_params_ex(
+            tx,
+            &RveAudioPlayExParams {
+                group: self.group,
+                volume: self.volume,
+                looping: self.looping,
+                follow: self.follow,
+                spatial_blend: self.spatial_blend,
+                min_distance: self.min_distance,
+                max_distance: self.max_distance,
+                force_mono: self.force_mono,
+                ..Default::default()
+            },
+        )?;
+        if self.has_position {
+            clip.position = Some(
+                engine_scene::WorldPosition::from_meters(self.position)
+                    .ok_or("invalid clip position")?
+                    .into(),
+            );
+        }
+        Ok(clip)
+    }
+}
+
+pub(super) unsafe extern "C" fn host_audio_play_clip_params<T: ClipInput>(
     ctx: *mut c_void,
     path: RveStr,
-    params: *const RveAudioPlayExParams,
+    params: *const T,
     playback: *const RveAudioPlayback,
     event_params: *const RveAudioEventParam,
     event_param_count: usize,
@@ -989,7 +1059,7 @@ pub(super) unsafe extern "C" fn host_audio_play_clip_params(
             Ok(params) => params,
             Err(error) => return audio_result(context, Err(error)),
         };
-        let result = clip_params_ex(&mut *context.transaction, params).and_then(|clip| {
+        let result = params.clip(context.transaction).and_then(|clip| {
             // SAFETY: the guest keeps the path alive for this synchronous callback.
             let path = unsafe { read_abi_str(path) }
                 .map_err(|_| "play_clip_params path is not valid UTF-8".to_owned())?;

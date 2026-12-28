@@ -343,7 +343,7 @@ enum Phase {
 struct ScriptPhysicsEvent {
     kind: ScriptPhysicsEventKind,
     other: ObjectHandle,
-    point: glam::Vec3,
+    point: engine_physics::ExactPosition,
     normal: glam::Vec3,
 }
 
@@ -3071,28 +3071,28 @@ impl ScriptHost {
                     first,
                     second,
                     ScriptPhysicsEventKind::CollisionEnter,
-                    point.to_vec3(),
+                    point,
                     normal,
                 )),
                 PhysicsEvent::CollisionExit { first, second } => Some((
                     first,
                     second,
                     ScriptPhysicsEventKind::CollisionExit,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
                 PhysicsEvent::TriggerEnter { first, second } => Some((
                     first,
                     second,
                     ScriptPhysicsEventKind::TriggerEnter,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
                 PhysicsEvent::TriggerExit { first, second } => Some((
                     first,
                     second,
                     ScriptPhysicsEventKind::TriggerExit,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
             };
@@ -3152,7 +3152,7 @@ impl ScriptHost {
                     Phase::PhysicsEvent(ScriptPhysicsEvent {
                         kind: ScriptPhysicsEventKind::TriggerStay,
                         other,
-                        point: glam::Vec3::ZERO,
+                        point: engine_physics::ExactPosition::ZERO,
                         normal: glam::Vec3::ZERO,
                     }),
                 );
@@ -3314,6 +3314,14 @@ impl ScriptHost {
             instance_enabled: instance.user_enabled,
             cursor: *cursor,
         });
+        if let Phase::PhysicsEvent(ScriptPhysicsEvent {
+            kind: ScriptPhysicsEventKind::CollisionEnter,
+            point,
+            ..
+        }) = phase
+        {
+            transaction.contact_point64 = point.to_world().map(|_| point.to_meters().to_array());
+        }
         transaction.set_fixed_update_dt(match phase {
             Phase::FixedUpdate(dt) => Some(dt),
             _ => None,
@@ -3444,7 +3452,7 @@ impl ScriptHost {
                                                 LitePhysicsEvent {
                                                     callback: event.kind.callback_name(),
                                                     other: event.other,
-                                                    point: event.point,
+                                                    point: event.point.to_vec3(),
                                                     normal: event.normal,
                                                     has_contact: matches!(
                                                         event.kind,
@@ -3747,7 +3755,7 @@ impl ScriptHost {
                             time,
                             event.kind.abi_kind(),
                             other,
-                            event.point.to_array(),
+                            event.point.to_vec3().to_array(),
                             event.normal.to_array(),
                             call,
                         )

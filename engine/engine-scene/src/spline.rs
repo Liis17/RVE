@@ -150,6 +150,26 @@ pub struct SplineSample {
     pub distance: f32,
 }
 
+/// Выборка без округления мировой позиции до f32.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplineSample64 {
+    pub position: DVec3,
+    pub tangent: Vec3,
+    pub t: f32,
+    pub distance: f32,
+}
+
+impl SplineSample64 {
+    fn projected(self) -> Result<SplineSample, SplineError> {
+        Ok(SplineSample {
+            position: finite_vector(self.position)?,
+            tangent: self.tangent,
+            t: self.t,
+            distance: self.distance,
+        })
+    }
+}
+
 /// Сечение кривой: точка в мире и расстояние от начала в метрах.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SplineSection {
@@ -175,7 +195,10 @@ impl SplineComponent {
 
     /// Контрольные точки сегмента `index < segment_count()` в мировых координатах.
     pub fn segment(&self, index: usize, matrix: Mat4) -> SplineSegment {
-        let matrix = matrix.as_dmat4();
+        self.segment64(index, matrix.as_dmat4())
+    }
+
+    fn segment64(&self, index: usize, matrix: glam::DMat4) -> SplineSegment {
         self.local_segment(index)
             .map(|point| matrix.transform_point3(point))
     }
@@ -219,6 +242,16 @@ impl SplineComponent {
     /// Точка по параметру: `0..1` делится поровну между сегментами. Открытая кривая ограничивает
     /// `t`, замкнутая заворачивает. `None` для сплайна без точек.
     pub fn sample(&self, matrix: Mat4, t: f32) -> Result<Option<SplineSample>, SplineError> {
+        self.sample64(matrix.as_dmat4(), t)?
+            .map(SplineSample64::projected)
+            .transpose()
+    }
+
+    pub fn sample64(
+        &self,
+        matrix: glam::DMat4,
+        t: f32,
+    ) -> Result<Option<SplineSample64>, SplineError> {
         if !t.is_finite() {
             return Err(SplineError::NonFiniteInput);
         }
@@ -235,9 +268,9 @@ impl SplineComponent {
         let index = (scaled as usize).min(count - 1);
         let u = scaled - index as f64;
         let before = (0..index)
-            .map(|index| segment_length(&self.segment(index, matrix)))
+            .map(|index| segment_length(&self.segment64(index, matrix)))
             .sum::<f64>();
-        let distance = before + partial_length(&self.segment(index, matrix), u);
+        let distance = before + partial_length(&self.segment64(index, matrix), u);
         self.sample_at(matrix, index, u, distance).map(Some)
     }
 
@@ -248,6 +281,16 @@ impl SplineComponent {
         matrix: Mat4,
         distance: f32,
     ) -> Result<Option<SplineSample>, SplineError> {
+        self.sample_distance64(matrix.as_dmat4(), distance)?
+            .map(SplineSample64::projected)
+            .transpose()
+    }
+
+    pub fn sample_distance64(
+        &self,
+        matrix: glam::DMat4,
+        distance: f32,
+    ) -> Result<Option<SplineSample64>, SplineError> {
         if !distance.is_finite() {
             return Err(SplineError::NonFiniteInput);
         }
@@ -256,7 +299,7 @@ impl SplineComponent {
             return self.single_point(matrix);
         }
         let lengths = (0..count)
-            .map(|index| segment_length(&self.segment(index, matrix)))
+            .map(|index| segment_length(&self.segment64(index, matrix)))
             .collect::<Vec<_>>();
         let total = lengths.iter().sum::<f64>();
         finite(total)?;
@@ -273,7 +316,7 @@ impl SplineComponent {
             before += lengths[index];
             index += 1;
         }
-        let u = parameter_at_length(&self.segment(index, matrix), target - before);
+        let u = parameter_at_length(&self.segment64(index, matrix), target - before);
         self.sample_at(matrix, index, u, target).map(Some)
     }
 
@@ -341,13 +384,13 @@ impl SplineComponent {
         Ok(sections)
     }
 
-    fn single_point(&self, matrix: Mat4) -> Result<Option<SplineSample>, SplineError> {
+    fn single_point(&self, matrix: glam::DMat4) -> Result<Option<SplineSample64>, SplineError> {
         self.points
             .first()
             .map(|point| {
-                let position = matrix.as_dmat4().transform_point3(dvec3(point.position));
-                Ok(SplineSample {
-                    position: finite_vector(position)?,
+                let position = matrix.transform_point3(dvec3(point.position));
+                Ok(SplineSample64 {
+                    position,
                     tangent: Vec3::ZERO,
                     t: 0.0,
                     distance: 0.0,
@@ -358,18 +401,18 @@ impl SplineComponent {
 
     fn sample_at(
         &self,
-        matrix: Mat4,
+        matrix: glam::DMat4,
         index: usize,
         u: f64,
         distance: f64,
-    ) -> Result<SplineSample, SplineError> {
+    ) -> Result<SplineSample64, SplineError> {
         let count = self.segment_count();
-        let segment = self.segment(index, matrix);
+        let segment = self.segment64(index, matrix);
         let tangent = segment_tangent(&segment, u)
             .or_else(|| self.neighbor_tangent(matrix, index))
             .unwrap_or(DVec3::ZERO);
-        Ok(SplineSample {
-            position: finite_vector(segment_point(&segment, u))?,
+        Ok(SplineSample64 {
+            position: segment_point(&segment, u),
             tangent: finite_vector(tangent)?,
             t: ((index as f64 + u) / count as f64) as f32,
             distance: finite(distance)?,
@@ -378,15 +421,15 @@ impl SplineComponent {
 
     /// Направление для сегмента, стянутого в точку: начало ближайшего следующего ненулевого
     /// сегмента или конец предыдущего.
-    fn neighbor_tangent(&self, matrix: Mat4, index: usize) -> Option<DVec3> {
+    fn neighbor_tangent(&self, matrix: glam::DMat4, index: usize) -> Option<DVec3> {
         let count = self.segment_count();
         let closed = self.is_closed();
         (1..count).find_map(|offset| {
             let next = (closed || index + offset < count).then(|| (index + offset) % count);
             let previous = (closed || index >= offset).then(|| (index + count - offset) % count);
-            next.and_then(|next| segment_tangent(&self.segment(next, matrix), 0.0))
+            next.and_then(|next| segment_tangent(&self.segment64(next, matrix), 0.0))
                 .or_else(|| {
-                    previous.and_then(|index| segment_tangent(&self.segment(index, matrix), 1.0))
+                    previous.and_then(|index| segment_tangent(&self.segment64(index, matrix), 1.0))
                 })
         })
     }

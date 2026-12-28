@@ -39,6 +39,14 @@ Getters return tables or nil. Component setters return success and take partial 
 
 Velocity, force and impulse methods require a dynamic rigid body.
 
+## Precise world queries
+
+Use `rve.physics.raycast64` or `rve.physics.raycast_all64`. Supply the origin or center as an XYZ table in metres. Read the precise world point from `hit.point`.
+
+The shape helpers are `overlap_sphere64`, `overlap_box64`, `overlap_capsule64`, `sphere_cast64`, `box_cast64` and `capsule_cast64`. They use the same options, trigger and layer filters, pending collider enable and disable overrides, hit ordering and limits as the original queries. Directions, normals, dimensions, displacement, velocity, force and joint parameters retain single precision.
+
+`rve.physics.contact_point64()` returns an XYZ table or `nil`. The precise contact is available only during the current `on_collision_enter`, on either side of the collision. The existing contact argument keeps its single-precision fields.
+
 ## Reference
 
 ### object:get_collider

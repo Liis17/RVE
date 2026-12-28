@@ -3,9 +3,7 @@
 //! Используется и runtime, и редактором в Play-режиме. Мир передаётся по ссылке в каждый вызов;
 //! после его замены вызовите [`AudioBridge::scene_replaced`] до следующей синхронизации позиций.
 
-use crate::mixer::{
-    WorldListener, offset_from, position_from_meters, world_origin as origin_of_world,
-};
+use crate::mixer::{WorldListener, offset_from, world_origin as origin_of_world};
 use crate::zones::{ZoneRng, closest_point_world as zone_closest_point_world, sample_point};
 use crate::{
     AcousticBakeProbeVolume, AcousticPlacement, AcousticShapeInstance, AudioError, AudioEvent,
@@ -22,6 +20,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn emitter_position(position: engine_scene::ScenePosition) -> Option<WorldPosition> {
+    position
+        .exact()
+        .or_else(|| crate::mixer::position_from_meters(position.to_array()))
+}
 
 mod sidecar;
 
@@ -308,7 +312,9 @@ impl AudioBridge {
                 AudioRequest::SetVoicePosition { voice, position } => {
                     // Явная позиция отменяет слежение за объектом.
                     self.followers.remove(&voice);
-                    self.handle.set_emitter(voice, position);
+                    if let Some(point) = emitter_position(position) {
+                        self.handle.set_emitter_exact(voice, point);
+                    }
                 }
                 AudioRequest::SetParam { voice, name, value } => {
                     let result = self.handle.set_param(voice, name, value);
@@ -384,7 +390,7 @@ impl AudioBridge {
         };
         let position = params
             .position
-            .and_then(position_from_meters)
+            .and_then(emitter_position)
             .or(follow_position);
         if is_sound_event_path(path) {
             let event = self.sound_events.get_shared(path);

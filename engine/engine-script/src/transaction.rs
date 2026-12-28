@@ -22,7 +22,7 @@ use crate::types::{
 use crate::ui::{UiJournal, UiScriptState};
 use engine_physics::{
     BodyDesc, BodyHandle, BodyKind, CharacterHit, CharacterMoveResult, ColliderDesc, ExactPose,
-    ExactPosition, GeometryError, PhysicsCommand, Pose, PrimitiveShape, QueryFilter, QueryHit,
+    ExactPosition, ExactRay, GeometryError, PhysicsCommand, PrimitiveShape, QueryFilter, QueryHit,
     QueryOverrides, Ray, Shape, character_controller_scaled, object_world_transform,
     primitive_collider_shape,
 };
@@ -350,6 +350,19 @@ pub(crate) enum SplineParameter {
     Distance(f32),
 }
 
+pub(crate) fn query_ray(
+    origin: ExactPosition,
+    direction: Vec3,
+    max_distance: f32,
+) -> Result<ExactRay, GeometryError> {
+    let ray = Ray::new(Vec3::ZERO, direction, max_distance)?;
+    Ok(ExactRay {
+        origin,
+        direction: ray.direction,
+        max_distance,
+    })
+}
+
 /// Scratch state reused for each Lua or ABI lifecycle call.
 ///
 /// `world` is read during a callback and only borrowed mutably again after it returns. Lua keeps
@@ -357,6 +370,7 @@ pub(crate) enum SplineParameter {
 /// this transaction is committed or discarded.
 pub(crate) struct ScriptTransaction {
     world: *const World,
+    pub(crate) contact_point64: Option<[f64; 3]>,
     pub(crate) self_object: Option<ObjectHandle>,
     writable: bool,
     source: String,
@@ -846,6 +860,7 @@ impl Default for ScriptTransaction {
     fn default() -> Self {
         Self {
             world: std::ptr::null(),
+            contact_point64: None,
             self_object: None,
             writable: false,
             source: String::new(),
@@ -1157,6 +1172,7 @@ impl ScriptTransaction {
 
     pub(crate) fn begin(&mut self, init: ScriptTransactionInit<'_>) {
         self.world = init.world;
+        self.contact_point64 = None;
         self.self_object = init.self_object;
         self.writable = init.writable;
         self.action_frame = Some(init.actions);
@@ -1301,7 +1317,7 @@ impl ScriptTransaction {
             }
             if params
                 .position
-                .is_some_and(|position| !position.iter().all(|axis| axis.is_finite()))
+                .is_some_and(|position| !position.is_finite())
             {
                 return Err("clip position must be finite".to_owned());
             }
@@ -1654,7 +1670,7 @@ impl ScriptTransaction {
 
     pub(crate) fn physics_raycast(
         &self,
-        ray: Ray,
+        ray: ExactRay,
         include_triggers: bool,
         ignore: Option<ObjectHandle>,
     ) -> Result<Option<QueryHit>, String> {
@@ -1684,7 +1700,7 @@ impl ScriptTransaction {
         overrides = merge_enabled_overrides(overrides);
         snapshot
             .raycast_with_enabled_overrides(
-                &ray,
+                ray,
                 QueryFilter {
                     ignore: self_controller,
                     include_triggers,
@@ -2419,7 +2435,7 @@ impl ScriptTransaction {
     pub(crate) fn overlap_shape(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: ExactPose,
         filter: &ScriptQueryFilter,
     ) -> Result<Vec<ObjectHandle>, String> {
         let (snapshot, query, excluded, overrides) = self.query_parts(filter)?;
@@ -2443,13 +2459,13 @@ impl ScriptTransaction {
     /// Все первые попадания луча по коллайдерам, по возрастанию расстояния.
     pub(crate) fn raycast_all(
         &self,
-        ray: Ray,
+        ray: ExactRay,
         filter: &ScriptQueryFilter,
     ) -> Result<Vec<QueryHit>, String> {
         let (snapshot, query, excluded, overrides) = self.query_parts(filter)?;
         snapshot
             .raycast_all(
-                &ray,
+                ray,
                 query,
                 QueryOverrides {
                     excluded: &excluded,
@@ -2462,7 +2478,7 @@ impl ScriptTransaction {
     pub(crate) fn shape_cast(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: ExactPose,
         displacement: Vec3,
         skin: f32,
         filter: &ScriptQueryFilter,
@@ -2674,6 +2690,25 @@ impl ScriptTransaction {
 
     /// Ставит изменение мира в очередь. Цель должна быть живым объектом; состав правок
     /// проверяет коммит на копии мира, поэтому отказ отбрасывает весь вызов.
+    pub(crate) fn stage_world_position(&mut self, object: ObjectHandle, position: Vec3) -> bool {
+        let Some(world) = self.world() else {
+            return false;
+        };
+        let edit = match (
+            world.world_position(object),
+            world.current_exact_world_position(object),
+        ) {
+            (Some(shown), Some(exact)) => ObjectEdit::SetScriptWorldPosition {
+                object,
+                position,
+                shown,
+                exact,
+            },
+            _ => ObjectEdit::SetWorldPosition { object, position },
+        };
+        self.stage_edit(edit)
+    }
+
     pub(crate) fn stage_edit(&mut self, edit: ObjectEdit) -> bool {
         let target = match &edit {
             ObjectEdit::SetActive { object, .. }
@@ -2681,12 +2716,16 @@ impl ScriptTransaction {
             | ObjectEdit::SetTag { object, .. }
             | ObjectEdit::SetLayer { object, .. }
             | ObjectEdit::SetParent { object, .. }
+            | ObjectEdit::SetExactWorldPosition { object, .. }
+            | ObjectEdit::SetScriptWorldPosition { object, .. }
             | ObjectEdit::SetWorldPosition { object, .. }
             | ObjectEdit::SetWorldRotation { object, .. } => *object,
         };
         let moves = matches!(
             &edit,
             ObjectEdit::SetParent { .. }
+                | ObjectEdit::SetExactWorldPosition { .. }
+                | ObjectEdit::SetScriptWorldPosition { .. }
                 | ObjectEdit::SetWorldPosition { .. }
                 | ObjectEdit::SetWorldRotation { .. }
         );
@@ -2791,7 +2830,13 @@ impl ScriptTransaction {
                         return Err("script edited an unknown object".to_owned());
                     }
                 }
-                ObjectEdit::SetWorldPosition { object, position } => world
+                ObjectEdit::SetExactWorldPosition { object, position } => world
+                    .check_exact_world_position(*object, *position)
+                    .map_err(|error| error.to_string())?,
+                ObjectEdit::SetScriptWorldPosition {
+                    object, position, ..
+                }
+                | ObjectEdit::SetWorldPosition { object, position } => world
                     .check_world_position(*object, *position)
                     .map_err(|error| error.to_string())?,
                 ObjectEdit::SetWorldRotation {
@@ -2818,7 +2863,9 @@ impl ScriptTransaction {
             .pending_edits
             .iter()
             .filter_map(|edit| match edit {
-                ObjectEdit::SetWorldPosition { object, .. }
+                ObjectEdit::SetExactWorldPosition { object, .. }
+                | ObjectEdit::SetScriptWorldPosition { object, .. }
+                | ObjectEdit::SetWorldPosition { object, .. }
                 | ObjectEdit::SetWorldRotation { object, .. } => Some(*object),
                 _ => None,
             })
@@ -3536,6 +3583,29 @@ impl ScriptTransaction {
     }
 
     /// Поза с учётом уже отложенных записей этого вызова.
+    pub(crate) fn position64(&self, handle: ObjectHandle, world: bool) -> Option<[f64; 3]> {
+        let point = if world {
+            self.world()?.current_exact_world_position(handle)?
+        } else {
+            self.pending_pose(handle)?.position().exact()?
+        };
+        Some(point.to_meters())
+    }
+
+    pub(crate) fn set_position64(
+        &mut self,
+        object: ObjectHandle,
+        position: engine_scene::WorldPosition,
+        world: bool,
+    ) -> bool {
+        if world {
+            self.stage_edit(ObjectEdit::SetExactWorldPosition { object, position })
+        } else {
+            self.pending_pose(object)
+                .is_some_and(|pose| self.stage_pose(object, pose.with_position(position.into())))
+        }
+    }
+
     fn pending_pose(&self, handle: ObjectHandle) -> Option<LocalPose> {
         self.pending_transforms
             .get(&handle)
@@ -4133,6 +4203,7 @@ impl ScriptTransaction {
         animation.append(&mut self.pending_animation);
         net.append(&mut self.pending_net);
         rumble.append(&mut self.pending_rumble);
+        self.contact_point64 = None;
         self.world = std::ptr::null();
         self.action_frame = None;
         Ok(std::mem::take(&mut self.pending_action_mutations))
@@ -4279,6 +4350,7 @@ impl ScriptTransaction {
         self.pending_dialog_reads.clear();
         self.pending_animation.clear();
         self.pending_net.clear();
+        self.contact_point64 = None;
         self.world = std::ptr::null();
         self.action_frame = None;
     }
@@ -4920,6 +4992,36 @@ impl ScriptTransaction {
             SplineParameter::T(t) => spline.sample(matrix, t),
             SplineParameter::Distance(distance) => spline.sample_distance(matrix, distance),
         })
+    }
+
+    pub(crate) fn sample_spline64(
+        &self,
+        handle: ObjectHandle,
+        parameter: SplineParameter,
+    ) -> Result<Option<engine_scene::SplineSample64>, String> {
+        let Some(spline) = self.spline(handle) else {
+            return Ok(None);
+        };
+        let Some((origin, basis)) = self
+            .world()
+            .and_then(|world| world.current_exact_frame(handle))
+        else {
+            return Ok(None);
+        };
+        let matrix = glam::DMat4::from_mat3(basis);
+        let sample = match parameter {
+            SplineParameter::T(t) => spline.sample64(matrix, t),
+            SplineParameter::Distance(distance) => spline.sample_distance64(matrix, distance),
+        }
+        .map_err(|error| error.to_string())?;
+        sample
+            .map(|mut sample| {
+                sample.position += glam::DVec3::from_array(origin.to_meters());
+                engine_scene::WorldPosition::from_meters(sample.position.to_array())
+                    .ok_or_else(|| SplineError::NonFiniteResult.to_string())?;
+                Ok(sample)
+            })
+            .transpose()
     }
 
     fn query_spline<T>(

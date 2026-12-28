@@ -69,7 +69,7 @@ return Script
             assert_eq!(params.group, AudioGroup::Ambient);
             assert_eq!(params.volume, 0.25);
             assert!(params.looping);
-            assert_eq!(params.position, Some([1.0, 2.0, 3.0]));
+            assert_eq!(params.position, Some([1.0, 2.0, 3.0].into()));
         }
         other => panic!("ожидался PlayClip: {other:?}"),
     }
@@ -1115,4 +1115,37 @@ fn object_acoustic_group_targets_the_nearest_house_inside_a_street_prefab() {
         warnings(&mut host).is_empty(),
         "the north house has the group"
     );
+}
+
+#[test]
+fn precise_audio_play_and_follow_are_exclusive() {
+    let (mut world, mut host) = load(
+        r#"
+local S={}
+function S:on_update()
+ local p={x=10000000.01,y=-10000000.01,z=512.01}
+ assert(not pcall(rve.audio.play64,"/audio/hum.wav",{position=p,follow=self.object}))
+ rve.audio.play64("/audio/hum.wav",{position=p,stream=true,params={speed=2}})
+end
+return S
+"#,
+    );
+    host.update(&mut world, 0.01, ScriptTime::default());
+    let requests = host.drain_audio_requests();
+    let [
+        AudioRequest::PlayClip {
+            params,
+            event_params,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(
+        params.position.unwrap().exact(),
+        engine_scene::WorldPosition::from_meters([10_000_000.01, -10_000_000.01, 512.01])
+    );
+    assert!(params.stream);
+    assert_eq!(event_params["speed"], 2.);
 }

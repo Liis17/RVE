@@ -84,6 +84,9 @@ struct Hub {
     spawns: Vec<(NetId, Vec<NetId>)>,
     /// Доставленные `Despawn`: адресат отправки и сетевой id.
     despawns: Vec<(NetTarget, NetId)>,
+    /// Однократный отказ при отправке этой части снимка.
+    fail_snapshot_index: Option<u32>,
+    stall_resync: bool,
     /// Сколько состояний сервер принимает за шаг; `None` — без ограничения.
     state_budget: Option<usize>,
     state_sent: usize,
@@ -117,8 +120,8 @@ impl Hub {
                 continue;
             }
             match replication::decode(&bytes, codec()) {
-                Ok(Message::Snapshot(_)) => self.snapshot_messages += 1,
-                Ok(Message::SnapshotEnd) => self.snapshot_ends += 1,
+                Ok(Message::Snapshot(..)) => self.snapshot_messages += 1,
+                Ok(Message::SnapshotEnd(..)) => self.snapshot_ends += 1,
                 Ok(Message::Despawn(net)) => self.despawns.push((target, net)),
                 Ok(Message::Spawn(body)) => self.spawns.push((
                     body.root,
@@ -169,6 +172,9 @@ impl NetLink for Endpoint {
         if hub.stopped {
             return Err(NetError::Stopped);
         }
+        if hub.stall_resync && target == NetTarget::Server && channel == Channel::Reliable {
+            return Err(NetError::QueueFull);
+        }
         if self.side == Side::Server {
             if channel == Channel::State {
                 if hub
@@ -181,6 +187,13 @@ impl NetLink for Endpoint {
             }
             if channel.is_reliable() && hub.stalled_for(target) {
                 return Err(NetError::QueueFull);
+            }
+            if let Some(fail) = hub.fail_snapshot_index
+                && let Ok(Message::Snapshot(_, index, _)) = replication::decode(bytes, codec())
+                && index == fail
+            {
+                hub.fail_snapshot_index = None;
+                return Err(NetError::Stopped);
             }
         }
         hub.outbox
@@ -408,13 +421,14 @@ fn set_position(world: &mut World, handle: ObjectHandle, position: Vec3) {
 
 fn state_message(object: NetId, x: f32) -> Message {
     Message::States {
+        generation: 1,
         tick: 0,
         items: vec![StateItem {
             object,
             epoch: 0,
             mask: MASK_POSITION,
             pose: Pose {
-                position: Vec3::new(x, 0.0, 0.0),
+                position: Vec3::new(x, 0.0, 0.0).into(),
                 rotation: glam::Quat::IDENTITY,
                 scale: Vec3::ONE,
             },
@@ -839,6 +853,30 @@ fn despawn_before_loading_cancels_the_pending_spawn() {
     assert!(
         mirror(session.client(1), net).is_none(),
         "объект не появился"
+    );
+}
+
+#[test]
+fn recovered_local_owner_starts_from_the_snapshot_and_keeps_the_server_pose() {
+    let mut s = Session::new();
+    s.connect();
+    s.step_n(2, STEP);
+    s.client_mut(1).sink.refuse = 1;
+    let root = s.spawn_on_server(OWNED);
+    let net = s.net_of(root);
+    s.own(root, 1);
+    s.place(root, 10.);
+    s.step_n(4, STEP);
+
+    let c = s.client(1);
+    let handle = mirror(c, net).unwrap();
+    assert_eq!(c.sink.nets[&handle].1, Some(1));
+    assert_eq!(
+        (
+            position_of(&c.world, handle).x,
+            position_of(&s.server.world, root).x
+        ),
+        (10., 10.)
     );
 }
 
@@ -1347,7 +1385,7 @@ impl Session {
     /// Создаёт корень префаба на сервере в точке `x` на оси X и регистрирует его в мосте.
     fn spawn_at(&mut self, prefab: &str, x: f32) -> ObjectHandle {
         let options = SpawnOptions {
-            position: Some(Vec3::new(x, 0.0, 0.0)),
+            position: Some(Vec3::new(x, 0.0, 0.0).into()),
             ..SpawnOptions::default()
         };
         let handle = self
@@ -1366,13 +1404,14 @@ impl Session {
 
 fn state_message_at(object: NetId, epoch: u32, x: f32) -> Message {
     Message::States {
+        generation: 1,
         tick: 0,
         items: vec![StateItem {
             object,
             epoch,
             mask: MASK_POSITION,
             pose: Pose {
-                position: Vec3::new(x, 0.0, 0.0),
+                position: Vec3::new(x, 0.0, 0.0).into(),
                 rotation: glam::Quat::IDENTITY,
                 scale: Vec3::ONE,
             },
@@ -2193,18 +2232,18 @@ fn filtered_resync_snapshot_carries_only_visible_objects_and_returns_them_later(
 }
 
 /// Маски сети меняют только свои поля; точная позиция переживает поворот, масштаб и запись
-/// неизменённых осей.
+/// всех осей сетевой позы явно заменяет её.
 #[test]
-fn applied_pose_keeps_precise_axes_that_did_not_change() {
+fn applied_pose_replaces_position_only_with_position_mask() {
     let mut world = scene_world();
     let object = world.objects()[0].handle;
     let far = engine_scene::WorldPosition::from_meters([10_000_000.01, 600.1, -0.3]).unwrap();
     world.set_exact_local_position(object, far).unwrap();
     let shown = position_of(&world, object);
     let pose = |position: Vec3| Pose {
-        position,
+        position: position.into(),
         scale: Vec3::splat(2.0),
-        ..Pose::from_local(world.local_transform(object).unwrap())
+        ..Pose::from_local(world.local_pose(object).unwrap())
     };
     let elsewhere = pose(Vec3::splat(7.0));
     let same = pose(shown);
@@ -2222,10 +2261,930 @@ fn applied_pose_keeps_precise_axes_that_did_not_change() {
         Vec3::splat(2.0)
     );
     apply_pose(&mut world, object, same, MASK_POSITION);
-    assert_eq!(world.exact_local_position(object), Some(far));
+    assert_eq!(world.exact_local_position(object), same.position.exact());
     apply_pose(&mut world, object, fallen, MASK_POSITION);
-    assert_eq!(
-        world.exact_local_position(object),
-        engine_scene::WorldPosition::from_meters([10_000_000.01, -4.0, f64::from(-0.3_f32)])
+    assert_eq!(world.exact_local_position(object), fallen.position.exact());
+}
+
+#[test]
+fn centimeter_motion_survives_snapshot_owner_and_lost_state() {
+    let mut session = Session::new();
+    let root = session.spawn_on_server(OWNED);
+    let net = session.net_of(root);
+    let point = |x| engine_scene::WorldPosition::from_meters([x, -x, x]).unwrap();
+    let check = |node: &Node, x: f64| {
+        let handle = mirror(node, net).unwrap();
+        let actual = node.world.exact_local_position(handle).unwrap().to_meters();
+        for (a, b) in actual.into_iter().zip([x, -x, x]) {
+            assert!((a - b).abs() < 0.00502, "{a} instead of {b}");
+        }
+    };
+    let x = 10_000_000.01;
+    session
+        .server
+        .world
+        .set_exact_local_position(root, point(x))
+        .unwrap();
+    session.connect();
+    session.connect();
+    session.step_n(3, STEP);
+    check(session.client(2), x);
+    session.own(root, 1);
+    session.step_n(3, STEP);
+    let owner = mirror(session.client(1), net).unwrap();
+    session
+        .client_mut(1)
+        .world
+        .set_exact_local_position(owner, point(x + 0.01))
+        .unwrap();
+    session.step_n(30, STEP);
+    check(&session.server, x + 0.01);
+    check(session.client(2), x + 0.01);
+    session.hub.borrow_mut().drop_state = true;
+    session
+        .client_mut(1)
+        .world
+        .set_exact_local_position(owner, point(x - 0.01))
+        .unwrap();
+    session.step_n(20, STEP);
+    session.hub.borrow_mut().drop_state = false;
+    session.step_n(150, STEP);
+    check(session.client(2), x - 0.01);
+}
+
+#[test]
+fn far_interest_uses_the_owned_child_and_exact_thresholds() {
+    let mut s = Session::with_radius(RADIUS);
+    s.connect();
+    let observer = s.spawn_on_server(CRATE);
+    let child = s
+        .server
+        .world
+        .handle(&format!(
+            "{}.lid",
+            s.server.world.object(observer).unwrap().id
+        ))
+        .unwrap();
+    let root = s.spawn_on_server(CRATE);
+    let net = s.net_of(root);
+    let point = |x| {
+        engine_scene::WorldPosition::from_meters([10_000_000.01 + x, -10_000_000.01, 10_000_000.01])
+            .unwrap()
+    };
+    s.server
+        .world
+        .set_exact_local_position(observer, point(-1.))
+        .unwrap();
+    s.server
+        .world
+        .set_exact_world_position(child, point(0.))
+        .unwrap();
+    s.own(child, 1);
+    for (distance, visible) in [
+        (12., false),
+        (10.01, false),
+        (10., true),
+        (11., true),
+        (11.01, false),
+    ] {
+        s.server
+            .world
+            .set_exact_local_position(root, point(distance))
+            .unwrap();
+        s.step_n(3, STEP);
+        assert_eq!(mirror(s.client(1), net).is_some(), visible, "{distance}");
+    }
+}
+
+#[test]
+fn bad_pose_cannot_block_neighbors_or_finish_a_partial_snapshot() {
+    let mut s = Session::new();
+    s.connect();
+    let bad = s.spawn_on_server(CRATE);
+    let good = s.spawn_on_server(CRATE);
+    let good_net = s.net_of(good);
+    let bad_net = s.net_of(bad);
+    s.step_n(4, STEP);
+    set_position(&mut s.server.world, bad, Vec3::splat(f32::NAN));
+    set_position(&mut s.server.world, good, Vec3::splat(2.0));
+    s.step_n(30, STEP);
+    let client = s.client(1);
+    assert!((position_of(&client.world, mirror(client, good_net).unwrap()).x - 2.).abs() < 0.001);
+    s.connect();
+    s.step_n(3, STEP);
+    assert!(mirror(s.client(2), good_net).is_none());
+    set_position(&mut s.server.world, bad, Vec3::splat(3.0));
+    s.step_n(130, STEP);
+    assert!(mirror(s.client(2), good_net).is_some());
+    assert!(mirror(s.client(2), bad_net).is_some());
+
+    let mut chunk = replication::encode(
+        &Message::Snapshot(50, 0, vec![replication::SnapItem::Deleted(good_net)]),
+        codec(),
+    )
+    .unwrap();
+    chunk.push(255);
+    s.hub
+        .borrow_mut()
+        .outbox
+        .push((Side::Server, NetTarget::Peer(2), Channel::Reliable, chunk));
+    s.inject_from(
+        Side::Server,
+        NetTarget::Peer(2),
+        &Message::SnapshotEnd(50, 1),
+        Channel::Reliable,
     );
+    s.step(STEP);
+    assert!(mirror(s.client(2), good_net).is_some());
+    assert!(mirror(s.client(2), bad_net).is_some());
+}
+
+#[test]
+fn failed_initial_spawn_reaches_existing_peers_after_pose_repair() {
+    let mut s = Session::new();
+    s.connect();
+    s.step_n(2, STEP);
+    let handle = s
+        .server
+        .sink
+        .spawn(&mut s.server.world, CRATE, SpawnOptions::default())
+        .unwrap();
+    s.server.spawned.push(SpawnedRoot {
+        handle,
+        prefab: CRATE.to_owned(),
+    });
+    set_position(&mut s.server.world, handle, Vec3::splat(f32::NAN));
+    s.step_n(2, STEP);
+    let net = s.net_of(handle);
+    assert!(mirror(s.client(1), net).is_none());
+    let point =
+        engine_scene::WorldPosition::from_meters([10_000_000.01, -10_000_000.01, 0.01]).unwrap();
+    s.server
+        .world
+        .set_exact_local_position(handle, point)
+        .unwrap();
+    s.step_n(130, STEP);
+    let client = s.client(1);
+    let actual = client
+        .world
+        .exact_local_position(mirror(client, net).unwrap())
+        .unwrap();
+    assert!(
+        actual
+            .relative_to(point)
+            .into_iter()
+            .all(|d| d.abs() <= f64::from(POSITION_STEP) * 0.5 + 0.00002)
+    );
+}
+
+fn nested(s: &mut Session, parent: ObjectHandle, prefab: &str) -> ObjectHandle {
+    let handle = s
+        .server
+        .sink
+        .spawn(
+            &mut s.server.world,
+            prefab,
+            SpawnOptions {
+                parent: Some(parent),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.server.spawned.push(SpawnedRoot {
+        handle,
+        prefab: prefab.to_owned(),
+    });
+    s.step(STEP);
+    handle
+}
+fn lid(s: &Session, root: ObjectHandle) -> ObjectHandle {
+    let id = &s.server.world.object(root).unwrap().id;
+    s.server.world.handle(&format!("{id}.lid")).unwrap()
+}
+fn far(x: f64) -> engine_scene::WorldPosition {
+    engine_scene::WorldPosition::from_meters([10_000_000. + x, -10_000_000. - x, x]).unwrap()
+}
+#[test]
+fn loading_children_keep_the_latest_pose_and_owner_before_the_next_keyframe() {
+    for deferred in [false, true] {
+        let mut s = Session::new();
+        s.connect_with(&[HEAVY]);
+        let text = CRATE_TEXT.replace(
+            "[objects.network_identity]",
+            "[objects.network_identity]\nauthority='owner'",
+        );
+        for node in [&mut s.server, &mut s.clients[0]] {
+            for path in [HEAVY, CRATE] {
+                node.sink
+                    .templates
+                    .insert(path.to_owned(), load_template(path, &text));
+            }
+        }
+        let parent = s.spawn_on_server(HEAVY);
+        let root = if deferred {
+            nested(&mut s, parent, CRATE)
+        } else {
+            parent
+        };
+        let child = lid(&s, root);
+        let net = s.net_of(child);
+        s.step_n(2, STEP);
+        s.server
+            .world
+            .set_exact_local_position(child, far(0.01))
+            .unwrap();
+        s.step_n(10, STEP);
+        s.own(child, 1);
+        s.own(root, 1);
+        // Дельта чужой эпохи не должна вытеснить накопленную позу.
+        s.inject_from(
+            Side::Server,
+            NetTarget::Peer(1),
+            &state_message_at(net, 1, 37.),
+            Channel::State,
+        );
+        s.step_n(2, STEP);
+        let root_net = s.net_of(root);
+        let client = s.client_mut(1);
+        client.sink.finish_loading(&mut client.world);
+        s.step_n(2, STEP);
+        let client = s.client_mut(1);
+        let handle = mirror(client, net).unwrap();
+        assert!(
+            client
+                .world
+                .exact_local_position(handle)
+                .unwrap()
+                .relative_to(far(0.01))
+                .iter()
+                .all(|d| d.abs() < 0.00502)
+        );
+        assert_eq!(client.sink.nets[&handle].1, Some(1));
+        assert_eq!(
+            client.sink.nets[&mirror(client, root_net).unwrap()].1,
+            Some(1)
+        );
+        client
+            .world
+            .set_exact_local_position(handle, far(0.02))
+            .unwrap();
+        s.step_n(12, STEP);
+        assert!(
+            s.server
+                .world
+                .exact_local_position(child)
+                .unwrap()
+                .relative_to(far(0.02))
+                .iter()
+                .all(|d| d.abs() < 0.00502)
+        );
+    }
+}
+
+#[test]
+fn delayed_snapshot_blocks_dependent_spawns_only_for_the_affected_peer() {
+    for radius in [0., RADIUS] {
+        let mut s = Session::with_radius(radius);
+        s.connect();
+        let parent = s.spawn_on_server(ALWAYS);
+        let bad = s.spawn_on_server(ALWAYS);
+        s.step_n(4, STEP);
+        set_position(&mut s.server.world, bad, Vec3::splat(f32::NAN));
+        s.connect();
+        s.step_n(2, STEP);
+        let a = nested(&mut s, parent, ALWAYS);
+        let b = nested(&mut s, parent, ALWAYS);
+        s.step_n(3, STEP);
+        assert!(s.hub.borrow().disconnects.is_empty());
+        for obj in [a, b] {
+            assert!(mirror(s.client(1), s.net_of(obj)).is_some());
+            assert!(mirror(s.client(2), s.net_of(obj)).is_none());
+        }
+        set_position(&mut s.server.world, bad, Vec3::ZERO);
+        s.step_n(110, STEP);
+        for obj in [a, b] {
+            assert!(mirror(s.client(2), s.net_of(obj)).is_some());
+        }
+    }
+}
+
+#[test]
+fn corrupt_snapshot_tag_and_lost_chunk_never_remove_live_roots() {
+    for drop in [false, true] {
+        let mut s = Session::new();
+        s.connect();
+        let root = s.spawn_on_server(CRATE);
+        let net = s.net_of(root);
+        s.step_n(3, STEP);
+        s.inject(Side::Client(1), &Message::ResyncRequest, Channel::Reliable);
+        s.step(STEP);
+        let mut hub = s.hub.borrow_mut();
+        let index = hub
+            .outbox
+            .iter()
+            .position(|entry| {
+                matches!(
+                    replication::decode(&entry.3, codec()),
+                    Ok(Message::Snapshot(..))
+                )
+            })
+            .unwrap();
+        if drop {
+            hub.outbox.remove(index);
+        } else {
+            hub.outbox[index].3[1] = 0xff;
+        }
+        std::mem::drop(hub);
+        s.step(STEP);
+        assert!(mirror(s.client(1), net).is_some());
+    }
+}
+
+#[test]
+fn snapshot_attempts_never_mix_or_commit_deletions_after_a_gap() {
+    let mut s = Session::new();
+    s.connect();
+    let root = s.spawn_on_server(CRATE);
+    let net = s.net_of(root);
+    s.step_n(3, STEP);
+    let deleted = replication::SnapItem::Deleted(net);
+    for msg in [
+        Message::Snapshot(2, 0, vec![deleted.clone()]),
+        Message::Snapshot(2, 0, vec![]),
+        Message::Snapshot(2, 1, vec![deleted.clone()]),
+        Message::SnapshotEnd(2, 2),
+        // После повтора и разрыва нельзя начать то же поколение заново.
+        Message::Snapshot(2, 0, vec![deleted.clone()]),
+        Message::SnapshotEnd(2, 1),
+        Message::Snapshot(3, 0, vec![]),
+        Message::Snapshot(3, 2, vec![deleted.clone()]),
+        Message::SnapshotEnd(3, 3),
+        Message::Snapshot(4, 0, vec![deleted.clone()]),
+        Message::Snapshot(5, 0, vec![]),
+        Message::SnapshotEnd(4, 1),
+        Message::SnapshotEnd(5, 2),
+    ] {
+        s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+    }
+    s.step(STEP);
+    assert!(mirror(s.client(1), net).is_some());
+    // Подтверждённый пустой снимок, в отличие от одинокого конца, действительно снимает корни.
+    for msg in [Message::Snapshot(6, 0, vec![]), Message::SnapshotEnd(6, 1)] {
+        s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+    }
+    s.step(STEP);
+    assert!(mirror(s.client(1), net).is_none());
+}
+
+#[test]
+fn damaged_reply_to_a_spawn_resync_retries_after_the_server_window() {
+    let mut s = Session::new();
+    s.connect();
+    s.step_n(2, STEP);
+    s.client_mut(1).sink.refuse = 1;
+    let root = s.spawn_on_server(CRATE);
+    let net = s.net_of(root);
+    s.step_n(2, STEP);
+    let mut hub = s.hub.borrow_mut();
+    let part = hub
+        .outbox
+        .iter_mut()
+        .find(|entry| {
+            matches!(
+                replication::decode(&entry.3, codec()),
+                Ok(Message::Snapshot(..))
+            )
+        })
+        .unwrap();
+    part.3.pop();
+    drop(hub);
+    s.step_n(3, STEP);
+    let before = s.hub.borrow().snapshot_ends;
+    assert!(mirror(s.client(1), net).is_none());
+    s.step(Duration::from_secs(4));
+    s.step_n(3, STEP);
+    assert_eq!(s.hub.borrow().snapshot_ends, before);
+    s.step(Duration::from_secs(1));
+    s.step_n(3, STEP);
+    assert!(mirror(s.client(1), net).is_some());
+    s.step(Duration::from_secs(6));
+    s.step_n(3, STEP);
+    assert_eq!(s.hub.borrow().snapshot_ends, before + 1);
+    assert!(s.hub.borrow().disconnects.is_empty());
+}
+
+#[test]
+fn snapshot_retry_after_partial_send_or_failed_backlog_restores_descendants() {
+    for backlog in [false, true] {
+        let mut s = Session::new();
+        let parent = s.spawn_on_server(CRATE);
+        let other = s.spawn_on_server(BIG);
+        s.step(STEP);
+        if backlog {
+            s.hub.borrow_mut().stalled.insert(1);
+        } else {
+            s.hub.borrow_mut().fail_snapshot_index = Some(1);
+        }
+        s.connect();
+        s.step(STEP);
+        if backlog {
+            assert!(s.server.bridge.backlog_len() > 0);
+            s.hub.borrow_mut().stalled.clear();
+            s.hub.borrow_mut().stopped = true;
+            s.step(STEP);
+            s.hub.borrow_mut().stopped = false;
+        }
+        assert_eq!(s.hub.borrow().snapshot_ends, 0);
+        let child = nested(&mut s, parent, CRATE);
+        let grand = nested(&mut s, child, CRATE);
+        s.step(Duration::from_secs(1));
+        s.step_n(3, STEP);
+        assert!(s.hub.borrow().disconnects.is_empty());
+        for obj in [parent, other, child, grand] {
+            assert!(mirror(s.client(1), s.net_of(obj)).is_some());
+        }
+        assert_eq!(s.hub.borrow().snapshot_ends, 1);
+    }
+}
+
+#[test]
+fn parts_drift_accumulates_per_viewer_across_queue_full() {
+    let mut s = Session::with_radius(RADIUS);
+    s.connect();
+    s.connect();
+    let root = s.spawn_on_server(ALWAYS);
+    let net = s.net_of(root);
+    let at = |d: f64| engine_scene::WorldPosition::from_meters([100_000_000. + d, 0., 0.]).unwrap();
+    s.server
+        .world
+        .set_exact_local_position(root, at(0.))
+        .unwrap();
+    s.step_n(12, STEP);
+    let sent = |s: &Session| {
+        s.hub
+            .borrow()
+            .outbox
+            .iter()
+            .filter_map(|(_, target, _, bytes)| {
+                if let (NetTarget::Peer(peer), Ok(Message::States { items, .. })) =
+                    (target, replication::decode(bytes, codec()))
+                    && items.iter().any(|item| item.object == net)
+                {
+                    Some(*peer)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    s.server
+        .world
+        .set_exact_local_position(root, at(0.003))
+        .unwrap();
+    s.step(STEP);
+    assert!(sent(&s).is_empty());
+    s.hub.borrow_mut().state_budget = Some(1);
+    s.server
+        .world
+        .set_exact_local_position(root, at(0.006))
+        .unwrap();
+    s.step(STEP);
+    let first = sent(&s);
+    assert_eq!(first.len(), 1);
+    s.step(STEP);
+    assert_eq!(sent(&s), [3 - first[0]]);
+    s.step_n(16, STEP);
+    for peer in [1, 2] {
+        let c = s.client(peer);
+        assert_eq!(
+            c.world.exact_local_position(mirror(c, net).unwrap()),
+            Some(at(0.006))
+        );
+    }
+}
+
+#[test]
+fn stalled_resync_is_coalesced_and_cancelled_on_disconnect() {
+    let mut s = Session::new();
+    s.connect();
+    s.step_n(2, STEP);
+    s.hub.borrow_mut().stall_resync = true;
+    s.client_mut(1).sink.refuse = 1;
+    let root = s.spawn_on_server(CRATE);
+    let net = s.net_of(root);
+    s.step_n(2, STEP);
+    for _ in 0..3 {
+        s.step(Duration::from_secs(6));
+    }
+    assert_eq!(s.client(1).bridge.backlog_len(), 0);
+    s.hub.borrow_mut().stall_resync = false;
+    let before = s.hub.borrow().snapshot_ends;
+    s.step_n(4, STEP);
+    assert_eq!(s.hub.borrow().snapshot_ends, before + 1);
+    assert!(mirror(s.client(1), net).is_some());
+    s.inject_from(
+        Side::Server,
+        NetTarget::Peer(1),
+        &Message::SnapshotEnd(7, 1),
+        Channel::Reliable,
+    );
+    s.step(STEP);
+    let at_disconnect = s.hub.borrow().snapshot_ends;
+    s.hub.borrow_mut().deliver(
+        Side::Client(1),
+        NetworkEvent::Disconnected {
+            peer: 0,
+            reason: "test".into(),
+        },
+    );
+    s.step(Duration::from_secs(6));
+    s.step_n(2, STEP);
+    assert_eq!(s.hub.borrow().snapshot_ends, at_disconnect);
+}
+
+#[test]
+fn snapshot_updates_waiting_roots_and_children_only_in_their_epoch() {
+    let mut s = Session::new();
+    s.connect_with(&[HEAVY]);
+    let parent = s.spawn_on_server(HEAVY);
+    let nested = nested(&mut s, parent, CRATE);
+    s.step_n(2, STEP);
+    let objects = [parent, lid(&s, parent), nested, lid(&s, nested)].map(|h| s.net_of(h));
+    let mut items = Vec::new();
+    for object in objects {
+        for (epoch, owner, x) in [(0, 1, 0.01), (2, 2, 0.45)] {
+            items.push(replication::SnapItem::Object {
+                object,
+                epoch,
+                owner: Some(owner),
+                mask: MASK_POSITION,
+                pose: Pose {
+                    position: far(x).into(),
+                    ..Pose::default()
+                },
+            });
+        }
+    }
+    for msg in [Message::Snapshot(2, 0, items), Message::SnapshotEnd(2, 1)] {
+        s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+    }
+    s.step(STEP);
+    let c = s.client_mut(1);
+    c.sink.finish_loading(&mut c.world);
+    s.step(STEP);
+    let c = s.client(1);
+    for object in objects {
+        let handle = mirror(c, object).unwrap();
+        assert_eq!(c.sink.nets[&handle].1, Some(1));
+        assert!(
+            c.world
+                .exact_local_position(handle)
+                .unwrap()
+                .relative_to(far(0.01))
+                .iter()
+                .all(|d| d.abs() <= 0.00502)
+        );
+    }
+}
+
+#[test]
+fn unconfirmed_generation_cannot_block_the_next_snapshot() {
+    for corrupt in [
+        Message::SnapshotEnd(u64::MAX, 1),
+        Message::Snapshot(u64::MAX, 0, vec![]),
+    ] {
+        let mut s = Session::new();
+        s.connect();
+        s.step_n(2, STEP);
+        let root = s.spawn_on_server(CRATE);
+        let net = s.net_of(root);
+        s.step(STEP);
+        for msg in [
+            corrupt,
+            Message::Snapshot(2, 0, vec![]),
+            Message::SnapshotEnd(u64::MAX, 1),
+        ] {
+            s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+        }
+        s.step(STEP);
+        assert!(mirror(s.client(1), net).is_some());
+        s.inject_from(
+            Side::Server,
+            NetTarget::Peer(1),
+            &Message::SnapshotEnd(2, 1),
+            Channel::Reliable,
+        );
+        s.step(STEP);
+        assert!(mirror(s.client(1), net).is_none());
+    }
+}
+
+#[test]
+fn missing_parent_during_resync_does_not_count_as_spawn_refusal() {
+    let mut s = Session::new();
+    let parent = s.spawn_on_server(CRATE);
+    s.step(STEP);
+    s.connect();
+    s.step(STEP);
+    {
+        let mut hub = s.hub.borrow_mut();
+        hub.stall_resync = true;
+        let part = hub
+            .outbox
+            .iter_mut()
+            .find(|row| {
+                matches!(
+                    replication::decode(&row.3, codec()),
+                    Ok(Message::Snapshot(..))
+                )
+            })
+            .unwrap();
+        part.3.pop();
+    }
+    let a = nested(&mut s, parent, CRATE);
+    let b = nested(&mut s, parent, CRATE);
+    s.step(STEP);
+    assert!(s.hub.borrow().disconnects.is_empty());
+    s.hub.borrow_mut().stall_resync = false;
+    s.step_n(4, STEP);
+    for h in [parent, a, b] {
+        assert!(mirror(s.client(1), s.net_of(h)).is_some());
+    }
+}
+
+#[test]
+fn deferred_spawn_refusal_retries_and_counts_a_second_real_failure() {
+    for failures in [1, 2] {
+        let mut s = Session::new();
+        let parent = s.spawn_on_server(HEAVY);
+        let child = nested(&mut s, parent, CRATE);
+        s.step(STEP);
+        s.connect_with(&[HEAVY]);
+        s.step_n(3, STEP);
+        let c = s.client_mut(1);
+        c.sink.finish_loading(&mut c.world);
+        c.sink.refuse = failures;
+        s.step_n(5, STEP);
+        assert_eq!(s.hub.borrow().disconnects.len(), (failures - 1) as usize);
+        assert_eq!(
+            mirror(s.client(1), s.net_of(child)).is_some(),
+            failures == 1
+        );
+    }
+}
+
+#[test]
+fn snapshot_refreshes_waiting_owners_before_the_object_chunk() {
+    use replication::{MASK_ROTATION, SnapItem};
+    let mut s = Session::new();
+    s.connect_with(&[HEAVY]);
+    s.step_n(2, STEP);
+    let text = CRATE_TEXT.replace(
+        "[objects.network_identity]",
+        "[objects.network_identity]\nauthority='owner'",
+    );
+    for node in [&mut s.server, &mut s.clients[0]] {
+        for path in [HEAVY, CRATE] {
+            node.sink
+                .templates
+                .insert(path.to_owned(), load_template(path, &text));
+        }
+    }
+    let parent = s.spawn_on_server(HEAVY);
+    let inner = nested(&mut s, parent, CRATE);
+    s.step(STEP);
+    let handles = [parent, lid(&s, parent), inner, lid(&s, inner)];
+    let nets = handles.map(|h| s.net_of(h));
+    for h in handles {
+        s.own(h, 1);
+        s.place(h, 10.);
+    }
+    s.inject(Side::Client(1), &Message::ResyncRequest, Channel::Reliable);
+    s.step(STEP);
+
+    // Доставляем два блока по отдельности. Между ними завершается загрузка.
+    let (spawns, objects) = std::mem::take(&mut s.hub.borrow_mut().outbox)
+        .into_iter()
+        .find_map(|row| match replication::decode(&row.3, codec()).unwrap() {
+            Message::Snapshot(2, 0, items) => Some(items),
+            _ => None,
+        })
+        .unwrap()
+        .into_iter()
+        .partition(|i| matches!(i, SnapItem::Spawn(_)));
+    let delta = Message::States {
+        tick: 1,
+        generation: 2,
+        items: nets
+            .map(|object| StateItem {
+                object,
+                epoch: 0,
+                mask: MASK_ROTATION,
+                pose: Pose {
+                    rotation: glam::Quat::from_rotation_y(0.5),
+                    ..Pose::default()
+                },
+            })
+            .to_vec(),
+    };
+    s.inject_from(Side::Server, NetTarget::Peer(1), &delta, Channel::State);
+    s.inject_from(
+        Side::Server,
+        NetTarget::Peer(1),
+        &Message::Snapshot(2, 0, spawns),
+        Channel::Reliable,
+    );
+    s.step(STEP);
+    let c = s.client_mut(1);
+    c.sink.finish_loading(&mut c.world);
+    s.step(STEP);
+    for net in nets {
+        let c = s.client(1);
+        let h = mirror(c, net).unwrap();
+        assert_eq!(c.sink.nets[&h].1, Some(1));
+        let local = c.world.local_transform(h).unwrap();
+        assert_eq!(local.position.x, 10.);
+        assert!((local.rotation_deg.y - 0.5f32.to_degrees()).abs() < 0.01);
+    }
+    // К приходу Object уже действующий владелец успел сдвинуть корень локально.
+    let c = s.client_mut(1);
+    let local_root = mirror(c, nets[0]).unwrap();
+    set_position(&mut c.world, local_root, Vec3::new(11., 0., 0.));
+    for msg in [Message::Snapshot(2, 1, objects), Message::SnapshotEnd(2, 2)] {
+        s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+    }
+    s.step(STEP);
+    assert_eq!(position_of(&s.client(1).world, local_root).x, 11.);
+    for h in handles {
+        assert_eq!(position_of(&s.server.world, h).x, 10.);
+    }
+}
+
+#[test]
+fn delayed_snapshot_preserves_newer_child_state_on_owner_handoff() {
+    for (slow, deferred, state_first) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let mut s = Session::new();
+        let text = CRATE_TEXT.replace(
+            "[objects.network_identity]",
+            "[objects.network_identity]\nauthority='owner'",
+        );
+        for path in [HEAVY, CRATE] {
+            s.server
+                .sink
+                .templates
+                .insert(path.to_owned(), load_template(path, &text));
+        }
+        let parent = s.spawn_on_server(HEAVY);
+        let root = if deferred {
+            nested(&mut s, parent, CRATE)
+        } else {
+            parent
+        };
+        let child = lid(&s, root);
+        let net = s.net_of(child);
+        s.server
+            .world
+            .set_exact_local_position(child, far(0.))
+            .unwrap();
+        s.step(STEP);
+        s.connect_with(if slow { &[HEAVY] } else { &[] });
+        for path in [HEAVY, CRATE] {
+            s.client_mut(1)
+                .sink
+                .templates
+                .insert(path.to_owned(), load_template(path, &text));
+        }
+        s.step(STEP);
+        let snapshot: Vec<_> = std::mem::take(&mut s.hub.borrow_mut().outbox)
+            .into_iter()
+            .filter(|row| row.2 == Channel::Reliable)
+            .collect();
+        s.server
+            .world
+            .set_exact_local_position(child, far(0.01))
+            .unwrap();
+        if state_first {
+            s.step_n(12, STEP);
+            assert!(s.client(1).bridge.is_buffered(net));
+            s.hub.borrow_mut().outbox.extend(snapshot);
+        } else {
+            // Снимок, дельта и смена владельца пришли до первого шага интерполяции.
+            s.step(Duration::from_millis(120));
+            s.hub.borrow_mut().outbox.splice(..0, snapshot);
+        }
+        s.own(child, 1);
+        s.step(STEP);
+        let c = s.client_mut(1);
+        c.sink.finish_loading(&mut c.world);
+        s.step_n(4, STEP);
+        let c = s.client(1);
+        let h = mirror(c, net).unwrap();
+        assert_eq!(c.sink.nets[&h].1, Some(1));
+        for (node, handle) in [(c, h), (&s.server, child)] {
+            assert!(
+                node.world
+                    .exact_local_position(handle)
+                    .unwrap()
+                    .relative_to(far(0.01))
+                    .iter()
+                    .all(|d| d.abs() <= 0.00502),
+                "slow={slow}, deferred={deferred}"
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_orders_partial_fields_independently_of_equal_and_wrapped_ticks() {
+    use replication::{MASK_ROTATION, SnapItem};
+    for (before, after) in [(7, 7), (u32::MAX, 0)] {
+        let mut s = Session::new();
+        let parent = s.spawn_on_server(HEAVY);
+        let deferred = nested(&mut s, parent, CRATE);
+        let ready = s.spawn_on_server(CRATE);
+        s.step(STEP);
+        s.connect_with(&[HEAVY]);
+        s.step_n(3, STEP);
+        let roots = [parent, deferred, ready];
+        let objects = roots.map(|h| s.net_of(lid(&s, h)));
+        let state = |generation, tick, mask, x| Message::States {
+            generation,
+            tick,
+            items: objects
+                .map(|object| StateItem {
+                    object,
+                    epoch: 0,
+                    mask,
+                    pose: Pose {
+                        position: far(x).into(),
+                        rotation: glam::Quat::from_rotation_y(0.5),
+                        ..Pose::default()
+                    },
+                })
+                .to_vec(),
+        };
+        let snapshot = |generation, x| {
+            let items = roots
+                .into_iter()
+                .chain(roots.map(|h| lid(&s, h)))
+                .map(|h| SnapItem::Object {
+                    object: s.net_of(h),
+                    epoch: 0,
+                    owner: None,
+                    mask: MASK_POSITION | MASK_ROTATION,
+                    pose: Pose {
+                        position: far(x).into(),
+                        ..Pose::default()
+                    },
+                })
+                .collect();
+            Message::Snapshot(generation, 0, items)
+        };
+        let repair = snapshot(2, 0.02);
+        let next = snapshot(3, 0.03);
+        for (msg, channel) in [
+            (state(1, before, MASK_POSITION, 0.01), Channel::State),
+            (state(2, after, MASK_ROTATION, 0.), Channel::State),
+            (repair, Channel::Reliable),
+            (Message::SnapshotEnd(2, 1), Channel::Reliable),
+        ] {
+            s.inject_from(Side::Server, NetTarget::Peer(1), &msg, channel);
+        }
+        s.step(STEP);
+        let c = s.client_mut(1);
+        c.sink.finish_loading(&mut c.world);
+        s.step(STEP);
+        let check = |c: &Node, x, angle: f32| {
+            for net in objects {
+                let h = mirror(c, net).unwrap();
+                let local = c.world.local_transform(h).unwrap();
+                assert!((local.rotation_deg.y - angle).abs() < 0.01);
+                assert!(
+                    c.world
+                        .exact_local_position(h)
+                        .unwrap()
+                        .relative_to(far(x))
+                        .iter()
+                        .all(|d| d.abs() <= 0.00502)
+                );
+            }
+        };
+        check(s.client(1), 0.02, 0.5f32.to_degrees());
+        for msg in [next, Message::SnapshotEnd(3, 1)] {
+            s.inject_from(Side::Server, NetTarget::Peer(1), &msg, Channel::Reliable);
+        }
+        s.inject_from(
+            Side::Server,
+            NetTarget::Peer(1),
+            &state(2, after, MASK_POSITION, 0.04),
+            Channel::State,
+        );
+        s.step(STEP);
+        check(s.client(1), 0.03, 0.);
+    }
 }

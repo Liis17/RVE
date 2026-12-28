@@ -116,7 +116,7 @@ pub use sound_asset::{
 };
 pub use spline::{
     MAX_SPLINE_POINTS, SplineComponent, SplineError, SplineKind, SplinePoint, SplineSample,
-    SplineSection, catmull_rom_segment, segment_point, spline_problem,
+    SplineSample64, SplineSection, catmull_rom_segment, segment_point, spline_problem,
 };
 pub use terrain::{TerrainComponent, TerrainInstance};
 pub use trail::{TrailCommand, TrailPoint, TrailState, trail_alpha};

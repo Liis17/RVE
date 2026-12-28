@@ -79,23 +79,34 @@ pub(super) fn add_methods(
         })?,
     )?;
 
-    let active = active_call.clone();
-    object.set(
-        "trail_add_point",
-        lua.create_function(move |lua, arguments: MultiValue| {
-            let mut arguments = method_arguments(lua, arguments, handle)?.into_iter();
-            let mut vector = |name| match arguments.next() {
-                Some(Value::Table(table)) => read_vector(&table, name).map(Vec3::from_array),
-                _ => Err(LuaError::runtime(format!(
-                    "object.trail_add_point expects a {name} vector"
-                ))),
-            };
-            let (position, normal) = (vector("position")?, vector("normal")?);
-            let command = TrailCommand::add_point(position, normal).map_err(LuaError::runtime)?;
-            stage_command(&active, handle, command)
-        })?,
-    )?;
-
+    for (name, precise) in [("trail_add_point", false), ("trail_add_point64", true)] {
+        let active = active_call.clone();
+        object.set(
+            name,
+            lua.create_function(move |lua, arguments: MultiValue| {
+                let mut arguments = method_arguments(lua, arguments, handle)?.into_iter();
+                let mut vector = |name| match arguments.next() {
+                    Some(Value::Table(table)) => Ok(table),
+                    _ => Err(LuaError::runtime(format!(
+                        "object.trail_add_point expects a {name} vector"
+                    ))),
+                };
+                let (position, normal) = (vector("position")?, vector("normal")?);
+                let normal = Vec3::from_array(read_vector(&normal, "normal")?);
+                let command = if precise {
+                    let point = super::read_point64(&position)?;
+                    TrailCommand::add_world_point(engine_scene::WorldPoint::Exact(point), normal)
+                } else {
+                    TrailCommand::add_point(
+                        Vec3::from_array(read_vector(&position, "position")?),
+                        normal,
+                    )
+                }
+                .map_err(LuaError::runtime)?;
+                stage_command(&active, handle, command)
+            })?,
+        )?;
+    }
     for (name, command) in [
         ("trail_break", TrailCommand::Break),
         ("trail_clear", TrailCommand::Clear),

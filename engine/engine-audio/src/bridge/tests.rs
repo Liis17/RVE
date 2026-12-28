@@ -325,7 +325,7 @@ fn clip_outside_assets_still_plays_at_its_position() {
             voice: clip,
             path: engine_files::VirtualPath::parse("audio/undeclared.wav").unwrap(),
             params: ClipParams {
-                position: Some([1.0, 2.0, 3.0]),
+                position: Some([1.0, 2.0, 3.0].into()),
                 ..ClipParams::default()
             },
             event_params: Default::default(),
@@ -357,7 +357,7 @@ fn undeclared_sound_event_keeps_the_position_and_uses_the_event_command() {
             event_voice,
             "audio/undeclared.RVESOUND",
             ClipParams {
-                position: Some([1.0, 2.0, 3.0]),
+                position: Some([1.0, 2.0, 3.0].into()),
                 ..ClipParams::default()
             },
         )],
@@ -639,7 +639,7 @@ fn set_voice_position_detaches_the_follow_object() {
     rig.bridge.apply(
         [AudioRequest::SetVoicePosition {
             voice: voice(7),
-            position: [9.0, 9.0, 9.0],
+            position: [9.0, 9.0, 9.0].into(),
         }],
         &scene,
     );
@@ -1846,4 +1846,73 @@ fn acoustic_shapes_are_not_collected_without_an_acoustics_thread() {
     let mut bridge = AudioBridge::new_with_seed(handle, 1);
     bridge.sync_positions(&world(ACOUSTIC_SCENE));
     assert!(bridge.acoustic_shapes.is_empty());
+}
+
+#[test]
+fn precise_clip_and_voice_reach_the_emitter_without_a_float_projection() {
+    let mut rig = Rig::new();
+    let world = world(SCENE);
+    let id = VoiceId::allocate();
+    let point = |x| engine_scene::WorldPosition::from_meters([x, -x, x]).unwrap();
+    let first = point(10_000_000.01);
+    let second = point(10_000_000.02);
+    rig.bridge.apply(
+        [AudioRequest::PlayClip {
+            voice: id,
+            path: engine_files::VirtualPath::parse("audio/undeclared.wav").unwrap(),
+            params: ClipParams {
+                position: Some(first.into()),
+                ..Default::default()
+            },
+            event_params: Default::default(),
+        }],
+        &world,
+    );
+    let lane = rig.handle.lane_of(id).unwrap();
+    assert_eq!(rig.handle.spatial().emitter_at(lane), Some(first));
+    rig.bridge.apply(
+        [AudioRequest::SetVoicePosition {
+            voice: id,
+            position: second.into(),
+        }],
+        &world,
+    );
+    assert_eq!(rig.handle.spatial().emitter_at(lane), Some(second));
+}
+
+#[test]
+fn legacy_far_clip_and_voice_still_clamp_at_the_world_edge() {
+    let mut rig = Rig::new();
+    let world = world(SCENE);
+    let id = VoiceId::allocate();
+    let point = [1e15_f32, -1e15, 0.25];
+    rig.bridge.apply(
+        [AudioRequest::PlayClip {
+            voice: id,
+            path: engine_files::VirtualPath::parse("audio/undeclared.wav").unwrap(),
+            params: ClipParams {
+                position: Some(point.into()),
+                ..Default::default()
+            },
+            event_params: Default::default(),
+        }],
+        &world,
+    );
+    let lane = rig.handle.lane_of(id).unwrap();
+    assert_eq!(
+        rig.handle.spatial().emitter_at(lane),
+        crate::mixer::position_from_meters(point)
+    );
+    let next = point.map(|v| -v);
+    rig.bridge.apply(
+        [AudioRequest::SetVoicePosition {
+            voice: id,
+            position: next.into(),
+        }],
+        &world,
+    );
+    assert_eq!(
+        rig.handle.spatial().emitter_at(lane),
+        crate::mixer::position_from_meters(next)
+    );
 }

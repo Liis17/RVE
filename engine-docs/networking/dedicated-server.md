@@ -1,6 +1,6 @@
 # Project setup and dedicated server
 
-Enable networking in the project, then choose a role each time you launch the game.
+Enable networking in the project, then choose a role each time you launch the game. Deploy or roll back clients and servers together. [Protocol 4](replication.md#position-encoding-in-protocol-4) rejects version 3 peers at the handshake.
 
 ## Concepts
 

@@ -27,7 +27,7 @@ pub struct TrailPoint {
 pub enum TrailCommand {
     /// Точка контакта и нормаль поверхности в мировых координатах.
     AddPoint {
-        position: Vec3,
+        position: WorldPoint,
         normal: Vec3,
     },
     Break,
@@ -38,6 +38,13 @@ impl TrailCommand {
     /// Точка контакта с проверкой: числа конечны, у нормали есть направление.
     pub fn add_point(position: Vec3, normal: Vec3) -> Result<Self, &'static str> {
         if !position.is_finite() {
+            return Err("trail point position must be finite");
+        }
+        Self::add_world_point(WorldPoint::from_meters(position.to_array()), normal)
+    }
+
+    pub fn add_world_point(position: WorldPoint, normal: Vec3) -> Result<Self, &'static str> {
+        if !position.to_meters().into_iter().all(f64::is_finite) {
             return Err("trail point position must be finite");
         }
         let normal = normal

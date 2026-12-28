@@ -272,7 +272,7 @@ fn randomized_mutations_keep_cache_equal_to_full_recalc() {
                     };
                     let options = SpawnOptions {
                         parent,
-                        position: Some(rng.point(10.0)),
+                        position: Some(rng.point(10.0).into()),
                         ..SpawnOptions::default()
                     };
                     spawn(&mut world, &bullet, options);
@@ -521,7 +521,7 @@ fn spawn_caches_new_objects_immediately_and_under_dirty_ancestor_after_recalc() 
         &bullet,
         SpawnOptions {
             parent: Some(root),
-            position: Some(Vec3::new(1.0, 0.0, 0.0)),
+            position: Some(Vec3::new(1.0, 0.0, 0.0).into()),
             ..SpawnOptions::default()
         },
     );
