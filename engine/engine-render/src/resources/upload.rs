@@ -170,25 +170,32 @@ impl Renderer {
             .map(|(_, _, bytes, _)| bytes.next_multiple_of(4))
             .sum();
         if let Some(limit) = staging_limit {
-            let needs_batch = self.pending_upload.as_ref().is_none_or(|b| {
-                upload_flush_required(
-                    b.oversized,
-                    b.cursor,
-                    b.capacity,
+            // Only synchronous creation of cooked hierarchy arrays passes a
+            // limit. Per-frame uploads and preview never wait on this path.
+            loop {
+                let pending = self
+                    .pending_upload
+                    .as_ref()
+                    .map(|b| (b.oversized, b.cursor, b.capacity));
+                match array_staging_action(
                     padded,
                     self.upload_alignment,
-                )
-            });
-            if needs_batch {
-                self.poll_uploads()?;
-                let capacity =
-                    upload_batch_capacity(padded, self.upload_alignment).ok_or_else(|| {
-                        RenderError::InvalidTerrain("terrain array staging overflow".into())
-                    })?;
-                if capacity > limit.saturating_sub(self.staging_in_use()) {
-                    return Err(RenderError::InvalidTerrain(
-                        "terrain layer staging budget busy".into(),
-                    ));
+                    limit,
+                    self.staging_in_use(),
+                    pending,
+                )? {
+                    StagingAction::Ready => break,
+                    StagingAction::Submit => self.flush_uploads()?,
+                    StagingAction::Wait => {
+                        let fence = self
+                            .in_flight_uploads
+                            .first()
+                            .and_then(|b| b.fence)
+                            .ok_or(RenderError::InvalidState("missing terrain upload fence"))?;
+                        // SAFETY: the oldest submitted batch retains this fence until poll_uploads.
+                        unsafe { self.device()?.wait_for_fences(&[fence], true, u64::MAX) }?;
+                        self.poll_uploads()?;
+                    }
                 }
             }
         }
@@ -590,6 +597,83 @@ impl Renderer {
         self.retired.upload_completed(self.completed_upload_serial);
         Ok(())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StagingAction {
+    Ready,
+    Submit,
+    Wait,
+}
+
+fn array_staging_action(
+    size: usize,
+    alignment: usize,
+    limit: usize,
+    used: usize,
+    pending: Option<(bool, usize, usize)>,
+) -> Result<StagingAction, RenderError> {
+    if let Some((oversized, cursor, capacity)) = pending
+        && used <= limit
+        && !upload_flush_required(oversized, cursor, capacity, size, alignment)
+    {
+        return Ok(StagingAction::Ready);
+    }
+    // Match reserve_image_upload, including the nonzero first offset.
+    let required = upload_data_layout(0, size, alignment)
+        .and_then(|(_, end)| upload_batch_capacity(end, alignment))
+        .ok_or_else(|| RenderError::InvalidTerrain("terrain array staging overflow".into()))?;
+    if required > limit {
+        return Err(RenderError::InvalidTerrain(
+            "single cooked terrain slice exceeds staging budget".into(),
+        ));
+    }
+    Ok(if pending.is_some() {
+        StagingAction::Submit
+    } else if required > limit.saturating_sub(used) {
+        StagingAction::Wait
+    } else {
+        StagingAction::Ready
+    })
+}
+
+#[test]
+fn terrain_cooked_arrays_progress_with_one_batch_and_reject_oversized_slice() {
+    let limit = 64 << 20;
+    let (mut pending, mut inflight, mut submits, mut waits) = (None, 0, 0, 0);
+    for size in [40, 20, 40, 20, 40, 20].map(|n| n << 20) {
+        for attempt in 0..=2 {
+            let used = inflight + if pending.is_some() { limit } else { 0 };
+            assert!(used <= limit);
+            match array_staging_action(size, 256, limit, used, pending).unwrap() {
+                StagingAction::Ready => {
+                    let cursor = pending.map_or(0, |(_, cursor, _)| cursor);
+                    let end = upload_data_layout(cursor, size, 256).unwrap().1;
+                    assert!(end <= limit);
+                    assert_eq!(inflight, 0);
+                    pending = Some((false, end, limit));
+                    break;
+                }
+                StagingAction::Submit => {
+                    assert!(pending.take().is_some());
+                    inflight = limit;
+                    submits += 1;
+                }
+                StagingAction::Wait => {
+                    assert_eq!(inflight, limit);
+                    inflight = 0;
+                    waits += 1;
+                }
+            }
+            assert!(attempt < 2);
+        }
+    }
+    assert_eq!((submits, waits), (2, 2));
+    assert!(array_staging_action(limit, 256, limit, limit, pending).is_err());
+    assert_eq!(
+        array_staging_action(limit - 256, 256, limit, 0, None).unwrap(),
+        StagingAction::Ready
+    );
 }
 
 fn submit_transfer_once(

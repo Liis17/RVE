@@ -480,6 +480,7 @@ fn invalid_terrain(message: impl Into<String>) -> RenderError {
 pub(crate) fn validate_chunk_group_parts(
     layer_count: usize,
     height_step: f32,
+    hierarchy: bool,
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
 ) -> Result<(), RenderError> {
     let mut coordinates = std::collections::BTreeSet::new();
@@ -490,7 +491,7 @@ pub(crate) fn validate_chunk_group_parts(
             ));
         }
 
-        validate_chunk_parts(layer_count, height_step, *coord, chunk)?;
+        validate_chunk_parts(layer_count, height_step, hierarchy, *coord, chunk)?;
     }
     Ok(())
 }
@@ -498,6 +499,7 @@ pub(crate) fn validate_chunk_group_parts(
 fn validate_chunk_parts(
     layer_count: usize,
     height_step: f32,
+    hierarchy: bool,
     coord: [i32; 2],
     chunk: &TerrainChunkData<'_>,
 ) -> Result<(), RenderError> {
@@ -521,13 +523,7 @@ fn validate_chunk_parts(
         ));
     }
     validate_palette(layer_count, &chunk.palette)?;
-    let (min_q, max_q) = chunk
-        .heights_q
-        .iter()
-        .copied()
-        .fold((i32::MAX, i32::MIN), |(min, max), value| {
-            (min.min(value), max.max(value))
-        });
+    let [min_q, max_q] = chunk_height_span(chunk.heights_q, hierarchy);
     if i64::from(max_q) - i64::from(min_q) > u16::MAX as i64 {
         return Err(invalid_terrain("chunk height span exceeds 65535 quanta"));
     }
@@ -626,9 +622,27 @@ fn validate_chunk(
     coord: [i32; 2],
     chunk: &TerrainChunkData<'_>,
 ) -> Result<(), RenderError> {
-    validate_chunk_parts(desc.layers.len(), desc.height_step as f32, coord, chunk)
+    validate_chunk_parts(
+        desc.layers.len(),
+        desc.height_step as f32,
+        false,
+        coord,
+        chunk,
+    )
 }
 
+/// Hierarchy halos are i32 inputs to normal generation only. Legacy
+/// resources retain their original base and span over the entire border.
+pub(crate) fn chunk_height_span(q: &[i32], hierarchy: bool) -> [i32; 2] {
+    let border = usize::from(hierarchy);
+    let side = TERRAIN_BORDERED_VERTICES;
+    q[border * side..q.len() - border * side]
+        .chunks_exact(side)
+        .flat_map(|row| &row[border..side - border])
+        .fold([i32::MAX, i32::MIN], |[lo, hi], &v| [lo.min(v), hi.max(v)])
+}
+
+#[cfg(test)]
 /// Returns the minimum height quantum, used as the per-chunk base.
 pub(crate) fn chunk_base(heights_q: &[i32]) -> Option<i32> {
     heights_q.iter().copied().min()
@@ -2863,6 +2877,7 @@ mod tests {
         assert_invalid_terrain(validate_chunk_group_parts(
             desc.layers.len(),
             desc.height_step as f32,
+            false,
             &[([0, 0], data), ([0, 0], data)],
         ));
     }
@@ -2901,7 +2916,7 @@ mod tests {
                 foliage: &[[255, 0]; 256 * 256],
             };
             assert_eq!(
-                format!("{:?}", validate_chunk_parts(2, 0.01, [0, 0], &chunk)),
+                format!("{:?}", validate_chunk_parts(2, 0.01, false, [0, 0], &chunk)),
                 format!(
                     "{:?}",
                     validate_chunk_parts_reference(2, 0.01, [0, 0], &chunk)

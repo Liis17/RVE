@@ -227,7 +227,7 @@ pub(crate) struct TerrainChunk {
 /// The part of a terrain description that chunk preparation depends on. It needs no renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainChunkFormat {
-    normal_step: f64,
+    hierarchy_normal_step: Option<f64>,
     cell_size: f32,
     height_step: f32,
     layer_tiling: Vec<f32>,
@@ -241,15 +241,28 @@ impl TerrainChunkFormat {
         Self {
             cell_size: desc.cell_size as f32,
             height_step: desc.height_step as f32,
-            normal_step: f64::from(desc.height_step as f32),
+            hierarchy_normal_step: None,
             layer_tiling: desc.layers.iter().map(|layer| layer.tiling).collect(),
             foliage_types: desc.foliage_types.clone(),
             leaf_ids: Vec::new(),
         }
     }
 
+    /// CPU format for the opt-in path, with i32 halo samples outside the packed grid.
+    pub fn for_hierarchy(desc: &TerrainDesc<'_>) -> Self {
+        Self {
+            hierarchy_normal_step: Some(desc.height_step),
+            ..Self::new(desc)
+        }
+    }
+
     fn validate(&self, chunks: &[([i32; 2], TerrainChunkData<'_>)]) -> Result<(), RenderError> {
-        terrain::validate_chunk_group_parts(self.layer_tiling.len(), self.height_step, chunks)?;
+        terrain::validate_chunk_group_parts(
+            self.layer_tiling.len(),
+            self.height_step,
+            self.hierarchy_normal_step.is_some(),
+            chunks,
+        )?;
         for (_, chunk) in chunks {
             terrain_foliage::validate_map(chunk.foliage, &self.foliage_types)?;
         }
@@ -343,16 +356,19 @@ impl PreparedTerrainChunk {
         coord: [i32; 2],
         chunk: &TerrainChunkData<'_>,
     ) -> Result<Self, RenderError> {
-        let base = terrain::chunk_base(chunk.heights_q).ok_or_else(|| {
-            RenderError::InvalidTerrain("terrain chunk has no heights".to_owned())
-        })?;
-        let max_q = chunk.heights_q.iter().copied().max().unwrap_or(base);
+        let [base, max_q] =
+            terrain::chunk_height_span(chunk.heights_q, format.hierarchy_normal_step.is_some());
         let height_ranges = terrain::terrain_height_pyramid(chunk.heights_q).ok_or_else(|| {
             RenderError::InvalidTerrain("terrain chunk has no height ranges".to_owned())
         })?;
         let table = format.table_record(coord, [base, max_q], &chunk.palette)?;
-        let normals =
-            terrain::terrain_normals(chunk.heights_q, format.cell_size, format.normal_step)?;
+        let normals = terrain::terrain_normals(
+            chunk.heights_q,
+            format.cell_size,
+            format
+                .hierarchy_normal_step
+                .unwrap_or(f64::from(format.height_step)),
+        )?;
         let layout = terrain::terrain_staging_layout();
         let mut staging = Vec::new();
         staging
@@ -1549,10 +1565,11 @@ impl Renderer {
             ],
             desc.chunk_capacity,
         )?;
-        let mut format = TerrainChunkFormat::new(desc);
-        if hierarchy.is_some() {
-            format.normal_step = desc.height_step;
-        }
+        let mut format = if hierarchy.is_some() {
+            TerrainChunkFormat::for_hierarchy(desc)
+        } else {
+            TerrainChunkFormat::new(desc)
+        };
         for ty in &desc.foliage_types {
             if ty
                 .mesh_parts
@@ -3316,7 +3333,7 @@ mod tests {
         let format = Arc::new(TerrainChunkFormat {
             cell_size: 1.0,
             height_step: 0.5,
-            normal_step: 0.5,
+            hierarchy_normal_step: None,
             layer_tiling: vec![4.0],
             foliage_types: Vec::new(),
             leaf_ids: Vec::new(),

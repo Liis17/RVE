@@ -1280,4 +1280,70 @@ mod hierarchy_tests {
         let other = terrain_hierarchy(&coverage, [&ia, &ib], &maps).unwrap();
         assert!(prepare_terrain_page(&other, &tile, &format).is_err());
     }
+
+    #[test]
+    fn terrain_hierarchy_full_packs_only_owned_heights_but_keeps_wide_halo() {
+        let coords = [ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(7, "rock", "a.png")]);
+        desc.chunks = coords.to_vec();
+        let chunks = coords.map(|c| {
+            let flat = TerrainChunk::new(c, 7).unwrap();
+            let mut q = vec![0; 257 * 257];
+            for z in 0..257 {
+                if c.x == 0 {
+                    q[z * 257 + 255] = -40000;
+                } else {
+                    q[z * 257 + 1] = 40000;
+                }
+            }
+            TerrainChunk::from_parts(
+                c,
+                q,
+                *flat.palette(),
+                flat.vertex_weights().to_vec(),
+                vec![engine_terrain::FoliageCell::EMPTY; 256 * 256],
+            )
+            .unwrap()
+        });
+        let coverage = TerrainCoverage::new(&desc).unwrap();
+        let region = FarRegionCoord::of(coords[0]);
+        let raw = coverage
+            .build_region(region, |c| Ok((chunks[c.x as usize].clone(), 5000)))
+            .unwrap();
+        let bytes = |r: std::ops::Range<u64>| &raw[r.start as usize..r.end as usize];
+        let len = raw.len() as u64;
+        let head = coverage
+            .decode_header(region, len, bytes(FarRegionHeader::range(len).unwrap()))
+            .unwrap();
+        let index = head.decode_index(bytes(head.index_range())).unwrap();
+        let maps = terrain_layer_maps(&[TerrainLayerImages {
+            albedo: TerrainImage {
+                size: [1; 2],
+                rgba: &[100; 4],
+            },
+            normal: None,
+            height: None,
+        }])
+        .unwrap();
+        let h = terrain_hierarchy(&coverage, [&index], &maps).unwrap();
+        let mut layers = Vec::new();
+        let render = terrain_render_desc(&desc, &maps, 4, &mut layers).unwrap();
+        let legacy = Arc::new(engine_render::TerrainChunkFormat::new(&render));
+        let format = Arc::new(engine_render::TerrainChunkFormat::for_hierarchy(&render));
+        let pages = coords.map(|c| {
+            h.decode_page(&index, c, bytes(index.entry(c).unwrap().range.clone()))
+                .unwrap()
+        });
+        for (i, c) in coords.into_iter().enumerate() {
+            let tile = h.leaf(&pages[i], |n| Some(&pages[n.x as usize])).unwrap();
+            let source = |n: ChunkCoord| Some((&index, &chunks[n.x as usize]));
+            assert!(prepare_full_terrain_page(&h, &tile, &legacy, source).is_err());
+            let prepared = prepare_full_terrain_page(&h, &tile, &format, source).unwrap();
+            assert!(prepared.memory_bytes() > 257 * 257 * 12);
+            assert_eq!(
+                tile.height_range_q(),
+                if c.x == 0 { [-40000, 0] } else { [0, 40000] }
+            );
+        }
+    }
 }
