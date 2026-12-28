@@ -353,6 +353,7 @@ pub(crate) mod test_support {
             [0.0, 0.0, 0.0, 1.0],
         ];
         Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: Some(ModelSkeleton {

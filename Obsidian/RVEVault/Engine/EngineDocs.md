@@ -2,6 +2,8 @@
 
 Parent: [[Index]]
 
+[[Engine/EngineTree]] описан в `engine-docs/rendering/trees.md` (там же деревья в растительности тирейна, дальние карточки и советы по производительности), окно Tree Generator — в `engine-docs/editor/tree-generator.md`.
+
 `engine-docs/` — публичная пользовательская документация на английском для SDK. Она нужна разработчикам игр и их AI-агентам, у которых нет исходников движка: в SDK из исходников попадает только гостевой API `rve-sdk/src`. Правила написания и обновления страниц находятся в `AGENTS.md`, раздел «Публичная документация — engine-docs».
 
 ## Поставка
@@ -18,9 +20,9 @@ Parent: [[Index]]
 |---|---|
 | `getting-started/`, `project/` | `engine-project`, `editor/templates/new_project`, `examples/demo-game`, [[Engine/SplashScreens]], `engine-files` (виртуальные пути) |
 | `build/` | `tools/rve-build`, `tools/rvepak`, `engine-pak`, `engine-runtime` (layout релиза, коды выхода, отчёты о падении), `rve-player`, `rve-server`, `rve-crash-monitor` |
-| `scripting/` (общие концепции и `rust/`) | `rve-sdk`, `engine-script` (`abi_host`, `library`, lifecycle, сохранения и миграции, timeline, actions) |
-| `scripting/lua/` | `engine-script` (`lite`, `math_lua`, `platform_lua`, `ui_lua`, `net`, `physics`) |
-| `scenes/` | `engine-scene`, `engine-assets`, `engine-animation`, `engine-terrain`; `engine-nav` не документируется, пока у него нет пользовательского входа |
+| `scripting/` (общие концепции и `rust/`) | `rve-sdk`, `engine-script` (`abi_host`, `library`, lifecycle, сохранения и миграции, timeline, actions, `terrain.md` для запросов поверхности) |
+| `scripting/lua/` | `engine-script` (`lite`, `math_lua`, `platform_lua`, `ui_lua`, `net`, `physics`, `nav`, `terrain`) |
+| `scenes/` | `engine-scene`, `engine-assets`, `engine-animation`, `engine-terrain`, `engine-nav`, `engine-nav-scene` (`navigation.md`) |
 | `rendering/` | `engine-render` (пользовательские настройки), материалы и шейдеры, `.postprocess`, screen shaders, `.camerasettings` |
 | `physics/` | `engine-physics`, `.rvephysmat` |
 | `audio/` | `engine-audio`, звуковые события, микс-снапшоты, акустика и Steam Audio |
@@ -28,4 +30,8 @@ Parent: [[Index]]
 | `ui/` | `engine-gui` (`.rveui`), UI-API скриптов; сплешскрины описаны в `project/` |
 | `console/` | `engine-console`, зарегистрированные консольные команды |
 | `networking/` | `engine-network`, сетевой режим `engine-runtime`, `rve-server` |
-| `editor/` | `rve-editor`, `engine-mcp` |
+| `editor/` | `rve-editor`, `engine-mcp`; `terrain-generation.md` — окно генератора, полный формат `.rveterraingen`, настройки и правила `engine-terrain-gen`; `real-world-terrain.md` — импорт реальной местности: `engine-geo-import`, окно Import Real World, `[geo]` и дороги; `mcp-tools.md` — генерация, статус, отмена и импорт |
+
+## Текстуры Lit в релизе
+
+В `engine-docs/build/archives.md` описаны поставка KTX2 для Lit, сохранение оригиналов, ограничения и CPU fallback.

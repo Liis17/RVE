@@ -1,4 +1,4 @@
-//! Клипы FBX: локальные TRS-ключи узлов, полученные через `ufbx::bake_anim`.
+//! Клипы: локальные TRS-ключи узлов. Для FBX их даёт `ufbx::bake_anim`, для glTF — `gltf_model`.
 //!
 //! Ключи хранят время в секундах от начала клипа и имена узлов. Сопоставление
 //! с костями скелета выполняется в `engine-animation`.
@@ -7,7 +7,7 @@
 use crate::skin::SkeletonBuilder;
 
 /// Предел числа ключей на все клипы модели, чтобы не допустить неограниченного роста памяти.
-#[cfg(feature = "fbx")]
+#[cfg(any(feature = "fbx", feature = "gltf"))]
 pub(crate) const KEY_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Ключ дорожки: время в секундах и значение.
@@ -20,7 +20,7 @@ pub struct ModelKey<T> {
 /// Дорожка одного узла; каналы без ключей берут позу узла из скелета.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelTrack {
-    /// Имя узла в FBX; сопоставляется с [`crate::ModelNode::name`] по имени.
+    /// Имя узла в файле модели; сопоставляется с [`crate::ModelNode::name`] по имени.
     pub node: String,
     pub translation: Vec<ModelKey<[f32; 3]>>,
     /// Кватернионы `[x, y, z, w]`.
@@ -42,7 +42,7 @@ pub struct ModelAnimation {
     pub duration: f32,
     pub tracks: Vec<ModelTrack>,
     pub markers: Vec<ModelMarker>,
-    /// Предупреждения уровня FBX-файла, общие для его клипов.
+    /// Предупреждения уровня файла, общие для его клипов.
     pub file_marker_warnings: Vec<String>,
     /// Предупреждения, относящиеся к этому клипу.
     pub marker_warnings: Vec<String>,

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Tree">
+  <g fill="none" stroke="#5f9a4c" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7.5 16a4.5 4.5 0 0 1-1-8.888 5.6 5.6 0 0 1 11 0A4.5 4.5 0 0 1 16.5 16Z" fill="#2f5638"/>
+    <path d="M12 21.5v-8L9 11m3 2.5 3-2.5" stroke="#a98a68"/>
+    <path d="M9.5 7.5Q10 5.6 12 5.6" stroke="#d3efbf"/>
+  </g>
+</svg>

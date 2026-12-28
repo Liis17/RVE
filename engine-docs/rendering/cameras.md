@@ -14,8 +14,13 @@ A scene requires a camera. A single camera is selected automatically. With multi
 |---|---|---|---|
 | active | bool | false | Initial selection |
 | settings | string | absent | Declared .camerasettings path |
+| far | number | inherited | Per-camera far clipping distance in scene units. Must be finite and greater than projection.near. Invalid values prevent loading the scene or applying its settings |
 | post_process | string | absent | Declared .postprocess path |
 | screen_shaders | array | empty | Up to four [slots](screen-shaders.md) |
+
+In **Inspector → Camera**, edit **Far** to override the assigned projection for this camera only. **Reset** restores the asset value or 1000 without an asset. Runtime scripts can still change the projection. With **Scene → Overlays → Cameras and Lights** enabled, select the camera to see its frustum at full scale from the near plane to the far plane. Move back in Scene to see the distant corners.
+
+For example, set **Far** to 25 for a room camera. For two cameras sharing a settings asset with a far plane of 500, set **Far** to 80 on the interior camera and leave the outdoor camera at 500. Changing the asset later affects only cameras that inherit its far plane.
 
 ### `[objects.camera.cursor]`
 

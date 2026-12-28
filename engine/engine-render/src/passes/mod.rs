@@ -228,18 +228,21 @@ pub(crate) enum DrawPass {
 }
 
 pub(crate) struct ScenePass<'a> {
+    pub(crate) ssr: Option<ssr::View<'a>>,
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) mask_pipeline: vk::Pipeline,
     pub(crate) blend_pipeline: vk::Pipeline,
     pub(crate) overdraw_pipeline: vk::Pipeline,
     pub(crate) wireframe_pipeline: Option<vk::Pipeline>,
+    /// `Some`, если создан хотя бы один меш дерева.
+    pub(crate) tree_pipelines: Option<TreePipelines>,
     pub(crate) cluster_pipeline: vk::Pipeline,
     pub(crate) cluster_pipeline_layout: vk::PipelineLayout,
     pub(crate) skybox_pipeline: vk::Pipeline,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) frame_set: vk::DescriptorSet,
     pub(crate) environment_set: vk::DescriptorSet,
-    pub(crate) skybox: bool,
+    pub(crate) skybox: Option<vk::DescriptorSet>,
     pub(crate) meshes: &'a [Option<MeshBuffers>],
     pub(crate) materials: &'a [Option<GpuMaterial>],
     pub(crate) surface_shaders: &'a [Option<GpuSurfaceShader>],
@@ -279,6 +282,8 @@ pub(crate) struct ScenePass<'a> {
     /// (proj[0][0], proj[1][1]) камеры для восстановления позиции по глубине в AO.
     pub(crate) projection_scale: [f32; 2],
     pub(crate) particles: Option<ParticlePass<'a>>,
+    pub(crate) mesh_particles: Option<ParticlePass<'a>>,
+    pub(crate) ribbons: Option<RibbonPass<'a>>,
     pub(crate) terrain: &'a TerrainViewDraws,
     /// Счётчики draw'ов кадра, общие для всех видов и проходов.
     pub(crate) stats: &'a Cell<DrawStats>,
@@ -295,6 +300,8 @@ pub(crate) struct InstanceRange {
 pub(crate) struct ShadowPass<'a> {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) local_pipeline: vk::Pipeline,
+    /// `Some`, если создан хотя бы один меш дерева.
+    pub(crate) tree_pipelines: Option<TreePipelines>,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) frame_set: vk::DescriptorSet,
     pub(crate) environment_set: vk::DescriptorSet,
@@ -306,6 +313,7 @@ pub(crate) struct ShadowPass<'a> {
     pub(crate) instances: InstanceRange,
     pub(crate) shadow_cascades: &'a [[[f32; 4]; 4]],
     pub(crate) local_shadow_matrices: &'a [[[f32; 4]; 4]],
+    pub(crate) mesh_particles: Option<ParticlePass<'a>>,
     pub(crate) stats: &'a Cell<DrawStats>,
 }
 

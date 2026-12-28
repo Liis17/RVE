@@ -3,6 +3,7 @@
 #[cfg(windows)]
 use ash::vk::Handle as _;
 use ash::{Entry, vk};
+use engine_core::position::{ViewOrigin, WorldPoint};
 
 /// Версия крейта (SemVer).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -14,6 +15,7 @@ pub mod surface_shader;
 
 pub use latency::{LatencyHandle, LatencyMarker, LowLatencyMode};
 pub use skin::{SkinBinding, SkinId, SkinVertex};
+use surface_shader::compile_surface_shader_for;
 pub use surface_shader::{
     CompiledSurfaceShader, ShaderCompileError, SurfaceLighting, SurfaceProperty,
     SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, compile_surface_shader,
@@ -39,21 +41,27 @@ use ui::{
 };
 
 mod ambient_occlusion;
+mod bindless_shader;
 mod bloom;
 mod clusters;
 mod color_lut;
 mod culling;
+mod decals;
+pub use decals::Decal;
 mod exposure;
 mod filters;
 mod fog;
 mod fog_gpu;
+pub mod leaves;
 mod occlusion;
 mod particle_gpu;
 mod particles;
 mod post;
 mod screen_shader;
+mod ssr;
 mod terrain;
 mod terrain_gpu;
+mod tree;
 
 use ambient_occlusion::{AoPipelines, AoRecord, AoTarget, record_ambient_occlusion};
 use bloom::{
@@ -76,22 +84,34 @@ pub use fog::{FogQuality, FogVolume};
 use fog_gpu::{FogPipelines, FogTarget, prepare_fog, record_fog};
 use occlusion::{OcclusionPipelines, OcclusionTarget};
 use particle_gpu::{
-    ParticleEmitter, ParticlePass, ParticleSystem, particle_depth_source_masks, record_particles,
+    ParticleEmitter, ParticlePass, ParticleSystem, ParticleViewWorks, particle_depth_source_masks,
+    record_particles,
 };
+use particle_mesh_gpu::{record_mesh_particle_shadows, record_mesh_particles};
 pub use particles::{
-    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_PARTICLE_CURVE_KEYS,
-    MAX_PARTICLE_STEP, ParticleBlend, ParticleBurst, ParticleCollision, ParticleColorKey,
-    ParticleEmitterDesc, ParticleFlipbook, ParticleShape, ParticleSizeKey,
+    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_MESH_PARTICLE_CAPACITY,
+    MAX_PARTICLE_CURVE_KEYS, MAX_PARTICLE_STEP, ParticleBlend, ParticleBurst, ParticleCollision,
+    ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleRenderMode, ParticleShape,
+    ParticleSizeKey,
 };
 pub use post::{
     AmbientOcclusion, AmbientOcclusionQuality, Bloom, ChromaticAberration, ColorGrading,
-    ColorLutId, DepthOfField, Exposure, ExposureMode, FilmGrain, MotionBlur, PostProcess, Vignette,
+    ColorLutId, DepthOfField, Exposure, ExposureMode, FilmGrain, MotionBlur, PostProcess, Ssr,
+    Vignette,
 };
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
+pub use ribbon::{MAX_RIBBON_VERTICES, RibbonDraw, RibbonFrame, RibbonGroup, RibbonVertex};
+use ribbon::{RibbonPass, record_ribbons, validate_ribbons};
+pub use terrain::hierarchy::{TerrainCutStats, TerrainPageKey};
 pub use terrain::{
-    MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_PALETTE_SLOTS,
-    TerrainChunkData, TerrainDesc, TerrainFrame, TerrainId, TerrainLayerDesc, TerrainTileVariation,
-    TerrainVariationProjections,
+    CookedLayer, MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS,
+    TERRAIN_FAR_STEP, TERRAIN_FAR_VERTICES, TERRAIN_PALETTE_SLOTS, TerrainArrayRole,
+    TerrainChunkData, TerrainDesc, TerrainFarChunkData, TerrainFrame, TerrainId, TerrainLayerDesc,
+    TerrainPreviewStep, TerrainTileVariation, TerrainVariationProjections, average_srgb_rgba8,
+};
+pub use terrain_gpu::{
+    PreparedTerrainChunk, PreparedTerrainPage, TerrainChunkFormat, TerrainHierarchyBudget,
+    TerrainHierarchyConfig, TerrainHierarchyUsage, TerrainPageData,
 };
 use terrain_gpu::{
     TerrainDrawBatch, TerrainFrameSource, TerrainResource, TerrainSystem, TerrainViewDraws,
@@ -174,7 +194,42 @@ const NO_GRAPHICS_QUEUE_FAMILY_REASON: &str = "нет graphics queue family";
 const NO_GRAPHICS_COMPUTE_QUEUE_FAMILY_REASON: &str =
     "нет graphics queue family с поддержкой compute";
 const NO_GRAPHICS_PRESENT_QUEUE_FAMILY_REASON: &str = "нет общей graphics + present queue family";
-const MESH_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.vert.spv"));
+/// SPIR-V этапа, который читает материал или передаёт его номер: вариант с собственным набором
+/// у каждого материала и bindless-вариант.
+#[derive(Clone, Copy)]
+struct MaterialShader {
+    classic: &'static [u8],
+    bindless: &'static [u8],
+}
+
+impl MaterialShader {
+    fn select(self, bindless: bool) -> &'static [u8] {
+        if bindless {
+            self.bindless
+        } else {
+            self.classic
+        }
+    }
+}
+
+macro_rules! material_shader {
+    ($name:literal) => {
+        crate::MaterialShader {
+            classic: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")),
+            bindless: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".bindless.spv")),
+        }
+    };
+}
+
+const DECAL_OPAQUE: MaterialShader = material_shader!("mesh.frag.opaque.decal");
+const DECAL_TREE: MaterialShader = material_shader!("mesh.frag.tree.opaque.decal");
+const DECAL_SSR_OPAQUE: MaterialShader = material_shader!("mesh.frag.opaque.ssr.decal");
+const DECAL_SSR_TREE: MaterialShader = material_shader!("mesh.frag.tree.opaque.ssr.decal");
+const SSR_OPAQUE_SHADER: MaterialShader = material_shader!("mesh.frag.opaque.ssr");
+const SSR_MASK_SHADER: MaterialShader = material_shader!("mesh.frag.mask.ssr");
+const SSR_TREE_OPAQUE_SHADER: MaterialShader = material_shader!("mesh.frag.tree.opaque.ssr");
+const SSR_TREE_MASK_SHADER: MaterialShader = material_shader!("mesh.frag.tree.mask.ssr");
+const MESH_VERTEX_SHADER: MaterialShader = material_shader!("mesh.vert");
 const TERRAIN_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
 const TERRAIN_SHADOW_VERTEX_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/terrain.shadow.vert.spv"));
@@ -184,18 +239,20 @@ const TERRAIN_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.spv"));
 const CLUSTER_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cluster.comp.spv"));
 const SKIN_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/skin.comp.spv"));
-const MESH_OPAQUE_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.opaque.spv"));
-const MESH_MASK_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.mask.spv"));
-const MESH_BLEND_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.blend.spv"));
+const MESH_OPAQUE_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.opaque");
+const MESH_MASK_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.mask");
+const MESH_BLEND_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.blend");
+const TREE_VERTEX_SHADER: MaterialShader = material_shader!("mesh.tree.vert");
+const TREE_OPAQUE_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.tree.opaque");
+const TREE_MASK_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.tree.mask");
+const TREE_BLEND_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.tree.blend");
+const TREE_SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.tree.vert");
+const TREE_LOCAL_SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.tree.local.vert");
 const WIREFRAME_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wireframe.frag.spv"));
-const SHADOW_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
-const LOCAL_SHADOW_VERTEX_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shadow.local.vert.spv"));
-const SHADOW_FRAGMENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.frag.spv"));
+const SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.vert");
+const LOCAL_SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.local.vert");
+const SHADOW_FRAGMENT_SHADER: MaterialShader = material_shader!("shadow.frag");
 const OVERLAY_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.vert.spv"));
 const OVERLAY_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay.frag.spv"));
@@ -240,13 +297,17 @@ const PUSH_CONSTANTS_SIZE: usize = size_of::<[u32; 4]>();
 const INSTANCE_STRIDE: usize = MESH_INSTANCE_VECTORS as usize * size_of::<[f32; 4]>();
 /// Число `vec4` в данных экземпляра.
 const MESH_INSTANCE_VECTORS: u32 = 4 + 3 + 4;
+/// Номер записи материала bindless-пути: `w` третьего столбца матрицы нормалей.
+const INSTANCE_MATERIAL_OFFSET: usize = 6 * size_of::<[f32; 4]>() + 3 * size_of::<f32>();
 /// Привязка данных экземпляров в mesh-пайплайнах (после текущих и прошлых вершин).
 const MESH_INSTANCE_BINDING: u32 = 2;
 /// Привязка данных экземпляров в shadow-пайплайнах.
 const SHADOW_INSTANCE_BINDING: u32 = 1;
+/// Привязка данных ветра в shadow-пайплайнах дерева.
+const SHADOW_TREE_BINDING: u32 = 2;
 const FRAME_UNIFORMS_SIZE: usize =
-    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 10 * size_of::<[f32; 4]>();
-const MATERIAL_UNIFORMS_SIZE: usize = 5 * size_of::<[f32; 4]>();
+    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 16 * size_of::<[f32; 4]>();
+const MATERIAL_UNIFORMS_SIZE: usize = 6 * size_of::<[f32; 4]>();
 const USER_MATERIAL_UNIFORMS_SIZE: usize = 16 * size_of::<[f32; 4]>();
 const LOCAL_LIGHT_GPU_SIZE: usize = 7 * size_of::<[f32; 4]>();
 const LOCAL_SHADOW_MATRIX_BUFFER_SIZE: usize = MAX_LOCAL_SHADOW_LAYERS * size_of::<[[f32; 4]; 4]>();
@@ -296,6 +357,8 @@ pub struct Renderer {
     skybox_pipeline: Option<vk::Pipeline>,
     shadow_pipeline: Option<vk::Pipeline>,
     local_shadow_pipeline: Option<vk::Pipeline>,
+    /// Шейдер деревьев; создаётся первым `create_tree_mesh`.
+    tree_pipelines: Option<TreePipelines>,
     cluster_pipeline: Option<vk::Pipeline>,
     cluster_pipeline_layout: Option<vk::PipelineLayout>,
     skin_set_layout: Option<vk::DescriptorSetLayout>,
@@ -312,6 +375,8 @@ pub struct Renderer {
     ao_pipelines: Option<AoPipelines>,
     /// Hi-Z и тест видимости для occlusion culling видов.
     occlusion_pipelines: Option<OcclusionPipelines>,
+    decals: decals::State,
+    ssr: ssr::State,
     fog_pipelines: Option<FogPipelines>,
     /// 3D-шум тумана; создаётся при первом кадре с объёмами.
     fog_noise: Option<DeviceImage>,
@@ -333,6 +398,8 @@ pub struct Renderer {
     screen_shader_layout: Option<ScreenShaderLayout>,
     overlay_pipeline_layout: Option<vk::PipelineLayout>,
     overlay_pipeline: Option<vk::Pipeline>,
+    /// Создаётся вместе с первой лентой.
+    ribbon_pipeline: Option<vk::Pipeline>,
     ui_pipeline_layout: Option<vk::PipelineLayout>,
     ui_pipeline: Option<vk::Pipeline>,
     /// UI игрового вида: тот же layout, формат цвета viewport target.
@@ -352,6 +419,8 @@ pub struct Renderer {
     indirect_instancing: bool,
     frame_set_layout: Option<vk::DescriptorSetLayout>,
     material_set_layout: Option<vk::DescriptorSetLayout>,
+    /// Общие таблицы материалов; `None` — у каждого материала свой набор дескрипторов.
+    bindless: Option<BindlessMaterials>,
     environment_set_layout: Option<vk::DescriptorSetLayout>,
     compute_set_layout: Option<vk::DescriptorSetLayout>,
     texture_set_layout: Option<vk::DescriptorSetLayout>,
@@ -374,6 +443,7 @@ pub struct Renderer {
     prefilter_pipeline: Option<vk::Pipeline>,
     brdf_image: Option<DeviceImage>,
     environments: Vec<Option<GpuEnvironment>>,
+    probes: ProbeCache,
     shadow_image: Option<DeviceImage>,
     shadow_layout: vk::ImageLayout,
     local_shadow_image: Option<DeviceImage>,
@@ -567,21 +637,22 @@ impl Renderer {
     fn environment_set_for(
         &self,
         environment: Option<FrameEnvironment>,
-    ) -> Result<(vk::DescriptorSet, bool), RenderError> {
+    ) -> Result<(vk::DescriptorSet, Option<vk::DescriptorSet>), RenderError> {
         let id = environment.map_or(EnvironmentId(0), |environment| environment.id);
         let set = self
             .environments
             .get(id.0)
             .and_then(Option::as_ref)
-            .map(|environment| environment.set)
             .ok_or_else(|| {
                 RenderError::InvalidEnvironment(
                     "EnvironmentId не принадлежит renderer или уже удалён".to_owned(),
                 )
             })?;
         Ok((
-            set,
-            environment.is_some_and(|environment| environment.skybox),
+            set.set,
+            environment
+                .is_some_and(|environment| environment.skybox)
+                .then_some(set.sky.set),
         ))
     }
 
@@ -614,11 +685,16 @@ impl Renderer {
 mod tests;
 
 #[cfg(test)]
+mod view_origin_tests;
+
+#[cfg(test)]
 mod fxaa_reference_tests;
 
 #[cfg(test)]
 mod transfer_tests;
 
+mod particle_mesh_gpu;
+mod ribbon;
 /// Deterministic CPU foliage reference.
 pub mod terrain_foliage;
 pub use terrain_foliage::Wind;

@@ -6,7 +6,7 @@
 //! throughout warmup and measurement, without collisions or rendering on the GPU.
 
 use engine_physics::{
-    BodyHandle, BodyKind, PhysicsSceneBinding, PhysicsSceneDesc, PhysicsSceneSync, Pose,
+    BodyHandle, BodyKind, ExactPose, PhysicsSceneBinding, PhysicsSceneDesc, PhysicsSceneSync, Pose,
 };
 use engine_scene::{RigidBodyKind, SceneDocument, World};
 use glam::{Quat, Vec3};
@@ -149,10 +149,11 @@ fn pose(name: &str, mut w: World, count: usize, it: usize) {
                         Vec3::new(i as f32 + d, 1., 0.),
                         Quat::from_rotation_y(0.2 + d * 0.5),
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                 )
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<(_, ExactPose)>>()
     });
     assert_eq!(count, inputs[0].len());
     timed(name, it, |i| {

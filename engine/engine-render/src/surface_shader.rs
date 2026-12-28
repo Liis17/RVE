@@ -3,11 +3,16 @@
 use std::fmt;
 
 use super::TextureColorSpace;
+use super::bindless_shader::{
+    bindless_capabilities, complete_non_uniform_spirv, lower_bindless_textures,
+};
 use naga::back::spv;
 use naga::front::glsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 const FRAGMENT_TEMPLATE: &str = include_str!("../shaders/mesh.frag");
+const BINDLESS_MATERIAL: &str = include_str!("../shaders/bindless_material.glsl");
+const BINDLESS_MARKER: &str = "// BINDLESS_MATERIAL_SHARED";
 const INSERTION_MARKER: &str = "// CUSTOM_SURFACE_INSERTION_POINT";
 
 /// Lighting model used by the common mesh lighting pass.
@@ -81,21 +86,36 @@ impl fmt::Display for ShaderCompileError {
 
 impl std::error::Error for ShaderCompileError {}
 
-/// Compiles a surface shader without a Vulkan device.
+/// Compiles a surface shader without a Vulkan device, for materials with their own descriptor set.
 pub fn compile_surface_shader(
     source: &SurfaceShaderSource,
 ) -> Result<CompiledSurfaceShader, ShaderCompileError> {
-    let (shader, user_start_line, user_end_line) = inject_surface_source(source)?;
-    let lighting_define = match source.lighting {
-        SurfaceLighting::Lit => None,
-        SurfaceLighting::Unlit => Some(("UNLIT", "1")),
-    };
+    compile_surface_shader_for(source, false)
+}
+
+/// `bindless` selects how the shader reads its material: from the shared arrays or from a set of
+/// its own. The user code is the same.
+pub(crate) fn compile_surface_shader_for(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+) -> Result<CompiledSurfaceShader, ShaderCompileError> {
+    compile_surface_variant(source, bindless, false)
+}
+
+pub(crate) fn compile_surface_variant(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+    mrt: bool,
+) -> Result<CompiledSurfaceShader, ShaderCompileError> {
+    let (shader, user_start_line, user_end_line, lighting_define) =
+        surface_template(source, bindless, mrt, false)?;
     let opaque = compile_variant(
         &shader,
         user_start_line,
         user_end_line,
         lighting_define,
         None,
+        bindless,
     )?;
     let mask = compile_variant(
         &shader,
@@ -103,6 +123,7 @@ pub fn compile_surface_shader(
         user_end_line,
         lighting_define,
         Some(("ALPHA_MASK", "1")),
+        bindless,
     )?;
     let blend = compile_variant(
         &shader,
@@ -110,6 +131,7 @@ pub fn compile_surface_shader(
         user_end_line,
         lighting_define,
         Some(("ALPHA_BLEND", "1")),
+        bindless,
     )?;
     Ok(CompiledSurfaceShader {
         opaque,
@@ -118,10 +140,55 @@ pub fn compile_surface_shader(
     })
 }
 
+pub(crate) fn compile_decal_surface(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+    mrt: bool,
+) -> Result<Vec<u32>, ShaderCompileError> {
+    let (shader, start, end, lighting) = surface_template(source, bindless, mrt, true)?;
+    compile_variant(&shader, start, end, lighting, None, bindless)
+}
+
+type SurfaceTemplate = (String, usize, usize, Option<(&'static str, &'static str)>);
+
+fn surface_template(
+    source: &SurfaceShaderSource,
+    bindless: bool,
+    mrt: bool,
+    decals: bool,
+) -> Result<SurfaceTemplate, ShaderCompileError> {
+    let template = if bindless {
+        FRAGMENT_TEMPLATE.replace(BINDLESS_MARKER, BINDLESS_MATERIAL)
+    } else {
+        FRAGMENT_TEMPLATE.to_owned()
+    };
+    let template = if mrt {
+        template.replacen("#version 450", "#version 450\n#define rve_ssr_mrt 1", 1)
+    } else {
+        template
+    };
+    let template = if decals {
+        template.replacen(
+            INSERTION_MARKER,
+            "// CUSTOM_SURFACE_INSERTION_POINT\n#define rve_decals 1",
+            1,
+        )
+    } else {
+        template
+    };
+    let (shader, user_start_line, user_end_line) = inject_surface_source(&template, source)?;
+    let lighting_define = match source.lighting {
+        SurfaceLighting::Lit => None,
+        SurfaceLighting::Unlit => Some(("UNLIT", "1")),
+    };
+    Ok((shader, user_start_line, user_end_line, lighting_define))
+}
+
 fn inject_surface_source(
+    template: &str,
     source: &SurfaceShaderSource,
 ) -> Result<(String, usize, usize), ShaderCompileError> {
-    let marker = FRAGMENT_TEMPLATE
+    let marker = template
         .find(INSERTION_MARKER)
         .ok_or_else(|| ShaderCompileError {
             line: None,
@@ -140,7 +207,7 @@ fn inject_surface_source(
                     });
                 }
                 helpers.push_str(&format!(
-                    "vec4 sample_{}(vec2 uv) {{ return texture(sampler2D(rve_user_texture{}, material_sampler), uv * rve_texture_scale({}), frame.render_params.z); }}\n",
+                    "vec4 sample_{}(vec2 uv) {{ return RVE_SAMPLE(RVE_USER_TEXTURE{}, uv * rve_texture_scale({}), frame.render_params.z); }}\n",
                     property.name, property.slot, property.slot
                 ));
             }
@@ -159,22 +226,22 @@ fn inject_surface_source(
                     SurfacePropertyKind::Texture => unreachable!(),
                 };
                 defines.push_str(&format!(
-                    "#define {} (rve_user.values[{}]{})\n",
+                    "#define {} (RVE_USER_VALUES[{}]{})\n",
                     property.name, property.slot, swizzle
                 ));
+                undefs.push_str(&format!("#undef {}\n", property.name));
             }
         }
-        undefs.push_str(&format!("#undef {}\n", property.name));
     }
-    let prefix = &FRAGMENT_TEMPLATE[..marker];
-    let suffix = &FRAGMENT_TEMPLATE[marker + INSERTION_MARKER.len()..];
+    let prefix = &template[..marker];
+    let suffix = &template[marker + INSERTION_MARKER.len()..];
     let user_start_line = prefix.matches('\n').count()
         + helpers.matches('\n').count()
         + defines.matches('\n').count()
         + 1;
     let user_end_line = user_start_line + source.code.lines().count().saturating_sub(1);
     let mut generated = String::with_capacity(
-        FRAGMENT_TEMPLATE.len() + helpers.len() + defines.len() + undefs.len() + source.code.len(),
+        template.len() + helpers.len() + defines.len() + undefs.len() + source.code.len(),
     );
     generated.push_str(prefix);
     generated.push_str(&helpers);
@@ -194,6 +261,7 @@ fn compile_variant(
     user_end_line: usize,
     lighting: Option<(&str, &str)>,
     alpha: Option<(&str, &str)>,
+    bindless: bool,
 ) -> Result<Vec<u32>, ShaderCompileError> {
     let mut options = glsl::Options::from(naga::ShaderStage::Fragment);
     options.defines.extend([
@@ -223,6 +291,11 @@ fn compile_variant(
             super::LOCAL_SHADOW_MAP_RESOLUTION.to_string(),
         ),
     ]);
+    if bindless {
+        options
+            .defines
+            .insert("BINDLESS".to_owned(), "1".to_owned());
+    }
     if let Some((name, value)) = lighting {
         options.defines.insert(name.to_owned(), value.to_owned());
     }
@@ -233,7 +306,7 @@ fn compile_variant(
             .insert("NO_SCREEN_AO".to_owned(), "1".to_owned());
     }
     let mut frontend = glsl::Frontend::default();
-    let module = frontend.parse(&options, source).map_err(|errors| {
+    let mut module = frontend.parse(&options, source).map_err(|errors| {
         let first = errors.errors.first();
         let location = first.and_then(|error| error.location(source));
         let line = location.and_then(|location| {
@@ -249,7 +322,16 @@ fn compile_variant(
             message: errors.emit_to_string(source),
         }
     })?;
-    let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
+    let capabilities = if bindless {
+        lower_bindless_textures(&mut module).map_err(|message| ShaderCompileError {
+            line: None,
+            message,
+        })?;
+        bindless_capabilities()
+    } else {
+        Capabilities::IMMEDIATES
+    };
+    let info = Validator::new(ValidationFlags::all(), capabilities)
         .validate(&module)
         .map_err(|error| ShaderCompileError {
             line: None,
@@ -259,9 +341,15 @@ fn compile_variant(
         flags: spv::Options::default().flags - spv::WriterFlags::ADJUST_COORDINATE_SPACE,
         ..spv::Options::default()
     };
-    spv::write_vec(&module, &info, &options, None).map_err(|error| ShaderCompileError {
-        line: None,
-        message: error.to_string(),
+    let words =
+        spv::write_vec(&module, &info, &options, None).map_err(|error| ShaderCompileError {
+            line: None,
+            message: error.to_string(),
+        })?;
+    Ok(if bindless {
+        complete_non_uniform_spirv(&words)
+    } else {
+        words
     })
 }
 
@@ -287,9 +375,20 @@ mod tests {
     fn template_shader_compiles_all_lighting_and_alpha_variants() {
         let code = "void surface(inout Surface s) { s.albedo *= tint; s.opacity *= clamp(1.0 - s.position.y * 0.1, 0.0, 1.0); s.normal = rve_perturb_normal(vec3(0.0, 0.0, 1.0)); }";
         for lighting in [SurfaceLighting::Lit, SurfaceLighting::Unlit] {
-            let variants = compile_surface_shader(&source(lighting, code)).unwrap();
-            for words in [&variants.opaque, &variants.mask, &variants.blend] {
-                assert_eq!(words.first(), Some(&0x0723_0203));
+            for bindless in [false, true] {
+                let mrt = compile_surface_variant(&source(lighting, code), bindless, true).unwrap();
+                let variants =
+                    compile_surface_shader_for(&source(lighting, code), bindless).unwrap();
+                for (use_mrt, base) in [(true, &mrt), (false, &variants)] {
+                    let projected =
+                        compile_decal_surface(&source(lighting, code), bindless, use_mrt).unwrap();
+                    assert_ne!(projected, base.opaque);
+                }
+                assert_ne!(mrt.opaque, variants.opaque);
+                assert_ne!(mrt.mask, variants.mask);
+                for words in [&variants.opaque, &variants.mask, &variants.blend] {
+                    assert_eq!(words.first(), Some(&0x0723_0203));
+                }
             }
         }
     }
@@ -316,7 +415,32 @@ mod tests {
                 fallback: SurfaceTextureFallback::White,
             },
         ];
-        compile_surface_shader(&source).unwrap();
+        for bindless in [false, true] {
+            compile_surface_shader_for(&source, bindless).unwrap();
+        }
+    }
+
+    #[test]
+    fn texture_named_ssr_mrt_keeps_the_template_outputs() {
+        let mut shader = source(
+            SurfaceLighting::Lit,
+            "void surface(inout Surface s) { s.albedo *= sample_SSR_MRT(s.uv).rgb; }",
+        );
+        shader.properties = vec![SurfaceProperty {
+            name: "SSR_MRT".to_owned(),
+            kind: SurfacePropertyKind::Texture,
+            slot: 0,
+            color_space: Some(TextureColorSpace::Srgb),
+            fallback: SurfaceTextureFallback::White,
+        }];
+        let (generated, ..) = inject_surface_source(FRAGMENT_TEMPLATE, &shader).unwrap();
+        assert!(!generated.contains("#undef SSR_MRT"));
+        for bindless in [false, true] {
+            let mrt = compile_surface_variant(&shader, bindless, true).unwrap();
+            let regular = compile_surface_shader_for(&shader, bindless).unwrap();
+            assert_ne!(mrt.opaque, regular.opaque);
+            assert_ne!(mrt.mask, regular.mask);
+        }
     }
 
     #[test]
@@ -332,16 +456,23 @@ mod tests {
             color_space: Some(TextureColorSpace::Linear),
             fallback: SurfaceTextureFallback::White,
         }];
-        compile_surface_shader(&shader).unwrap();
+        for bindless in [false, true] {
+            compile_surface_shader_for(&shader, bindless).unwrap();
+        }
     }
 
     #[test]
     fn syntax_error_reports_user_source_line() {
-        let error = compile_surface_shader(&source(
-            SurfaceLighting::Lit,
-            "void surface(inout Surface s) {\n  s.albedo = vec3(;\n}",
-        ))
-        .unwrap_err();
-        assert_eq!(error.line, Some(2));
+        for bindless in [false, true] {
+            let error = compile_surface_shader_for(
+                &source(
+                    SurfaceLighting::Lit,
+                    "void surface(inout Surface s) {\n  s.albedo = vec3(;\n}",
+                ),
+                bindless,
+            )
+            .unwrap_err();
+            assert_eq!(error.line, Some(2));
+        }
     }
 }

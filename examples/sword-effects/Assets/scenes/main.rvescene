@@ -1,0 +1,734 @@
+[[assets]]
+path = "/models/block.gltf"
+
+[[assets]]
+path = "/models/keystone.gltf"
+
+[[assets]]
+path = "/models/blade.gltf"
+
+[[assets]]
+path = "/models/rubble.gltf"
+
+[[assets]]
+path = "/models/floor.gltf"
+
+[[assets]]
+path = "/materials/stone.rvemat"
+
+[[assets]]
+path = "/materials/dark.rvemat"
+
+[[assets]]
+path = "/materials/bronze.rvemat"
+
+[[assets]]
+path = "/materials/steel.rvemat"
+
+[[assets]]
+path = "/materials/cloth.rvemat"
+
+[[assets]]
+path = "/materials/glow.rvemat"
+
+[[assets]]
+path = "/materials/floor.rvemat"
+
+[[assets]]
+path = "/materials/debris.rvemat"
+
+[[assets]]
+path = "/materials/backdrop.rvemat"
+
+[[assets]]
+path = "/materials/groove.rvemat"
+
+[[assets]]
+path = "/materials/arc.rvemat"
+
+[[assets]]
+path = "/cameras/default.camerasettings"
+
+[[assets]]
+path = "/cameras/default.postprocess"
+
+[[assets]]
+path = "/scripts/scenario.lua"
+
+[[assets]]
+path = "/prefabs/crack.rveprefab"
+max_instances = 2
+
+[[objects]]
+id = "camera"
+[objects.transform]
+position = [3.6, 3.0, 7.4]
+[objects.camera]
+active = true
+settings = "/cameras/default.camerasettings"
+post_process = "/cameras/default.postprocess"
+
+[[objects]]
+id = "sun"
+[objects.transform]
+rotation = [-42.0, -58.0, 0.0]
+[objects.directional_light]
+color = [2.6, 2.35, 2.0]
+ambient = [0.1, 0.12, 0.16]
+shadows = true
+shadow_distance = 40.0
+shadow_cascades = 4
+
+[[objects]]
+id = "sky"
+[objects.environment]
+intensity = 0.55
+[objects.environment.procedural]
+zenith_color = [0.16, 0.3, 0.55]
+horizon_color = [0.72, 0.78, 0.84]
+ground_color = [0.3, 0.3, 0.3]
+sun_size_deg = 1.5
+sun_intensity = 4.0
+
+# The only script: it poses everything below and drives the effects.
+[[objects]]
+id = "director"
+[[objects.lite_scripts]]
+path = "/scripts/scenario.lua"
+
+[[objects]]
+id = "path"
+[objects.spline]
+kind = "catmull_rom"
+[[objects.spline.points]]
+position = [-4.4, 0.0, -1.0]
+[[objects.spline.points]]
+position = [-2.7, 0.0, 0.7]
+[[objects.spline.points]]
+position = [-0.8, 0.0, -0.6]
+[[objects.spline.points]]
+position = [1.0, 0.0, 0.0]
+[[objects.spline.points]]
+position = [2.8, 0.0, 0.0]
+
+# Layer 2 is "Floor": rays, the groove and the crack use only this object.
+[[objects]]
+id = "floor"
+layer = 2
+static = true
+[objects.transform]
+position = [3.0, 0.0, 0.0]
+[objects.mesh_renderer]
+model = "/models/floor.gltf"
+materials = ["/materials/floor.rvemat"]
+[objects.collider]
+half_extents = [24.0, 0.2, 16.0]
+offset = [0.0, -0.2, 0.0]
+
+# Effects.
+[[objects]]
+id = "groove"
+[objects.trail_renderer]
+material = "/materials/groove.rvemat"
+width = 0.12
+min_distance = 0.04
+max_points = 512
+lifetime = 5.0
+fade_time = 1.5
+tile_length = 1.0
+
+[[objects]]
+id = "crumbs"
+[objects.mesh_renderer]
+model = "/models/rubble.gltf"
+materials = ["/materials/debris.rvemat"]
+[objects.particle_emitter]
+render_mode = "mesh"
+casts_shadow = false
+capacity = 256
+rate = 60.0
+shape = { kind = "cone", angle = 0.9, radius = 0.05 }
+lifetime = [1.0, 1.8]
+speed = [0.8, 2.4]
+size = [0.025, 0.07]
+rotation = [0.0, 6.28]
+angular_velocity = [-12.0, 12.0]
+gravity = [0.0, -9.81, 0.0]
+size_over_life = [{ time = 0.0, size = 1.0 }, { time = 0.75, size = 1.0 }, { time = 1.0, size = 0.0 }]
+collision = { restitution = 0.25, friction = 0.4, thickness = 0.02 }
+
+[[objects]]
+id = "debris_line"
+[objects.mesh_renderer]
+model = "/models/rubble.gltf"
+materials = ["/materials/debris.rvemat"]
+[objects.particle_emitter]
+render_mode = "mesh"
+capacity = 256
+looping = false
+rate = 0.0
+shape = { kind = "segment", length = 2.6, angle = 0.5 }
+lifetime = [2.4, 3.3]
+speed = [1.8, 5.0]
+size = [0.08, 0.26]
+rotation = [0.0, 6.28]
+angular_velocity = [-9.0, 9.0]
+gravity = [0.0, -9.81, 0.0]
+size_over_life = [{ time = 0.0, size = 1.0 }, { time = 0.85, size = 1.0 }, { time = 1.0, size = 0.0 }]
+collision = { restitution = 0.2, friction = 0.5, thickness = 0.02 }
+
+[[objects]]
+id = "debris_front"
+[objects.mesh_renderer]
+model = "/models/rubble.gltf"
+materials = ["/materials/debris.rvemat"]
+[objects.particle_emitter]
+render_mode = "mesh"
+capacity = 256
+looping = false
+rate = 0.0
+shape = { kind = "cone", angle = 0.42, radius = 0.15 }
+lifetime = [2.4, 3.3]
+speed = [3.0, 7.0]
+size = [0.07, 0.22]
+rotation = [0.0, 6.28]
+angular_velocity = [-9.0, 9.0]
+gravity = [0.0, -9.81, 0.0]
+size_over_life = [{ time = 0.0, size = 1.0 }, { time = 0.85, size = 1.0 }, { time = 1.0, size = 0.0 }]
+collision = { restitution = 0.2, friction = 0.5, thickness = 0.02 }
+
+# Stone sentinel. Limbs are children of the root and are stretched between joints by the script.
+[[objects]]
+id = "hero"
+
+[[objects]]
+id = "torso"
+parent = "hero"
+[objects.transform]
+position = [0.0, 0.9, 0.0]
+
+[[objects]]
+id = "hips"
+parent = "torso"
+[objects.transform]
+position = [0.0, -0.06, 0.0]
+scale = [0.5, 0.22, 0.38]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "waist"
+parent = "torso"
+[objects.transform]
+position = [0.0, 0.14, 0.0]
+scale = [0.42, 0.3, 0.32]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/dark.rvemat"]
+
+[[objects]]
+id = "chest"
+parent = "torso"
+[objects.transform]
+position = [0.0, 0.5, 0.0]
+scale = [0.9, 0.6, 0.52]
+[objects.mesh_renderer]
+model = "/models/keystone.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "core"
+parent = "torso"
+[objects.transform]
+position = [0.0, 0.52, 0.27]
+rotation = [0.0, 0.0, 45.0]
+scale = [0.15, 0.15, 0.08]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/glow.rvemat"]
+
+[[objects]]
+id = "collar"
+parent = "torso"
+[objects.transform]
+position = [0.0, 0.82, 0.0]
+scale = [0.56, 0.1, 0.44]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "shoulder_right"
+parent = "torso"
+[objects.transform]
+position = [-0.6, 0.74, 0.0]
+rotation = [0.0, 0.0, 14.0]
+scale = [0.48, 0.26, 0.56]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "shoulder_right_top"
+parent = "torso"
+[objects.transform]
+position = [-0.62, 0.92, 0.0]
+rotation = [0.0, 0.0, 14.0]
+scale = [0.36, 0.16, 0.42]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "shoulder_left"
+parent = "torso"
+[objects.transform]
+position = [0.56, 0.72, 0.0]
+rotation = [0.0, 0.0, -12.0]
+scale = [0.34, 0.22, 0.42]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/stone.rvemat"]
+
+# Broken arch carried on the back: the silhouette of the sentinel.
+[[objects]]
+id = "arch_1"
+parent = "torso"
+[objects.transform]
+position = [0.634, 0.949, -0.36]
+rotation = [0.0, 0.0, -82.0]
+scale = [0.31, 0.22, 0.24]
+[objects.mesh_renderer]
+model = "/models/keystone.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "arch_2"
+parent = "torso"
+[objects.transform]
+position = [0.504, 1.254, -0.36]
+rotation = [0.0, 0.0, -52.0]
+scale = [0.2945, 0.209, 0.228]
+[objects.mesh_renderer]
+model = "/models/keystone.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "arch_3"
+parent = "torso"
+[objects.transform]
+position = [0.24, 1.453, -0.36]
+rotation = [0.0, 0.0, -22.0]
+scale = [0.2635, 0.187, 0.204]
+[objects.mesh_renderer]
+model = "/models/keystone.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "arch_4"
+parent = "torso"
+[objects.transform]
+position = [-0.089, 1.494, -0.36]
+rotation = [0.0, 0.0, 8.0]
+scale = [0.217, 0.154, 0.168]
+[objects.mesh_renderer]
+model = "/models/keystone.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "head"
+parent = "torso"
+[objects.transform]
+position = [0.0, 0.88, 0.08]
+
+[[objects]]
+id = "skull"
+parent = "head"
+[objects.transform]
+position = [0.0, 0.18, 0.0]
+scale = [0.34, 0.36, 0.38]
+[objects.mesh_renderer]
+model = "/models/keystone.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "brow"
+parent = "head"
+[objects.transform]
+position = [0.0, 0.32, 0.03]
+scale = [0.42, 0.1, 0.42]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "visor"
+parent = "head"
+[objects.transform]
+position = [0.0, 0.21, 0.18]
+scale = [0.27, 0.05, 0.06]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/glow.rvemat"]
+
+[[objects]]
+id = "crest"
+parent = "head"
+[objects.transform]
+position = [0.0, 0.46, -0.06]
+rotation = [-18.0, 0.0, 0.0]
+scale = [0.07, 0.26, 0.36]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "cloak"
+parent = "torso"
+[objects.transform]
+position = [0.0, 0.02, -0.2]
+
+[[objects]]
+id = "cloak_cloth"
+parent = "cloak"
+[objects.transform]
+position = [0.0, -0.34, 0.0]
+scale = [0.44, 0.72, 0.04]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/cloth.rvemat"]
+
+[[objects]]
+id = "apron"
+parent = "torso"
+[objects.transform]
+position = [0.0, -0.02, 0.2]
+
+[[objects]]
+id = "apron_cloth"
+parent = "apron"
+[objects.transform]
+position = [0.0, -0.24, 0.0]
+scale = [0.26, 0.5, 0.04]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/cloth.rvemat"]
+
+[[objects]]
+id = "arm_upper_right"
+parent = "hero"
+[objects.transform]
+scale = [0.2, 0.2, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/dark.rvemat"]
+
+[[objects]]
+id = "arm_lower_right"
+parent = "hero"
+[objects.transform]
+scale = [0.27, 0.27, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "leg_upper_right"
+parent = "hero"
+[objects.transform]
+scale = [0.25, 0.25, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/dark.rvemat"]
+
+[[objects]]
+id = "leg_lower_right"
+parent = "hero"
+[objects.transform]
+scale = [0.3, 0.3, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "foot_right"
+parent = "hero"
+[objects.transform]
+scale = [0.3, 0.16, 0.46]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "arm_upper_left"
+parent = "hero"
+[objects.transform]
+scale = [0.2, 0.2, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/dark.rvemat"]
+
+[[objects]]
+id = "arm_lower_left"
+parent = "hero"
+[objects.transform]
+scale = [0.27, 0.27, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "leg_upper_left"
+parent = "hero"
+[objects.transform]
+scale = [0.25, 0.25, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/dark.rvemat"]
+
+[[objects]]
+id = "leg_lower_left"
+parent = "hero"
+[objects.transform]
+scale = [0.3, 0.3, 0.45]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/stone.rvemat"]
+
+[[objects]]
+id = "foot_left"
+parent = "hero"
+[objects.transform]
+scale = [0.3, 0.16, 0.46]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "hand_left"
+parent = "hero"
+[objects.transform]
+scale = [0.19, 0.2, 0.2]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+# The pivot is the right hand. The blade points along its +Z and the tip is 1.95 m away.
+[[objects]]
+id = "sword_pivot"
+parent = "hero"
+[objects.transform]
+position = [0.0, 1.0, 0.4]
+
+[[objects]]
+id = "hand_right"
+parent = "sword_pivot"
+[objects.transform]
+position = [0.0, 0.0, 0.0]
+scale = [0.19, 0.2, 0.2]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "grip"
+parent = "sword_pivot"
+[objects.transform]
+position = [0.0, 0.0, -0.14]
+scale = [0.07, 0.08, 0.62]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/dark.rvemat"]
+
+[[objects]]
+id = "pommel"
+parent = "sword_pivot"
+[objects.transform]
+position = [0.0, 0.0, -0.48]
+scale = [0.14, 0.16, 0.14]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "guard"
+parent = "sword_pivot"
+[objects.transform]
+position = [0.0, 0.0, 0.2]
+scale = [0.12, 0.56, 0.1]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "blade"
+parent = "sword_pivot"
+[objects.transform]
+position = [0.0, 0.0, 0.22]
+scale = [1.7, 1.7, 1.73]
+[objects.mesh_renderer]
+model = "/models/blade.gltf"
+materials = ["/materials/steel.rvemat"]
+
+[[objects]]
+id = "blade_seam"
+parent = "sword_pivot"
+[objects.transform]
+position = [0.0, 0.0, 0.8]
+scale = [0.07, 0.025, 0.9]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/glow.rvemat"]
+
+[[objects]]
+id = "sword_tip"
+parent = "sword_pivot"
+[objects.transform]
+position = [0.0, 0.0, 1.95]
+
+[[objects]]
+id = "arc"
+parent = "sword_pivot"
+[objects.trail_renderer]
+source = "blade"
+material = "/materials/arc.rvemat"
+blade_start = [0.0, 0.0, 0.5]
+blade_end = [0.0, 0.0, 1.95]
+emitting = false
+lifetime = 0.2
+fade_time = 0.16
+min_distance = 0.02
+break_distance = 10.0
+tile_length = 0.0
+
+# Scale props. They have no colliders and stay out of the way of the debris.
+[[objects]]
+id = "pylon_1"
+static = true
+[objects.transform]
+position = [-6.0, 1.6, -6.5]
+scale = [1.2, 3.2, 1.2]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/backdrop.rvemat"]
+
+[[objects]]
+id = "pylon_2"
+static = true
+[objects.transform]
+position = [-1.0, 1.1, -8.0]
+scale = [1.6, 2.2, 1.6]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/backdrop.rvemat"]
+
+[[objects]]
+id = "pylon_3"
+static = true
+[objects.transform]
+position = [4.5, 2.2, -9.0]
+scale = [1.6, 4.4, 1.6]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/backdrop.rvemat"]
+
+[[objects]]
+id = "pylon_4"
+static = true
+[objects.transform]
+position = [10.5, 1.5, -6.5]
+scale = [1.2, 3.0, 1.2]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/backdrop.rvemat"]
+
+[[objects]]
+id = "lintel"
+static = true
+[objects.transform]
+position = [1.75, 4.6, -9.0]
+scale = [8.0, 0.8, 1.4]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/backdrop.rvemat"]
+
+[[objects]]
+id = "pylon_5"
+static = true
+[objects.transform]
+position = [-1.0, 3.2, -9.0]
+scale = [1.6, 2.4, 1.4]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/backdrop.rvemat"]
+
+[[objects]]
+id = "wall"
+static = true
+[objects.transform]
+position = [3.0, 0.6, -13.0]
+scale = [46.0, 1.2, 1.0]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/backdrop.rvemat"]
+
+[[objects]]
+id = "band_1"
+static = true
+[objects.transform]
+position = [-6.0, 2.3, -6.5]
+scale = [1.26, 0.3, 1.26]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/cloth.rvemat"]
+
+[[objects]]
+id = "band_4"
+static = true
+[objects.transform]
+position = [10.5, 2.3, -6.5]
+scale = [1.26, 0.3, 1.26]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/cloth.rvemat"]
+
+[[objects]]
+id = "plate_1"
+static = true
+[objects.transform]
+position = [-3.0, 0.0, -4.6]
+scale = [1.6, 0.04, 0.5]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "plate_2"
+static = true
+[objects.transform]
+position = [1.0, 0.0, -4.6]
+scale = [1.6, 0.04, 0.5]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/cloth.rvemat"]
+
+[[objects]]
+id = "plate_3"
+static = true
+[objects.transform]
+position = [5.0, 0.0, -4.6]
+scale = [1.6, 0.04, 0.5]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/bronze.rvemat"]
+
+[[objects]]
+id = "plate_4"
+static = true
+[objects.transform]
+position = [9.0, 0.0, -4.6]
+scale = [1.6, 0.04, 0.5]
+[objects.mesh_renderer]
+model = "/models/block.gltf"
+materials = ["/materials/cloth.rvemat"]

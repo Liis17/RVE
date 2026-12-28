@@ -584,4 +584,20 @@ impl Context<'_> {
         // SAFETY: the position points to a live value for this synchronous callback.
         audio_status(unsafe { callback(self.host.call_ctx(), voice, &position) })
     }
+
+    pub fn set_voice_position64(
+        &mut self,
+        voice: u64,
+        position: [f64; 3],
+    ) -> Result<(), AudioError> {
+        if !position.iter().all(|axis| axis.is_finite()) {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self
+            .host
+            .audio_set_voice_position64
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: the position points to a live value for this synchronous callback.
+        audio_status(unsafe { callback(self.host.call_ctx(), voice, &position) })
+    }
 }

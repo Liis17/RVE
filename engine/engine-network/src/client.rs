@@ -246,7 +246,7 @@ impl Client {
             let datagram = match hs.stage {
                 Stage::Hello => {
                     // Диагностический Hello версии 2 шлётся только после того, как первый Hello
-                    // остался без ответа, и v3-попытку не прерывает.
+                    // остался без ответа, и v4-попытку не прерывает.
                     if hs.sent_at.is_some() {
                         out.datagrams
                             .push((self.settings.server, hello_v2_datagram(&hs.hello)));
@@ -319,7 +319,7 @@ impl Client {
                     "сервер использует версию протокола {version}, клиент {WIRE_VERSION}"
                 ));
             }
-            // Отказ версии 3 на диагностический пробник означает, что сервер того же протокола:
+            // Отказ версии 4 на диагностический пробник означает, что сервер того же протокола:
             // причиной таймаута он быть не может.
             Kind::Reject if reject_server_version(body) != Some(WIRE_VERSION) => {
                 hs.diagnosis = Some(parse_reject(body));
@@ -419,7 +419,7 @@ fn on_cookie(hs: &mut Handshake, body: &[u8], now: Instant) -> Option<Vec<u8>> {
     hs.cookie.copy_from_slice(body);
     hs.stage = Stage::Confirm;
     hs.sent_at = Some(now);
-    // Настоящий ответ версии 3 снимает диагностику версии 2: причина таймаута должна относиться
+    // Настоящий ответ версии 4 снимает диагностику версии 2: причина таймаута должна относиться
     // к текущему рукопожатию.
     hs.diagnosis = None;
     Some(confirm_datagram(&hs.cookie, &hs.hello))
@@ -615,7 +615,7 @@ mod tests {
         assert!(matches!(&client.state, State::Handshake(_)));
     }
 
-    /// Клиент v2 против v3 и наоборот: сервер версии 2 отвечает Cookie на диагностический Hello.
+    /// Клиент v2 против v4 и наоборот: сервер версии 2 отвечает Cookie на диагностический Hello.
     /// Confirm на него не уходит, а причина показывается по таймауту.
     #[test]
     fn v2_server_is_named_as_the_timeout_reason_without_confirm() {
@@ -645,15 +645,15 @@ mod tests {
             out.events,
             vec![NetworkEvent::Disconnected {
                 peer: SERVER_PEER_ID,
-                reason: "сервер использует версию протокола 2, клиент 3".into()
+                reason: "сервер использует версию протокола 2, клиент 4".into()
             }]
         );
     }
 
-    /// Диагностический ответ до валидного v3-ответа не срывает подключение: v3 Cookie всё ещё
+    /// Диагностический ответ до валидного v4-ответа не срывает подключение: v4 Cookie всё ещё
     /// продвигает рукопожатие к Confirm.
     #[test]
-    fn diagnostic_reply_does_not_break_the_v3_cookie_path() {
+    fn diagnostic_reply_does_not_break_the_v4_cookie_path() {
         use crate::handshake::cookie_datagram;
 
         let server = SocketAddr::from(([127, 0, 0, 1], 7777));
@@ -669,7 +669,7 @@ mod tests {
         client.handle_datagram(server, &v2_cookie, now);
 
         let out = client.handle_datagram(server, &cookie_datagram(&[0u8; COOKIE_BODY]), now);
-        assert_eq!(out.datagrams.len(), 1, "Confirm v3 отправлен");
+        assert_eq!(out.datagrams.len(), 1, "Confirm v4 отправлен");
         assert_eq!(out.datagrams[0].1.len(), crate::packet::MAX_DATAGRAM);
         assert_eq!(
             Header::decode(&out.datagrams[0].1).map(|h| h.kind),
@@ -681,8 +681,8 @@ mod tests {
         ));
     }
 
-    /// Первый Hello уходит только версией 3. Диагностический Hello версии 2 добавляется на повторе,
-    /// когда ответа на первый нет, и версию 3 не заменяет.
+    /// Первый Hello уходит только версией 4. Диагностический Hello версии 2 добавляется на повторе,
+    /// когда ответа на первый нет, и версию 4 не заменяет.
     #[test]
     fn hello_resends_include_the_v2_diagnostic_probe() {
         let server = SocketAddr::from(([127, 0, 0, 1], 7777));
@@ -697,18 +697,18 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(versions_of(&client.update(now)), vec![3]);
+        assert_eq!(versions_of(&client.update(now)), vec![WIRE_VERSION]);
         assert_eq!(
             versions_of(&client.update(now + HANDSHAKE_RESEND)),
-            vec![2, 3],
-            "проба и повтор версии 3"
+            vec![2, WIRE_VERSION],
+            "проба и повтор версии 4"
         );
     }
 
-    /// Диагностика версии 2 не переживает настоящий Cookie версии 3: причина таймаута относится
+    /// Диагностика версии 2 не переживает настоящий Cookie версии 4: причина таймаута относится
     /// к текущему рукопожатию.
     #[test]
-    fn v3_cookie_clears_the_v2_diagnosis() {
+    fn v4_cookie_clears_the_v2_diagnosis() {
         use crate::handshake::cookie_datagram;
 
         let server = SocketAddr::from(([127, 0, 0, 1], 7777));
@@ -720,7 +720,7 @@ mod tests {
             conn_id: 0,
         }
         .encode_as(2, &mut v2_reject);
-        let text = "версия сетевого протокола не совпадает: сервер 3, клиент 2";
+        let text = "версия сетевого протокола не совпадает: сервер 4, клиент 2";
         v2_reject.push(text.len() as u8);
         v2_reject.extend_from_slice(text.as_bytes());
         client.handle_datagram(server, &v2_reject, now);
@@ -748,14 +748,14 @@ mod tests {
             panic!("клиент должен быть в рукопожатии");
         };
         hs.stage = Stage::Confirm;
-        let v3_accept = accept_datagram(7, &[9; 32], &[8; 32], &[1; 64]);
+        let v4_accept = accept_datagram(7, &[9; 32], &[8; 32], &[1; 64]);
         let mut v2_accept = Vec::new();
         Header {
             kind: Kind::Accept,
             conn_id: 7,
         }
         .encode_as(2, &mut v2_accept);
-        v2_accept.extend_from_slice(&v3_accept[HEADER_LEN..]);
+        v2_accept.extend_from_slice(&v4_accept[HEADER_LEN..]);
         let out = client.handle_datagram(server, &v2_accept, now);
         assert!(out.datagrams.is_empty() && out.events.is_empty());
         assert!(matches!(
@@ -787,28 +787,29 @@ mod tests {
 
     /// Неподписанный отказ на раннем этапе запоминается и показывается, когда рукопожатие истекает.
     #[test]
-    fn early_plain_reject_becomes_the_timeout_reason() {
+    fn v3_server_reject_to_a_v4_hello_becomes_the_timeout_reason() {
         use crate::handshake::reject_datagram;
 
         let server = SocketAddr::from(([127, 0, 0, 1], 7777));
         let now = Instant::now();
         let mut client = Client::new(config(Some([3; 32]), false), now).unwrap();
-        let out = client.handle_datagram(server, &reject_datagram("протокол не совпадает"), now);
+        let reason = "версия сетевого протокола не совпадает: сервер 3, клиент 4";
+        let out = client.handle_datagram(server, &reject_datagram(reason), now);
         assert!(out.events.is_empty(), "обрыв откладывается до таймаута");
         let out = client.update(now + HANDSHAKE_TIMEOUT);
         assert_eq!(
             out.events,
             vec![NetworkEvent::Disconnected {
                 peer: SERVER_PEER_ID,
-                reason: "протокол не совпадает".into()
+                reason: reason.into()
             }]
         );
     }
 
-    /// Отказ v3-сервера на диагностический пробник версии 2 не становится причиной таймаута:
+    /// Отказ v4-сервера на диагностический пробник версии 2 не становится причиной таймаута:
     /// он означает, что сервер того же протокола, а Cookie просто потерян.
     #[test]
-    fn v3_server_reject_to_the_v2_probe_is_not_a_timeout_reason() {
+    fn v4_server_reject_to_the_v2_probe_is_not_a_timeout_reason() {
         use crate::handshake::foreign_reject_datagram;
 
         let server = SocketAddr::from(([127, 0, 0, 1], 7777));
@@ -817,7 +818,7 @@ mod tests {
         client.update(now);
         let reject = foreign_reject_datagram(
             2,
-            "версия сетевого протокола не совпадает: сервер 3, клиент 2",
+            "версия сетевого протокола не совпадает: сервер 4, клиент 2",
         );
         let out = client.handle_datagram(server, &reject, now);
         assert!(out.events.is_empty() && out.datagrams.is_empty());
@@ -860,7 +861,7 @@ mod tests {
             out.events,
             vec![NetworkEvent::Disconnected {
                 peer: SERVER_PEER_ID,
-                reason: "сервер использует версию протокола 2, клиент 3".into()
+                reason: "сервер использует версию протокола 2, клиент 4".into()
             }]
         );
     }

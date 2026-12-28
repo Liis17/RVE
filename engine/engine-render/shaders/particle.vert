@@ -53,7 +53,7 @@ layout(set = 1, binding = 2, std430) readonly buffer SortBuffer {
     uvec2 keys[];
 } sort_buffer;
 
-// Совпадает с VertexPushGpu в particles.rs (32 байта): диапазон слотов, порядок и размер кадра.
+// Совпадает с VertexPushGpu в particles.rs (48 байт): диапазон слотов, порядок и размер кадра.
 layout(push_constant) uniform VertexPush {
     uint draw_first;
     uint capacity;
@@ -63,6 +63,8 @@ layout(push_constant) uniform VertexPush {
     float render_height;
     uint padding0;
     uint padding1;
+    // Сдвиг базы эмиттера в координаты вида.
+    vec4 view_offset;
 } push;
 
 layout(location = 0) out vec2 out_atlas_uv;
@@ -151,7 +153,7 @@ void main() {
     vec3 right = vec3(frame.view[0][0], frame.view[1][0], frame.view[2][0]);
     vec3 up = vec3(frame.view[0][1], frame.view[1][1], frame.view[2][1]);
     float half_size = particle.params.x * sample_size(life) * 0.5;
-    vec3 world = particle.position_age.xyz + (right * rotated.x + up * rotated.y) * half_size;
+    vec3 world = particle.position_age.xyz + push.view_offset.xyz + (right * rotated.x + up * rotated.y) * half_size;
     vec4 clip = frame.view_projection * vec4(world, 1.0);
     clip.xy += frame.render_params.xy * clip.w;
     gl_Position = clip;

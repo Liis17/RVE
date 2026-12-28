@@ -35,6 +35,7 @@ pub struct PostProcess {
     pub chromatic_aberration: ChromaticAberration,
     pub film_grain: FilmGrain,
     pub depth_of_field: DepthOfField,
+    pub ssr: Ssr,
     pub motion_blur: MotionBlur,
 }
 
@@ -51,14 +52,50 @@ impl Default for PostProcess {
             chromatic_aberration: ChromaticAberration::default(),
             film_grain: FilmGrain::default(),
             depth_of_field: DepthOfField::default(),
+            ssr: Ssr::default(),
             motion_blur: MotionBlur::default(),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ssr {
+    pub enabled: bool,
+    pub max_distance: f32,
+    pub thickness: f32,
+    pub max_steps: u32,
+    pub roughness_cutoff: f32,
+}
+
+impl Default for Ssr {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_distance: 50.,
+            thickness: 0.1,
+            max_steps: 64,
+            roughness_cutoff: 0.6,
+        }
+    }
+}
+
 impl PostProcess {
+    /// Запрос камеры. Наличие ресурсов проверяется отдельно при планировании вида.
+    pub fn ssr_requested(&self, view: DebugView) -> bool {
+        self.ssr.enabled && view == DebugView::Lit
+    }
+
     /// Проверяет диапазоны всех параметров; сообщение годится для `RenderError::InvalidConfig`.
     pub fn validate(&self) -> Result<(), &'static str> {
+        let ssr = self.ssr;
+        if !positive(ssr.max_distance)
+            || !positive(ssr.thickness)
+            || !(1..=256).contains(&ssr.max_steps)
+            || !positive(ssr.roughness_cutoff)
+            || ssr.roughness_cutoff > 1.
+        {
+            return Err("недопустимые параметры SSR");
+        }
         let exposure = self.exposure;
         if !in_range(exposure.ev, -16.0, 16.0) {
             return Err("exposure_ev должен быть конечным и находиться в [-16, 16]");
@@ -417,6 +454,7 @@ pub struct PostPlan {
     pub opaque_depth_compare: DepthCompare,
     pub depth_prepass: bool,
     pub ambient_occlusion: bool,
+    pub ssr: bool,
     pub motion_blur: bool,
     pub depth_of_field: bool,
     pub auto_exposure: bool,
@@ -434,6 +472,7 @@ impl PostPlan {
         opaque_depth_compare: DepthCompare::Less,
         depth_prepass: false,
         ambient_occlusion: false,
+        ssr: false,
         motion_blur: false,
         depth_of_field: false,
         auto_exposure: false,
@@ -483,6 +522,8 @@ pub fn plan(
         },
         depth_prepass: ambient_occlusion,
         ambient_occlusion,
+        // До появления GPU-ресурсов запрос камеры не запускает проход.
+        ssr: false,
         motion_blur: lit && motion.enabled && motion.max_blur_px > 0.0,
         depth_of_field: lit && dof.enabled && dof.max_blur_px > 0.0,
         auto_exposure: lit && post.exposure.mode == ExposureMode::Auto,
@@ -848,6 +889,19 @@ mod tests {
         DebugView::ShadowCascades,
     ];
 
+    #[test]
+    fn ssr_request_needs_lit_and_does_not_schedule_an_unavailable_pass() {
+        let mut post = PostProcess::default();
+        post.ssr.enabled = true;
+        assert!(post.ssr_requested(DebugView::Lit));
+        assert!(!post.ssr_requested(DebugView::Normals));
+        assert_eq!(
+            build_plan(&post, DebugView::Lit, (32, 32), (32, 32)),
+            PostPlan::NONE
+        );
+        post.ssr.max_steps = 0;
+        assert!(post.validate().is_err());
+    }
     fn everything_enabled() -> PostProcess {
         let mut post = PostProcess::default();
         post.ambient_occlusion.enabled = true;

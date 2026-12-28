@@ -5,7 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct MotionHistory {
     pub(crate) active_camera: Option<ObjectHandle>,
-    pub(crate) previous_models: HashMap<ObjectHandle, [[f32; 4]; 4]>,
+    pub(crate) previous_models: HashMap<ObjectHandle, PlacedModel>,
 }
 
 impl MotionHistory {
@@ -13,11 +13,12 @@ impl MotionHistory {
         &self,
         object: ObjectHandle,
         camera_changed: bool,
+        origin: ViewOrigin,
     ) -> Option<[[f32; 4]; 4]> {
         if camera_changed {
             None
         } else {
-            self.previous_models.get(&object).copied()
+            self.previous_models.get(&object)?.in_view(origin)
         }
     }
 
@@ -27,7 +28,7 @@ impl MotionHistory {
             .is_some_and(|previous| previous != snapshot.active_camera);
         snapshot.reset_history = camera_changed;
         for (object, motion) in &snapshot.object_motion {
-            let previous_model = self.previous_model(*object, camera_changed);
+            let previous_model = self.previous_model(*object, camera_changed, snapshot.origin);
             for draw in &mut snapshot.draws[motion.draw_range.clone()] {
                 draw.previous_model = previous_model;
             }
@@ -37,7 +38,7 @@ impl MotionHistory {
     pub(crate) fn submitted(&mut self, snapshot: &FrameSnapshot) {
         self.previous_models.clear();
         for (object, motion) in &snapshot.object_motion {
-            self.previous_models.insert(*object, motion.model);
+            self.previous_models.insert(*object, motion.placed);
         }
         self.active_camera = Some(snapshot.active_camera);
     }
@@ -106,6 +107,141 @@ pub(crate) fn scene_color_lut(
     luts.get(path.strip_prefix('/').unwrap_or(path)).copied()
 }
 
+/// Входы запекания зондов на потоке скриптов: меши с уровнем детализации от центра каждого зонда.
+/// Собираются, только когда render thread собирается печь.
+#[derive(Default)]
+pub(crate) struct ProbeInputs {
+    decals: ProbeDecals,
+    /// Статические приёмники декалей кадра до отсечения игровой камерой; пусто без статических
+    /// декалей.
+    receivers: Vec<(ObjectHandle, u8)>,
+    /// Номер набора статических входов и номер, уже отправленный вместе с мешами.
+    revision: u64,
+    published: u64,
+    wanted: Arc<AtomicBool>,
+}
+
+impl ProbeInputs {
+    /// Меши для зондов кадра `scene`; `None` — запекание не ожидается.
+    pub(crate) fn collect(
+        &mut self,
+        scene: &engine_scene::SceneFrame,
+        world: &World,
+        gpu_scene: &GpuSceneTable,
+    ) -> Option<Vec<ProbeDraw>> {
+        self.receivers.clear();
+        if !scene.reflection_probes.is_empty() && scene.decals.iter().any(|decal| decal.is_static) {
+            self.receivers.extend(
+                scene
+                    .meshes
+                    .iter()
+                    .filter(|mesh| {
+                        world.is_static(mesh.object) == Some(true)
+                            && gpu_scene.by_object.contains_key(&mesh.object)
+                            && !gpu_scene.skin_instances.contains_key(&mesh.object)
+                    })
+                    .map(|mesh| (mesh.object, mesh.layer)),
+            );
+        }
+        if scene.reflection_probes.is_empty()
+            || !(self.wanted.load(Ordering::Acquire) || self.revision != self.published)
+        {
+            return None;
+        }
+        self.published = self.revision;
+        Some(probe_draws(scene, world, gpu_scene))
+    }
+
+    /// Отмечает изменение статических входов: меши для него уйдут со следующим снимком.
+    pub(crate) fn finish(&mut self, snapshot: &mut FrameSnapshot) {
+        if !snapshot.reflection_probes.is_empty() && self.decals.changed(snapshot, &self.receivers)
+        {
+            self.revision += 1;
+        }
+        snapshot.probe_revision = self.published;
+        snapshot.probe_wanted = Arc::clone(&self.wanted);
+    }
+}
+
+/// Статические меши сцены для каждого зонда. Уровень детализации выбирается от центра зонда, поэтому
+/// запечённая картина не зависит от того, где стоит камера игры.
+pub(crate) fn probe_draws(
+    scene: &engine_scene::SceneFrame,
+    world: &World,
+    gpu_scene: &GpuSceneTable,
+) -> Vec<ProbeDraw> {
+    let mut draws = Vec::new();
+    for probe in &scene.reflection_probes {
+        let origin = probe
+            .position
+            .exact()
+            .map_or(ViewOrigin::Absolute, ViewOrigin::around);
+        let Some(center) = probe.position.in_view(origin) else {
+            continue;
+        };
+        let eye = ViewEye {
+            origin,
+            position: Vec3::from_array(center),
+        };
+        let key = engine_scene_render::reflection_probe(probe).key;
+        let mut lod = LodSelector::default();
+        for instance in &scene.meshes {
+            if world.is_static(instance.object) != Some(true) {
+                continue;
+            }
+            let Some(levels) = gpu_scene.by_object.get(&instance.object) else {
+                continue;
+            };
+            let source = gpu_scene.material_sources.get(&instance.object);
+            let sphere = source.and_then(|model| model.sphere);
+            let Some((lod_level, meshes)) = selected_level(
+                &mut lod,
+                world,
+                instance.object,
+                sphere,
+                eye,
+                PROBE_FACE_FOV,
+                levels,
+            ) else {
+                continue;
+            };
+            let mesh_lod = source.map_or(0, |model| {
+                lod.select_embedded(
+                    world,
+                    instance.object,
+                    sphere,
+                    eye,
+                    PROBE_FACE_FOV,
+                    &model.lod_thresholds,
+                )
+            });
+            draws.extend(meshes.iter().map(|&(mesh, material)| ProbeDraw {
+                probe: key,
+                draw: DrawCommand {
+                    position: Some(instance.position),
+                    layer: instance.layer,
+                    is_static: true,
+                    wetness: instance.wetness,
+                    ripple_strength: instance.ripple_strength,
+                    mesh,
+                    material: Some(material),
+                    model: instance.model.to_cols_array_2d(),
+                    previous_model: None,
+                    mesh_lod,
+                    lod_level: lod_level.max(mesh_lod),
+                    casts_shadow: true,
+                    skin: None,
+                },
+            }));
+        }
+    }
+    draws
+}
+
+/// Угол грани куба зонда.
+const PROBE_FACE_FOV: f32 = std::f32::consts::FRAC_PI_2;
+
+/// Собирает снимок кадра, уже переведённого в координаты вида.
 pub(crate) fn make_snapshot(
     scene: engine_scene::SceneFrame,
     world: &World,
@@ -118,36 +254,70 @@ pub(crate) fn make_snapshot(
         scene.terrains.iter().map(|instance| {
             (
                 instance.path.as_str(),
-                instance.origin,
+                instance.position,
                 instance.casts_shadow,
+                instance.layer,
             )
         }),
         |path| gpu_scene.terrains.get(path).map(|(_, id)| *id),
-        |id, origin, casts_shadow| engine_render::TerrainFrame {
+        |id, origin, casts_shadow, layer| engine_render::TerrainFrame {
+            compressed_preview: false,
             id,
             origin,
             casts_shadow,
+            layer,
         },
     );
+    let mut leaf_collisions = terrains
+        .iter()
+        .any(|frame| gpu_scene.leaf_collision_terrains.contains(&frame.id));
     let mut draws = Vec::new();
     let mut joint_palettes = Vec::new();
     let camera_position = scene.camera.position;
+    let eye = ViewEye {
+        origin: scene.origin,
+        position: camera_position,
+    };
     let fov_narrow = scene.camera.fov_narrow;
     let mut object_motion = HashMap::new();
     for instance in scene.meshes {
         let Some(levels) = gpu_scene.by_object.get(&instance.object) else {
             continue;
         };
+        let source = gpu_scene.material_sources.get(&instance.object);
         let Some((lod_level, meshes)) = selected_level(
             lod,
             world,
             instance.object,
-            camera_position,
+            source.and_then(|model| model.sphere),
+            eye,
             fov_narrow,
             levels,
         ) else {
             continue;
         };
+        let mesh_lod = source.map_or(0, |m| {
+            lod.select_embedded(
+                world,
+                instance.object,
+                m.sphere,
+                eye,
+                fov_narrow,
+                &m.lod_thresholds,
+            )
+        });
+        if !leaf_collisions
+            && source.is_some_and(|model| {
+                model
+                    .leaf_collision_levels
+                    .contains(&usize::from(lod_level))
+            })
+        {
+            leaf_collisions = engine_scene_render::leaves::in_range(
+                camera_position,
+                instance.model.w_axis.truncate(),
+            );
+        }
         let model = instance.model.to_cols_array_2d();
         let draw_start = draws.len();
         // Анимируемый объект рисуется экземплярами skinning выбранного уровня, пока у моста есть
@@ -170,13 +340,17 @@ pub(crate) fn make_snapshot(
                     .map(|&instance| SkinBinding { instance, palette })
             });
             draws.push(DrawCommand {
+                position: Some(instance.position),
+                layer: instance.layer,
+                is_static: world.is_static(instance.object).unwrap_or(false),
                 wetness: instance.wetness,
                 ripple_strength: instance.ripple_strength,
                 mesh: *mesh,
                 material: Some(*material),
                 model,
                 previous_model: None,
-                lod_level,
+                mesh_lod,
+                lod_level: lod_level.max(mesh_lod),
                 casts_shadow: true,
                 skin,
             });
@@ -185,7 +359,10 @@ pub(crate) fn make_snapshot(
             object_motion.insert(
                 instance.object,
                 ObjectMotion {
-                    model,
+                    placed: PlacedModel {
+                        position: instance.position,
+                        model,
+                    },
                     draw_range: draw_start..draws.len(),
                 },
             );
@@ -198,8 +375,13 @@ pub(crate) fn make_snapshot(
         .iter()
         .map(|instance| ParticleSnapshot {
             object: instance.object,
+            position: instance.position,
             transform: instance.model.to_cols_array_2d(),
             emitting: instance.emitting,
+            mesh: instance
+                .mesh
+                .as_ref()
+                .map(|mesh| particle_mesh_frame(gpu_scene, instance.object, mesh)),
         })
         .collect();
     let fog_volumes = scene
@@ -209,6 +391,7 @@ pub(crate) fn make_snapshot(
         .collect();
     Ok(FrameSnapshot {
         sequence: 0,
+        origin: scene.origin,
         camera: scene.camera,
         active_camera: world.active_camera(),
         view: scene.view,
@@ -219,29 +402,53 @@ pub(crate) fn make_snapshot(
         light: scene.light,
         local_lights,
         local_light_shadows,
+        local_light_positions: scene.local_light_positions,
         environment,
         draws,
         particles,
         fog_volumes,
+        decals: scene
+            .decals
+            .iter()
+            .filter_map(|instance| {
+                let material = gpu_scene.decals.get(&instance.object)?;
+                Some(engine_scene_render::decal(instance, *material))
+            })
+            .collect(),
+        reflection_probes: scene
+            .reflection_probes
+            .iter()
+            .map(engine_scene_render::reflection_probe)
+            .collect(),
+        probe_draws: None,
+        probe_revision: 0,
+        probe_wanted: Arc::default(),
+        terrain_output: None,
         terrains,
-        particle_commands: Vec::new(),
+        leaf_obstacles: if leaf_collisions {
+            engine_scene_render::leaves::obstacles(world)
+        } else {
+            Vec::new()
+        },
+        particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
         wind: engine_scene_render::scene_wind(world.wind()),
         joint_palettes,
         ui: empty_paint(),
+        ribbons: Arc::default(),
         object_motion,
     })
 }
 
 fn map_terrain_frames<'a, R: Copy, T>(
-    instances: impl IntoIterator<Item = (&'a str, [f32; 3], bool)>,
+    instances: impl IntoIterator<Item = (&'a str, WorldPoint, bool, u8)>,
     mut get_resource: impl FnMut(&str) -> Option<R>,
-    mut make_frame: impl FnMut(R, [f32; 3], bool) -> T,
+    mut make_frame: impl FnMut(R, WorldPoint, bool, u8) -> T,
 ) -> Vec<T> {
     instances
         .into_iter()
-        .filter_map(|(path, origin, casts_shadow)| {
-            get_resource(path).map(|id| make_frame(id, origin, casts_shadow))
+        .filter_map(|(path, origin, casts_shadow, layer)| {
+            get_resource(path).map(|id| make_frame(id, origin, casts_shadow, layer))
         })
         .collect()
 }
@@ -471,11 +678,12 @@ pub(crate) fn selected_level<'a, T>(
     lod: &mut LodSelector,
     world: &World,
     object: ObjectHandle,
-    eye: Vec3,
+    sphere: Option<LodSphere>,
+    eye: ViewEye,
     fov_narrow: f32,
     levels: &'a [T],
 ) -> Option<(u8, &'a T)> {
-    let level = lod.select(world, object, eye, fov_narrow)?;
+    let level = lod.select(world, object, sphere, eye, fov_narrow)?;
     Some((level.try_into().ok()?, levels.get(level)?))
 }
 
@@ -592,6 +800,7 @@ pub fn render_post_process(post: &PostProcessSettings, lut: Option<ColorLutId>) 
             focal_length_mm: dof.focal_length_mm,
             max_blur_px: dof.max_blur_px,
         },
+        ssr: engine_scene_render::ssr(post.ssr),
         motion_blur: engine_render::MotionBlur {
             enabled: motion.enabled,
             shutter_angle_deg: motion.shutter_angle_deg,
@@ -604,13 +813,15 @@ pub fn render_post_process(post: &PostProcessSettings, lut: Option<ColorLutId>) 
 #[cfg(test)]
 mod terrain_frame_tests {
     use super::map_terrain_frames;
+    use engine_scene::WorldPoint;
     use std::collections::HashMap;
 
     #[derive(Debug, PartialEq)]
     struct TestFrame {
         resource: usize,
-        origin: [f32; 3],
+        origin: WorldPoint,
         casts_shadow: bool,
+        layer: u8,
     }
 
     #[test]
@@ -618,14 +829,25 @@ mod terrain_frame_tests {
         let resources = HashMap::from([("terrain/shared.rveterrain", 7_usize)]);
         let frames = map_terrain_frames(
             [
-                ("terrain/shared.rveterrain", [1.0, 0.0, 2.0], true),
-                ("terrain/shared.rveterrain", [-3.0, 4.0, 5.0], false),
+                (
+                    "terrain/shared.rveterrain",
+                    WorldPoint::from_meters([1.0, 0.0, 2.0]),
+                    true,
+                    0,
+                ),
+                (
+                    "terrain/shared.rveterrain",
+                    WorldPoint::from_meters([-3.0, 4.0, 5.0]),
+                    false,
+                    31,
+                ),
             ],
             |path| resources.get(path).copied(),
-            |resource, origin, casts_shadow| TestFrame {
+            |resource, origin, casts_shadow, layer| TestFrame {
                 resource,
                 origin,
                 casts_shadow,
+                layer,
             },
         );
 
@@ -634,13 +856,15 @@ mod terrain_frame_tests {
             [
                 TestFrame {
                     resource: 7,
-                    origin: [1.0, 0.0, 2.0],
+                    origin: WorldPoint::from_meters([1.0, 0.0, 2.0]),
                     casts_shadow: true,
+                    layer: 0,
                 },
                 TestFrame {
                     resource: 7,
-                    origin: [-3.0, 4.0, 5.0],
+                    origin: WorldPoint::from_meters([-3.0, 4.0, 5.0]),
                     casts_shadow: false,
+                    layer: 31,
                 },
             ]
         );
@@ -649,12 +873,18 @@ mod terrain_frame_tests {
     #[test]
     fn instances_without_a_gpu_resource_are_not_submitted() {
         let frames = map_terrain_frames(
-            [("terrain/empty.rveterrain", [0.0; 3], true)],
+            [(
+                "terrain/empty.rveterrain",
+                WorldPoint::from_meters([0.0; 3]),
+                true,
+                4,
+            )],
             |_| None::<usize>,
-            |resource, origin, casts_shadow| TestFrame {
+            |resource, origin, casts_shadow, layer| TestFrame {
                 resource,
                 origin,
                 casts_shadow,
+                layer,
             },
         );
         assert!(frames.is_empty());

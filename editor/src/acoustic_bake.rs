@@ -1,8 +1,8 @@
 //! Editor-side scheduling for Steam Audio scene bakes.
 
 use engine_audio::{
-    AcousticBakeCancellation, AcousticBakeInputs, AcousticBakeSettings, BakedAcoustics,
-    acoustic_bake_sidecar_path, bake_acoustics_to_file, read_baked_acoustics_file,
+    AcousticBakeCancellation, AcousticBakeInputs, AcousticBakeSettings, acoustic_bake_sidecar_path,
+    bake_acoustics_to_file, baked_acoustics_file_is_current, baked_acoustics_file_is_outdated,
     snapshot_acoustic_bake_inputs,
 };
 use engine_scene::{AcousticMaterialAsset, World};
@@ -418,9 +418,7 @@ pub(crate) fn unavailable_reason(state: &crate::state::EditorState) -> Option<St
 
 pub(crate) fn prepare_request(state: &crate::state::EditorState) -> Result<BakeRequest, String> {
     prepare_request_with_sidecar_check(state, |scene_path, input_hash| {
-        read_baked_acoustics_file(scene_path)
-            .ok()
-            .is_some_and(|bytes| BakedAcoustics::decode(&bytes, input_hash).is_ok())
+        baked_acoustics_file_is_current(scene_path, input_hash).unwrap_or(false)
     })
 }
 
@@ -487,6 +485,24 @@ fn prepare_request_with_sidecar_check(
     })
 }
 
+/// Play warning for a bake of an older format, which gives way to real-time reverb.
+pub(crate) fn outdated_warning(state: &crate::state::EditorState) -> Option<String> {
+    let scene = state.scene.as_ref()?.path()?;
+    let file = state
+        .project
+        .as_ref()?
+        .assets_dir
+        .resolve(scene.as_str())
+        .ok()?;
+    let sidecar = acoustic_bake_sidecar_path(&file)?;
+    baked_acoustics_file_is_outdated(&sidecar).then(|| {
+        format!(
+            "{}: the acoustic bake has an old format and is not used; bake the scene acoustics again",
+            sidecar.display()
+        )
+    })
+}
+
 pub(crate) fn scene_uses_acoustic_material(state: &crate::state::EditorState, path: &str) -> bool {
     let path = path.trim_start_matches('/');
     state.scene.as_ref().is_some_and(|scene| {
@@ -503,13 +519,13 @@ pub(crate) fn scene_uses_acoustic_material(state: &crate::state::EditorState, pa
 #[cfg(test)]
 mod tests {
     use super::{
-        BakeScheduler, BakedAcoustics, ScheduleAction, prepare_request,
+        BakeScheduler, ScheduleAction, outdated_warning, prepare_request,
         prepare_request_with_sidecar_check,
     };
     use crate::project::OpenProject;
     use crate::scene_edit::{EditorScene, no_prefabs};
     use crate::state::EditorState;
-    use engine_audio::{AcousticBakeStateKey, BakedProbeBatch};
+    use engine_audio::{AcousticBakeStateKey, BakedAcoustics, BakedProbeBatch};
     use engine_files::VirtualPath;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -605,6 +621,7 @@ mod tests {
             request.inputs.input_hash(),
             vec![BakedProbeBatch {
                 state_key: AcousticBakeStateKey::from_bytes([7; 32]),
+                origin: [0; 3],
                 data: vec![1, 2, 3],
             }],
         )
@@ -612,7 +629,18 @@ mod tests {
         .encode()
         .unwrap();
         std::fs::create_dir_all(sidecar_path.parent().unwrap()).unwrap();
+        assert_eq!(outdated_warning(&state), None);
+        let mut old = sidecar.clone();
+        old[8] = 1;
+        std::fs::write(&sidecar_path, &old).unwrap();
+        assert!(!request.is_up_to_date());
+        assert!(
+            outdated_warning(&state)
+                .unwrap()
+                .contains("main.rveacoustics")
+        );
         std::fs::write(sidecar_path, sidecar).unwrap();
+        assert_eq!(outdated_warning(&state), None);
 
         let mut manager = super::AcousticBakeManager::default();
         manager.schedule_after_save(Ok(request));

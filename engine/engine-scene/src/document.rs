@@ -6,17 +6,26 @@ use crate::acoustics::{
     validate_acoustic_shape,
 };
 use crate::animation::{AnimatorComponent, validate_animator};
+use crate::asset_kind::AssetKind;
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
+use crate::decal::{DecalComponent, validate_decal};
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
+use crate::joint::{JointBody, JointComponent, joint_bodies_problem, joint_problem};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_object,
     validate_scene_net_ids,
 };
-use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
+use crate::particles::{
+    ParticleEmitterComponent, validate_particle_emitter, validate_particle_mesh,
+};
 use crate::physics_material::PhysicsMaterialSettings;
+use crate::position::{PositionParts, ScenePosition, position_from_fields, position_to_fields};
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
+use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
+use crate::ribbon::{SplineMeshComponent, TrailRendererComponent, validate_object_ribbons};
+use crate::spline::{SplineComponent, spline_problem};
 use crate::terrain::TerrainComponent;
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
 use crate::world::{LocalTransform, calculate_world_matrices};
@@ -64,6 +73,8 @@ impl Error for SceneError {}
 pub struct SceneDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind: Option<crate::SceneWind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<crate::SceneNavigation>,
     #[serde(default)]
     pub assets: Vec<SceneAsset>,
     #[serde(default)]
@@ -153,6 +164,14 @@ impl SceneDocument {
         self
     }
 
+    /// Предупреждение о позициях, которые подсистемы `f32` передают с потерей: объект с
+    /// `position_parts` или мировая позиция, расходящаяся с матрицей `f32` больше чем на
+    /// [`crate::PRECISION_TOLERANCE_M`]. Документ с экземплярами сначала раскрывают через
+    /// [`crate::prefab::expand`]. Не больше одного предупреждения с примером объекта.
+    pub fn precision_warning(&self) -> Option<crate::SceneWarning> {
+        crate::position::precision_warning(&self.source_label, &self.objects)
+    }
+
     /// Метка источника, переданная в [`SceneDocument::parse`].
     pub fn source_label(&self) -> &str {
         &self.source_label
@@ -174,6 +193,16 @@ impl SceneDocument {
                 ));
             }
             wind.validated(source)?;
+        }
+        if let Some(navigation) = self.navigation {
+            if self.kind == DocumentKind::Prefab {
+                return Err(SceneError::new(
+                    source,
+                    None,
+                    "navigation is not allowed in a prefab",
+                ));
+            }
+            navigation.validate(source)?;
         }
         let mut asset_paths = HashSet::with_capacity(self.assets.len());
         for asset in &self.assets {
@@ -284,6 +313,8 @@ impl SceneDocument {
             }
         }
 
+        validate_joints(self, &object_indices, local_only)?;
+
         let mut camera_count = 0;
         let mut active_camera_count = 0;
         let mut light_count = 0;
@@ -348,6 +379,16 @@ impl SceneDocument {
                         "terrain не может иметь keep_on_load",
                     ));
                 }
+                if terrain
+                    .stream_distance
+                    .is_some_and(|distance| !distance.is_finite() || distance <= 0.0)
+                {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "terrain.stream_distance должен быть конечным числом больше 0",
+                    ));
+                }
                 require_asset_path(
                     source,
                     &object.id,
@@ -367,6 +408,18 @@ impl SceneDocument {
             validate_physics_components(source, object)?;
             validate_network_object(source, object)?;
             if let Some(camera) = &object.camera {
+                if let Some(far) = camera.far
+                    && (!far.is_finite()
+                        || far <= 0.0
+                        || (camera.settings.is_none()
+                            && far <= CameraSettings::default().projection.near))
+                {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "camera.far must be finite and greater than near",
+                    ));
+                }
                 camera_count += 1;
                 active_camera_count += usize::from(camera.active);
                 if let Some(settings) = &camera.settings {
@@ -464,13 +517,24 @@ impl SceneDocument {
             }
             if let Some(emitter) = &object.particle_emitter {
                 validate_particle_emitter(source, &object.id, &asset_paths, emitter)?;
+                validate_particle_mesh(source, object)?;
             }
+            if let Some(problem) = object.spline.as_ref().and_then(spline_problem) {
+                return Err(SceneError::new(source, Some(&object.id), problem));
+            }
+            validate_object_ribbons(source, &asset_paths, object)?;
             if let Some(fog) = &object.volumetric_fog {
                 validate_volumetric_fog(source, &object.id, fog)?;
             }
+            if let Some(decal) = &object.decal {
+                validate_decal(source, &object.id, &asset_paths, decal)?;
+            }
+            if let Some(probe) = &object.reflection_probe {
+                validate_reflection_probe(source, &object.id, probe)?;
+            }
             if let Some(mesh) = &object.mesh_renderer {
                 require_asset_path(source, &object.id, &asset_paths, &mesh.model, "модель")?;
-                require_extension(source, &object.id, &mesh.model, "fbx", "модель")?;
+                require_model_extension(source, &object.id, &mesh.model, "модель")?;
                 if let Some(texture) = &mesh.texture {
                     require_asset_path(source, &object.id, &asset_paths, texture, "текстура")?;
                     require_extension(source, &object.id, texture, "png", "текстура")?;
@@ -510,25 +574,14 @@ impl SceneDocument {
                         format!("lod_group должен содержать от 1 до {MAX_LOD_LEVELS} уровней"),
                     ));
                 }
-                let mut previous_distance = 0.0;
-                for (index, level) in group.levels.iter().enumerate() {
-                    if !level.distance.is_finite()
-                        || level.distance <= 0.0
-                        || level.distance <= previous_distance
-                    {
-                        return Err(SceneError::new(
-                            source,
-                            Some(&object.id),
-                            format!(
-                                "lod_group.levels[{index}].distance должен быть конечным, положительным и строго возрастать"
-                            ),
-                        ));
-                    }
-                    previous_distance = level.distance;
+                if let Some(problem) = group.threshold_problem() {
+                    return Err(SceneError::new(source, Some(&object.id), problem));
+                }
+                for level in &group.levels {
                     let model =
                         parse_lod_path(source, &object.id, &level.model, "lod_group.levels.model")?;
                     require_asset_path(source, &object.id, &asset_paths, &model, "модель LOD")?;
-                    require_extension(source, &object.id, &model, "fbx", "модель LOD")?;
+                    require_model_extension(source, &object.id, &model, "модель LOD")?;
                     if let Some(texture) = &level.texture {
                         let texture = parse_lod_path(
                             source,
@@ -545,15 +598,6 @@ impl SceneDocument {
                         )?;
                         require_extension(source, &object.id, &texture, "png", "текстура LOD")?;
                     }
-                }
-                if let Some(cull_distance) = group.cull_distance
-                    && (!cull_distance.is_finite() || cull_distance <= previous_distance)
-                {
-                    return Err(SceneError::new(
-                        source,
-                        Some(&object.id),
-                        "lod_group.cull_distance должен быть конечным и больше последнего distance",
-                    ));
                 }
             }
             for script in &object.lite_scripts {
@@ -710,7 +754,22 @@ fn validate_prefab_object_refs(
             Ok(())
         }
     };
+    // Корень вложенного экземпляра — его собственный id.
+    let validate_joint = |owner: &str, joint: Option<&JointComponent>| {
+        let outside = joint
+            .and_then(|joint| joint.connected.as_deref())
+            .filter(|connected| !valid_ref(connected) && !instance_ids.contains(connected));
+        match outside {
+            Some(connected) => Err(SceneError::new(
+                document.source_label(),
+                Some(owner),
+                format!("joint.connected {connected:?} выходит за пределы префаба"),
+            )),
+            None => Ok(()),
+        }
+    };
     for object in &document.objects {
+        validate_joint(&object.id, object.joint.as_ref())?;
         for script in &object.lite_scripts {
             validate_params(&object.id, &script.params)?;
         }
@@ -720,6 +779,7 @@ fn validate_prefab_object_refs(
     }
     for instance in &document.instances {
         for change in &instance.overrides {
+            validate_joint(&instance.id, change.joint.as_ref())?;
             for params in &change.lite_params {
                 validate_params(&instance.id, &params.params)?;
             }
@@ -793,6 +853,8 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rigid_body: Option<RigidBodyComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_controller: Option<CharacterControllerComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<AudioSourceComponent>,
@@ -808,11 +870,21 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumetric_fog: Option<VolumetricFogComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_probe: Option<ReflectionProbeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decal: Option<DecalComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_transform: Option<NetworkTransformComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_canvas: Option<UiCanvasComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline: Option<SplineComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline_mesh: Option<SplineMeshComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_renderer: Option<TrailRendererComponent>,
     #[serde(default)]
     pub lite_scripts: Vec<LiteScript>,
     #[serde(default)]
@@ -842,6 +914,7 @@ impl Default for SceneObject {
             environment: None,
             collider: None,
             rigid_body: None,
+            joint: None,
             character_controller: None,
             audio_source: None,
             audio_zone: None,
@@ -850,9 +923,14 @@ impl Default for SceneObject {
             animator: None,
             particle_emitter: None,
             volumetric_fog: None,
+            reflection_probe: None,
+            decal: None,
             network_identity: None,
             network_transform: None,
             ui_canvas: None,
+            spline: None,
+            spline_mesh: None,
+            trail_renderer: None,
             lite_scripts: Vec::new(),
             heavy_scripts: Vec::new(),
         }
@@ -938,11 +1016,28 @@ pub enum RigidBodyKind {
     Dynamic,
 }
 
+/// Continuous collision detection policy for a dynamic body.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CcdMode {
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+impl CcdMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 /// Body settings attached to an object with a collider.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RigidBodyComponent {
     pub kind: RigidBodyKind,
+    #[serde(skip_serializing_if = "CcdMode::is_auto")]
+    pub ccd: CcdMode,
     pub mass: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
@@ -954,6 +1049,7 @@ impl Default for RigidBodyComponent {
     fn default() -> Self {
         Self {
             kind: RigidBodyKind::Dynamic,
+            ccd: CcdMode::Auto,
             mass: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.05,
@@ -1024,21 +1120,101 @@ fn is_default_jump_height(value: &f32) -> bool {
 }
 
 /// Локальная трансформация документа; углы вращения хранятся в градусах.
+///
+/// Позиция записывается полем `position` или, если `f32` её не передаёт, взаимно исключающим
+/// полем `position_parts = { sector, offset }`; см. [`ScenePosition`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "TransformFields", into = "TransformFields")]
 pub struct SceneTransform {
-    #[serde(default = "zero3")]
-    pub position: [f32; 3],
-    #[serde(default = "zero3")]
+    pub position: ScenePosition,
     pub rotation: [f32; 3],
-    #[serde(default = "one3")]
     pub scale: [f32; 3],
+}
+
+/// Отсутствующее поле даёт `None` через `default`, а явный `null` из JSON — ошибку.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Поля трансформации в файле, общие для [`SceneTransform`] и
+/// [`crate::prefab::TransformOverride`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TransformFields {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    position: Option<[f32; 3]>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    position_parts: Option<PositionParts>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) rotation: Option<[f32; 3]>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) scale: Option<[f32; 3]>,
+}
+
+impl TransformFields {
+    pub(crate) fn new(
+        position: Option<ScenePosition>,
+        rotation: Option<[f32; 3]>,
+        scale: Option<[f32; 3]>,
+    ) -> Self {
+        let (position, position_parts) = position.map_or((None, None), position_to_fields);
+        Self {
+            position,
+            position_parts,
+            rotation,
+            scale,
+        }
+    }
+
+    pub(crate) fn position(&self) -> Result<Option<ScenePosition>, String> {
+        position_from_fields(self.position, self.position_parts)
+    }
+}
+
+impl TryFrom<TransformFields> for SceneTransform {
+    type Error = String;
+
+    fn try_from(fields: TransformFields) -> Result<Self, String> {
+        Ok(Self {
+            position: fields.position()?.unwrap_or_default(),
+            rotation: fields.rotation.unwrap_or_else(zero3),
+            scale: fields.scale.unwrap_or_else(one3),
+        })
+    }
+}
+
+impl From<SceneTransform> for TransformFields {
+    fn from(value: SceneTransform) -> Self {
+        Self::new(
+            Some(value.position),
+            Some(value.rotation),
+            Some(value.scale),
+        )
+    }
 }
 
 impl Default for SceneTransform {
     fn default() -> Self {
         Self {
-            position: zero3(),
+            position: ScenePosition::ZERO,
             rotation: zero3(),
             scale: one3(),
         }
@@ -1084,6 +1260,9 @@ fn default_enabled() -> bool {
 pub struct CameraComponent {
     #[serde(default, with = "option_virtual_path_serde")]
     pub settings: Option<VirtualPath>,
+    /// Per-camera far plane, inherited from projection settings when omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub far: Option<f32>,
     /// Файл `.postprocess`; без него используется постобработка по умолчанию.
     #[serde(default, with = "option_virtual_path_serde")]
     pub post_process: Option<VirtualPath>,
@@ -1155,74 +1334,160 @@ pub fn mesh_collider_model(
 
 pub const MAX_LOD_LEVELS: usize = 6;
 
-/// Доля порога, на которую метрика LOD должна опуститься ниже него, чтобы вернуть более
-/// детальный уровень: без этого запаса объект на границе уровней мерцает между ними.
+/// Доля порога, на которую метрика LOD должна отойти от него, чтобы вернуть более детальный
+/// уровень: без этого запаса объект на границе уровней мерцает между ними.
 pub const LOD_HYSTERESIS: f32 = 0.1;
 
-/// Дополнительные уровни модели, выбираемые по расстоянию до объекта.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Метрика, по которой `lod_group` выбирает уровень.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LodMode {
+    /// Расстояние до мировой позиции объекта с поправкой на масштаб и угол обзора.
+    #[default]
+    Distance,
+    /// Экранный размер ограничивающей сферы модели уровня 0.
+    ScreenSize,
+}
+
+impl LodMode {
+    fn is_distance(&self) -> bool {
+        *self == Self::Distance
+    }
+}
+
+/// Дополнительные уровни модели, выбираемые по расстоянию до объекта или его экранному размеру.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LodGroup {
+    #[serde(default, skip_serializing_if = "LodMode::is_distance")]
+    pub mode: LodMode,
     #[serde(default)]
     pub levels: Vec<LodLevel>,
+    /// Дистанция отсечения; только для [`LodMode::Distance`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cull_distance: Option<f32>,
+    /// Экранный размер, ниже которого объект не рисуется; только для [`LodMode::ScreenSize`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_screen_size: Option<f32>,
 }
 
 impl LodGroup {
-    /// Возвращает индекс уровня: 0 — `mesh_renderer`, 1.. — записи `levels`.
-    pub fn level_for_distance(&self, distance: f32) -> Option<usize> {
-        if self.cull_distance.is_some_and(|limit| distance >= limit) {
-            return None;
+    /// Порог начала уровня `rank`: 1.. — записи `levels`, следующий за ними — отсечение.
+    /// У уровня 0 и у выключенного отсечения порога нет.
+    fn threshold(&self, rank: usize) -> Option<f32> {
+        let level = self.levels.get(rank.checked_sub(1)?);
+        match self.mode {
+            LodMode::Distance => level.map_or(self.cull_distance, |level| level.distance),
+            LodMode::ScreenSize => level.map_or(self.cull_screen_size, |level| level.screen_size),
         }
-        Some(
-            self.levels
-                .iter()
-                .take_while(|level| distance >= level.distance)
-                .count(),
-        )
     }
 
-    /// Выбирает уровень с гистерезисом. `previous` — выбор прошлого кадра: `None` — его нет,
+    /// Пройден ли порог уровня `rank` метрикой, если сдвинуть его к камере на долю `margin`.
+    fn passed(&self, rank: usize, metric: f32, margin: f32) -> bool {
+        self.threshold(rank)
+            .is_some_and(|threshold| match self.mode {
+                LodMode::Distance => metric >= threshold * (1.0 - margin),
+                LodMode::ScreenSize => metric < threshold * (1.0 + margin),
+            })
+    }
+
+    /// Выбирает уровень по метрике режима `mode`: 0 — `mesh_renderer`, 1.. — записи `levels`,
+    /// `None` — объект отсечён. `previous` — выбор прошлого кадра: `None` — его нет,
     /// `Some(None)` — объект был отсечён. Переход на более дальний уровень происходит ровно на
-    /// пороге, а возврат на более детальный — только когда `distance` опустится ниже начала
-    /// прошлого уровня на [`LOD_HYSTERESIS`].
-    pub fn select_level(&self, distance: f32, previous: Option<Option<usize>>) -> Option<usize> {
-        let current = self.level_for_distance(distance);
-        let Some(previous) = previous else {
-            return current;
-        };
-        let culled_rank = self.levels.len() + 1;
-        let rank = |level: Option<usize>| level.unwrap_or(culled_rank);
+    /// пороге, а возврат на более детальный — только когда метрика отойдёт от начала прошлого
+    /// уровня на [`LOD_HYSTERESIS`].
+    pub fn select_level(&self, metric: f32, previous: Option<Option<usize>>) -> Option<usize> {
+        let culled = self.levels.len() + 1;
+        let current = (1..=culled)
+            .take_while(|&rank| self.passed(rank, metric, 0.0))
+            .count();
         // Прошлый выбор от другой конфигурации группы игнорируется.
-        let previous_valid = match previous {
-            Some(level) => level <= self.levels.len(),
-            None => self.cull_distance.is_some(),
+        let previous = previous.filter(|level| level.is_none_or(|level| level < culled));
+        let rank = match previous.map(|level| level.unwrap_or(culled)) {
+            Some(previous)
+                if previous > current && self.passed(previous, metric, LOD_HYSTERESIS) =>
+            {
+                previous
+            }
+            _ => current,
         };
-        if !previous_valid || rank(current) >= rank(previous) {
-            return current;
+        (rank < culled).then_some(rank)
+    }
+
+    /// Причина отказа для порогов группы; число уровней и модели здесь не проверяются.
+    pub fn threshold_problem(&self) -> Option<String> {
+        let screen = self.mode == LodMode::ScreenSize;
+        let foreign_level = self.levels.iter().any(|level| {
+            if screen {
+                level.distance.is_some()
+            } else {
+                level.screen_size.is_some()
+            }
+        });
+        if screen && (foreign_level || self.cull_distance.is_some()) {
+            return Some(
+                "lod_group с mode = \"screen_size\" не принимает distance и cull_distance"
+                    .to_owned(),
+            );
         }
-        let start = match previous {
-            Some(0) => 0.0,
-            Some(level) => self.levels[level - 1].distance,
-            None => self.cull_distance.unwrap_or(f32::INFINITY),
-        };
-        if distance >= start * (1.0 - LOD_HYSTERESIS) {
-            previous
-        } else {
-            current
+        if !screen && (foreign_level || self.cull_screen_size.is_some()) {
+            return Some(
+                "lod_group.screen_size и cull_screen_size требуют mode = \"screen_size\""
+                    .to_owned(),
+            );
+        }
+        let mut previous = if screen { f32::INFINITY } else { 0.0 };
+        for index in 0..self.levels.len() {
+            let valid = self.threshold(index + 1).is_some_and(|value| {
+                value.is_finite()
+                    && value > 0.0
+                    && if screen {
+                        value < previous
+                    } else {
+                        value > previous
+                    }
+            });
+            if !valid {
+                return Some(if screen {
+                    format!(
+                        "lod_group.levels[{index}].screen_size должен быть конечным, положительным и строго убывать"
+                    )
+                } else {
+                    format!(
+                        "lod_group.levels[{index}].distance должен быть конечным, положительным и строго возрастать"
+                    )
+                });
+            }
+            previous = self.threshold(index + 1).unwrap_or(previous);
+        }
+        match self.threshold(self.levels.len() + 1) {
+            Some(cull) if screen && !(cull.is_finite() && cull > 0.0 && cull < previous) => Some(
+                "lod_group.cull_screen_size должен быть конечным, положительным и меньше последнего screen_size"
+                    .to_owned(),
+            ),
+            Some(cull) if !screen && !(cull.is_finite() && cull > previous) => Some(
+                "lod_group.cull_distance должен быть конечным и больше последнего distance"
+                    .to_owned(),
+            ),
+            _ => None,
         }
     }
 }
 
-/// Модель замены и её порог расстояния; `texture = None` наследует текстуру.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Модель замены и порог её начала; `texture = None` наследует текстуру. Заполнен только порог
+/// режима группы.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LodLevel {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
-    pub distance: f32,
+    /// Дистанция, начиная с которой рисуется уровень.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f32>,
+    /// Экранный размер, ниже которого рисуется уровень.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_size: Option<f32>,
 }
 
 /// Режим обработки альфа-канала в переопределении материала.
@@ -1541,7 +1806,7 @@ pub struct HeavyScript {
 
 fn validate_transform(source: &str, object: &SceneObject) -> Result<(), SceneError> {
     for (name, values) in [
-        ("position", object.transform.position),
+        ("position", object.transform.position.to_array()),
         ("rotation", object.transform.rotation),
         ("scale", object.transform.scale),
     ] {
@@ -1742,6 +2007,56 @@ fn validate_physics_components(source: &str, object: &SceneObject) -> Result<(),
         }
     }
 
+    Ok(())
+}
+
+/// Проверяет соединения. `local_only` пропускает объекты, которых в нераскрытом документе ещё
+/// нет: их проверит валидация результата раскрытия.
+fn validate_joints(
+    document: &SceneDocument,
+    object_indices: &HashMap<&str, usize>,
+    local_only: bool,
+) -> Result<(), SceneError> {
+    let source = document.source_label();
+    let body = |object: &SceneObject| {
+        JointBody::new(
+            object.collider.is_some(),
+            object.character_controller.is_some(),
+            object.rigid_body.map(|body| body.kind),
+        )
+    };
+    for object in &document.objects {
+        let Some(joint) = &object.joint else {
+            continue;
+        };
+        problem_error(source, &object.id, joint_problem(joint))?;
+        let connected = match joint.connected.as_deref() {
+            None => None,
+            Some(id) if id == object.id => {
+                return Err(SceneError::new(
+                    source,
+                    Some(&object.id),
+                    "joint.connected не может ссылаться на сам объект",
+                ));
+            }
+            Some(id) => match object_indices.get(id) {
+                Some(&index) => Some(body(&document.objects[index])),
+                None if local_only => continue,
+                None => {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        format!("объект joint.connected {id:?} не существует"),
+                    ));
+                }
+            },
+        };
+        problem_error(
+            source,
+            &object.id,
+            joint_bodies_problem(body(object), connected),
+        )?;
+    }
     Ok(())
 }
 
@@ -2210,6 +2525,26 @@ pub(crate) fn require_extension(
     }
 }
 
+/// Модель объекта — FBX, glTF или дерево `.rvetree`.
+pub(crate) fn require_model_extension(
+    source: &str,
+    object_id: &str,
+    path: &VirtualPath,
+    kind: &str,
+) -> Result<(), SceneError> {
+    if AssetKind::of(path.as_str()) == AssetKind::Model {
+        return Ok(());
+    }
+    Err(SceneError::new(
+        source,
+        Some(object_id),
+        format!(
+            "{kind} /{} должен иметь расширение .fbx, .gltf, .glb или .rvetree",
+            path.as_str()
+        ),
+    ))
+}
+
 pub(crate) fn valid_ascii_name(value: &str, hyphen: bool) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -2270,6 +2605,16 @@ pub(crate) fn camera_from_matrix(
     matrix: glam::Mat4,
     settings: CameraSettings,
 ) -> Option<crate::camera::Camera> {
+    world_camera_from_matrix(matrix, crate::WorldPoint::default(), settings)
+        .map(|camera| camera.absolute)
+}
+
+/// Камера объекта с матрицей `matrix` и точной мировой позицией `exact`.
+pub(crate) fn world_camera_from_matrix(
+    matrix: glam::Mat4,
+    exact: crate::WorldPoint,
+    settings: CameraSettings,
+) -> Option<crate::WorldCamera> {
     use glam::Vec3;
 
     let position = matrix.transform_point3(Vec3::ZERO);
@@ -2297,13 +2642,17 @@ pub(crate) fn camera_from_matrix(
     if !target.is_finite() {
         return None;
     }
-    Some(crate::camera::Camera {
-        position,
-        target,
-        up,
-        fov_narrow: settings.projection.fov_deg.to_radians(),
-        near: settings.projection.near,
-        far: settings.projection.far,
+    Some(crate::WorldCamera {
+        position: exact,
+        forward,
+        absolute: crate::camera::Camera {
+            position,
+            target,
+            up,
+            fov_narrow: settings.projection.fov_deg.to_radians(),
+            near: settings.projection.near,
+            far: settings.projection.far,
+        },
     })
 }
 
@@ -2383,8 +2732,8 @@ pub(crate) mod option_virtual_path_serde {
 mod tests {
     use super::ScreenShaderStage;
     use super::{
-        CharacterControllerComponent, ColliderComponent, LodGroup, LodLevel, MAX_LOD_LEVELS,
-        MaterialAlphaMode, ParamValue, RigidBodyComponent, SceneDocument,
+        CharacterControllerComponent, ColliderComponent, LodGroup, LodLevel, LodMode,
+        MAX_LOD_LEVELS, MaterialAlphaMode, ParamValue, RigidBodyComponent, SceneDocument,
     };
     use engine_files::VirtualPath;
 
@@ -2455,6 +2804,22 @@ id = "camera"
             &terrain("static = true\nkeep_on_load = true\n"),
             "keep_on_load",
         );
+        let radius = |value: &str| {
+            let source = terrain("static = true\n");
+            format!("{source}stream_distance = {value}\n")
+        };
+        let document = parse(&radius("640.5")).unwrap();
+        assert_eq!(
+            document.objects[1]
+                .terrain
+                .as_ref()
+                .unwrap()
+                .stream_distance,
+            Some(640.5)
+        );
+        for value in ["0.0", "-5.0", "inf", "nan"] {
+            error(&radius(value), "stream_distance");
+        }
 
         let child = format!(
             "{ASSET}{VALID}[[objects]]\nid = \"anchor\"\nstatic = true\n[objects.transform]\nscale = [2.0, 2.0, 2.0]\n[[objects]]\nid = \"terrain\"\nparent = \"anchor\"\nstatic = true\n[objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n"
@@ -2637,7 +3002,7 @@ id = "camera"
         assert!(!serialized.contains("double_sided"), "{serialized}");
         assert_eq!(
             round_trip.objects[1].lod_group.as_ref().unwrap().levels[1].distance,
-            20.0
+            Some(20.0)
         );
         assert!(parse(VALID).unwrap().objects[0].lod_group.is_none());
     }
@@ -2649,22 +3014,25 @@ id = "camera"
                 LodLevel {
                     model: "/models/lod0.fbx".to_owned(),
                     texture: None,
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/models/lod1.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: Some(30.0),
+            ..LodGroup::default()
         };
-        assert_eq!(group.level_for_distance(0.0), Some(0));
-        assert_eq!(group.level_for_distance(9.99), Some(0));
-        assert_eq!(group.level_for_distance(10.0), Some(1));
-        assert_eq!(group.level_for_distance(20.0), Some(2));
-        assert_eq!(group.level_for_distance(29.99), Some(2));
-        assert_eq!(group.level_for_distance(30.0), None);
+        assert_eq!(group.select_level(0.0, None), Some(0));
+        assert_eq!(group.select_level(9.99, None), Some(0));
+        assert_eq!(group.select_level(10.0, None), Some(1));
+        assert_eq!(group.select_level(20.0, None), Some(2));
+        assert_eq!(group.select_level(29.99, None), Some(2));
+        assert_eq!(group.select_level(30.0, None), None);
     }
 
     #[test]
@@ -2674,15 +3042,18 @@ id = "camera"
                 LodLevel {
                     model: "/models/lod1.fbx".to_owned(),
                     texture: None,
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/models/lod2.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: Some(30.0),
+            ..LodGroup::default()
         };
         // Без истории и при удалении выбор совпадает с порогами.
         assert_eq!(group.select_level(9.99, None), Some(0));
@@ -2738,6 +3109,96 @@ id = "camera"
                 "cull_distance должен быть конечным и больше последнего distance",
             );
         }
+    }
+
+    fn screen_lod_group(sizes: &[&str], cull: Option<&str>) -> String {
+        lod_group(sizes, cull)
+            .replace(
+                "[objects.lod_group]\n",
+                "[objects.lod_group]\nmode=\"screen_size\"\n",
+            )
+            .replace("\ndistance=", "\nscreen_size=")
+            .replace("cull_distance=", "cull_screen_size=")
+    }
+
+    #[test]
+    fn screen_size_lod_group_round_trips_and_selects_smaller_sizes_with_hysteresis() {
+        let input = lod_scene(&screen_lod_group(&["0.5", "0.2"], Some("0.05")), true);
+        let document = parse(&input).unwrap();
+        let group = document.objects[1].lod_group.clone().unwrap();
+        assert_eq!(group.mode, LodMode::ScreenSize);
+        assert_eq!(group.levels[1].screen_size, Some(0.2));
+        let round_trip = parse(&document.to_toml().unwrap()).unwrap();
+        assert_eq!(round_trip.objects[1].lod_group.as_ref(), Some(&group));
+
+        // Порог принадлежит более детальному уровню: переход происходит ниже него.
+        assert_eq!(group.select_level(f32::INFINITY, None), Some(0));
+        assert_eq!(group.select_level(0.5, None), Some(0));
+        assert_eq!(group.select_level(0.49, None), Some(1));
+        assert_eq!(group.select_level(0.19, None), Some(2));
+        assert_eq!(group.select_level(0.049, None), None);
+        // Возврат на детальный уровень — только после роста размера на 10% выше порога.
+        assert_eq!(group.select_level(0.54, Some(Some(1))), Some(1));
+        assert_eq!(group.select_level(0.56, Some(Some(1))), Some(0));
+        assert_eq!(group.select_level(0.054, Some(None)), None);
+        assert_eq!(group.select_level(0.056, Some(None)), Some(2));
+        assert_eq!(group.select_level(0.9, Some(None)), Some(0));
+    }
+
+    #[test]
+    fn screen_sizes_must_be_finite_positive_and_strictly_descending() {
+        for sizes in [
+            vec!["0.0"],
+            vec!["-1.0"],
+            vec!["nan"],
+            vec!["inf"],
+            vec!["0.5", "0.5"],
+            vec!["0.2", "0.5"],
+        ] {
+            error(
+                &lod_scene(&screen_lod_group(&sizes, None), true),
+                "screen_size должен быть конечным, положительным и строго убывать",
+            );
+        }
+        for cull in ["0.5", "0.6", "0.0", "-0.1", "nan"] {
+            error(
+                &lod_scene(&screen_lod_group(&["0.5"], Some(cull)), true),
+                "cull_screen_size должен быть конечным, положительным и меньше последнего screen_size",
+            );
+        }
+    }
+
+    #[test]
+    fn lod_modes_reject_thresholds_of_the_other_mode_and_missing_thresholds() {
+        let distance = lod_group(&["10.0"], None);
+        let screen = screen_lod_group(&["0.5"], None);
+        for group in [
+            screen.replace("screen_size=0.5", "screen_size=0.5\ndistance=10.0"),
+            screen.replace("\"\n\n", "\"\ncull_distance=20.0\n\n"),
+        ] {
+            error(&lod_scene(&group, true), "не принимает distance");
+        }
+        for group in [
+            distance.replace("distance=10.0", "distance=10.0\nscreen_size=0.5"),
+            distance.replace(
+                "[objects.lod_group]",
+                "[objects.lod_group]\ncull_screen_size=0.1",
+            ),
+        ] {
+            error(&lod_scene(&group, true), "требуют mode = \"screen_size\"");
+        }
+        error(
+            &lod_scene(&distance.replace("distance=10.0\n", ""), true),
+            "levels[0].distance должен быть",
+        );
+        error(
+            &lod_scene(&screen.replace("screen_size=0.5\n", ""), true),
+            "levels[0].screen_size должен быть",
+        );
+        error(
+            &lod_scene(&screen.replace("\"screen_size\"", "\"pixels\""), true),
+            "unknown variant",
+        );
     }
 
     #[test]
@@ -3515,6 +3976,32 @@ scale=[1.0,1.0,0.0]
             round_trip.objects[2].character_controller,
             document.objects[2].character_controller
         );
+    }
+
+    #[test]
+    fn ccd_defaults_are_omitted_and_explicit_modes_round_trip() {
+        let body = "[[objects]]\nid='ball'\n[objects.collider]\n[objects.rigid_body]\n";
+        for mode in ["", "ccd='auto'", "ccd='on'", "ccd='off'"] {
+            let input = format!("{body}{mode}");
+            let scene = parse(&format!("{VALID}{input}")).unwrap();
+            let prefab = SceneDocument::parse_prefab("ball.rveprefab", &input).unwrap();
+            let text = scene.to_toml().unwrap();
+            assert_eq!(
+                text.contains("ccd ="),
+                matches!(mode, "ccd='on'" | "ccd='off'")
+            );
+            assert_eq!(parse(&text).unwrap().objects, scene.objects);
+            let serialized = prefab.to_toml().unwrap();
+            assert_eq!(
+                SceneDocument::parse_prefab("ball.rveprefab", &serialized)
+                    .unwrap()
+                    .objects,
+                prefab.objects
+            );
+        }
+        for mode in ["true", "'always'", "2"] {
+            assert!(parse(&format!("{VALID}{body}ccd={mode}")).is_err());
+        }
     }
 
     #[test]

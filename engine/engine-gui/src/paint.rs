@@ -167,6 +167,9 @@ impl UiSystem {
         {
             return paint.clone();
         }
+        // Записи скриптов приходят между `update` и отрисовкой: без пересчёта кадр показал бы старый
+        // layout, а следующий `update` пересчитал бы его, уже не помечая кадр изменённым.
+        self.refresh_layouts(false);
         let mut fonts = self.fonts.take().unwrap_or_else(|| {
             Fonts::new(TextOptions::default(), font_definitions(&self.font_data))
         });
@@ -930,6 +933,20 @@ id = "label"
 text = { string = "Привет" }
 rect = { anchor_min = [0.0, 0.0], anchor_max = [0.0, 0.0], pivot = [0.0, 0.0], offset_min = [0.0, 50.0], offset_max = [200.0, 80.0] }
 "#;
+
+    #[test]
+    fn hiding_an_element_after_update_changes_the_same_frame() {
+        let (mut system, canvas) = system_with(PANEL_IMAGE_TEXT);
+        for id in ["bg", "label"] {
+            let element = system.find(canvas, id).unwrap();
+            system.set_visible(element, false).unwrap();
+        }
+        assert!(system.paint().draw_list.vertices.is_empty());
+
+        // Без новых записей и ввода следующий кадр тоже пуст.
+        system.update(&UiInput::default(), 0.1, screen());
+        assert!(system.paint().draw_list.vertices.is_empty());
+    }
 
     #[test]
     fn nine_slice_produces_nine_quads_with_corner_uvs() {

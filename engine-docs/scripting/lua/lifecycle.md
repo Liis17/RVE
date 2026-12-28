@@ -17,7 +17,7 @@ Return one class table. Declare methods with `:` so the first argument is the in
 
 ### Callback order
 
-Each update runs fixed steps, physics events and trigger stays, UI events, network events, update callbacks, due coroutines, animation markers, queued messages, timers and late updates in that order. A message queued by a message handler waits for the next delivery batch. Activity changes take effect at phase boundaries. Disable precedes destruction of an active instance.
+Each update runs fixed steps, physics events and trigger stays, UI events, network events, update callbacks, due coroutines, queued messages, timers, late updates, animation advancement and marker callbacks in that order. A message queued by a message handler waits for the next delivery batch. Activity changes take effect at phase boundaries. Disable precedes destruction of an active instance.
 
 All hooks are optional and their return values are ignored. See [animation](animation.md), [networking](network.md) and [UI](ui.md) for their hooks.
 
@@ -131,6 +131,18 @@ Reports first contact with point and normal vectors. Return values are ignored. 
 | `other` | object | required | physics partner |
 
 Reports separation. Return values are ignored. Uncaught errors disable the instance.
+
+### `S:on_joint_break`
+
+`S:on_joint_break(other, force, torque)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `other` | object or nil | required | second participant, nil for the world |
+| `force` | number | required | newtons |
+| `torque` | number | required | newton metres |
+
+Reports a broken [joint](../../physics/joints.md#breaking) to both participants. The joint is already removed. Return values are ignored. Uncaught errors disable the instance.
 
 ### `S:on_trigger_enter`
 
@@ -345,6 +357,7 @@ function S:on_message(sender,name,value)
 end
 function S:on_collision_enter(other,contact) print(other.name,contact.normal.y) end
 function S:on_collision_exit(other) print(other.name) end
+function S:on_joint_break(other,force,torque) print(other and other.name or "world",force,torque) end
 function S:on_trigger_enter(other) print(other.name) end
 function S:on_trigger_stay(other) self.nearby = other.name end
 function S:on_trigger_exit(other) self.nearby = nil end

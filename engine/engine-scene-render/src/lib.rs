@@ -6,25 +6,105 @@
 
 use engine_render::{
     FogQuality as RenderFogQuality, FogVolume, ParticleBlend, ParticleBurst, ParticleCollision,
-    ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleShape, ParticleSizeKey,
-    TextureId,
+    ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook,
+    ParticleRenderMode as RenderParticleMode, ParticleShape, ParticleSizeKey, TextureId,
 };
 use engine_scene::{
     FogQuality, FogQualityMode, FogVolumeInstance, ParticleBlendMode, ParticleEmitterComponent,
-    ParticleShapeComponent,
+    ParticleRenderMode, ParticleShapeComponent, ViewOrigin, WorldPoint,
 };
 
+pub mod billboard;
+#[cfg(feature = "compression")]
+pub mod compression;
 pub mod foliage;
+pub mod leaves;
+mod model;
+mod particle_commands;
+pub mod ribbon;
 mod terrain;
 
+pub use model::{
+    create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
+    model_tree_vertices, model_vertices,
+};
+pub use particle_commands::{ParticleCommandQueue, PlacedParticleCommand};
 pub use terrain::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMap, TerrainLayerMaps,
-    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,
-    terrain_render_desc,
+    prepare_full_terrain_page, prepare_terrain_page, terrain_chunk_data, terrain_chunk_data_from,
+    terrain_far_chunk_data, terrain_hierarchy, terrain_hierarchy_config, terrain_layer_maps,
+    terrain_normal, terrain_publish_group, terrain_publish_regions, terrain_render_desc,
 };
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Матрица объекта вместе с точной позицией: запись истории движения, которую можно прочитать в
+/// координатах любого следующего вида.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedModel {
+    pub position: WorldPoint,
+    pub model: [[f32; 4]; 4],
+}
+
+impl PlacedModel {
+    /// Матрица в координатах вида `origin`. Неподвижный объект получает ту же матрицу до бита,
+    /// даже если камера сменила сектор.
+    pub fn in_view(&self, origin: ViewOrigin) -> Option<[[f32; 4]; 4]> {
+        let mut model = self.model;
+        model[3][..3].copy_from_slice(&self.position.in_view(origin)?);
+        Some(model)
+    }
+}
+
+/// Lit albedo and the optional sRGB texture shared by all instances of a decal material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalMaterial {
+    pub base_color: [f32; 3],
+    pub texture: Option<TextureId>,
+    pub texture_scale: f32,
+}
+
+/// Preserve the scene's projector order. Each view culls the full list independently.
+pub fn decal(
+    instance: &engine_scene::DecalInstance,
+    material: DecalMaterial,
+) -> engine_render::Decal {
+    engine_render::Decal {
+        model: instance.model.to_cols_array_2d(),
+        position: instance.position,
+        size: instance.decal.size,
+        base_color: material.base_color,
+        texture: material.texture,
+        texture_scale: material.texture_scale,
+        layer_mask: instance.decal.layer_mask,
+        is_static: instance.is_static,
+    }
+}
+
+pub fn reflection_probe(
+    probe: &engine_scene::ReflectionProbeInstance,
+) -> engine_render::ReflectionProbe {
+    engine_render::ReflectionProbe {
+        scene: probe.scene,
+        key: probe.object.to_abi().expect("live scene object"),
+        center: probe.position,
+        axes: probe.axes.to_cols_array_2d(),
+        half_extents: probe.half_extents.to_array(),
+        sphere: probe.sphere,
+        blend_distance: probe.blend_distance,
+    }
+}
+
+pub fn ssr(settings: engine_scene::SsrSettings) -> engine_render::Ssr {
+    engine_render::Ssr {
+        enabled: settings.enabled,
+        max_distance: settings.max_distance,
+        thickness: settings.thickness,
+        max_steps: settings.max_steps,
+        roughness_cutoff: settings.roughness_cutoff,
+    }
+}
 
 /// Переводит объёмный туман сцены в объём renderer. `None` — туман выключен общей настройкой.
 ///
@@ -70,6 +150,11 @@ pub fn particle_emitter_desc(
     texture: Option<TextureId>,
 ) -> ParticleEmitterDesc {
     ParticleEmitterDesc {
+        render_mode: match component.render_mode {
+            ParticleRenderMode::Billboard => RenderParticleMode::Billboard,
+            ParticleRenderMode::Mesh => RenderParticleMode::Mesh,
+        },
+        casts_shadow: component.casts_shadow,
         capacity: component.capacity,
         blend: match component.blend {
             ParticleBlendMode::Additive => ParticleBlend::Additive,
@@ -80,6 +165,9 @@ pub fn particle_emitter_desc(
             ParticleShapeComponent::Sphere { radius } => ParticleShape::Sphere { radius },
             ParticleShapeComponent::Cone { angle, radius } => ParticleShape::Cone { angle, radius },
             ParticleShapeComponent::Box { half_extents } => ParticleShape::Box { half_extents },
+            ParticleShapeComponent::Segment { length, angle } => {
+                ParticleShape::Segment { length, angle }
+            }
         },
         rate: component.rate,
         bursts: component
@@ -147,26 +235,30 @@ mod tests {
     use super::{RenderFogQuality, fog_volume, particle_emitter_desc};
     use engine_render::{
         FogVolume, MAX_ADDITIVE_PARTICLE_CAPACITY as RENDER_ADDITIVE,
-        MAX_ALPHA_PARTICLE_CAPACITY as RENDER_ALPHA, ParticleBlend, ParticleBurst,
-        ParticleCollision, ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleShape,
-        ParticleSizeKey,
+        MAX_ALPHA_PARTICLE_CAPACITY as RENDER_ALPHA, MAX_MESH_PARTICLE_CAPACITY as RENDER_MESH,
+        ParticleBlend, ParticleBurst, ParticleCollision, ParticleColorKey, ParticleEmitterDesc,
+        ParticleFlipbook, ParticleRenderMode as RenderParticleMode, ParticleShape, ParticleSizeKey,
     };
     use engine_scene::{
         FogQuality, FogVolumeInstance, MAX_ADDITIVE_PARTICLE_CAPACITY as SCENE_ADDITIVE,
-        MAX_ALPHA_PARTICLE_CAPACITY as SCENE_ALPHA, ParticleBlendMode, ParticleBurstComponent,
-        ParticleCollisionComponent, ParticleColorKeyComponent, ParticleEmitterComponent,
-        ParticleFlipbookComponent, ParticleShapeComponent, ParticleSizeKeyComponent,
+        MAX_ALPHA_PARTICLE_CAPACITY as SCENE_ALPHA, MAX_MESH_PARTICLE_CAPACITY as SCENE_MESH,
+        ParticleBlendMode, ParticleBurstComponent, ParticleCollisionComponent,
+        ParticleColorKeyComponent, ParticleEmitterComponent, ParticleFlipbookComponent,
+        ParticleRenderMode, ParticleShapeComponent, ParticleSizeKeyComponent,
     };
 
     #[test]
     fn capacity_limits_match_between_scene_and_render() {
         assert_eq!(SCENE_ADDITIVE, RENDER_ADDITIVE);
         assert_eq!(SCENE_ALPHA, RENDER_ALPHA);
+        assert_eq!(SCENE_MESH, RENDER_MESH);
     }
 
     #[test]
     fn component_maps_every_field_into_render_description() {
         let component = ParticleEmitterComponent {
+            render_mode: ParticleRenderMode::Mesh,
+            casts_shadow: false,
             capacity: 1024,
             blend: ParticleBlendMode::Alpha,
             shape: ParticleShapeComponent::Cone {
@@ -223,6 +315,8 @@ mod tests {
             seed: 42,
         };
         let expected = ParticleEmitterDesc {
+            render_mode: RenderParticleMode::Mesh,
+            casts_shadow: false,
             capacity: 1024,
             blend: ParticleBlend::Alpha,
             shape: ParticleShape::Cone {
@@ -305,6 +399,16 @@ mod tests {
                 },
                 ParticleShape::Box {
                     half_extents: [1.0, 2.0, 3.0],
+                },
+            ),
+            (
+                ParticleShapeComponent::Segment {
+                    length: 4.0,
+                    angle: 0.2,
+                },
+                ParticleShape::Segment {
+                    length: 4.0,
+                    angle: 0.2,
                 },
             ),
         ];

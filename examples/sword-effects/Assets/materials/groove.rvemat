@@ -1,0 +1,4 @@
+alpha_mode = "blend"
+[properties]
+roughness = 1.0
+base_color_texture = "/textures/groove.png"

@@ -40,7 +40,7 @@ printf "status=%s\n" "$?"
 
 `rve-build check PROJECT`
 
-Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check.
+Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check. Scenes with `[navigation]` have their collision models and terrain loaded, but the mesh is not baked.
 
 | Key | Type | Default | Meaning and constraints |
 |---|---|---|---|
@@ -326,14 +326,14 @@ echo "$?"  # 0
 
 - `--output DIR` is required by build and sdk. The destination must not already exist. Use a fresh name for each export.
 - `--debug` selects debug player or server and debug Rust scripts. The debug player includes the developer console. Both profiles use packaged assets. Omit for optimized distribution.
-- `--with-server` adds the dedicated server. `--server-only` emits a standalone headless layout and skips client Vulkan and acoustic baking. Choose at most one. Enable networking in the project before running a server.
+- `--with-server` adds the dedicated server. `--server-only` emits a standalone headless layout and skips client Vulkan and acoustic baking. Navigation meshes are included. Choose at most one. Enable networking in the project before running a server.
 - `--compression` defaults to `zstd`. Use `lz4` for LZ4 blocks or `none` for uncompressed payloads. See [Archives](archives.md).
 - `--vulkan-sdk DIR` selects the Vulkan SDK for macOS packaging. Supply a complete installation including the loader, MoltenVK and ICD manifest. An invalid explicit path fails. Without it the builder can use the bundled runtime, `VULKAN_SDK` or a Homebrew installation.
 - `sdk` requires exactly one toolchain choice. `--rust-toolchain DIR` copies a Rust installation including Cargo and rustc. `--no-rust-toolchain` omits it. Rust projects still require a working toolchain.
 
 ### Exit status
 
-Success returns 0. Operational failures such as a failed subprocess or file write return 1. Bad arguments or invalid project inputs return 2. Errors go to stderr prefixed `rve-build:`. Syntax errors also print usage. Set `RVE_BUILD_PROGRESS=1` for stderr lines such as `RVE_BUILD_STAGE:prepare`, followed by applicable stages `scripts`, `runtime`, `assets` and `package`. Compiler diagnostics and warnings may appear separately. For `run`, also handle [runtime exit codes](runtime.md).
+Success returns 0. Operational failures such as a failed subprocess or file write return 1. Bad arguments or invalid project inputs return 2. Errors go to stderr prefixed `rve-build:`. Syntax errors also print usage. Set `RVE_BUILD_PROGRESS=1` for stderr lines such as `RVE_BUILD_STAGE:prepare`, followed by applicable stages `scripts`, `runtime`, `assets` and `package`. Compiler diagnostics and warnings may appear separately. `build`, `check` and `explain` print a stderr warning for every scene or prefab with [precise positions](../scenes/scene-files.md#precise-positions); it does not change the exit status, and archives keep the exact coordinates. For `run`, also handle [runtime exit codes](runtime.md).
 
 ## Examples
 
@@ -368,7 +368,7 @@ rve-build sdk --output FullSDK --rust-toolchain ../rust --vulkan-sdk ../VulkanSD
 
 ## Pitfalls
 
-Terrain manifests include foliage `texture` PNGs, `model` FBXs and per-part `materials` `.rvemat` files in their dependency graph. Material and model dependencies are included transitively and use the manifest owner archive. Missing files, invalid extensions, corrupt PNG/FBX data and invalid material files fail `check` and `build` with project error exit code 2.
+Terrain manifests include foliage `texture` PNGs, `model` files (`.fbx`, `.gltf`, `.glb` or `.rvetree`) and per-part `materials` `.rvemat` files in their dependency graph. A `.rvetree` brings its own PNG textures. FBX and glTF models are converted to prebuilt models under their original paths. A [glTF model](../scenes/assets.md#gltf-20) adds its external PNG files to the release; its buffers and JPEG images go inside the prebuilt model, and changing any of them rebuilds the cached model. Generator settings (`.rveterraingen`), real-world areas (`.rvegeo`) and heightmaps used only for generation are editor-only and are not packed; a project builds without them. Material and model dependencies are included transitively and use the manifest owner archive. Missing files, invalid extensions, corrupt PNG, FBX, glTF or tree data and invalid material files fail `check` and `build` with project error exit code 2.
 
 Do not repeat builder flags or forward a second project or script path. Pass arguments containing spaces as one quoted shell argument. A passed check cannot establish GPU compatibility or Rust ABI compatibility.
 

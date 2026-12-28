@@ -4019,12 +4019,6 @@ fn steam_audio_sound_event_behind_a_wall_is_occluded() {
             generation: 1,
         });
         if wall {
-            let mut transform = [0.0; 16];
-            transform[0] = 1.0;
-            transform[5] = 1.0;
-            transform[10] = 1.0;
-            transform[15] = 1.0;
-            transform[14] = -3.0;
             simulation.apply(acoustics::AcousticCommand::Shapes(vec![
                 AcousticShapeInstance {
                     object: engine_scene::ObjectHandle::from_abi(1).unwrap(),
@@ -4033,7 +4027,7 @@ fn steam_audio_sound_event_behind_a_wall_is_occluded() {
                         half_extents: [5.0, 5.0, 0.2],
                         ..engine_scene::AcousticShapeComponent::default()
                     },
-                    transform,
+                    placement: acoustic_scene::tests::placed([0.0, 0.0, -3.0]),
                 },
             ]));
         }

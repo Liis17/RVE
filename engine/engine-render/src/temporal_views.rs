@@ -25,6 +25,7 @@ pub(crate) fn select_temporal_backend(
 
 #[derive(Default)]
 pub(crate) struct TemporalView {
+    pub(crate) ssr: ssr::History,
     pub(crate) foliage: FoliageHistory,
     pub(crate) state: TemporalState,
     pub(crate) history: Option<TemporalHistory>,
@@ -493,32 +494,32 @@ impl FoliageHistory {
             .filter(|old| !reset && old.key == current.key)
             .unwrap_or(current)
     }
+    /// Ветер и время прошлого кадра вида; `None` после сброса. Деревья не зависят от тирейна,
+    /// поэтому его смена (`key`) их скорость не сбрасывает.
+    pub(crate) fn previous_wind(&self, reset: bool) -> Option<(Wind, f64)> {
+        self.0.filter(|_| !reset).map(|old| (old.wind, old.time))
+    }
     pub(crate) fn submitted(&mut self, current: FoliageSnapshot) {
         self.0 = Some(current);
     }
 }
 impl Renderer {
     pub(crate) fn foliage_snapshot(&self, frame: &Frame<'_>) -> FoliageSnapshot {
-        let mut key = 0u64;
-        for terrain in frame.terrains {
-            key = key
-                .wrapping_mul(1099511628211)
-                .wrapping_add(terrain.id.0 as u64 + 1);
-            if let Ok(resource) = self.terrain_resource(terrain.id) {
-                key = key
-                    .wrapping_mul(1099511628211)
-                    .wrapping_add(resource.foliage_revision);
-                key = key
-                    .wrapping_mul(1099511628211)
-                    .wrapping_add(resource.chunks.len() as u64);
-            }
-        }
         FoliageSnapshot {
             wind: frame.wind,
             time: frame.scene_time,
-            key,
+            key: terrain_set_key(frame.terrains),
         }
     }
+}
+
+/// Identifies the drawn terrains. Published chunks are left out: the previous deformation depends
+/// only on wind, time and position, so streaming must not reset the velocity of other foliage.
+fn terrain_set_key(terrains: &[TerrainFrame]) -> u64 {
+    terrains.iter().fold(0, |key, terrain| {
+        key.wrapping_mul(1099511628211)
+            .wrapping_add(terrain.id.0 as u64 + 1)
+    })
 }
 #[cfg(test)]
 mod foliage_history_tests {
@@ -547,6 +548,41 @@ mod foliage_history_tests {
         assert_eq!(a.previous(current, true), current);
         let replaced = FoliageSnapshot { key: 9, ..current };
         assert_eq!(a.previous(replaced, false), replaced);
+    }
+    #[test]
+    fn foliage_history_depends_on_the_drawn_terrains_only() {
+        let frame = |ids: &[usize]| {
+            let terrains: Vec<_> = ids
+                .iter()
+                .map(|id| TerrainFrame {
+                    layer: 0,
+                    compressed_preview: false,
+                    id: TerrainId(*id),
+                    origin: WorldPoint::from_meters([*id as f32; 3]),
+                    casts_shadow: true,
+                })
+                .collect();
+            terrain_set_key(&terrains)
+        };
+        assert_eq!(frame(&[1, 2]), frame(&[1, 2]));
+        assert_ne!(frame(&[1, 2]), frame(&[2, 1]));
+        assert_ne!(frame(&[1, 2]), frame(&[1]));
+    }
+    #[test]
+    fn tree_wind_history_ignores_terrain_changes_but_not_reset() {
+        let mut history = FoliageHistory::default();
+        assert_eq!(history.previous_wind(false), None);
+        let wind = Wind {
+            strength: 4.,
+            ..Default::default()
+        };
+        history.submitted(FoliageSnapshot {
+            wind,
+            time: 1.,
+            key: 1,
+        });
+        assert_eq!(history.previous_wind(false), Some((wind, 1.)));
+        assert_eq!(history.previous_wind(true), None);
     }
     #[test]
     fn zero_strength_has_zero_deformation_velocity() {

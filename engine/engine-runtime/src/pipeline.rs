@@ -26,7 +26,7 @@ use crate::scene_switch::{
     SceneUploadReply, start_scene_preparer,
 };
 use engine_animation::{AnimationBridge, AnimationEvent, PaletteRemap};
-use engine_assets::{Model, ModelAnimation, TextureData};
+use engine_assets::{Model, ModelAnimation};
 #[cfg(feature = "dev-console")]
 use engine_console::CommandLine;
 use engine_core::profile::ProfileBoard;
@@ -42,25 +42,25 @@ use engine_render::{
     EnvironmentSource, Exposure, Frame, FrameCamera, FrameEnvironment, FrameOutcome, FrameProfile,
     FrameStatus, LatencyHandle, LatencyMarker, LocalLight, LocalLightShadow,
     LocalLightShadowMatrices, MaterialId, MeshId, ParticleEmitterDesc, ParticleEmitterFrame,
-    ParticleEmitterId, PostProcess, ProceduralSky, RenderError, Renderer, SHADOW_MAP_RESOLUTION,
-    TerrainFrame, TerrainId, TextureColorSpace, TextureId, Tonemapper as RenderTonemapper,
-    ViewSettings,
+    ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess, ProbeDraw, ProceduralSky,
+    RenderError, Renderer, SHADOW_MAP_RESOLUTION, TerrainFrame, TerrainId, TextureId,
+    Tonemapper as RenderTonemapper, ViewSettings,
 };
-use engine_render::{ColorLutId, SkinBinding, SkinId};
+use engine_render::{ColorLutId, SkinBinding, SkinId, ViewportId};
 #[cfg(feature = "dev-console")]
-use engine_render::{UiImage, UiPrimitive, UiVertex, ViewportId};
+use engine_render::{UiImage, UiPrimitive, UiVertex};
 use engine_resources::ResourceHandle;
 use engine_scene::camera::Camera;
 use engine_scene::light::{
     cascade_view_projections, point_shadow_view_projections, spot_shadow_view_projection,
 };
-use engine_scene::world::ParticleCommand;
 use engine_scene::{
     AntiAliasing, AudioRequest, CameraSettings, EnvironmentState, LightState, LocalLightState,
-    LodSelector, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper, VoiceId, World,
-    activity_audio_requests,
+    LodSelector, LodSphere, NetMode, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper,
+    ViewEye, ViewOrigin, VoiceId, World, WorldPoint, activity_audio_requests,
 };
-use engine_scene_render::{fog_volume, particle_emitter_desc};
+use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
+use engine_scene_render::{ParticleCommandQueue, PlacedModel, fog_volume};
 #[cfg(feature = "dev-console")]
 use engine_script::CommandError;
 use engine_script::{
@@ -117,6 +117,8 @@ pub(crate) struct FrameSnapshot {
     /// Номер снимка в цикле скриптов; растёт, пока есть отправки. По нему render thread понимает,
     /// какие снимки ещё ссылаются на освобождаемый префаб.
     pub sequence: u64,
+    /// Точка отсчёта вида: от неё отсчитаны камера, матрицы, свет и туман снимка.
+    pub origin: ViewOrigin,
     pub camera: Camera,
     pub active_camera: ObjectHandle,
     pub view: CameraSettings,
@@ -128,6 +130,8 @@ pub(crate) struct FrameSnapshot {
     pub light: LightState,
     pub local_lights: Vec<LocalLight>,
     pub local_light_shadows: Vec<LocalLightShadow>,
+    /// Точные позиции локальных источников, по индексам `local_lights`.
+    pub local_light_positions: Vec<WorldPoint>,
     pub environment: Option<SceneEnvironmentSnapshot>,
     pub draws: Vec<DrawCommand>,
     /// Палитры skinning кадра; draw ссылается на них по индексу в `SkinBinding::palette`.
@@ -135,15 +139,27 @@ pub(crate) struct FrameSnapshot {
     pub particles: Vec<ParticleSnapshot>,
     /// Объёмы тумана кадра с уже выбранным качеством; пусто, если туман выключен.
     pub fog_volumes: Vec<engine_render::FogVolume>,
+    pub decals: Vec<engine_render::Decal>,
+    pub reflection_probes: Vec<engine_render::ReflectionProbe>,
+    /// Меши для запекания зондов, см. [`ProbeInputs`]; `None` — запекание не ожидалось.
+    pub probe_draws: Option<Vec<ProbeDraw>>,
+    /// Номер статических входов запекания; новый номер приходит вместе с `probe_draws`.
+    pub probe_revision: u64,
+    /// Render thread просит меши зондов со следующим снимком.
+    pub probe_wanted: Arc<AtomicBool>,
     /// Активные экземпляры тирейна кадра.
+    pub terrain_output: Option<Arc<crate::terrain_stream::Output>>,
     pub terrains: Vec<TerrainFrame>,
-    /// Команды эмиттеров, поставленные скриптами за кадр: перезапуск и выброс.
-    pub particle_commands: Vec<engine_scene::world::ParticleCommand>,
+    pub leaf_obstacles: Vec<engine_scene_render::leaves::Obstacle>,
+    /// Команды эмиттеров, поставленные скриптами с прошлого кадра: перезапуск и выброс.
+    pub particle_commands: ParticleCommandQueue,
     /// Игровое время скриптового потока на момент снимка; основа шага симуляции частиц.
     pub sim_time: f64,
     pub wind: engine_render::terrain_foliage::Wind,
     /// Игровой UI кадра: draw list и атлас, как их выдал `engine-gui` на этом тике.
     pub ui: UiPaint,
+    /// Ленты сплайнов и следы кадра.
+    pub ribbons: Arc<RibbonGeometry>,
     /// Экранные шейдеры вида: включённые проходы камеры и время сцены.
     pub screen_shaders: engine_render::ScreenShaders,
     object_motion: HashMap<ObjectHandle, ObjectMotion>,
@@ -151,7 +167,7 @@ pub(crate) struct FrameSnapshot {
 
 #[derive(Clone, Debug)]
 struct ObjectMotion {
-    model: [[f32; 4]; 4],
+    placed: PlacedModel,
     draw_range: std::ops::Range<usize>,
 }
 
@@ -180,12 +196,15 @@ pub(crate) enum EnvironmentCacheKey {
 }
 
 /// Эмиттер частиц в снимке: render thread берёт id по хендлу объекта, поэтому хендл, а не id.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ParticleSnapshot {
     pub object: ObjectHandle,
+    pub position: WorldPoint,
     pub transform: [[f32; 4]; 4],
     /// Рождаются ли частицы в этом кадре (`particles:play`/`stop` из скриптов).
     pub emitting: bool,
+    /// Модель частиц-мешей: части объекта из `GpuSceneTable::by_object`; `None` у billboard.
+    pub mesh: Option<ParticleMeshFrame>,
 }
 
 /// Уровни LOD объекта: каждый уровень — список пар «меш и материал».
@@ -210,6 +229,8 @@ pub(crate) struct SkinLevel {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GpuSceneTable {
     pub by_object: HashMap<ObjectHandle, GpuLevels>,
+    pub decals: HashMap<ObjectHandle, engine_scene_render::DecalMaterial>,
+    pub decal_templates: HashMap<String, Vec<(usize, engine_scene_render::DecalMaterial)>>,
     /// CPU material sources for scene objects and objects spawned from prefab templates.
     pub material_sources: HashMap<ObjectHandle, ObjectModel>,
     /// CPU material sources by object index for fast and loaded heavy prefabs.
@@ -223,10 +244,14 @@ pub(crate) struct GpuSceneTable {
     pub particles: HashMap<ObjectHandle, ParticleEmitterId>,
     /// Описания эмиттеров быстрых префабов по пути. Элемент `i` относится к объекту шаблона `i`.
     pub particle_templates: HashMap<String, Vec<Option<ParticleEmitterDesc>>>,
-    /// Scene cache owners for particle textures retained by active scene objects.
-    pub particle_texture_owners: HashMap<ObjectHandle, u64>,
-    /// Scene cache owners for particle textures retained by resident fast-prefab templates.
-    pub particle_template_owners: HashMap<String, u64>,
+    /// Scene cache owners for particle and decal textures retained by active scene objects.
+    pub texture_owners: HashMap<ObjectHandle, u64>,
+    /// Scene cache owners for particle and decal textures retained by resident fast-prefab templates.
+    pub template_texture_owners: HashMap<String, u64>,
+    /// Материалы лент объектов сцены и spawn-объектов.
+    pub ribbons: HashMap<ObjectHandle, RibbonMaterials>,
+    /// Материалы лент префабов по пути. Элемент `i` относится к объекту шаблона `i`.
+    pub ribbon_templates: HashMap<String, Vec<Option<RibbonMaterials>>>,
     /// Описания эмиттеров объектов загруженной при замене сцены: эмиттер создаёт render thread
     /// по заявке `ParticleRequest::Create` с финальным хендлом объекта.
     pub particle_descs: HashMap<ObjectHandle, ParticleEmitterDesc>,
@@ -247,12 +272,33 @@ pub(crate) struct GpuSceneTable {
     pub screen_shaders: HashMap<String, engine_render::ScreenShaderId>,
     /// LUT цветокоррекции камер по каноническому пути `.cube`; живут как экранные шейдеры.
     pub color_luts: HashMap<String, ColorLutId>,
+    /// Полные CPU-ресурсы сервера и пустые манифесты без потока подгрузки.
+    pub full_terrains: HashMap<String, engine_script::TerrainSnapshot>,
     /// Один GPU-ресурс на virtual path; объекты сцены ссылаются на общую запись.
+    pub terrain_streams: HashMap<TerrainResourceKey, crate::terrain_stream::Seed>,
     pub terrains: HashMap<String, (TerrainResourceKey, TerrainId)>,
     pub terrain_meshes: HashMap<String, GpuLevels>,
+    pub leaf_collision_terrains: HashSet<TerrainId>,
 }
 
 impl GpuSceneTable {
+    pub(crate) fn script_terrains(&self) -> HashMap<String, engine_script::TerrainSnapshot> {
+        self.terrain_streams
+            .iter()
+            .map(|(key, seed)| (key.path.clone(), seed.snapshot()))
+            .chain(self.full_terrains.clone())
+            .collect()
+    }
+
+    /// Материалы лент объектов и шаблонов префабов.
+    pub(crate) fn ribbon_material_ids(&self) -> impl Iterator<Item = MaterialId> {
+        self.ribbons
+            .values()
+            .chain(self.ribbon_templates.values().flatten().flatten())
+            .flat_map(|materials| [materials.spline_mesh, materials.trail])
+            .flatten()
+    }
+
     /// Все экземпляры skinning сцены; рендер освобождает их при завершении.
     pub(crate) fn skin_instance_ids(&self) -> Vec<SkinId> {
         self.skin_instances
@@ -484,7 +530,7 @@ pub(crate) trait RenderBackend: Send {
     fn apply_particle_request(&mut self, _request: ParticleRequest) {}
     /// Применяет команды частиц перед отрисовкой кадра. Вызывается render thread ровно один раз
     /// для каждой команды, даже если тот же снимок перерисовывается.
-    fn apply_particle_commands(&mut self, _commands: &[engine_scene::world::ParticleCommand]) {}
+    fn apply_particle_commands(&mut self, _commands: &ParticleCommandQueue) {}
     /// Создаёт GPU-материалы объекта по заявке скрипта. Без GPU-ресурсов сцены отвечает ошибкой.
     fn submit_material(&mut self, request: MaterialRequest) -> MaterialReply {
         MaterialReply {
@@ -520,6 +566,8 @@ pub(crate) struct ScriptThreadConfig {
     /// Включённые сцены проекта: только они принимаются `rve.scene.load`.
     pub enabled_scenes: Vec<String>,
     pub sources: std::collections::BTreeMap<String, String>,
+    /// Навигационная сетка стартовой сцены.
+    pub navigation: Option<Arc<engine_nav::NavMap>>,
     pub sound_events: engine_scene::SoundEventCatalog,
     pub input_settings: engine_project::InputSettings,
     /// `[audio] spatializer` проекта: начальное значение `rve.audio.get_spatializer()`.

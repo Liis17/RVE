@@ -140,7 +140,8 @@ mod tests {
 
         assert_eq!(tree(root.path()), before, "проверка не должна писать файлы");
         assert!(text.contains("сцен 2"), "{text}");
-        assert!(text.contains("ресурсов 11"), "{text}");
+        // Eleven originals plus the shared FBX Lit table and its base-color KTX2.
+        assert!(text.contains("ресурсов 13"), "{text}");
         for archive in ["base", "shared", "props", "scene-main"] {
             assert!(text.contains(&format!("архив {archive}:")), "{text}");
         }
@@ -314,8 +315,9 @@ mod tests {
         create_terrain_project(root.path());
 
         let summary = check_project(root.path()).unwrap();
-        assert!(summary.to_string().contains("ресурсов 4"));
-        assert!(summary.to_string().contains("архив scene-main: ресурсов 3"));
+        // The scene stays in base. Its archive owns three originals, far data, the table and three chains.
+        assert_eq!(summary.resources, 9);
+        assert!(summary.to_string().contains("архив scene-main: ресурсов 8"));
     }
 
     #[test]

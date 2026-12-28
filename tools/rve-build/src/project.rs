@@ -4,12 +4,15 @@ use crate::acoustics::{
 use crate::audio::{AudioPreparer, source_exceeds_prepared_limit};
 use crate::error::BuildError;
 use crate::models::{ModelPreparationMode, ModelPreparer};
+use crate::navigation::NavigationPreparer;
 use crate::temporary::TempDir;
 use crate::trace::{ArchiveReason, BuildTrace};
-use engine_assets::{AssetError, Assets};
+use engine_assets::{AssetError, Assets, Model};
 use engine_files::{VirtualPath, strip_windows_verbatim_prefix};
 use engine_gui::document::UiDocument;
 use engine_gui::strings::StringTable;
+use engine_nav_scene::NavInputs;
+use engine_physics::{ModelGeometry, ModelMesh};
 use engine_project::{
     BootstrapConfig, PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile, ProjectSettings, SplashMedia,
 };
@@ -25,10 +28,10 @@ use engine_scene::{
 };
 use engine_scene::{
     ParamSchema, ParamValue, PrefabTemplate, SceneAsset, SceneDocument, SceneError, SceneObject,
-    ShaderAsset, ShaderPropertyDefault, expand,
+    SceneWarning, ShaderAsset, ShaderPropertyDefault, expand,
 };
 use engine_script::{ScriptInterruptHandle, lite_properties};
-use engine_terrain::{Terrain, TerrainChunk, TerrainDesc};
+use engine_terrain::{Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainFarSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,6 +43,7 @@ const LITE_PROPERTIES_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectBuild {
+    pub(crate) _prepared_lit: Option<Arc<TempDir>>,
     pub(crate) project_dir: PathBuf,
     pub(crate) bootstrap_path: PathBuf,
     pub(crate) settings: ProjectSettings,
@@ -55,7 +59,11 @@ pub(crate) struct ProjectBuild {
     pub(crate) _prepared_model_temp: Option<Arc<TempDir>>,
     /// Keeps staged ready audio files alive until `build_project_archives` has consumed them.
     pub(crate) _prepared_audio_temp: Option<Arc<TempDir>>,
+    /// Keeps generated terrain far data alive until `build_project_archives` has consumed it.
+    pub(crate) _terrain_far_temp: Option<Arc<TempDir>>,
     pub(crate) model_preparation_mode: ModelPreparationMode,
+    /// Предупреждения о точности позиций сцен и префабов, по одному на файл.
+    pub(crate) precision_warnings: Vec<String>,
 }
 
 /// Heavy-скрипт объекта сцены или префаба.
@@ -112,9 +120,41 @@ struct AssetWalk<'trace, 'preparers> {
 }
 
 struct AssetPreparers {
+    lit: crate::lit::Cooker,
     models: ModelPreparer,
     audio: AudioPreparer,
     acoustics: AcousticPreparer,
+    navigation: NavigationPreparer,
+    terrain_far: TerrainFarFiles,
+}
+
+/// Дальние данные тирейна, построенные из чанков: файлу из проекта сборка не доверяет.
+#[derive(Default)]
+struct TerrainFarFiles {
+    temp_dir: Option<TempDir>,
+    files: BTreeMap<VirtualPath, PathBuf>,
+}
+
+impl TerrainFarFiles {
+    fn write(&mut self, path: &VirtualPath, bytes: &[u8]) -> Result<(), BuildError> {
+        if self.files.contains_key(path) {
+            return Ok(());
+        }
+        let directory = match &self.temp_dir {
+            Some(directory) => directory,
+            None => self
+                .temp_dir
+                .insert(TempDir::create(&std::env::temp_dir(), "rve-build-far")?),
+        };
+        let file = directory
+            .path()
+            .join(format!("{}.rvetfar", self.files.len()));
+        fs::write(&file, bytes).map_err(|error| {
+            BuildError::operational(format!("не удалось записать {}: {error}", file.display()))
+        })?;
+        self.files.insert(path.clone(), file);
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -161,7 +201,7 @@ pub(crate) fn prepare_project_for_check(project_dir: &Path) -> Result<ProjectBui
     )
 }
 
-/// Как [`prepare_project`], но дополнительно собирает трассу ссылок и причин архивов для `explain`.
+/// Как [`prepare_project_for_check`], но дополнительно собирает трассу ссылок и причин архивов для `explain`.
 pub(crate) fn prepare_project_traced(
     project_dir: &Path,
 ) -> Result<(ProjectBuild, BuildTrace), BuildError> {
@@ -181,13 +221,20 @@ fn prepare_project_with_trace(
     model_mode: ModelPreparationMode,
     acoustic_mode: AcousticPreparationMode,
 ) -> Result<ProjectBuild, BuildError> {
-    prepare_project_with_backend(
+    let project = prepare_project_with_backend(
         project_dir,
         trace,
         model_mode,
         acoustic_mode,
         Arc::new(SteamAudioBakeBackend),
-    )
+    )?;
+    // Direct готовит только скрипты или запуск player, который предупредит при загрузке сцены.
+    if model_mode != ModelPreparationMode::Direct {
+        for warning in &project.precision_warnings {
+            eprintln!("предупреждение: {warning}");
+        }
+    }
+    Ok(project)
 }
 
 #[cfg(test)]
@@ -310,20 +357,31 @@ fn prepare_with_resources(
         assets_dir: &assets_dir,
     };
     let mut preparers = AssetPreparers {
+        lit: crate::lit::Cooker::new(
+            project_dir.join(".rve/texture-cache"),
+            if acoustic_mode == AcousticPreparationMode::ServerOnly {
+                ModelPreparationMode::Direct
+            } else {
+                model_mode
+            },
+        ),
         models: ModelPreparer::new(&project_dir, model_mode),
         audio: AudioPreparer::new(&project_dir, model_mode),
+        terrain_far: TerrainFarFiles::default(),
         acoustics: AcousticPreparer::new(
             &project_dir,
             &settings.audio,
             acoustic_mode,
             acoustic_backend,
         )?,
+        navigation: NavigationPreparer::new(&project_dir, model_mode),
     };
     let mut enabled_scenes = Vec::new();
     let mut heavy_scripts = Vec::new();
     let mut usages = BTreeMap::<VirtualPath, AssetUsage>::new();
     let mut base_paths = BTreeSet::<VirtualPath>::new();
     let mut lite_schemas = BTreeMap::new();
+    let mut precision_warnings = Vec::new();
 
     for scene in settings.scenes.iter().filter(|scene| scene.enabled) {
         let path = VirtualPath::parse(&scene.path)
@@ -353,6 +411,8 @@ fn prepare_with_resources(
         // приносят свои `[[assets]]` и объекты.
         let expansion = expand(&document, &mut |prefab: &VirtualPath| {
             let loaded = load_prefab(&handle, prefab)?;
+            // The original projector can still spawn after a scene material override.
+            preparers.lit.decals(prefab, &loaded.objects);
             if let Some(trace) = trace.as_deref_mut() {
                 trace.record_document(&owner, prefab, &loaded);
             }
@@ -360,6 +420,31 @@ fn prepare_with_resources(
         })
         .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
         let document = expansion.document;
+        add_precision_warning(
+            &mut precision_warnings,
+            document.precision_warning().as_ref(),
+        );
+        preparers
+            .lit
+            .objects(&path, &document.objects, &document.assets);
+        // Declared instances can also spawn with their original (unoverridden) slots.
+        if model_mode != ModelPreparationMode::Direct {
+            for asset in document
+                .assets
+                .iter()
+                .filter(|a| expansion.prefabs.contains(&a.path))
+            {
+                let template = PrefabTemplate::load(&asset.path, &mut |child: &VirtualPath| {
+                    read_prefab_text(&handle, child)
+                })
+                .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
+                if template.check_spawnable().is_ok() {
+                    preparers
+                        .lit
+                        .objects(&path, template.objects(), template.assets());
+                }
+            }
+        }
         let sidecar = if preparers.acoustics.needs_scene_snapshot() {
             let world = World::from_document(&document).map_err(|error| {
                 BuildError::input(format!("ошибка мира сцены /{path}: {error}"))
@@ -387,6 +472,13 @@ fn prepare_with_resources(
             usages.entry(sidecar.clone()).or_default().add_owner(&owner);
             if let Some(trace) = trace.as_deref_mut() {
                 trace.add_dependency(&owner, &path, &sidecar, "запечённая акустика");
+            }
+        }
+        if document.navigation.is_some() && preparers.navigation.is_enabled() {
+            let sidecar = prepare_navigation(&path, &document, &sources, &mut preparers)?;
+            usages.entry(sidecar.clone()).or_default().add_owner(&owner);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.add_dependency(&owner, &path, &sidecar, "навигационная сетка");
             }
         }
         validate_lite_params(
@@ -423,11 +515,13 @@ fn prepare_with_resources(
             .map(|asset| asset.path.clone())
             .collect::<Vec<_>>();
         scene_assets.extend(unused_prefab_assets(
+            &mut preparers.lit,
             &path,
             &unused_prefabs,
             &handle,
             &mut lite_schemas,
             &mut heavy_scripts,
+            &mut precision_warnings,
             &owner,
             trace.as_deref_mut(),
         )?);
@@ -496,6 +590,10 @@ fn prepare_with_resources(
             &owner,
             trace.as_deref_mut(),
         )?;
+        add_precision_warning(&mut precision_warnings, template.precision_warning());
+        preparers
+            .lit
+            .objects(&path, template.objects(), template.assets());
         template.check_spawnable().map_err(|error| {
             BuildError::input(format!("тяжёлый префаб /{path} нельзя заспавнить: {error}"))
         })?;
@@ -592,7 +690,7 @@ fn prepare_with_resources(
         base_reasons.insert(table, ArchiveReason::StringTable { language });
     }
 
-    let files = usages
+    let mut files = usages
         .keys()
         .chain(base_paths.iter())
         .collect::<BTreeSet<_>>()
@@ -602,9 +700,15 @@ fn prepare_with_resources(
                 source.to_path_buf()
             } else if let Some(source) = preparers.audio.file_for(path) {
                 source.to_path_buf()
+            } else if let Some(source) = preparers.terrain_far.files.get(path) {
+                source.clone()
             } else if let Some(source) = preparers.acoustics.file_for(path) {
                 source.to_path_buf()
-            } else if preparers.acoustics.is_implicit_path(path) {
+            } else if let Some(source) = preparers.navigation.file_for(path) {
+                source.to_path_buf()
+            } else if preparers.acoustics.is_implicit_path(path)
+                || preparers.navigation.is_implicit_path(path)
+            {
                 return Ok(None);
             } else {
                 require_asset_file(&assets_dir, path)?
@@ -615,8 +719,15 @@ fn prepare_with_resources(
         .into_iter()
         .flatten()
         .collect::<BTreeMap<_, _>>();
-    let (assignments, reasons) =
+    let (mut assignments, mut reasons) =
         assign_archives(&enabled_scenes, &usages, &base_paths, &base_reasons)?;
+    preparers.lit.finish(
+        &assets,
+        &mut files,
+        &mut assignments,
+        &mut reasons,
+        trace.as_deref_mut(),
+    )?;
     if let Some(trace) = trace {
         trace.reasons = reasons;
     }
@@ -627,6 +738,7 @@ fn prepare_with_resources(
     let prepared_model_temp = preparers.models.into_temp_dir();
     let prepared_audio_temp = preparers.audio.into_temp_dir();
     Ok(ProjectBuild {
+        _prepared_lit: preparers.lit.temp,
         project_dir,
         bootstrap_path,
         settings,
@@ -640,19 +752,33 @@ fn prepare_with_resources(
         heavy_scripts,
         _prepared_model_temp: prepared_model_temp,
         _prepared_audio_temp: prepared_audio_temp,
+        _terrain_far_temp: preparers.terrain_far.temp_dir.map(Arc::new),
         model_preparation_mode: model_mode,
+        precision_warnings,
     })
+}
+
+/// Один префаб могут объявить несколько сцен, поэтому повторы отбрасываются.
+fn add_precision_warning(warnings: &mut Vec<String>, warning: Option<&SceneWarning>) {
+    if let Some(warning) = warning.map(ToString::to_string)
+        && !warnings.contains(&warning)
+    {
+        warnings.push(warning);
+    }
 }
 
 /// `.rveprefab` из `[[assets]]` сцены, которого нет среди её экземпляров. Раскрытый документ
 /// его не содержит, поэтому шаблон даёт ресурсы, lite- и heavy-скрипты для spawn. Возвращает
 /// ресурсы шаблона, включая вложенные префабы.
+#[allow(clippy::too_many_arguments)]
 fn unused_prefab_assets(
+    lit: &mut crate::lit::Cooker,
     scene: &VirtualPath,
     unused: &[VirtualPath],
     handle: &ResourceHandle,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
+    precision_warnings: &mut Vec<String>,
     owner: &Owner,
     mut trace: Option<&mut BuildTrace>,
 ) -> Result<Vec<SceneAsset>, BuildError> {
@@ -667,6 +793,10 @@ fn unused_prefab_assets(
             owner,
             trace.as_deref_mut(),
         )?;
+        if template.check_spawnable().is_ok() {
+            add_precision_warning(precision_warnings, template.precision_warning());
+            lit.objects(scene, template.objects(), template.assets());
+        }
         extra.extend(template.assets().iter().cloned());
     }
     Ok(extra)
@@ -858,6 +988,22 @@ fn note_dependency(
     }
 }
 
+fn record_usage(
+    usages: &mut BTreeMap<VirtualPath, AssetUsage>,
+    path: &VirtualPath,
+    owner: &Owner,
+    list_archive: Option<&str>,
+    walk: &mut AssetWalk<'_, '_>,
+) {
+    usages.entry(path.clone()).or_default().add_owner(owner);
+    if let Some(archive) = list_archive {
+        add_explicit_archive(usages, path, owner, archive.to_owned());
+        if let Some(trace) = walk.trace.as_deref_mut() {
+            trace.record_list_archive(path, owner, archive);
+        }
+    }
+}
+
 fn record_asset_recursive(
     usages: &mut BTreeMap<VirtualPath, AssetUsage>,
     sources: &AssetSources<'_>,
@@ -870,13 +1016,7 @@ fn record_asset_recursive(
     if walk.preparers.acoustics.should_ignore_asset(path) {
         return Ok(());
     }
-    usages.entry(path.clone()).or_default().add_owner(owner);
-    if let Some(archive) = list_archive {
-        add_explicit_archive(usages, path, owner, archive.to_owned());
-        if let Some(trace) = walk.trace.as_deref_mut() {
-            trace.record_list_archive(path, owner, archive);
-        }
-    }
+    record_usage(usages, path, owner, list_archive, walk);
     if !visited.insert(path.clone()) {
         return Ok(());
     }
@@ -1071,6 +1211,24 @@ fn record_asset_recursive(
         let source = read_asset_text(sources, path, "материал")?;
         let material = MaterialAsset::parse(format!("/{path}"), &source)
             .map_err(|error| BuildError::input(error.to_string()))?;
+        let lit = &mut walk.preparers.lit;
+        let resolved = if let Some(owner) = lit.decal_materials.get(path) {
+            Some(material.resolve_decal().map_err(|error| {
+                BuildError::input(format!("{owner}, decal.material /{path}: {error}"))
+            })?)
+        } else if material.shader.is_none() {
+            Some(material.resolve(&engine_scene::ShaderSchema::lit()))
+        } else {
+            None
+        };
+        if let Some(resolved) = resolved {
+            for (v, map) in resolved.textures.into_iter().zip(engine_assets::lit::SLOTS) {
+                if let Some((texture, _)) = v {
+                    lit.dependency(path, &texture);
+                    lit.roles.entry(texture).or_default().insert(map);
+                }
+            }
+        }
         for dependency in material.dependencies() {
             note_dependency(
                 walk.trace.as_deref_mut(),
@@ -1117,13 +1275,15 @@ fn record_asset_recursive(
         }
     }
 
-    if extension_is(path.as_str(), "fbx") {
-        let dependencies = if walk.preparers.models.converts_models() {
+    let tree = extension_is(path.as_str(), "rvetree");
+    let gltf = extension_is(path.as_str(), "gltf") || extension_is(path.as_str(), "glb");
+    if tree || gltf || extension_is(path.as_str(), "fbx") {
+        let dependencies = if !tree && walk.preparers.models.converts_models() {
             if let Some(dependencies) = walk.preparers.models.dependencies_for(path) {
                 dependencies
             } else {
                 let asset_path = format!("/{path}");
-                let fbx_bytes = sources
+                let source_bytes = sources
                     .handle
                     .read_all(asset_path.clone())
                     .and_then(|request| request.wait())
@@ -1131,7 +1291,8 @@ fn record_asset_recursive(
                 let prepared = walk
                     .preparers
                     .models
-                    .prepare(sources.assets, path, &fbx_bytes)?;
+                    .prepare(sources.assets, path, source_bytes)?;
+                walk.preparers.lit.model(sources.assets, path, &prepared)?;
                 let dependencies = sources
                     .assets
                     .model_dependencies_from_bytes(&asset_path, &prepared)
@@ -1142,6 +1303,13 @@ fn record_asset_recursive(
                 dependencies
             }
         } else {
+            if tree {
+                // Проверяем также бюджет геометрии и декодирование внешних текстур.
+                sources
+                    .assets
+                    .load_model(&format!("/{path}"))
+                    .map_err(|error| asset_error(&format!("дерево /{path}"), error))?;
+            }
             sources
                 .assets
                 .model_dependencies(&format!("/{path}"))
@@ -1156,7 +1324,13 @@ fn record_asset_recursive(
                 owner,
                 path,
                 &dependency,
-                "текстура FBX",
+                if tree {
+                    "текстура дерева"
+                } else if gltf {
+                    "текстура glTF"
+                } else {
+                    "текстура FBX"
+                },
             );
             record_asset_recursive(
                 usages,
@@ -1172,15 +1346,16 @@ fn record_asset_recursive(
     Ok(())
 }
 
-fn record_terrain_dependencies(
-    usages: &mut BTreeMap<VirtualPath, AssetUsage>,
+struct LoadedTerrain {
+    terrain: Terrain,
+    chunk_paths: Vec<VirtualPath>,
+    far_sources: BTreeMap<engine_terrain::ChunkCoord, TerrainFarSource>,
+}
+
+fn load_terrain(
     sources: &AssetSources<'_>,
     path: &VirtualPath,
-    owner: &Owner,
-    list_archive: Option<&str>,
-    visited: &mut BTreeSet<VirtualPath>,
-    walk: &mut AssetWalk<'_, '_>,
-) -> Result<(), BuildError> {
+) -> Result<LoadedTerrain, BuildError> {
     let stem = TerrainDesc::manifest_stem(path)
         .map_err(|_| BuildError::input(format!("неверный путь манифеста тирейна /{path}")))?;
     let journal = VirtualPath::parse(&format!("{stem}.chunks/.save-journal"))
@@ -1209,6 +1384,7 @@ fn record_terrain_dependencies(
         .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
     let mut chunks = Vec::with_capacity(desc.chunks.len());
     let mut chunk_paths = Vec::with_capacity(desc.chunks.len());
+    let mut far_sources = BTreeMap::new();
     for &coord in &desc.chunks {
         let chunk_path = TerrainDesc::chunk_path(path, coord)
             .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
@@ -1220,11 +1396,111 @@ fn record_terrain_dependencies(
             .map_err(|error| resource_error(&format!("чанк тирейна {chunk_label}"), error))?;
         let chunk = TerrainChunk::decode(&bytes, coord)
             .map_err(|error| BuildError::input(format!("чанк тирейна {chunk_label}: {error}")))?;
+        far_sources.insert(
+            coord,
+            TerrainFarSource {
+                file_len: bytes.len() as u64,
+                content_hash: chunk.content_hash(),
+            },
+        );
         chunks.push(chunk);
         chunk_paths.push(chunk_path);
     }
     let terrain = Terrain::from_parts(desc, chunks)
         .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    Ok(LoadedTerrain {
+        terrain,
+        chunk_paths,
+        far_sources,
+    })
+}
+
+/// Собирает входы навигационной сетки раскрытой сцены и готовит её файл.
+fn prepare_navigation(
+    scene_path: &VirtualPath,
+    document: &SceneDocument,
+    sources: &AssetSources<'_>,
+    preparers: &mut AssetPreparers,
+) -> Result<VirtualPath, BuildError> {
+    let context = format!("навигация сцены /{scene_path}");
+    let parse = |path: &str| {
+        VirtualPath::parse(path).map_err(|error| BuildError::input(format!("{context}: {error}")))
+    };
+    let world = World::from_document(document)
+        .map_err(|error| BuildError::input(format!("ошибка мира сцены /{scene_path}: {error}")))?;
+    let mut models = Vec::new();
+    for path in engine_nav_scene::collider_models(&world) {
+        let model = sources
+            .assets
+            .load_model(&format!("/{}", parse(&path)?))
+            .map_err(|error| asset_error(&format!("{context}, модель /{path}"), error))?;
+        models.push(model_geometry(&path, &model));
+    }
+    let mut terrains = BTreeMap::new();
+    for path in engine_nav_scene::collider_terrains(&world) {
+        let LoadedTerrain { terrain, .. } =
+            load_terrain(sources, &parse(&path)?).map_err(|error| error.context(&context))?;
+        terrains.insert(path, terrain);
+    }
+    let inputs = NavInputs {
+        world: &world,
+        models: &models,
+        terrain: &|path| terrains.get(path),
+    };
+    preparers
+        .navigation
+        .prepare(scene_path, inputs, sources.assets_dir)
+}
+
+/// Геометрия частей модели, участвующих в столкновениях, — та же, что получает физика игрока.
+pub(crate) fn model_geometry(path: &str, model: &Model) -> ModelGeometry {
+    ModelGeometry {
+        path: path.to_owned(),
+        meshes: model
+            .meshes
+            .iter()
+            .filter(|mesh| mesh.is_solid())
+            .map(|mesh| ModelMesh {
+                positions: mesh
+                    .vertices
+                    .iter()
+                    .map(|vertex| vertex.position.into())
+                    .collect(),
+                indices: mesh.indices.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn record_terrain_dependencies(
+    usages: &mut BTreeMap<VirtualPath, AssetUsage>,
+    sources: &AssetSources<'_>,
+    path: &VirtualPath,
+    owner: &Owner,
+    list_archive: Option<&str>,
+    visited: &mut BTreeSet<VirtualPath>,
+    walk: &mut AssetWalk<'_, '_>,
+) -> Result<(), BuildError> {
+    let LoadedTerrain {
+        terrain,
+        chunk_paths,
+        far_sources,
+    } = load_terrain(sources, path)?;
+
+    let far_path = TerrainDesc::far_path(path)
+        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    let far = TerrainFar::from_terrain(&terrain, None, &far_sources)
+        .and_then(|far| far.encode())
+        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    walk.preparers.terrain_far.write(&far_path, &far)?;
+    note_dependency(
+        walk.trace.as_deref_mut(),
+        owner,
+        path,
+        &far_path,
+        "дальние данные тирейна",
+    );
+    record_usage(usages, &far_path, owner, list_archive, walk);
 
     for chunk_path in chunk_paths {
         note_dependency(
@@ -1246,12 +1522,17 @@ fn record_terrain_dependencies(
     }
 
     for foliage in &terrain.desc().foliage_types {
-        for (source, extension) in foliage
+        for (source, extensions) in foliage
             .texture
             .iter()
-            .map(|p| (p, "png"))
-            .chain(foliage.model.iter().map(|p| (p, "fbx")))
-            .chain(foliage.materials.iter().map(|p| (p, "rvemat")))
+            .map(|p| (p, &["png"][..]))
+            .chain(
+                foliage
+                    .model
+                    .iter()
+                    .map(|p| (p, &["fbx", "gltf", "glb", "rvetree"][..])),
+            )
+            .chain(foliage.materials.iter().map(|p| (p, &["rvemat"][..])))
         {
             let dependency = VirtualPath::parse(source).map_err(|error| {
                 BuildError::input(format!(
@@ -1259,13 +1540,29 @@ fn record_terrain_dependencies(
                     foliage.id
                 ))
             })?;
-            if !extension_is(dependency.as_str(), extension) {
+            if !extensions
+                .iter()
+                .any(|extension| extension_is(dependency.as_str(), extension))
+            {
                 return Err(BuildError::input(format!(
-                    "манифест тирейна /{path}, тип растительности {}: /{dependency} должен иметь расширение .{extension}",
-                    foliage.id
+                    "манифест тирейна /{path}, тип растительности {}: /{dependency} должен иметь расширение .{}",
+                    foliage.id,
+                    extensions.join(" или .")
                 )));
             }
-            if extension == "png" {
+            if foliage.kind == Some(engine_terrain::TerrainFoliageKind::Mesh)
+                && extensions != ["png"]
+            {
+                walk.preparers.lit.dependency(path, &dependency);
+            }
+            if extensions == ["png"] {
+                if foliage.kind == Some(engine_terrain::TerrainFoliageKind::Card) {
+                    walk.preparers.lit.dependency(path, &dependency);
+                    walk.preparers
+                        .lit
+                        .card(sources.assets, &dependency)
+                        .map_err(|e| e.context(format!("растительность /{path}")))?;
+                }
                 sources
                     .assets
                     .load_texture(&format!("/{dependency}"))
@@ -1322,17 +1619,20 @@ fn record_terrain_dependencies(
         }
     }
 
+    let mut size = [0; 2];
     for texture_path in layer_paths {
         let texture_label = format!("/{texture_path}");
-        sources
-            .assets
-            .load_texture(&texture_label)
+        let [width, height] = walk
+            .preparers
+            .lit
+            .layer_dimensions(sources.assets, &texture_label)
             .map_err(|error| {
                 asset_error(
                     &format!("PNG карты слоя {texture_label} из манифеста /{path}"),
                     error,
                 )
             })?;
+        size = [size[0].max(width), size[1].max(height)];
         note_dependency(
             walk.trace.as_deref_mut(),
             owner,
@@ -1350,7 +1650,9 @@ fn record_terrain_dependencies(
             walk,
         )?;
     }
-    Ok(())
+    walk.preparers
+        .lit
+        .terrain(sources.assets, path, terrain.desc(), size)
 }
 
 fn read_asset_text(
@@ -1502,13 +1804,18 @@ fn has_component(object: &SceneObject, component: &ComponentKind) -> bool {
         ComponentKind::Collider => object.collider.is_some(),
         ComponentKind::RigidBody => object.rigid_body.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
+        ComponentKind::Joint => object.joint.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
         ComponentKind::AudioZone => object.audio_zone.is_some(),
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
         ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
+        ComponentKind::Spline => object.spline.is_some(),
+        ComponentKind::SplineMesh => object.spline_mesh.is_some(),
+        ComponentKind::TrailRenderer => object.trail_renderer.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::VolumetricFog => object.volumetric_fog.is_some(),
+        ComponentKind::ReflectionProbe => object.reflection_probe.is_some(),
         ComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ComponentKind::NetworkTransform => object.network_transform.is_some(),
         ComponentKind::UiCanvas => object.ui_canvas.is_some(),
@@ -2648,6 +2955,51 @@ mod heavy_prefab_tests {
     }
 
     #[test]
+    fn fast_and_heavy_decal_prefabs_validate_and_pack_material_dependencies() {
+        for heavy in [false, true] {
+            let root = TempDir::create(&std::env::temp_dir(), "rve-build-decal").unwrap();
+            let prefab = "path = '/prefabs/stamp.rveprefab'\n";
+            let scene = if heavy {
+                String::new()
+            } else {
+                format!("[[assets]]\n{prefab}")
+            };
+            let list = format!("[[prefabs]]\n{prefab}archive = 'stamps'\nmax_instances = 3\n");
+            project(root.path(), &scene, heavy.then_some(list.as_str()));
+            write(
+                root.path(),
+                "prefabs/stamp.rveprefab",
+                r#"
+[[assets]]
+path = "/stamp.rvemat"
+[[objects]]
+id = "projector"
+[objects.decal]
+size = [1.0, 1.0, 1.0]
+material = "/stamp.rvemat"
+"#,
+            );
+            write(root.path(), "stamp.rvemat", "shader = '/custom.rveshader'");
+            let error = prepare_project(root.path()).unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains("decal.material"), "{error}");
+            write(
+                root.path(),
+                "stamp.rvemat",
+                "[properties]\nbase_color_texture='/stamp.png'",
+            );
+            let missing = prepare_project(root.path()).unwrap_err();
+            assert!(missing.to_string().contains("stamp.png"), "{missing}");
+            write(root.path(), "stamp.png", "packed texture bytes");
+            let build = prepare_project(root.path()).unwrap();
+            let archive = if heavy { "stamps" } else { "scene-main" };
+            for asset in ["/stamp.rvemat", "/stamp.png"] {
+                assert_eq!(build.assignments[&path(asset)], archive);
+            }
+        }
+    }
+
+    #[test]
     fn heavy_prefab_is_packed_with_its_archive_and_dependencies() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-heavy").unwrap();
         project(
@@ -2909,9 +3261,12 @@ mod demo_game_tests {
         let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/demo-game");
         let build = prepare_project(Path::new(demo)).unwrap();
 
-        for resource in ["/terrain/hills.layers/grass.png", "/models/bush.fbx"] {
+        for (resource, archive) in [
+            ("/terrain/hills.layers/grass.png", "shared"),
+            ("/models/bush.fbx", "scene-terrain"),
+        ] {
             assert!(build.files.contains_key(&path(resource)), "{resource}");
-            assert_eq!(build.assignments[&path(resource)], "scene-terrain");
+            assert_eq!(build.assignments[&path(resource)], archive);
         }
         // Быстрые префабы объявлены только в physics.rvescene, поэтому живут в её архиве.
         for prefab in [

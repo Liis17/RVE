@@ -2,6 +2,9 @@
 use super::{FoliageType, LIST_BUDGET, Pass, PassRange, Tile};
 
 pub const TYPE_COUNT: usize = 256;
+/// Ranges of far lists follow the near ranges of all passes.
+pub const FAR_RANGE: usize = MAX_PASSES * TYPE_COUNT;
+pub const RANGE_COUNT: usize = 2 * FAR_RANGE;
 pub const INDEX_BYTES: usize = size_of::<u32>();
 pub const ARENA_BYTES: usize = LIST_BUDGET as usize * INDEX_BYTES;
 pub const INDIRECT_BYTES: usize = 20;
@@ -25,16 +28,13 @@ pub struct Part {
     pub vertex_offset: i32,
 }
 
-/// Parts are packed by ascending type id inside every pass. Empty entries have
-/// no command. Callers without resolved mesh parts supply one placeholder part.
-pub fn indirect_index(pass: usize, type_id: u8, part: usize, parts: &[Vec<Part>]) -> usize {
-    assert_eq!(parts.len(), TYPE_COUNT);
-    assert!(part < parts[usize::from(type_id)].len());
+/// Parts are packed by ascending type id inside every pass; entry `TYPE_COUNT + id` holds the
+/// billboard of a type. Empty entries have no command. Callers without resolved mesh parts supply one placeholder part.
+pub fn indirect_index(pass: usize, entry: usize, part: usize, parts: &[Vec<Part>]) -> usize {
+    assert_eq!(parts.len(), 2 * TYPE_COUNT);
+    assert!(part < parts[entry].len());
     pass * parts.iter().map(Vec::len).sum::<usize>()
-        + parts[..usize::from(type_id)]
-            .iter()
-            .map(Vec::len)
-            .sum::<usize>()
+        + parts[..entry].iter().map(Vec::len).sum::<usize>()
         + part
 }
 
@@ -43,14 +43,15 @@ pub fn indirect_commands(
     ranges: &[PassRange],
     parts: &[Vec<Part>],
 ) -> Vec<IndirectCommand> {
-    assert_eq!(parts.len(), TYPE_COUNT);
+    assert_eq!(parts.len(), 2 * TYPE_COUNT);
     let mut commands =
         vec![IndirectCommand::default(); pass_count * parts.iter().map(Vec::len).sum::<usize>()];
     for range in ranges {
         assert!((range.pass as usize) < pass_count);
         assert!(range.offset <= LIST_BUDGET && range.count <= LIST_BUDGET - range.offset);
-        for (part_index, part) in parts[usize::from(range.type_id)].iter().enumerate() {
-            commands[indirect_index(range.pass as usize, range.type_id, part_index, parts)] =
+        let entry = usize::from(range.far) * TYPE_COUNT + usize::from(range.type_id);
+        for (part_index, part) in parts[entry].iter().enumerate() {
+            commands[indirect_index(range.pass as usize, entry, part_index, parts)] =
                 IndirectCommand {
                     index_count: part.index_count,
                     instance_count: range.count,
@@ -124,7 +125,7 @@ mod tests {
         // Fixed mixed types, 67 tiles (unevenly partitioned over 64 blocks),
         // 97 candidates per tile (an incomplete final shared-memory batch).
         let candidates: Vec<u32> = (0..67 * 97).collect();
-        let mut parts = vec![Vec::new(); TYPE_COUNT];
+        let mut parts = vec![Vec::new(); 2 * TYPE_COUNT];
         parts[2] = vec![Part {
             index_count: 12,
             ..Part::default()
@@ -173,12 +174,14 @@ mod tests {
                     }
                     old_ranges.push(PassRange {
                         pass,
+                        far: false,
                         type_id,
                         offset: old_offset,
                         count: sequential.len() as u32 - old_offset,
                     });
                     new_ranges.push(PassRange {
                         pass,
+                        far: false,
                         type_id,
                         offset,
                         count: blocked.len() as u32 - offset,
@@ -268,7 +271,7 @@ mod tests {
 
     #[test]
     fn parts_share_range_and_preserve_signed_vertex_offset() {
-        let mut parts = vec![Vec::new(); TYPE_COUNT];
+        let mut parts = vec![Vec::new(); 2 * TYPE_COUNT];
         parts[2] = vec![Part {
             index_count: 12,
             first_index: 4,
@@ -285,12 +288,14 @@ mod tests {
         let ranges = [
             PassRange {
                 pass: 0,
+                far: false,
                 type_id: 200,
                 offset: 9,
                 count: 7,
             },
             PassRange {
                 pass: 1,
+                far: false,
                 type_id: 2,
                 offset: 16,
                 count: 0,
@@ -363,14 +368,20 @@ pub struct PassGpu {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TypeGpu {
-    /// Conservative radius from radius(type, frame.wind), max distance, reserved.
+    /// Conservative radius from radius(type, frame.wind), max distance, first far distance
+    /// (0 without billboards), last near distance.
     pub sphere_distance: [f32; 4],
     pub flags: [u32; 4],
 }
 impl TypeGpu {
     pub fn new(ty: &FoliageType, wind: super::Wind) -> Self {
         Self {
-            sphere_distance: [super::radius(ty, wind), ty.max_distance, 0., 0.],
+            sphere_distance: [
+                super::radius(ty, wind),
+                ty.max_distance,
+                ty.billboard_distance,
+                ty.billboard_distance + super::BILLBOARD_BAND,
+            ],
             flags: [
                 u32::from(ty.kind.is_some()),
                 u32::from(ty.casts_shadow),
@@ -384,16 +395,17 @@ impl TypeGpu {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PushConstants {
     pub eye: [f32; 4],
-    /// pass count, parts per pass, reserved, reserved.
+    /// pass count, parts per pass, type count, prefix stage | far pairs << 1.
     pub counts: [u32; 4],
 }
 /// Owned bindings 2..8; bindings 0 and 1 borrow scatter candidates and ranges.
-pub fn buffer_sizes(part_count: usize) -> [usize; 7] {
+/// Counters of far pairs exist only with billboards: they double the largest buffer of a view.
+pub fn buffer_sizes(part_count: usize, billboards: bool) -> [usize; 7] {
     [
         MAX_PASSES * super::scatter::MAX_TILES as usize * INDEX_BYTES,
         (MAX_PASSES + 1) * size_of::<PassGpu>(),
         TYPE_COUNT * size_of::<TypeGpu>(),
-        (MAX_PASSES * TYPE_COUNT * 65 + 1) * 16,
+        (RANGE_COUNT + 1 + (1 + usize::from(billboards)) * FAR_RANGE * 64) * 16,
         ARENA_BYTES,
         MAX_PASSES * part_count.max(1) * INDIRECT_BYTES,
         part_count.max(1) * 16,
@@ -408,21 +420,34 @@ mod gpu_tests {
         assert_eq!(std::mem::offset_of!(PassGpu, flags), 112);
         assert_eq!(size_of::<TypeGpu>(), 32);
         assert_eq!(size_of::<PushConstants>(), 32);
-        let sizes = buffer_sizes(256);
+        let sizes = buffer_sizes(256, false);
         assert_eq!(
             sizes,
-            [9699328, 4864, 8192, 9850896, 16777216, 189440, 4096]
+            [9699328, 4864, 8192, 10002448, 16777216, 189440, 4096]
         );
-        assert_eq!(buffer_sizes(0)[5], MAX_PASSES * INDIRECT_BYTES);
+        let billboards = buffer_sizes(257, true);
+        assert_eq!(billboards[3], 19701776);
+        // `foliage_device_limit_reasons` checks the storage range once, for the candidates.
+        assert!(
+            billboards
+                .iter()
+                .all(|&size| size <= super::super::scatter::CANDIDATE_BYTES)
+        );
+        assert_eq!(buffer_sizes(0, false)[5], MAX_PASSES * INDIRECT_BYTES);
         let shared = include_str!("../../shaders/foliage_cull.glsl");
         for (name, value) in [
             ("CULL_TYPES", TYPE_COUNT as u32),
             ("CULL_PASSES", MAX_PASSES as u32),
+            ("CULL_RANGES", RANGE_COUNT as u32),
             ("CULL_BUDGET", super::super::LIST_BUDGET),
             ("CULL_LOCAL_SIZE", LOCAL_SIZE),
         ] {
             assert!(shared.contains(&format!("const uint {name} = {value}u;")));
         }
+        let transition = include_str!("../../shaders/foliage_card.glsl");
+        assert!(transition.contains(&format!("const uint FAR_RANGE = {FAR_RANGE}u;")));
+        let band = super::super::BILLBOARD_BAND;
+        assert!(transition.contains(&format!("const float BILLBOARD_BAND = {band:.1};")));
         for binding in 0..9 {
             assert!(shared.contains(&format!("layout(set=0,binding={binding},std430)")));
         }

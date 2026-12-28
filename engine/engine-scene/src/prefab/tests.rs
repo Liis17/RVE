@@ -241,6 +241,51 @@ parent = "root"
 }
 
 #[test]
+fn decal_override_replaces_the_component_and_checks_scene_assets() {
+    let library = Library::new(&[(
+        "stamp.rveprefab",
+        r#"
+[[assets]]
+path = "/original.rvemat"
+[[objects]]
+id = "root"
+[objects.decal]
+size = [1, 1, 1]
+material = "/original.rvemat"
+order = 5
+"#,
+    )]);
+    let input = format!(
+        r#"
+[[assets]]
+path = "/stamp.rveprefab"
+[[assets]]
+path = "/other.rvemat"
+{CAMERA}
+[[instances]]
+id = "stamp"
+prefab = "/stamp.rveprefab"
+[[instances.overrides]]
+target = "root"
+[instances.overrides.decal]
+size = [3, 2, 1]
+material = "/other.rvemat"
+layer_mask = 0
+"#
+    );
+    let saved = scene(&input).to_toml().unwrap();
+    let expanded = library.expand(&scene(&saved)).unwrap();
+    let mut world = World::from_document(&expanded.document).unwrap();
+    let frame = world.build_frame().0;
+    let decal = &frame.decals[0].decal;
+    assert_eq!(decal.material.as_str(), "other.rvemat");
+    assert_eq!(decal.size, [3.0, 2.0, 1.0]);
+    assert_eq!((decal.order, decal.layer_mask), (0, 0));
+    let missing = input.replace("material = \"/other", "material = \"/missing");
+    assert!(SceneDocument::parse("scene", &missing).is_err());
+}
+
+#[test]
 fn nested_prefabs_produce_dotted_ids_and_outer_overrides_win() {
     let lock = "[[assets]]\npath = \"/models/door.fbx\"\n[[objects]]\nid = \"body\"\n[[objects]]\nid = \"bolt\"\nparent = \"body\"\nname = \"Bolt\"\n[objects.mesh_renderer]\nmodel = \"/models/door.fbx\"\n";
     let door = "[[assets]]\npath = \"/prefabs/lock.rveprefab\"\n[[objects]]\nid = \"frame\"\n[[instances]]\nid = \"lock\"\nparent = \"frame\"\nprefab = \"/prefabs/lock.rveprefab\"\n[[instances.overrides]]\ntarget = \"bolt\"\nname = \"Inner\"\ntransform = { position = [1.0, 2.0, 3.0] }\n";
@@ -808,7 +853,7 @@ fn instances_round_trip_and_scenes_without_them_do_not_change() {
     assert_eq!(
         change.transform,
         Some(TransformOverride {
-            position: Some([0.1, 1.0, 0.0]),
+            position: Some([0.1, 1.0, 0.0].into()),
             ..TransformOverride::default()
         })
     );
@@ -1153,6 +1198,31 @@ fn particle_emitter_prefab_override_replaces_the_whole_component_and_checks_text
 }
 
 #[test]
+fn mesh_particle_override_is_checked_against_the_expanded_object() {
+    let expand = |components: &str| {
+        let prefab = format!(
+            "[[assets]]\npath = \"/rock.fbx\"\n[[objects]]\nid = \"fx\"\n[objects.particle_emitter]\n{components}"
+        );
+        let library = Library::new(&[("prefabs/fx.rveprefab", prefab.as_str())]);
+        let text = format!(
+            "[[assets]]\npath = \"/prefabs/fx.rveprefab\"\n{CAMERA}[[instances]]\nid = \"fx\"\nprefab = \"/prefabs/fx.rveprefab\"\n[[instances.overrides]]\ntarget = \"fx\"\nparticle_emitter = {{ render_mode = \"mesh\" }}\n"
+        );
+        library.expand(&scene(&text))
+    };
+    let expanded = expand("[objects.mesh_renderer]\nmodel = \"/rock.fbx\"\n").unwrap();
+    assert_eq!(
+        object(&expanded.document, "fx")
+            .particle_emitter
+            .as_ref()
+            .unwrap()
+            .render_mode,
+        crate::particles::ParticleRenderMode::Mesh
+    );
+    let error = expand("").unwrap_err();
+    assert!(error.message.contains("требует mesh_renderer"), "{error}");
+}
+
+#[test]
 fn prefab_with_environment_loads_as_a_template_and_only_spawn_is_refused() {
     let environment = "[objects.environment]\n[objects.environment.procedural]\nzenith_color = [0.2, 0.3, 0.5]\nhorizon_color = [0.8, 0.7, 0.5]\nground_color = [0.1, 0.1, 0.1]\nsun_size_deg = 3.0\nsun_intensity = 2.0\n";
     let text = format!("[[objects]]\nid = \"sky\"\n{environment}");
@@ -1200,6 +1270,7 @@ fn spawn_check_rejects_a_terrain_component() {
             casts_shadow: true,
             collides: true,
             physics_material: None,
+            stream_distance: None,
             resolved_material: None,
         }),
         ..SceneObject::default()
@@ -1214,6 +1285,7 @@ fn spawn_check_rejects_a_terrain_component() {
         root: 0,
         instance_roots: vec![0],
         spawn_rejection: spawn_rejection(&objects, "prefabs/terrain.rveprefab"),
+        precision_warning: None,
     };
 
     let error = template.check_spawnable().unwrap_err();
@@ -1542,4 +1614,167 @@ fn world_maps_objects_to_their_nearest_enclosing_prefab_instance_root() {
     assert_eq!(nearest("main.north"), Some(handle("main.north")));
     assert_eq!(nearest("main.north.wall"), Some(handle("main.north")));
     assert_eq!(nearest("main.south.wall"), Some(handle("main.south")));
+}
+
+#[test]
+fn probe_override_and_distinct_instances() {
+    let prefab = "[[objects]]\nid='probe'\n[objects.reflection_probe]\nshape='sphere'\nradius=1.0";
+    let library = Library::new(&[("prefabs/test.rveprefab", prefab)]);
+    let text = format!(
+        "[[assets]]\npath='/prefabs/test.rveprefab'\n{CAMERA}[[instances]]\nid='a'\nprefab='/prefabs/test.rveprefab'\n[[instances.overrides]]\ntarget='probe'\nreflection_probe={{shape='box',size=[2.0,2.0,2.0]}}\n[[instances]]\nid='b'\nprefab='/prefabs/test.rveprefab'"
+    );
+    let doc = library.expand(&scene(&text)).unwrap().document;
+    let probes = crate::World::from_document(&doc)
+        .unwrap()
+        .build_frame()
+        .0
+        .reflection_probes;
+    assert_eq!(probes.len(), 2);
+    assert_ne!(probes[0].object, probes[1].object);
+    assert_ne!(probes[0].sphere, probes[1].sphere);
+}
+
+const FAR_LOCK: &str = r#"
+[[objects]]
+id = "body"
+[objects.transform]
+position_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }
+[[objects]]
+id = "bolt"
+parent = "body"
+[objects.transform]
+position = [600.1, 0.0, 0.0]
+"#;
+
+const FAR_DOOR: &str = r#"
+[[assets]]
+path = "/prefabs/lock.rveprefab"
+[[objects]]
+id = "frame"
+[[instances]]
+id = "lock"
+parent = "frame"
+prefab = "/prefabs/lock.rveprefab"
+[[instances.overrides]]
+target = "bolt"
+[instances.overrides.transform]
+position_parts = { sector = [1, 0, 0], offset = [-423.9, 0.0, 0.0] }
+"#;
+
+fn parts(sector: i32, offset: f32) -> ScenePosition {
+    engine_core::position::WorldPosition::from_parts([sector, 0, 0], [offset, 0.0, 0.0])
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn precise_positions_pass_through_nested_instances_and_overrides() {
+    let library = Library::new(&[
+        ("prefabs/lock.rveprefab", FAR_LOCK),
+        ("prefabs/door.rveprefab", FAR_DOOR),
+    ]);
+    let source = |overrides: &str| {
+        format!(
+            "[[assets]]\npath = \"/prefabs/door.rveprefab\"\n{CAMERA}[[instances]]\nid = \"door\"\nprefab = \"/prefabs/door.rveprefab\"\n[instances.transform]\nposition_parts = {{ sector = [-9766, 0, 0], offset = [383.99, 0.0, 0.0] }}\n{overrides}"
+        )
+    };
+    let document = scene(&source(""));
+    let expanded = library.expand(&document).unwrap().document;
+    let position = |document: &SceneDocument, id: &str| object(document, id).transform.position;
+    assert_eq!(position(&expanded, "door"), parts(-9766, 383.99));
+    assert_eq!(position(&expanded, "door.lock"), parts(9766, -383.99));
+    assert_eq!(position(&expanded, "door.lock.bolt"), parts(1, -423.9));
+
+    // Внешний override сильнее вложенного; поворот без позиции её не трогает.
+    let overridden = library
+        .expand(&scene(&source(
+            "[[instances.overrides]]\ntarget = \"lock.bolt\"\n[instances.overrides.transform]\nposition = [600.1, 0.0, 0.0]\n[[instances.overrides]]\ntarget = \"lock\"\n[instances.overrides.transform]\nrotation = [0.0, 90.0, 0.0]\n",
+        )))
+        .unwrap()
+        .document;
+    assert_eq!(position(&overridden, "door.lock.bolt"), [600.1, 0.0, 0.0]);
+    assert_eq!(position(&overridden, "door.lock"), parts(9766, -383.99));
+    assert_eq!(
+        object(&overridden, "door.lock").transform.rotation,
+        [0.0, 90.0, 0.0]
+    );
+
+    // Авторские поля экземпляра и overrides переживают циклы сохранения.
+    let text = document.to_toml().unwrap();
+    assert_eq!(scene(&text).instances, document.instances);
+    assert_eq!(scene(&text).to_toml().unwrap(), text);
+    let prefab = SceneDocument::parse_prefab("door", FAR_DOOR).unwrap();
+    let text = prefab.to_toml().unwrap();
+    assert!(text.contains("position_parts"), "{text}");
+    let reparsed = SceneDocument::parse_prefab("door", &text).unwrap();
+    assert_eq!(reparsed.instances, prefab.instances);
+
+    // Сумма удалений: −10 000 000,01 + 10 000 000,01 + 600,1.
+    let world = World::from_document(&expanded).unwrap();
+    let bolt = world.handle("door.lock.bolt").unwrap();
+    let meters = world.exact_world_position(bolt).unwrap().to_meters();
+    assert!((meters[0] - 600.1).abs() < 1e-4, "{meters:?}");
+}
+
+#[test]
+fn override_position_fields_are_exclusive_and_validated() {
+    for (fields, expected) in [
+        (
+            "position = [1.0, 0.0, 0.0]\nposition_parts = { sector = [0, 0, 0], offset = [1.0, 0.0, 0.0] }",
+            "взаимно исключают",
+        ),
+        (
+            "position_parts = { sector = [0, 0, 0], offset = [512.0, 0.0, 0.0] }",
+            "[-512, 512)",
+        ),
+    ] {
+        let source = door_scene(&format!(
+            "[[instances.overrides]]\ntarget = \"handle\"\n[instances.overrides.transform]\n{fields}\n"
+        ));
+        let error = SceneDocument::parse("scene.rvescene", &source)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn a_load_reports_the_scene_and_only_prefabs_it_does_not_instance() {
+    let library = Library::new(&[
+        ("prefabs/lock.rveprefab", FAR_LOCK),
+        ("prefabs/door.rveprefab", FAR_DOOR),
+        ("prefabs/plain.rveprefab", "[[objects]]\nid = \"plain\"\n"),
+    ]);
+    let door = load_template(&library, "prefabs/door.rveprefab").unwrap();
+    let plain = load_template(&library, "prefabs/plain.rveprefab").unwrap();
+    let templates = || {
+        [
+            ("prefabs/door.rveprefab", &door),
+            ("prefabs/plain.rveprefab", &plain),
+        ]
+    };
+    let instanced = [VirtualPath::parse("prefabs/door.rveprefab").unwrap()];
+    let far = library
+        .expand(&scene(&format!(
+            "[[assets]]\npath = \"/prefabs/door.rveprefab\"\n{CAMERA}[[instances]]\nid = \"door\"\nprefab = \"/prefabs/door.rveprefab\"\n"
+        )))
+        .unwrap()
+        .document;
+    let warnings = precision_warnings(&far, templates(), &instanced);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].object_id, "door.lock");
+    assert!(
+        warnings[0]
+            .to_string()
+            .starts_with("scene.rvescene: объект door.lock: "),
+        "{}",
+        warnings[0]
+    );
+
+    let near = scene(CAMERA);
+    let warnings = precision_warnings(&near, templates(), &[]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].source, "/prefabs/door.rveprefab");
+    assert_eq!(warnings[0].object_id, "lock");
+    assert_eq!(precision_warnings(&near, [], &[]), []);
 }

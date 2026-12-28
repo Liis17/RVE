@@ -1,6 +1,7 @@
 //! 3D-вьюпорт редактора.
 
 pub mod animation;
+mod billboards;
 pub mod camera;
 pub mod colliders;
 pub mod component_wires;
@@ -11,3 +12,4 @@ pub mod picking;
 pub(crate) mod placement;
 pub mod primitives;
 pub mod render;
+pub mod tree_preview;

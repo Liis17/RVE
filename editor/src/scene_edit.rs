@@ -7,11 +7,11 @@ use engine_scene::document::MaterialOverride;
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AnimatorComponent, AudioSourceComponent,
     AudioZoneComponent, CameraComponent, CameraCursor, CharacterControllerComponent,
-    ColliderComponent, DirectionalLightComponent, EnvironmentComponent, Expansion, LodGroup,
-    MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin, ParamValue,
-    ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
+    ColliderComponent, DirectionalLightComponent, EnvironmentComponent, Expansion, JointComponent,
+    LodGroup, MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin,
+    ParamValue, ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
     ProceduralSkyComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
-    SceneTransform, SpotLightComponent,
+    ScenePosition, SceneTransform, SceneWarning, SpotLightComponent,
 };
 use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,6 +40,16 @@ use std::path::Path;
 /// Глубина истории; снимки документа малы, поэтому простота важнее экономии памяти.
 const MAX_UNDO_DEPTH: usize = 128;
 const MAX_ID_LENGTH: usize = 64;
+
+/// Новый сплайн редактора: Catmull-Rom с двумя точками вокруг начала координат объекта.
+pub fn default_spline() -> engine_scene::SplineComponent {
+    engine_scene::SplineComponent {
+        points: [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+            .map(engine_scene::SplinePoint::new)
+            .to_vec(),
+        ..Default::default()
+    }
+}
 
 fn default_acoustic_probes() -> AcousticProbesComponent {
     AcousticProbesComponent {
@@ -74,6 +84,8 @@ pub enum NewObject {
     Empty,
     Camera,
     DirectionalLight,
+    Decal(VirtualPath),
+    ReflectionProbe,
     PointLight,
     SpotLight,
     Environment,
@@ -81,9 +93,9 @@ pub enum NewObject {
     Terrain,
     Primitive(crate::primitive_assets::Primitive),
     /// Модель и локальная позиция нового объекта.
-    Mesh(VirtualPath, [f32; 3]),
+    Mesh(VirtualPath, ScenePosition),
     /// Экземпляр префаба и локальная позиция его корня.
-    Prefab(VirtualPath, [f32; 3]),
+    Prefab(VirtualPath, ScenePosition),
 }
 
 /// Вид компонента для меню Reset/Copy/Paste в Inspector.
@@ -95,12 +107,15 @@ pub enum ComponentKind {
     MeshRenderer,
     LodGroup,
     DirectionalLight,
+    Decal,
+    ReflectionProbe,
     PointLight,
     SpotLight,
     Environment,
     Collider,
     RigidBody,
     CharacterController,
+    Joint,
     AudioSource,
     AudioZone,
     AcousticShape,
@@ -111,6 +126,9 @@ pub enum ComponentKind {
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
+    Spline,
+    SplineMesh,
+    TrailRenderer,
 }
 
 /// Значение компонента объекта: копируется в буфер Inspector и вставляется в объект.
@@ -122,12 +140,15 @@ pub enum Component {
     MeshRenderer(MeshRenderer),
     LodGroup(LodGroup),
     DirectionalLight(DirectionalLightComponent),
+    Decal(engine_scene::DecalComponent),
+    ReflectionProbe(engine_scene::ReflectionProbeComponent),
     PointLight(PointLightComponent),
     SpotLight(SpotLightComponent),
     Environment(EnvironmentComponent),
     Collider(ColliderComponent),
     RigidBody(RigidBodyComponent),
     CharacterController(CharacterControllerComponent),
+    Joint(JointComponent),
     AudioSource(AudioSourceComponent),
     AudioZone(AudioZoneComponent),
     AcousticShape(AcousticShapeComponent),
@@ -138,6 +159,9 @@ pub enum Component {
     NetworkIdentity(NetworkIdentityComponent),
     NetworkTransform(NetworkTransformComponent),
     UiCanvas(engine_scene::UiCanvasComponent),
+    Spline(engine_scene::SplineComponent),
+    SplineMesh(engine_scene::SplineMeshComponent),
+    TrailRenderer(engine_scene::TrailRendererComponent),
 }
 
 impl Component {
@@ -149,12 +173,15 @@ impl Component {
             Self::MeshRenderer(_) => ComponentKind::MeshRenderer,
             Self::LodGroup(_) => ComponentKind::LodGroup,
             Self::DirectionalLight(_) => ComponentKind::DirectionalLight,
+            Self::Decal(_) => ComponentKind::Decal,
+            Self::ReflectionProbe(_) => ComponentKind::ReflectionProbe,
             Self::PointLight(_) => ComponentKind::PointLight,
             Self::SpotLight(_) => ComponentKind::SpotLight,
             Self::Environment(_) => ComponentKind::Environment,
             Self::Collider(_) => ComponentKind::Collider,
             Self::RigidBody(_) => ComponentKind::RigidBody,
             Self::CharacterController(_) => ComponentKind::CharacterController,
+            Self::Joint(_) => ComponentKind::Joint,
             Self::AudioSource(_) => ComponentKind::AudioSource,
             Self::AudioZone(_) => ComponentKind::AudioZone,
             Self::AcousticShape(_) => ComponentKind::AcousticShape,
@@ -165,6 +192,9 @@ impl Component {
             Self::NetworkIdentity(_) => ComponentKind::NetworkIdentity,
             Self::NetworkTransform(_) => ComponentKind::NetworkTransform,
             Self::UiCanvas(_) => ComponentKind::UiCanvas,
+            Self::Spline(_) => ComponentKind::Spline,
+            Self::SplineMesh(_) => ComponentKind::SplineMesh,
+            Self::TrailRenderer(_) => ComponentKind::TrailRenderer,
         }
     }
 
@@ -177,6 +207,8 @@ impl Component {
             ComponentKind::MeshRenderer => Self::MeshRenderer(object.mesh_renderer.clone()?),
             ComponentKind::LodGroup => Self::LodGroup(object.lod_group.clone()?),
             ComponentKind::DirectionalLight => Self::DirectionalLight(object.directional_light?),
+            ComponentKind::Decal => Self::Decal(object.decal.clone()?),
+            ComponentKind::ReflectionProbe => Self::ReflectionProbe(object.reflection_probe?),
             ComponentKind::PointLight => Self::PointLight(object.point_light?),
             ComponentKind::SpotLight => Self::SpotLight(object.spot_light?),
             ComponentKind::Environment => Self::Environment(object.environment.clone()?),
@@ -185,6 +217,7 @@ impl Component {
             ComponentKind::CharacterController => {
                 Self::CharacterController(object.character_controller?)
             }
+            ComponentKind::Joint => Self::Joint(object.joint.clone()?),
             ComponentKind::AudioSource => Self::AudioSource(object.audio_source.clone()?),
             ComponentKind::AudioZone => Self::AudioZone(object.audio_zone.clone()?),
             ComponentKind::AcousticShape => Self::AcousticShape(object.acoustic_shape.clone()?),
@@ -197,6 +230,9 @@ impl Component {
             ComponentKind::NetworkIdentity => Self::NetworkIdentity(object.network_identity?),
             ComponentKind::NetworkTransform => Self::NetworkTransform(object.network_transform?),
             ComponentKind::UiCanvas => Self::UiCanvas(object.ui_canvas.clone()?),
+            ComponentKind::Spline => Self::Spline(object.spline.clone()?),
+            ComponentKind::SplineMesh => Self::SplineMesh(object.spline_mesh.clone()?),
+            ComponentKind::TrailRenderer => Self::TrailRenderer(object.trail_renderer.clone()?),
         })
     }
 
@@ -215,6 +251,10 @@ impl Component {
             }),
             ComponentKind::LodGroup => return None,
             ComponentKind::DirectionalLight => Self::DirectionalLight(default_light()),
+            ComponentKind::Decal => {
+                Self::Decal(default_decal(object.decal.as_ref()?.material.clone()))
+            }
+            ComponentKind::ReflectionProbe => Self::ReflectionProbe(default_probe()),
             ComponentKind::PointLight => Self::PointLight(PointLightComponent::default()),
             ComponentKind::SpotLight => Self::SpotLight(SpotLightComponent::default()),
             ComponentKind::Environment => Self::Environment(default_environment()),
@@ -223,6 +263,11 @@ impl Component {
             ComponentKind::CharacterController => {
                 Self::CharacterController(CharacterControllerComponent::default())
             }
+            // Второй объект сохраняется: соединение с миром может оказаться недопустимым.
+            ComponentKind::Joint => Self::Joint(JointComponent {
+                connected: object.joint.as_ref()?.connected.clone(),
+                ..JointComponent::default()
+            }),
             // Как и модель Mesh Renderer, клип сохраняется: без него источник не задан.
             ComponentKind::AudioSource => Self::AudioSource(AudioSourceComponent::with_clip(
                 object.audio_source.as_ref()?.clip.clone(),
@@ -253,6 +298,18 @@ impl Component {
                 Self::NetworkTransform(NetworkTransformComponent::default())
             }
             ComponentKind::UiCanvas => Self::UiCanvas(object.ui_canvas.clone()?),
+            ComponentKind::Spline => Self::Spline(default_spline()),
+            // Материалы лент сохраняются, как текстура частиц.
+            ComponentKind::SplineMesh => Self::SplineMesh(engine_scene::SplineMeshComponent {
+                material: object.spline_mesh.as_ref()?.material.clone(),
+                ..Default::default()
+            }),
+            ComponentKind::TrailRenderer => {
+                Self::TrailRenderer(engine_scene::TrailRendererComponent {
+                    material: object.trail_renderer.as_ref()?.material.clone(),
+                    ..Default::default()
+                })
+            }
         })
     }
 
@@ -268,12 +325,15 @@ impl Component {
             Self::MeshRenderer(value) => object.mesh_renderer = Some(value),
             Self::LodGroup(value) => object.lod_group = Some(value),
             Self::DirectionalLight(value) => object.directional_light = Some(value),
+            Self::Decal(value) => object.decal = Some(value),
+            Self::ReflectionProbe(value) => object.reflection_probe = Some(value),
             Self::PointLight(value) => object.point_light = Some(value),
             Self::SpotLight(value) => object.spot_light = Some(value),
             Self::Environment(value) => object.environment = Some(value),
             Self::Collider(value) => object.collider = Some(value),
             Self::RigidBody(value) => object.rigid_body = Some(value),
             Self::CharacterController(value) => object.character_controller = Some(value),
+            Self::Joint(value) => object.joint = Some(value),
             Self::AudioSource(value) => object.audio_source = Some(value),
             Self::AudioZone(value) => object.audio_zone = Some(value),
             Self::AcousticShape(value) => object.acoustic_shape = Some(value),
@@ -284,6 +344,13 @@ impl Component {
             Self::NetworkIdentity(value) => object.network_identity = Some(value),
             Self::NetworkTransform(value) => object.network_transform = Some(value),
             Self::UiCanvas(value) => object.ui_canvas = Some(value),
+            Self::Spline(value) => object.spline = Some(value),
+            Self::SplineMesh(value) => {
+                // Лента без сплайна невалидна, поэтому недостающий сплайн входит в ту же правку.
+                object.spline.get_or_insert_with(default_spline);
+                object.spline_mesh = Some(value);
+            }
+            Self::TrailRenderer(value) => object.trail_renderer = Some(value),
         }
     }
 }
@@ -306,6 +373,10 @@ pub struct EditorScene {
     coalesce: Option<String>,
     /// Растёт при каждом изменении документа; потребители по нему обновляют производные данные.
     revision: u64,
+    /// Ревизия последней проверки точности позиций; `None` — ещё не проверялась.
+    precision_checked: Option<u64>,
+    /// Предупреждение о точности уже показано: оно выводится один раз на открытую сцену.
+    precision_warned: bool,
     /// Текст файла на диске на момент открытия, сохранения или последнего перечитывания;
     /// `None` — неизвестен (новая сцена или восстановление из автосохранения).
     disk_text: Option<String>,
@@ -325,6 +396,51 @@ impl EditorScene {
         let document =
             SceneDocument::parse("untitled.rvescene", NEW_SCENE).map_err(|e| e.to_string())?;
         Self::from_document(document, None, no_prefabs())
+    }
+
+    /// Служебный документ для существующего рендера. Камера нужна World, но не входит
+    /// в иерархию ресурса. У документа нет пути, истории создания или файла сцены.
+    pub fn asset_preview(path: VirtualPath, assets: &Path) -> Result<Self, String> {
+        let mut document = SceneDocument::parse(
+            "preview",
+            "[[objects]]\nid='__editor_camera'\n[objects.camera]",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut object = SceneObject {
+            id: "asset".into(),
+            ..Default::default()
+        };
+        let mut terrains = EditorTerrains::default();
+        match engine_scene::AssetKind::of(path.as_str()) {
+            engine_scene::AssetKind::Terrain => {
+                terrains.load_path(assets, path.as_str())?;
+                ensure_asset(&mut document, &path);
+                object.is_static = true;
+                object.terrain = Some(TerrainComponent {
+                    terrain: path,
+                    casts_shadow: true,
+                    collides: true,
+                    physics_material: None,
+                    stream_distance: None,
+                    resolved_material: None,
+                });
+            }
+            engine_scene::AssetKind::Model if !crate::assets_fs::is_tree(path.as_str()) => {
+                ensure_asset(&mut document, &path);
+                object.mesh_renderer = Some(MeshRenderer {
+                    model: path,
+                    texture: None,
+                    material: None,
+                    materials: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+        document.objects.push(object);
+        let mut scene = Self::from_document(document, None, no_prefabs())?;
+        scene.terrains = terrains;
+        scene.select(Some("asset"));
+        Ok(scene)
     }
 
     /// Разбирает сцену или, для пути `.rveprefab`, префаб.
@@ -376,6 +492,8 @@ impl EditorScene {
             redo: Vec::new(),
             coalesce: None,
             revision: 0,
+            precision_checked: None,
+            precision_warned: false,
             disk_text: None,
             terrains: EditorTerrains::default(),
             stroke: None,
@@ -518,6 +636,125 @@ impl EditorScene {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn prepare_terrain_generation(
+        &mut self,
+        slot: u64,
+    ) -> Result<
+        (
+            u64,
+            std::sync::Arc<Terrain>,
+            Option<std::sync::Arc<crate::terrain_edit::TerrainSnapshot>>,
+        ),
+        String,
+    > {
+        self.commit_terrain_stroke();
+        let entry = self
+            .terrains
+            .by_slot(slot)
+            .ok_or("terrain slot is not loaded")?;
+        Ok((
+            entry.revision(),
+            entry.terrain_arc(),
+            entry.generation_snapshot(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_generated_terrain(
+        &mut self,
+        slot: u64,
+        path: &str,
+        expected_revision: u64,
+        before_manifest: TerrainDesc,
+        terrain: std::sync::Arc<Terrain>,
+        before: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+        after: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+    ) -> Result<Option<String>, String> {
+        self.apply_generated_terrain_with_limit(
+            slot,
+            path,
+            expected_revision,
+            before_manifest,
+            terrain,
+            before,
+            after,
+            1024 * 1024 * 1024,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_generated_terrain_with_limit(
+        &mut self,
+        slot: u64,
+        path: &str,
+        expected_revision: u64,
+        before_manifest: TerrainDesc,
+        terrain: std::sync::Arc<Terrain>,
+        before: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+        after: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+        limit: usize,
+    ) -> Result<Option<String>, String> {
+        let entry = self
+            .terrains
+            .by_slot(slot)
+            .ok_or("terrain generation is stale: slot was removed")?;
+        if self.stroke.is_some()
+            || entry.path() != path
+            || entry.revision() != expected_revision
+            || entry.terrain().desc() != &before_manifest
+        {
+            return Err("terrain generation is stale: terrain changed during generation".into());
+        }
+        let edit = TerrainEdit::Generate {
+            slot,
+            before_manifest,
+            after_manifest: terrain.desc().clone(),
+            before,
+            after: after.clone(),
+        };
+        self.terrains.replace_generated(slot, terrain, after)?;
+        let mut retired = std::mem::take(&mut self.redo);
+        self.undo.push(HistoryEntry {
+            document: self.document.clone(),
+            terrain_edit: Some(edit),
+        });
+        let mut removed = 0;
+        while self.undo.len() > 1
+            && (self.undo.len() > MAX_UNDO_DEPTH || self.generation_history_bytes() > limit)
+        {
+            retired.push(self.undo.remove(0));
+            removed += 1;
+        }
+        self.coalesce = None;
+        self.revision += 1;
+        crate::terrain_edit::release_generated_data(retired);
+        Ok((removed > 0).then(|| {
+            format!(
+                "Terrain generation removed {removed} oldest Undo entries to fit history limits"
+            )
+        }))
+    }
+
+    fn generation_history_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        self.undo
+            .iter()
+            .chain(&self.redo)
+            .filter_map(|entry| entry.terrain_edit.as_ref())
+            .filter_map(|edit| {
+                if let TerrainEdit::Generate { before, after, .. } = edit {
+                    Some([before, after])
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .filter(|snapshot| seen.insert(std::sync::Arc::as_ptr(snapshot)))
+            .map(|snapshot| snapshot.byte_len())
+            .sum()
+    }
+
     pub fn apply_terrain_edit(&mut self, edit: TerrainEdit) -> Result<(), String> {
         self.apply_terrain_edit_with_coalesce(edit, None)
     }
@@ -540,6 +777,17 @@ impl EditorScene {
                             ..
                         }),
                         TerrainEdit::SetManifest { slot, after, .. },
+                    ) if previous_slot == slot => {
+                        *previous_after = after.clone();
+                        true
+                    }
+                    (
+                        Some(TerrainEdit::SetGenerator {
+                            slot: previous_slot,
+                            after: previous_after,
+                            ..
+                        }),
+                        TerrainEdit::SetGenerator { slot, after, .. },
                     ) if previous_slot == slot => {
                         *previous_after = after.clone();
                         true
@@ -686,6 +934,48 @@ impl EditorScene {
         self.terrains.by_path(path)
     }
 
+    pub fn set_terrain_generator_by_path(
+        &mut self,
+        path: &str,
+        after: crate::terrain_edit::GeneratorState,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        after.settings()?.validate()?;
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
+        terrain.generator().settings()?;
+        let before = terrain.generator().clone();
+        if before == after {
+            return Ok(());
+        }
+        self.apply_terrain_edit_with_coalesce(
+            TerrainEdit::SetGenerator {
+                slot: terrain.slot(),
+                before,
+                after,
+            },
+            coalesce,
+        )
+    }
+
+    pub fn reload_terrain_generators(
+        &mut self,
+        changes: &crate::asset_watch::AssetChanges,
+        root: &Path,
+    ) -> Vec<String> {
+        let (reloaded, warnings) = self.terrains.reload_generators(changes, root);
+        if reloaded {
+            self.commit_terrain_stroke();
+            self.undo.clear();
+            self.redo.clear();
+            self.coalesce = None;
+            self.revision += 1;
+        }
+        warnings
+    }
+
     pub fn set_terrain_manifest_by_path(
         &mut self,
         path: &str,
@@ -784,6 +1074,24 @@ impl EditorScene {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Предупреждение о точности позиций, одно на открытую сцену: при открытии или после правки,
+    /// в которой впервые появились точные позиции. Вызывается каждый кадр, поэтому работает
+    /// только для новой ревизии, а после правок не пересчитывает мировые матрицы.
+    pub fn take_precision_warning(&mut self) -> Option<SceneWarning> {
+        if self.precision_warned || self.precision_checked == Some(self.revision) {
+            return None;
+        }
+        let opened = self.precision_checked.is_none();
+        self.precision_checked = Some(self.revision);
+        let mut objects = self.view().objects.iter();
+        if !opened && !objects.any(|object| object.transform.position.needs_parts()) {
+            return None;
+        }
+        let warning = self.view().precision_warning();
+        self.precision_warned = warning.is_some();
+        warning
     }
 
     /// Активный объект выделения.
@@ -1012,6 +1320,21 @@ impl EditorScene {
         })
     }
 
+    /// Changes scene navigation settings through the same validated history as object edits.
+    pub fn set_navigation(
+        &mut self,
+        navigation: Option<engine_scene::SceneNavigation>,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        if self.document.navigation == navigation {
+            return Ok(());
+        }
+        self.edit(coalesce, |document| {
+            document.navigation = navigation;
+            Ok(())
+        })
+    }
+
     /// Изменяет один объект; подходит для всех правок полей в Inspector.
     ///
     /// У корня экземпляра `name`, `transform` и `parent` пишутся в сам экземпляр.
@@ -1107,6 +1430,10 @@ impl EditorScene {
             NewObject::Empty => ("object".to_owned(), "Empty".to_owned()),
             NewObject::Camera => ("camera".to_owned(), "Camera".to_owned()),
             NewObject::DirectionalLight => ("light".to_owned(), "Directional Light".to_owned()),
+            NewObject::Decal(_) => ("decal".to_owned(), "Decal".to_owned()),
+            NewObject::ReflectionProbe => {
+                ("reflection_probe".to_owned(), "Reflection Probe".to_owned())
+            }
             NewObject::PointLight => ("point_light".to_owned(), "Point Light".to_owned()),
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
@@ -1148,13 +1475,18 @@ impl EditorScene {
                     object.transform.rotation = [50.0, 30.0, 0.0];
                     object.directional_light = Some(default_light());
                 }
+                NewObject::Decal(path) => {
+                    ensure_asset(document, path);
+                    object.decal = Some(default_decal(path.clone()));
+                }
+                NewObject::ReflectionProbe => object.reflection_probe = Some(default_probe()),
                 NewObject::PointLight => object.point_light = Some(PointLightComponent::default()),
                 NewObject::SpotLight => object.spot_light = Some(SpotLightComponent::default()),
                 NewObject::Environment => object.environment = Some(default_environment()),
                 NewObject::VolumetricFog => {
                     let fog = engine_scene::VolumetricFogComponent::default();
                     // Нижняя грань нового объёма лежит на уровне родителя.
-                    object.transform.position = [0.0, fog.size[1] * 0.5, 0.0];
+                    object.transform.position = [0.0, fog.size[1] * 0.5, 0.0].into();
                     object.volumetric_fog = Some(fog);
                 }
                 NewObject::Mesh(path, position) => {
@@ -1190,17 +1522,17 @@ impl EditorScene {
             albedo_path.as_str().trim_start_matches('/').to_owned(),
             albedo_png,
         )]);
-        self.create_terrain_object(path, terrain, created_files, position, "Terrain")
+        self.create_terrain_object(path, terrain, created_files, position.into(), "Terrain")
     }
 
     pub fn create_terrain_from_asset(
         &mut self,
         path: VirtualPath,
         terrain: Terrain,
-        position: [f32; 3],
+        position: impl Into<ScenePosition>,
         object_name: &str,
     ) -> Result<String, String> {
-        self.create_terrain_object(path, terrain, BTreeMap::new(), position, object_name)
+        self.create_terrain_object(path, terrain, BTreeMap::new(), position.into(), object_name)
     }
 
     fn create_terrain_object(
@@ -1208,7 +1540,7 @@ impl EditorScene {
         path: VirtualPath,
         terrain: Terrain,
         created_files: BTreeMap<String, Vec<u8>>,
-        position: [f32; 3],
+        position: ScenePosition,
         object_name: &str,
     ) -> Result<String, String> {
         self.commit_terrain_stroke();
@@ -1225,6 +1557,7 @@ impl EditorScene {
             casts_shadow: true,
             collides: true,
             physics_material: None,
+            stream_distance: None,
             resolved_material: None,
         });
 
@@ -1267,7 +1600,8 @@ impl EditorScene {
         self.delete_objects(&[id.to_owned()])
     }
 
-    /// Удаляет объекты с потомками одной записью истории.
+    /// Удаляет объекты с потомками одной записью истории. Соединения оставшихся объектов с
+    /// удалёнными удаляются вместе с ними.
     pub fn delete_objects(&mut self, ids: &[String]) -> Result<(), String> {
         let mut removed = HashSet::new();
         for id in ids {
@@ -1284,6 +1618,7 @@ impl EditorScene {
             document
                 .instances
                 .retain(|instance| !removed.contains(&instance.id));
+            detach_joints(document, |id| removed.contains(id));
             if document
                 .objects
                 .iter()
@@ -1383,7 +1718,7 @@ impl EditorScene {
                 .cloned()
                 .map(|mut object| {
                     object.parent = remap(object.parent);
-                    remap_object_script_refs(&mut object, |reference| {
+                    remap_object_refs(&mut object, |reference| {
                         rename_reference(&renamed, reference.to_owned())
                     });
                     object.id = renamed[&object.id].clone();
@@ -1400,7 +1735,7 @@ impl EditorScene {
                 .cloned()
                 .map(|mut instance| {
                     instance.parent = remap(instance.parent);
-                    remap_instance_script_refs(&mut instance, |reference| {
+                    remap_instance_refs(&mut instance, |reference| {
                         rename_reference(&renamed, reference.to_owned())
                     });
                     instance.id = renamed[&instance.id].clone();
@@ -1492,6 +1827,12 @@ impl EditorScene {
             })
             .map(|object| renamed[&object.id].clone())
             .collect::<Vec<_>>();
+        let known = self
+            .view()
+            .objects
+            .iter()
+            .map(|object| object.id.clone())
+            .collect::<HashSet<_>>();
         self.edit(None, |document| {
             if document
                 .objects
@@ -1517,7 +1858,14 @@ impl EditorScene {
                     _ => None,
                 };
                 object.id = renamed[&object.id].clone();
-                remap_object_script_refs(&mut object, |reference| {
+                // Второй объект мог остаться в другой сцене: такое соединение не вставляется.
+                object.joint = object.joint.take().filter(|joint| {
+                    joint
+                        .connected
+                        .as_ref()
+                        .is_none_or(|id| renamed.contains_key(id) || known.contains(id))
+                });
+                remap_object_refs(&mut object, |reference| {
                     rename_reference(&renamed, reference.to_owned())
                 });
                 if let Some(camera) = &mut object.camera {
@@ -1693,7 +2041,7 @@ impl EditorScene {
                     .take()
                     .map(|parent| rename_reference(&renamed, parent));
             }
-            remap_document_script_refs(document, |reference| {
+            remap_document_refs(document, |reference| {
                 rename_reference(&renamed, reference.to_owned())
             });
             Ok(())
@@ -2297,6 +2645,31 @@ impl EditorScene {
         })
     }
 
+    /// Удаляет сплайн объекта вместе с его лентой: без сплайна она невалидна.
+    pub fn remove_spline(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.spline = None;
+            object.spline_mesh = None;
+            Ok(())
+        })
+    }
+
+    /// Удаляет ленту сплайна; сам сплайн остаётся.
+    pub fn remove_spline_mesh(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.spline_mesh = None;
+            Ok(())
+        })
+    }
+
+    /// Удаляет след объекта.
+    pub fn remove_trail_renderer(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.trail_renderer = None;
+            Ok(())
+        })
+    }
+
     /// Удаляет сетевой идентификатор вместе с `network_transform`: без идентификатора трансформация
     /// невалидна, поэтому оба компонента уходят в одной правке (как Mesh Renderer с LOD Group).
     pub fn remove_network_identity(&mut self, id: &str) -> Result<(), String> {
@@ -2324,19 +2697,28 @@ impl EditorScene {
         })
     }
 
-    /// Удаляет физический компонент одной правкой. Rigid Body без коллайдера документ не
-    /// принимает, поэтому коллайдер удаляется вместе с телом.
+    /// Удаляет физический компонент одной правкой. Rigid Body и соединения без коллайдера документ
+    /// не принимает, поэтому вместе с коллайдером удаляются тело, соединение объекта и соединения
+    /// других объектов с ним.
     pub fn remove_physics_component(
         &mut self,
         id: &str,
         kind: ComponentKind,
     ) -> Result<(), String> {
+        if kind == ComponentKind::Collider && self.origin(id).is_none() {
+            return self.edit(None, |document| {
+                let object = find_object_mut(document, id)?;
+                object.collider = None;
+                object.rigid_body = None;
+                object.joint = None;
+                detach_joints(document, |connected| connected == id);
+                Ok(())
+            });
+        }
         self.edit_object(id, None, |object| {
             match kind {
-                ComponentKind::Collider => {
-                    object.collider = None;
-                    object.rigid_body = None;
-                }
+                ComponentKind::Collider => object.collider = None,
+                ComponentKind::Joint => object.joint = None,
                 ComponentKind::RigidBody => object.rigid_body = None,
                 ComponentKind::CharacterController => object.character_controller = None,
                 other => return Err(format!("{other:?} не является физическим компонентом")),
@@ -2508,7 +2890,7 @@ impl EditorScene {
                 changed |= remap_terrain_edit_paths(edit, remap)?;
             }
         }
-        terrains.remap_paths(remap)?;
+        changed |= terrains.remap_paths(remap)?;
         let disk_text = if on_disk {
             self.disk_text
                 .as_deref()
@@ -2600,7 +2982,16 @@ fn remap_terrain_edit_paths(
             *created_files = remapped_files;
             changed |= files_changed;
         }
-        TerrainEdit::SetManifest { before, after, .. } => {
+        TerrainEdit::SetGenerator { before, after, .. } => {
+            changed |= crate::terrain_edit::remap_generator(before, remap);
+            changed |= crate::terrain_edit::remap_generator(after, remap);
+        }
+        TerrainEdit::Generate {
+            before_manifest: before,
+            after_manifest: after,
+            ..
+        }
+        | TerrainEdit::SetManifest { before, after, .. } => {
             let before_changed = before.clone();
             let after_changed = after.clone();
             changed |= remap_terrain_desc_paths(before, remap);
@@ -2686,10 +3077,8 @@ fn rename_reference(renamed: &std::collections::HashMap<String, String>, id: Str
     id
 }
 
-pub(super) fn remap_object_script_refs(
-    object: &mut SceneObject,
-    mut remap: impl FnMut(&str) -> String,
-) {
+/// Переносит ссылки на объекты в параметрах скриптов и соединении.
+pub(super) fn remap_object_refs(object: &mut SceneObject, mut remap: impl FnMut(&str) -> String) {
     fn remap_params(
         params: &mut BTreeMap<String, ParamValue>,
         remap: &mut impl FnMut(&str) -> String,
@@ -2709,6 +3098,7 @@ pub(super) fn remap_object_script_refs(
             visit(value, remap);
         }
     }
+    remap_joint(&mut object.joint, &mut remap);
     for script in &mut object.lite_scripts {
         remap_params(&mut script.params, &mut remap);
     }
@@ -2717,23 +3107,21 @@ pub(super) fn remap_object_script_refs(
     }
 }
 
-pub(super) fn remap_document_script_refs(
+pub(super) fn remap_document_refs(
     document: &mut SceneDocument,
     mut remap: impl FnMut(&str) -> String,
 ) {
     for object in &mut document.objects {
-        remap_object_script_refs(object, &mut remap);
+        remap_object_refs(object, &mut remap);
     }
     for instance in &mut document.instances {
-        remap_instance_script_refs(instance, &mut remap);
+        remap_instance_refs(instance, &mut remap);
     }
 }
 
-fn remap_instance_script_refs(
-    instance: &mut PrefabInstance,
-    mut remap: impl FnMut(&str) -> String,
-) {
+fn remap_instance_refs(instance: &mut PrefabInstance, mut remap: impl FnMut(&str) -> String) {
     for change in &mut instance.overrides {
+        remap_joint(&mut change.joint, &mut remap);
         for params in &mut change.lite_params {
             for value in params.params.values_mut() {
                 remap_param_value(value, &mut remap);
@@ -2744,6 +3132,36 @@ fn remap_instance_script_refs(
                 remap_param_value(value, &mut remap);
             }
         }
+    }
+}
+
+fn remap_joint(joint: &mut Option<JointComponent>, remap: &mut impl FnMut(&str) -> String) {
+    if let Some(connected) = joint.as_mut().and_then(|joint| joint.connected.as_mut()) {
+        *connected = remap(connected);
+    }
+}
+
+/// Удаляет соединения с объектами, для которых `gone` верно, и такие же overrides экземпляров.
+fn detach_joints(document: &mut SceneDocument, gone: impl Fn(&str) -> bool) {
+    let detach = |joint: &mut Option<JointComponent>| {
+        if joint
+            .as_ref()
+            .and_then(|joint| joint.connected.as_deref())
+            .is_some_and(&gone)
+        {
+            *joint = None;
+        }
+    };
+    for object in &mut document.objects {
+        detach(&mut object.joint);
+    }
+    for instance in &mut document.instances {
+        for change in &mut instance.overrides {
+            detach(&mut change.joint);
+        }
+        instance
+            .overrides
+            .retain(|change| !prefabs::is_empty(change));
     }
 }
 
@@ -2789,6 +3207,22 @@ pub fn objects_from_clipboard(text: &str) -> Option<Result<Vec<SceneObject>, Str
     )
 }
 
+pub fn default_decal(material: VirtualPath) -> engine_scene::DecalComponent {
+    engine_scene::DecalComponent {
+        size: [1.0; 3],
+        material,
+        order: 0,
+        layer_mask: u32::MAX,
+    }
+}
+
+pub fn default_probe() -> engine_scene::ReflectionProbeComponent {
+    engine_scene::ReflectionProbeComponent::Box {
+        size: [4.; 3],
+        blend_distance: 0.,
+    }
+}
+
 /// Камера нового объекта или компонента.
 pub fn default_camera() -> CameraComponent {
     CameraComponent::default()
@@ -2810,11 +3244,24 @@ pub fn default_environment() -> EnvironmentComponent {
     }
 }
 
+/// Материалы ленты сплайна и следа.
+fn ribbon_materials<'a>(
+    mesh: &'a Option<engine_scene::SplineMeshComponent>,
+    trail: &'a Option<engine_scene::TrailRendererComponent>,
+) -> impl Iterator<Item = &'a VirtualPath> {
+    let mesh = mesh.as_ref().and_then(|mesh| mesh.material.as_ref());
+    let trail = trail.as_ref().and_then(|trail| trail.material.as_ref());
+    mesh.into_iter().chain(trail)
+}
+
 /// Добавляет в список ресурсов сцены все пути, на которые ссылаются компоненты объекта.
 fn register_object_assets(
     document: &mut SceneDocument,
     object: &SceneObject,
 ) -> Result<(), String> {
+    if let Some(decal) = &object.decal {
+        ensure_asset(document, &decal.material);
+    }
     if let Some(terrain) = &object.terrain {
         ensure_asset(document, &terrain.terrain);
         if let Some(material) = &terrain.physics_material {
@@ -2880,6 +3327,9 @@ fn register_object_assets(
     {
         ensure_asset(document, texture);
     }
+    for material in ribbon_materials(&object.spline_mesh, &object.trail_renderer) {
+        ensure_asset(document, material);
+    }
     for script in &object.lite_scripts {
         ensure_asset(document, &script.path);
     }
@@ -2927,13 +3377,17 @@ pub(crate) const ATOMIC_TEMP_SUFFIX: &str = ".rve-tmp";
 /// Заменяет файл целиком через временный файл рядом с ним. При ошибке прежнее содержимое
 /// остаётся на месте, а временный файл удаляется.
 pub fn write_atomic(file: &Path, contents: &[u8]) -> Result<(), String> {
-    write_atomic_with(file, |output| std::io::Write::write_all(output, contents))
+    write_atomic_with(file, |output| {
+        std::io::Write::write_all(output, contents)
+            .map_err(|error| format!("{}: {error}", file.display()))
+    })
 }
 
-fn write_atomic_with(
+/// Пишет файл частями рядом с `file` и заменяет его только после успеха `write`.
+pub fn write_atomic_with<T>(
     file: &Path,
-    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
-) -> Result<(), String> {
+    write: impl FnOnce(&mut fs::File) -> Result<T, String>,
+) -> Result<T, String> {
     let describe = |error: std::io::Error| format!("{}: {error}", file.display());
     let name = file
         .file_name()
@@ -2946,12 +3400,14 @@ fn write_atomic_with(
     let mut output = fs::File::create_new(&temporary).map_err(describe)?;
     let written = write(&mut output);
     drop(output);
-    written
-        .and_then(|()| fs::rename(&temporary, file))
-        .map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            describe(error)
-        })
+    let result = written.and_then(|value| {
+        fs::rename(&temporary, file).map_err(describe)?;
+        Ok(value)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn find_object_mut<'a>(
@@ -3087,7 +3543,7 @@ fn unique_id(document: &SceneDocument, base: &str, reserved: &HashSet<String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_scene::LodLevel;
+    use engine_scene::{LodLevel, ScenePosition, WorldPosition};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scene() -> EditorScene {
@@ -3108,8 +3564,8 @@ mod tests {
         write_atomic(&file, b"old").unwrap();
 
         let error = write_atomic_with(&file, |output| {
-            std::io::Write::write_all(output, b"ne")?;
-            Err(std::io::Error::other("disk full"))
+            std::io::Write::write_all(output, b"ne").map_err(|error| error.to_string())?;
+            Err::<(), _>("disk full".to_owned())
         })
         .unwrap_err();
         assert!(error.contains("disk full"), "{error}");
@@ -3168,6 +3624,73 @@ mod tests {
     }
 
     #[test]
+    fn saving_switches_position_fields_and_keeps_the_rest_of_the_file() {
+        let dir =
+            std::env::temp_dir().join(format!("rve-editor-precise-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("far.rvescene");
+        let far = ScenePosition::from(WorldPosition::from_meters([600.1, 0.0, 0.0]).unwrap());
+        for (start, field) in [
+            (
+                "# старая сцена\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\n[[objects]]\nid = \"far\" # объект\n[objects.transform]\nposition = [600.1, 0.0, 0.0]\nrotation = [0.0, 45.0, 0.0] # угол\n",
+                "position = [600.1, 0.0, 0.0]\n",
+            ),
+            (
+                "# старая сцена\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\n[[objects]]\nid = \"far\" # объект\ntransform = { position = [600.1, 0.0, 0.0], rotation = [0.0, 45.0, 0.0], scale = [1.0, 1.0, 1.0] } # угол\n",
+                "position = [600.1, 0.0, 0.0]",
+            ),
+        ] {
+            let virtual_path = path("far.rvescene");
+            std::fs::write(&file, start).unwrap();
+            let mut scene = EditorScene::parse(virtual_path.clone(), start, no_prefabs()).unwrap();
+            scene.disk_text = Some(start.to_owned());
+            let original = scene.object("far").unwrap().transform;
+            assert!(!original.position.needs_parts());
+            scene.save(&file, virtual_path.clone()).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), start);
+
+            // Из position в position_parts.
+            let precise = SceneTransform {
+                position: far,
+                ..original
+            };
+            scene.set_transform("far", precise, None).unwrap();
+            for _ in 0..3 {
+                scene.save(&file, virtual_path.clone()).unwrap();
+                let text = std::fs::read_to_string(&file).unwrap();
+                assert!(text.contains("position_parts"), "{text}");
+                assert!(!text.contains(field), "{text}");
+                for kept in ["# старая сцена", "# объект", "rotation = [0.0, 45.0, 0.0]"]
+                {
+                    assert!(text.contains(kept), "{kept}: {text}");
+                }
+                scene = EditorScene::parse(virtual_path.clone(), &text, no_prefabs()).unwrap();
+                scene.disk_text = Some(text);
+                assert_eq!(scene.object("far").unwrap().transform, precise);
+            }
+
+            // И обратно; неудачная запись не трогает ни файл, ни правку.
+            scene.set_transform("far", original, None).unwrap();
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                scene
+                    .save(&dir.join("missing/far.rvescene"), virtual_path.clone())
+                    .is_err()
+            );
+            assert!(scene.is_dirty());
+            assert_eq!(scene.object("far").unwrap().transform, original);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+            scene.save(&file, virtual_path.clone()).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("position_parts"), "{text}");
+            assert!(text.contains("# старая сцена"), "{text}");
+            let reopened = EditorScene::parse(virtual_path, &text, no_prefabs()).unwrap();
+            assert_eq!(reopened.object("far").unwrap().transform, original);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ui_canvas_component_is_undoable_and_registers_its_document() {
         let mut scene = scene();
         let id = scene.create_object(&NewObject::Empty, None).unwrap();
@@ -3198,12 +3721,12 @@ mod tests {
     }
 
     fn position(scene: &EditorScene, id: &str) -> [f32; 3] {
-        scene.object(id).unwrap().transform.position
+        scene.object(id).unwrap().transform.position.to_array()
     }
 
     fn moved(x: f32) -> SceneTransform {
         SceneTransform {
-            position: [x, 0.0, 0.0],
+            position: [x, 0.0, 0.0].into(),
             ..SceneTransform::default()
         }
     }
@@ -3252,14 +3775,17 @@ mod tests {
         let mut scene = scene();
         let model = path("/models/My Cube.v2.fbx");
         let first = scene
-            .create_object(&NewObject::Mesh(model.clone(), [1.0, 0.0, 2.0]), None)
+            .create_object(
+                &NewObject::Mesh(model.clone(), [1.0, 0.0, 2.0].into()),
+                None,
+            )
             .unwrap();
         assert_eq!(
             scene.object(&first).unwrap().transform.position,
             [1.0, 0.0, 2.0]
         );
         scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         assert_eq!(first, "My-Cube");
         assert_eq!(scene.document().assets.len(), 1);
@@ -3326,6 +3852,94 @@ mod tests {
             .unwrap();
         assert_ne!(copied_child.id, child);
         assert_eq!(scene.object(&child).unwrap().parent.as_ref(), Some(&parent));
+    }
+
+    #[test]
+    fn decal_history_groups_size_edits_and_reset_keeps_the_material() {
+        let mut scene = scene();
+        let path_a = path("/materials/a.rvemat");
+        let id = scene
+            .create_object(&NewObject::Decal(path_a.clone()), None)
+            .unwrap();
+        assert!(scene.undo());
+        assert!(scene.document().assets.is_empty());
+        assert!(scene.redo());
+        for size in [2., 3.] {
+            scene
+                .edit_object(&id, Some("decal_size"), |o| {
+                    o.decal.as_mut().unwrap().size = [size; 3];
+                    Ok(())
+                })
+                .unwrap();
+        }
+        scene.end_continuous_edit();
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object(&id).unwrap().decal,
+            Some(default_decal(path_a))
+        );
+        assert!(scene.redo());
+        let mut value = scene.object(&id).unwrap().decal.clone().unwrap();
+        assert_eq!(value.size, [3.; 3]);
+        value.size[0] = 0.;
+        assert!(scene.set_component(&id, Component::Decal(value)).is_err());
+        let mut edited = default_decal(path("/materials/b.rvemat"));
+        edited.order = -5;
+        edited.layer_mask = 0;
+        scene
+            .set_component(&id, Component::Decal(edited.clone()))
+            .unwrap();
+        let reset = Component::reset(scene.object(&id).unwrap(), ComponentKind::Decal).unwrap();
+        scene.set_component(&id, reset).unwrap();
+        assert_eq!(
+            scene.object(&id).unwrap().decal,
+            Some(default_decal(edited.material.clone()))
+        );
+        assert!(scene.undo());
+        scene
+            .edit_object(&id, None, |o| {
+                o.decal = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.undo());
+        assert_eq!(scene.object(&id).unwrap().decal, Some(edited));
+        assert!(scene.redo());
+        assert!(scene.object(&id).unwrap().decal.is_none());
+    }
+
+    #[test]
+    fn reflection_probe_edits_validate_and_follow_history() {
+        let mut scene = scene();
+        let id = scene
+            .create_object(&NewObject::ReflectionProbe, None)
+            .unwrap();
+        let sphere = |radius| {
+            Component::ReflectionProbe(engine_scene::ReflectionProbeComponent::Sphere {
+                radius,
+                blend_distance: 0.5,
+            })
+        };
+        assert!(scene.set_component(&id, sphere(-1.)).is_err());
+        scene.set_component(&id, sphere(2.)).unwrap();
+        assert!(scene.undo());
+        assert_eq!(
+            scene.object(&id).unwrap().reflection_probe,
+            Some(default_probe())
+        );
+        assert!(scene.redo());
+        scene
+            .edit_object(&id, None, |object| {
+                object.reflection_probe = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.object(&id).unwrap().reflection_probe.is_none());
+        assert!(scene.undo());
+        assert!(matches!(
+            scene.object(&id).unwrap().reflection_probe,
+            Some(engine_scene::ReflectionProbeComponent::Sphere { .. })
+        ));
     }
 
     #[test]
@@ -3805,15 +4419,20 @@ mod tests {
     fn lod_group_registers_assets_and_supports_undo_redo() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/models/base.fbx"), [0.0; 3]), None)
+            .create_object(
+                &NewObject::Mesh(path("/models/base.fbx"), [0.0; 3].into()),
+                None,
+            )
             .unwrap();
         let group = LodGroup {
             levels: vec![LodLevel {
                 model: "/models/lod.fbx".to_owned(),
                 texture: Some("/textures/lod.png".to_owned()),
-                distance: 10.0,
+                distance: Some(10.0),
+                ..LodLevel::default()
             }],
             cull_distance: Some(20.0),
+            ..LodGroup::default()
         };
         scene.set_lod_group(&id, Some(group)).unwrap();
 
@@ -3846,7 +4465,7 @@ mod tests {
     fn invalid_lod_level_count_and_order_roll_back_with_validation_messages() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let before = scene.document().to_toml().unwrap();
         let seven = LodGroup {
@@ -3854,10 +4473,12 @@ mod tests {
                 .map(|index| LodLevel {
                     model: format!("/lod{index}.fbx"),
                     texture: None,
-                    distance: (index + 1) as f32 * 10.0,
+                    distance: Some((index + 1) as f32 * 10.0),
+                    ..LodLevel::default()
                 })
                 .collect(),
             cull_distance: None,
+            ..LodGroup::default()
         };
         let error = scene.set_lod_group(&id, Some(seven)).unwrap_err();
         assert!(error.contains("от 1 до 6 уровней"), "{error}");
@@ -3868,15 +4489,18 @@ mod tests {
                 LodLevel {
                     model: "/lod1.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/lod2.fbx".to_owned(),
                     texture: None,
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: None,
+            ..LodGroup::default()
         };
         let error = scene.set_lod_group(&id, Some(unordered)).unwrap_err();
         assert!(
@@ -3890,7 +4514,7 @@ mod tests {
     fn removing_mesh_renderer_also_removes_lod_group_and_history_restores_both() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3].into()), None)
             .unwrap();
         scene
             .set_lod_group(
@@ -3899,9 +4523,11 @@ mod tests {
                     levels: vec![LodLevel {
                         model: "/lod.fbx".to_owned(),
                         texture: None,
-                        distance: 10.0,
+                        distance: Some(10.0),
+                        ..LodLevel::default()
                     }],
                     cull_distance: None,
+                    ..LodGroup::default()
                 }),
             )
             .unwrap();
@@ -3979,7 +4605,7 @@ mod tests {
     fn material_override_registers_textures_and_empty_override_is_removed() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let mut textured = material(Some(0.3));
         textured.normal_texture = Some(path("/textures/n.png"));
@@ -4016,7 +4642,7 @@ mod tests {
     fn invalid_material_values_and_objects_without_mesh_are_rejected() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let error = scene
             .set_material(&id, Some(material(Some(1.5))), None)
@@ -4037,7 +4663,7 @@ mod tests {
     fn pasted_components_register_assets_and_reset_keeps_the_mesh_model() {
         let mut scene = scene();
         let source = scene
-            .create_object(&NewObject::Mesh(path("/a.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/a.fbx"), [0.0; 3].into()), None)
             .unwrap();
         scene
             .set_mesh(&source, path("/a.fbx"), Some(path("/t.png")))
@@ -4212,6 +4838,122 @@ mod tests {
         assert!(object.collider.is_some() && object.rigid_body.is_some());
         assert!(scene.redo());
         assert!(scene.object(&id).unwrap().collider.is_none());
+    }
+
+    /// Два dynamic тела: `crate` соединён с `anchor`.
+    fn joint_scene() -> EditorScene {
+        let mut scene = scene();
+        for name in ["anchor", "crate"] {
+            let id = scene.create_object(&NewObject::Empty, None).unwrap();
+            scene.change_id(&id, name).unwrap();
+            scene
+                .set_component(name, Component::Collider(ColliderComponent::default()))
+                .unwrap();
+            scene
+                .set_component(name, Component::RigidBody(RigidBodyComponent::default()))
+                .unwrap();
+        }
+        let joint = JointComponent {
+            kind: engine_scene::JointType::Hinge,
+            connected: Some("anchor".to_owned()),
+            ..JointComponent::default()
+        };
+        scene
+            .set_component("crate", Component::Joint(joint))
+            .unwrap();
+        scene
+    }
+
+    fn connected(scene: &EditorScene, id: &str) -> Option<String> {
+        scene.object(id)?.joint.clone()?.connected
+    }
+
+    #[test]
+    fn joint_references_follow_renames_copies_and_pastes() {
+        let mut scene = joint_scene();
+        scene.change_id("anchor", "hook").unwrap();
+        assert_eq!(connected(&scene, "crate").as_deref(), Some("hook"));
+        assert!(scene.undo());
+        assert_eq!(connected(&scene, "crate").as_deref(), Some("anchor"));
+
+        // Копия одного владельца держится за прежний объект, копия пары — за копию.
+        let copy = scene.duplicate_object("crate").unwrap();
+        assert_eq!(connected(&scene, &copy).as_deref(), Some("anchor"));
+        let roots = ["anchor".to_owned(), "crate".to_owned()];
+        let pair = scene.duplicate_roots(&roots).unwrap();
+        assert_eq!(connected(&scene, &pair[1]), Some(pair[0].clone()));
+
+        // В другой сцене второго объекта нет: владелец вставляется без соединения.
+        let alone = scene.subtrees(&roots[1..]).unwrap();
+        let both = scene.subtrees(&roots).unwrap();
+        let mut target = EditorScene::new_untitled().unwrap();
+        let pasted = target.insert_copies(alone).unwrap();
+        let object = target.object(&pasted[0]).unwrap();
+        assert!(object.rigid_body.is_some() && object.joint.is_none());
+        let pasted = target.insert_copies(both).unwrap();
+        assert_eq!(connected(&target, &pasted[1]), Some(pasted[0].clone()));
+    }
+
+    #[test]
+    fn deleting_a_joint_participant_or_its_collider_removes_the_joint_in_one_step() {
+        let mut scene = joint_scene();
+        scene.delete_object("anchor").unwrap();
+        assert!(scene.object("crate").unwrap().joint.is_none());
+        assert!(scene.undo());
+        assert_eq!(connected(&scene, "crate").as_deref(), Some("anchor"));
+
+        scene
+            .remove_physics_component("anchor", ComponentKind::Collider)
+            .unwrap();
+        assert!(scene.object("anchor").unwrap().collider.is_none());
+        assert!(scene.object("crate").unwrap().joint.is_none());
+        assert!(scene.undo());
+        assert!(scene.object("crate").unwrap().joint.is_some());
+
+        scene
+            .remove_physics_component("crate", ComponentKind::Collider)
+            .unwrap();
+        let object = scene.object("crate").unwrap();
+        assert!(object.collider.is_none());
+        assert!(object.rigid_body.is_none() && object.joint.is_none());
+        assert!(scene.undo());
+
+        scene
+            .remove_physics_component("crate", ComponentKind::Joint)
+            .unwrap();
+        let object = scene.object("crate").unwrap();
+        assert!(object.joint.is_none() && object.rigid_body.is_some());
+    }
+
+    #[test]
+    fn joint_component_resets_keeping_its_object_and_rejects_invalid_pairs() {
+        let mut scene = joint_scene();
+        let Some(Component::Joint(reset)) =
+            Component::reset(scene.object("crate").unwrap(), ComponentKind::Joint)
+        else {
+            panic!("joint сбрасывается");
+        };
+        assert_eq!(reset.connected.as_deref(), Some("anchor"));
+        assert_eq!(reset.kind, engine_scene::JointType::Fixed);
+
+        let itself = JointComponent {
+            connected: Some("crate".to_owned()),
+            ..JointComponent::default()
+        };
+        assert!(
+            scene
+                .set_component("crate", Component::Joint(itself))
+                .is_err()
+        );
+        scene
+            .remove_physics_component("anchor", ComponentKind::RigidBody)
+            .unwrap();
+        // Последнее dynamic тело пары убрать нельзя, пока соединение на месте.
+        let error = scene
+            .remove_physics_component("crate", ComponentKind::RigidBody)
+            .unwrap_err();
+        assert!(error.contains("dynamic"), "{error}");
+        assert!(scene.object("crate").unwrap().rigid_body.is_some());
     }
 
     #[test]
@@ -4418,7 +5160,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let clip = VirtualPath::parse("anims/walk.fbx").unwrap();
         let animator = AnimatorComponent {
@@ -4471,7 +5213,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let speed = |scene: &EditorScene| {
             scene
@@ -4521,7 +5263,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let original = AnimatorComponent {
             markers: vec![engine_scene::AnimationMarker {
@@ -4629,6 +5371,185 @@ mod tests {
                 .map(|value| value.capacity),
             Some(kept.capacity)
         );
+    }
+
+    #[test]
+    fn mesh_particles_need_the_mesh_renderer_and_copy_with_it() {
+        let mut scene = scene();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let mesh_emitter = Component::ParticleEmitter(engine_scene::ParticleEmitterComponent {
+            render_mode: engine_scene::ParticleRenderMode::Mesh,
+            shape: engine_scene::ParticleShapeComponent::Segment {
+                length: 3.0,
+                angle: 0.2,
+            },
+            ..engine_scene::ParticleEmitterComponent::default()
+        });
+        let error = scene.set_component(&id, mesh_emitter.clone()).unwrap_err();
+        assert!(error.contains("требует mesh_renderer"), "{error}");
+
+        scene
+            .set_component(
+                &id,
+                Component::MeshRenderer(MeshRenderer {
+                    model: VirtualPath::parse("rock.fbx").unwrap(),
+                    texture: None,
+                    material: None,
+                    materials: Vec::new(),
+                }),
+            )
+            .unwrap();
+        scene.set_component(&id, mesh_emitter).unwrap();
+        let before = scene.object(&id).unwrap().clone();
+        let error = scene.remove_mesh_renderer(&id).unwrap_err();
+        assert!(error.contains("требует mesh_renderer"), "{error}");
+        assert_eq!(scene.object(&id).unwrap(), &before);
+
+        let copied =
+            Component::read(scene.object(&id).unwrap(), ComponentKind::ParticleEmitter).unwrap();
+        scene.remove_particle_emitter(&id).unwrap();
+        scene.remove_mesh_renderer(&id).unwrap();
+        assert!(scene.undo());
+        scene.set_component(&id, copied).unwrap();
+        assert_eq!(
+            scene.object(&id).unwrap().particle_emitter,
+            before.particle_emitter
+        );
+    }
+
+    #[test]
+    fn spline_is_added_copied_reset_removed_and_undone() {
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let spline = |scene: &EditorScene, id: &str| scene.object(id).unwrap().spline.clone();
+        scene
+            .set_component(&id, Component::Spline(default_spline()))
+            .unwrap();
+        assert_eq!(spline(&scene, &id).unwrap().points.len(), 2);
+
+        let mut edited = default_spline();
+        edited.convert_kind(engine_scene::SplineKind::Bezier);
+        edited.closed = true;
+        edited.split_segment(0, 0.5);
+        scene
+            .set_component(&id, Component::Spline(edited.clone()))
+            .unwrap();
+        let mut invalid = edited.clone();
+        invalid.points[1].position[2] = f32::NAN;
+        let error = scene
+            .set_component(&id, Component::Spline(invalid))
+            .unwrap_err();
+        assert!(error.contains("spline.points[1].position"), "{error}");
+        assert_eq!(spline(&scene, &id), Some(edited.clone()));
+
+        // Копия компонента вставляется в другой объект.
+        let other = scene.create_object(&NewObject::Empty, None).unwrap();
+        let copied = Component::read(scene.object(&id).unwrap(), ComponentKind::Spline).unwrap();
+        scene.set_component(&other, copied).unwrap();
+        assert_eq!(spline(&scene, &other), Some(edited.clone()));
+        assert!(scene.undo());
+        assert_eq!(spline(&scene, &other), None);
+
+        let reset = Component::reset(scene.object(&id).unwrap(), ComponentKind::Spline).unwrap();
+        scene.set_component(&id, reset).unwrap();
+        assert_eq!(spline(&scene, &id), Some(default_spline()));
+        scene.remove_spline(&id).unwrap();
+        assert_eq!(spline(&scene, &id), None);
+        assert!(scene.undo());
+        assert_eq!(spline(&scene, &id), Some(default_spline()));
+        assert!(scene.undo());
+        assert_eq!(spline(&scene, &id), Some(edited));
+        assert!(scene.redo());
+        assert_eq!(spline(&scene, &id), Some(default_spline()));
+    }
+
+    #[test]
+    fn ribbons_are_added_copied_reset_removed_and_undone() {
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let material = VirtualPath::parse("/materials/road.rvemat").unwrap();
+        let mesh = engine_scene::SplineMeshComponent {
+            material: Some(material.clone()),
+            width: 3.0,
+            ..Default::default()
+        };
+        // Недостающий сплайн появляется и отменяется той же правкой, материал попадает в assets.
+        scene
+            .set_component(&id, Component::SplineMesh(mesh.clone()))
+            .unwrap();
+        let object = scene.object(&id).unwrap();
+        assert_eq!(object.spline, Some(default_spline()));
+        assert_eq!(object.spline_mesh, Some(mesh.clone()));
+        assert_eq!(scene.document().assets.len(), 1);
+        assert_eq!(scene.document().assets[0].path, material);
+        assert!(scene.undo());
+        assert!(scene.object(&id).unwrap().spline.is_none());
+        assert!(scene.object(&id).unwrap().spline_mesh.is_none());
+        assert!(scene.redo());
+
+        // Удаление ленты оставляет сплайн, удаление сплайна забирает и ленту.
+        scene.remove_spline_mesh(&id).unwrap();
+        assert!(scene.object(&id).unwrap().spline.is_some());
+        assert!(scene.object(&id).unwrap().spline_mesh.is_none());
+        assert!(scene.undo());
+        scene.remove_spline(&id).unwrap();
+        assert!(scene.object(&id).unwrap().spline.is_none());
+        assert!(scene.object(&id).unwrap().spline_mesh.is_none());
+        assert!(scene.undo());
+        assert_eq!(scene.object(&id).unwrap().spline_mesh, Some(mesh));
+
+        let trail = engine_scene::TrailRendererComponent {
+            source: engine_scene::TrailSource::Blade,
+            material: Some(material.clone()),
+            lifetime: 0.3,
+            fade_time: 0.1,
+            ..Default::default()
+        };
+        scene
+            .set_component(&id, Component::TrailRenderer(trail.clone()))
+            .unwrap();
+        let mut invalid = trail.clone();
+        invalid.fade_time = 1.0;
+        let error = scene
+            .set_component(&id, Component::TrailRenderer(invalid))
+            .unwrap_err();
+        assert!(error.contains("trail_renderer.fade_time"), "{error}");
+
+        let other = scene.create_object(&NewObject::Empty, None).unwrap();
+        let copied =
+            Component::read(scene.object(&id).unwrap(), ComponentKind::TrailRenderer).unwrap();
+        scene.set_component(&other, copied).unwrap();
+        assert_eq!(
+            scene.object(&other).unwrap().trail_renderer,
+            Some(trail.clone())
+        );
+
+        // Сброс возвращает значения по умолчанию и сохраняет материал.
+        for kind in [ComponentKind::SplineMesh, ComponentKind::TrailRenderer] {
+            let reset = Component::reset(scene.object(&id).unwrap(), kind).unwrap();
+            scene.set_component(&id, reset).unwrap();
+        }
+        let object = scene.object(&id).unwrap();
+        assert_eq!(
+            object.spline_mesh,
+            Some(engine_scene::SplineMeshComponent {
+                material: Some(material.clone()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            object.trail_renderer,
+            Some(engine_scene::TrailRendererComponent {
+                material: Some(material),
+                ..Default::default()
+            })
+        );
+        scene.remove_trail_renderer(&id).unwrap();
+        assert!(scene.object(&id).unwrap().trail_renderer.is_none());
+        assert!(scene.undo());
+        assert!(scene.undo());
+        assert!(scene.undo());
+        assert_eq!(scene.object(&id).unwrap().trail_renderer, Some(trail));
     }
 
     #[test]
@@ -4857,6 +5778,306 @@ mod tests {
             .unwrap();
         (scene, slot)
     }
+    fn generate_for_test(
+        scene: &mut EditorScene,
+        slot: u64,
+        terrain: Terrain,
+        limit: usize,
+    ) -> Option<String> {
+        use crate::terrain_edit::TerrainSnapshot;
+        let (revision, old, cached) = scene.prepare_terrain_generation(slot).unwrap();
+        let before = cached.unwrap_or_else(|| TerrainSnapshot::capture(&old).unwrap());
+        let after = TerrainSnapshot::capture(&terrain).unwrap();
+        let path = scene.terrains.by_slot(slot).unwrap().path().to_owned();
+        scene
+            .apply_generated_terrain_with_limit(
+                slot,
+                &path,
+                revision,
+                old.desc().clone(),
+                std::sync::Arc::new(terrain),
+                before,
+                after,
+                limit,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn generation_history_roundtrip_reuse_brush_and_limits() {
+        use std::sync::Arc;
+        let (mut scene, slot) = stroke_fixture();
+        let original = stroke_bytes(&scene, slot);
+        let object = scene.create_object(&NewObject::Empty, None).unwrap();
+        let mut generated = scene.terrains.by_slot(slot).unwrap().terrain().clone();
+        generated.remove_chunk(ChunkCoord::new(1, 1)).unwrap();
+        generated.add_chunk(ChunkCoord::new(2, 0)).unwrap();
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        let first = scene
+            .terrains
+            .by_slot(slot)
+            .unwrap()
+            .generation_snapshot()
+            .unwrap();
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        if let Some(TerrainEdit::Generate { before, .. }) = &scene.undo.last().unwrap().terrain_edit
+        {
+            assert!(Arc::ptr_eq(before, &first));
+        } else {
+            panic!("missing Generate");
+        }
+        let pointer = Arc::as_ptr(&scene.terrains.by_slot(slot).unwrap().terrain_arc());
+        paint_stroke(&mut scene, slot, crate::terrain_brush::Tool::Raise);
+        scene.commit_terrain_stroke();
+        assert_eq!(
+            pointer,
+            Arc::as_ptr(&scene.terrains.by_slot(slot).unwrap().terrain_arc())
+        );
+        assert!(
+            scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .generation_snapshot()
+                .is_none()
+        );
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        if let Some(TerrainEdit::Generate { before, .. }) = &scene.undo.last().unwrap().terrain_edit
+        {
+            assert!(!Arc::ptr_eq(before, &first));
+        } else {
+            panic!("missing Generate");
+        }
+        let final_bytes = stroke_bytes(&scene, slot);
+        for _ in 0..5 {
+            assert!(scene.undo());
+        }
+        assert!(scene.object(&object).is_none());
+        assert_eq!(original, stroke_bytes(&scene, slot));
+        for _ in 0..5 {
+            assert!(scene.redo());
+        }
+        assert!(scene.object(&object).is_some());
+        assert_eq!(final_bytes, stroke_bytes(&scene, slot));
+        assert!(generate_for_test(&mut scene, slot, generated, 0).is_some());
+        assert_eq!(scene.undo.len(), 1);
+        assert!(scene.undo());
+    }
+
+    #[test]
+    fn generation_counts_unique_snapshots_and_remaps_both_stacks() {
+        let (mut scene, slot) = stroke_fixture();
+        let terrain = scene.terrains.by_slot(slot).unwrap().terrain().clone();
+        generate_for_test(&mut scene, slot, terrain.clone(), usize::MAX);
+        let first_bytes = scene.generation_history_bytes();
+        let snapshot = scene
+            .terrains
+            .by_slot(slot)
+            .unwrap()
+            .generation_snapshot()
+            .unwrap();
+        generate_for_test(&mut scene, slot, terrain, usize::MAX);
+        assert_eq!(
+            scene.generation_history_bytes(),
+            first_bytes + snapshot.byte_len()
+        );
+        assert!(scene.undo());
+        assert_eq!(
+            scene.generation_history_bytes(),
+            first_bytes + snapshot.byte_len()
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &snapshot,
+            &scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .generation_snapshot()
+                .unwrap()
+        ));
+        let remap = crate::asset_refs::PathRemap::new("a.png", "new.png");
+        scene.remap_asset_paths(&remap, false).unwrap();
+        for entry in scene.undo.iter().chain(&scene.redo) {
+            if let Some(TerrainEdit::Generate {
+                before_manifest,
+                after_manifest,
+                ..
+            }) = &entry.terrain_edit
+            {
+                assert_eq!(before_manifest.layers[0].albedo, "new.png");
+                assert_eq!(after_manifest.layers[0].albedo, "new.png");
+            }
+        }
+        assert!(scene.undo());
+        assert_eq!(
+            scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .desc()
+                .layers[0]
+                .albedo,
+            "new.png"
+        );
+        assert!(scene.redo());
+        assert!(scene.redo());
+    }
+
+    #[test]
+    fn generation_rejects_stale_inputs_and_save_tracks_topology() {
+        use crate::terrain_edit::TerrainSnapshot;
+        use std::sync::Arc;
+        let (mut scene, slot) = stroke_fixture();
+        let (revision, original, _) = scene.prepare_terrain_generation(slot).unwrap();
+        let snapshot = TerrainSnapshot::capture(&original).unwrap();
+        let mut desc = original.desc().clone();
+        desc.layers[0].name = "changed".into();
+        for (rev, manifest) in [(revision + 1, original.desc().clone()), (revision, desc)] {
+            assert!(
+                scene
+                    .apply_generated_terrain(
+                        slot,
+                        "Terrain.rveterrain",
+                        rev,
+                        manifest,
+                        original.clone(),
+                        snapshot.clone(),
+                        snapshot.clone()
+                    )
+                    .unwrap_err()
+                    .contains("stale")
+            );
+            assert!(!scene.can_undo());
+            assert!(Arc::ptr_eq(
+                &original,
+                &scene.terrains.by_slot(slot).unwrap().terrain_arc()
+            ));
+        }
+        let mut generated = (*original).clone();
+        generated.remove_chunk(ChunkCoord::new(1, 1)).unwrap();
+        generated.add_chunk(ChunkCoord::new(2, 0)).unwrap();
+        let root = std::env::temp_dir().join("rve-generation");
+        // A unique directory keeps parallel test runs independent.
+        let root = root.with_extension(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        scene.terrains.save_dirty(&root).unwrap();
+        assert!(scene.undo());
+        scene.terrains.save_dirty(&root).unwrap();
+        assert!(scene.redo());
+        scene.terrains.save_dirty(&root).unwrap();
+        let files = std::fs::read_dir(root.join("Terrain.chunks"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        // Every chunk plus the derived far data file.
+        assert_eq!(files.len(), generated.desc().chunks.len() + 1);
+        for coord in &generated.desc().chunks {
+            let path = TerrainDesc::chunk_path(
+                &engine_files::VirtualPath::parse("Terrain.rveterrain").unwrap(),
+                *coord,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(root.join(path.as_str().trim_start_matches('/'))).unwrap(),
+                generated.chunk(*coord).unwrap().encode().unwrap()
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual release timing: 1024 chunks"]
+    fn generation_release_measurement() {
+        use crate::terrain_edit::TerrainSnapshot;
+        use engine_terrain::{FoliageCell, TerrainChunk};
+        use std::sync::Arc;
+        use std::time::Instant;
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "a.png")]);
+        desc.chunks = (0..32)
+            .flat_map(|z| (0..32).map(move |x| ChunkCoord::new(x, z)))
+            .collect();
+        let chunks = desc
+            .chunks
+            .iter()
+            .map(|&coord| {
+                let heights = (0..257)
+                    .flat_map(|z| {
+                        (0..257).map(move |x| {
+                            let gx = f64::from(coord.x * 256 + x);
+                            let gz = f64::from(coord.z * 256 + z);
+                            ((gx * 0.002).sin() * 900.0
+                                + (gz * 0.003).cos() * 650.0
+                                + ((gx + gz) * 0.017).sin() * 100.0)
+                                as i64
+                        })
+                    })
+                    .collect();
+                TerrainChunk::from_parts(
+                    coord,
+                    heights,
+                    [0, 255, 255, 255, 255, 255, 255, 255],
+                    vec![[255, 0, 0, 0, 0, 0, 0, 0]; 257 * 257],
+                    vec![FoliageCell::EMPTY; 256 * 256],
+                )
+                .unwrap()
+            })
+            .collect();
+        let terrain = Terrain::from_parts(desc, chunks).unwrap();
+        let mut scene = scene();
+        let slot = scene
+            .terrains
+            .add_loaded("Terrain.rveterrain".into(), terrain)
+            .unwrap();
+        let (revision, terrain, _) = scene.prepare_terrain_generation(slot).unwrap();
+        let start = Instant::now();
+        let snapshot = TerrainSnapshot::capture(&terrain).unwrap();
+        eprintln!(
+            "BENCH snapshot={:?} compressed_bytes={}",
+            start.elapsed(),
+            snapshot.byte_len()
+        );
+        let next = Arc::new((*terrain).clone());
+        let manifest = terrain.desc().clone();
+        drop(terrain);
+        let start = Instant::now();
+        scene
+            .apply_generated_terrain(
+                slot,
+                "Terrain.rveterrain",
+                revision,
+                manifest,
+                next,
+                snapshot.clone(),
+                snapshot,
+            )
+            .unwrap();
+        eprintln!("BENCH apply={:?}", start.elapsed());
+        let start = Instant::now();
+        assert!(scene.undo());
+        eprintln!("BENCH undo={:?}", start.elapsed());
+        let start = Instant::now();
+        assert!(scene.redo());
+        eprintln!("BENCH redo={:?}", start.elapsed());
+        let root =
+            std::env::temp_dir().join(format!("rve-generation-bench-{}", std::process::id()));
+        let start = Instant::now();
+        scene.terrains.save_dirty(&root).unwrap();
+        eprintln!(
+            "BENCH save={:?} terrain_refs={}",
+            start.elapsed(),
+            Arc::strong_count(&scene.terrains.by_slot(slot).unwrap().terrain_arc())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn stroke_bytes(scene: &EditorScene, slot: u64) -> Vec<Vec<u8>> {
         scene
             .terrains
@@ -5925,7 +7146,7 @@ mod tests {
         let mut scene = scene();
         let a = scene.create_object(&NewObject::Empty, None).unwrap();
         let invalid = SceneTransform {
-            position: [f32::NAN, 0.0, 0.0],
+            position: [f32::NAN, 0.0, 0.0].into(),
             ..SceneTransform::default()
         };
         let result = scene.set_transforms(
@@ -5951,7 +7172,7 @@ mod tests {
         let mut source = scene();
         let parent = source
             .create_object(
-                &NewObject::Mesh(path("/models/a.fbx"), [1.0, 0.0, 0.0]),
+                &NewObject::Mesh(path("/models/a.fbx"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -6052,7 +7273,7 @@ mod tests {
             .unwrap();
         let door = path("/prefabs/door.rveprefab");
         scene
-            .create_object(&NewObject::Prefab(door.clone(), [0.0; 3]), None)
+            .create_object(&NewObject::Prefab(door.clone(), [0.0; 3].into()), None)
             .unwrap();
         let revision = scene.revision();
 
@@ -6330,5 +7551,271 @@ mod tests {
             );
             assert!(scene.object(&id).unwrap().network_transform.is_none());
         }
+    }
+
+    #[test]
+    fn renamed_heightmap_keeps_saved_generator_clean_and_history_paths_current() {
+        use crate::terrain_edit::{GeneratorState, generator_path};
+        let directory = TempDir::new();
+        let root = &directory.0;
+        let mut scene = scene();
+        let id = scene
+            .create_terrain(
+                path("Terrain.rveterrain"),
+                path("default.png"),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+                [0.0; 3],
+            )
+            .unwrap();
+        let text = "[base]\nkind='heightmap'\npath='old.png'\nmin_height=0.0\nmax_height=10.0\ndetail=0.0\n";
+        let settings = engine_terrain_gen::GeneratorSettings::from_toml(text).unwrap();
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                GeneratorState::Loaded(settings),
+                None,
+            )
+            .unwrap();
+        scene.terrains_mut().save_dirty(root).unwrap();
+        let remap = crate::asset_refs::PathRemap::new("old.png", "new.png");
+        let rewritten = text.replace("old.png", "new.png");
+        std::fs::write(root.join("Terrain.rveterraingen"), &rewritten).unwrap();
+        scene.follow_rename(&remap, true).unwrap();
+        scene.remap_asset_paths(&remap, false).unwrap();
+        scene.terrains_mut().remap_saved_generators(
+            &remap,
+            &[crate::asset_refs::ReferenceSource::Asset(
+                "Terrain.rveterraingen".into(),
+            )],
+            root,
+        );
+        assert!(!scene.terrain_for_object(&id).unwrap().is_dirty());
+        let changes = crate::asset_watch::AssetChanges {
+            paths: [path("Terrain.rveterraingen")].into(),
+            ..Default::default()
+        };
+        let history = scene.undo.len();
+        assert!(scene.reload_terrain_generators(&changes, root).is_empty());
+        assert_eq!(scene.undo.len(), history);
+        for rename_manifest in [false, true] {
+            let terrain_path = if rename_manifest {
+                let remap =
+                    crate::asset_refs::PathRemap::new("Terrain.rveterrain", "World.rveterrain");
+                crate::assets_fs::AssetsDir::new(root)
+                    .relocate_with_terrain_chunks("Terrain.rveterrain", "World.rveterrain")
+                    .unwrap();
+                scene.follow_rename(&remap, true).unwrap();
+                scene.remap_asset_paths(&remap, false).unwrap();
+                "World.rveterrain"
+            } else {
+                "Terrain.rveterrain"
+            };
+            assert!(scene.undo());
+            assert!(scene.redo());
+            scene.terrains_mut().save_dirty(root).unwrap();
+            let saved = engine_terrain_gen::GeneratorSettings::from_toml(
+                &std::fs::read_to_string(root.join(generator_path(terrain_path))).unwrap(),
+            )
+            .unwrap();
+            let engine_terrain_gen::BaseSettings::Heightmap(base) = saved.base else {
+                panic!("heightmap")
+            };
+            assert_eq!(base.path.as_str(), "new.png");
+        }
+    }
+
+    #[test]
+    fn generator_history_coalesces_reloads_and_remaps_heightmaps() {
+        use crate::terrain_edit::GeneratorState;
+        use engine_terrain_gen::GeneratorSettings;
+        let directory = TempDir::new();
+        let root = &directory.0;
+        let mut scene = scene();
+        let id = scene
+            .create_terrain(
+                path("Terrain.rveterrain"),
+                path("default.png"),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+                [0.0; 3],
+            )
+            .unwrap();
+        scene.terrains_mut().save_dirty(root).unwrap();
+        scene.undo.clear();
+        let make = |seed| {
+            GeneratorState::Loaded(GeneratorSettings {
+                seed,
+                ..Default::default()
+            })
+        };
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(1), Some("generator"))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(2), Some("generator"))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(2), Some("generator"))
+            .unwrap();
+        assert_eq!(scene.undo.len(), 1);
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &GeneratorState::Missing
+        );
+        assert!(scene.redo());
+        scene
+            .add_terrain_chunk(&id, engine_terrain::ChunkCoord::new(2, 0))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(3), Some("generator"))
+            .unwrap();
+        assert_eq!(scene.undo.len(), 3);
+        assert!(scene.undo());
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(2));
+        scene.terrains_mut().save_dirty(root).unwrap();
+        let changes = crate::asset_watch::AssetChanges {
+            paths: [path("Terrain.rveterraingen")].into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("Terrain.rveterraingen"),
+            GeneratorSettings {
+                seed: 7,
+                ..Default::default()
+            }
+            .to_toml()
+            .unwrap(),
+        )
+        .unwrap();
+        let revision = scene.terrain_for_object(&id).unwrap().revision();
+        assert!(scene.reload_terrain_generators(&changes, root).is_empty());
+        assert!(scene.undo.is_empty());
+        assert!(scene.redo.is_empty());
+        assert_eq!(scene.terrain_for_object(&id).unwrap().revision(), revision);
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(7));
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(8), None)
+            .unwrap();
+        std::fs::write(
+            root.join("Terrain.rveterraingen"),
+            GeneratorSettings {
+                seed: 9,
+                ..Default::default()
+            }
+            .to_toml()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scene.reload_terrain_generators(&changes, root).len(), 1);
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(8));
+        let heightmap = |name: &str| {
+            GeneratorState::Loaded(GeneratorSettings {
+                base: engine_terrain_gen::BaseSettings::Heightmap(
+                    engine_terrain_gen::HeightmapSettings {
+                        path: path(name),
+                        min_height: 0.0,
+                        max_height: 10.0,
+                        detail: 0.0,
+                        raw_size: None,
+                        raw_endian: Default::default(),
+                    },
+                ),
+                ..Default::default()
+            })
+        };
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", heightmap("old.png"), None)
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(10), None)
+            .unwrap();
+        assert!(scene.undo());
+        scene
+            .remap_asset_paths(
+                &crate::asset_refs::PathRemap::new("old.png", "new.png"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        let geo = |name: &str| {
+            GeneratorState::Loaded(GeneratorSettings {
+                geo: Some(Box::new(engine_terrain_gen::GeoSettings::new(path(name)))),
+                ..Default::default()
+            })
+        };
+        for settings in [geo("maps/a.rvegeo"), make(11)] {
+            scene
+                .set_terrain_generator_by_path("Terrain.rveterrain", settings, None)
+                .unwrap();
+        }
+        for (old, new, expected) in [
+            ("maps/a.rvegeo", "maps/b.rvegeo", "maps/b.rvegeo"),
+            ("maps", "real", "real/b.rvegeo"),
+        ] {
+            let remap = crate::asset_refs::PathRemap::new(old, new);
+            // In the history first, then in the open settings.
+            scene.remap_asset_paths(&remap, false).unwrap();
+            assert!(scene.undo());
+            assert_eq!(
+                scene.terrain_for_object(&id).unwrap().generator(),
+                &geo(expected)
+            );
+            assert!(scene.redo());
+        }
+        assert!(scene.undo());
+        let remap = crate::asset_refs::PathRemap::new("real", "area");
+        scene.remap_asset_paths(&remap, false).unwrap();
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &geo("area/b.rvegeo")
+        );
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(10), None)
+            .unwrap();
+        assert!(scene.undo());
+        assert!(scene.redo());
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                GeneratorState::Loaded(GeneratorSettings {
+                    layers: vec![engine_terrain_gen::LayerRule {
+                        layer: 254,
+                        ..Default::default()
+                    }],
+                    foliage: vec![engine_terrain_gen::FoliageRule {
+                        r#type: 254,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap();
+        let invalid = GeneratorSettings {
+            version: 0,
+            ..Default::default()
+        };
+        assert!(
+            scene
+                .set_terrain_generator_by_path(
+                    "Terrain.rveterrain",
+                    GeneratorState::Loaded(invalid),
+                    None
+                )
+                .is_err()
+        );
     }
 }

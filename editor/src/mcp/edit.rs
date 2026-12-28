@@ -6,7 +6,7 @@ use engine_mcp::{Permission, ToolSpec};
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AnimatorComponent, AudioSourceComponent,
     AudioZoneComponent, CameraComponent, CharacterControllerComponent, ColliderComponent,
-    DirectionalLightComponent, EnvironmentComponent, LodGroup, MeshRenderer,
+    DirectionalLightComponent, EnvironmentComponent, JointComponent, LodGroup, MeshRenderer,
     NetworkIdentityComponent, NetworkTransformComponent, ParamValue, ParticleEmitterComponent,
     PointLightComponent, RigidBodyComponent, SceneTransform, SpotLightComponent,
 };
@@ -24,7 +24,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "create_object",
         "Create one scene object. Mesh and prefab kinds require their respective asset path.",
-        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","spot_light","environment","volumetric_fog","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","reflection_probe","spot_light","environment","volumetric_fog","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -55,14 +55,14 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     }
     tools.push(ToolSpec::new(
         "set_transform",
-        "Replace an object's transform.",
+        "Replace an object's transform. Axes of `position` equal to the f32 value read back keep their precise part; pass `position_parts` {sector:[i32;3], offset:[f32;3]} instead of `position` to set exact coordinates (axis = sector * 1024 m + offset, offset in [-512, 512)).",
         json!({"type":"object","properties":{"id":{"type":"string"},"transform":{"type":"object"}},"required":["id","transform"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -82,7 +82,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -120,6 +120,9 @@ pub(super) fn call(
     state: &mut EditorState,
 ) -> Result<Value, String> {
     require_project(state)?;
+    if state.asset_preview() {
+        return Err("scene edits are unavailable in asset previews".to_owned());
+    }
     if state.is_playing() {
         return Err("scene edits are unavailable during Play".to_owned());
     }
@@ -173,11 +176,14 @@ fn select_objects(arguments: &Value, state: &mut EditorState) -> Result<Value, S
 
 fn create_object(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
     let kind_name = required_string(arguments, "kind")?;
-    let position = optional_position(arguments, "position")?.unwrap_or([0.0; 3]);
+    let position = optional_position(arguments, "position")?
+        .unwrap_or([0.0; 3])
+        .into();
     let kind = match kind_name {
         "empty" => NewObject::Empty,
         "camera" => NewObject::Camera,
         "directional_light" => NewObject::DirectionalLight,
+        "reflection_probe" => NewObject::ReflectionProbe,
         "point_light" => NewObject::PointLight,
         "spot_light" => NewObject::SpotLight,
         "environment" => NewObject::Environment,
@@ -252,11 +258,33 @@ fn change_id(arguments: &Value, state: &mut EditorState) -> Result<Value, String
 
 fn set_transform(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
     let id = required_string(arguments, "id")?;
-    let transform: SceneTransform = parse_value(arguments.get("transform"), "transform")?;
+    let mut transform: SceneTransform = parse_value(arguments.get("transform"), "transform")?;
     let scene = scene_mut(state)?;
+    if has_position(arguments.get("transform")) {
+        keep_precise_axes(scene, id, &mut transform);
+    }
     scene.end_continuous_edit();
     scene.set_transform(id, transform, None)?;
     Ok(json!({"id": id}))
+}
+
+/// Запись содержит координаты `f32` в поле `position`, а не точные `position_parts`.
+fn has_position(transform: Option<&Value>) -> bool {
+    transform.is_some_and(|transform| transform.get("position").is_some())
+}
+
+/// Оси `position`, равные прочитанному через MCP значению `f32`, сохраняют точную позицию.
+fn keep_precise_axes(
+    scene: &crate::scene_edit::EditorScene,
+    id: &str,
+    transform: &mut SceneTransform,
+) {
+    if let Some(object) = scene.object(id) {
+        transform.position = object
+            .transform
+            .position
+            .merged(transform.position.to_array());
+    }
 }
 
 fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
@@ -296,7 +324,12 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
             patch.clone()
         }
     };
-    let component = component_from_value(kind, value)?;
+    let mut component = component_from_value(kind, value)?;
+    if let Component::Transform(transform) = &mut component
+        && has_position(Some(patch))
+    {
+        keep_precise_axes(scene_mut(state)?, id, transform);
+    }
     if let Component::Terrain(terrain) = &component {
         let root = state
             .project
@@ -390,10 +423,11 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         .object(id)
         .ok_or("object was not found")?
         .transform
-        .position;
+        .position
+        .to_meters();
     for point in &mut points {
-        point[0] -= f64::from(position[0]);
-        point[1] -= f64::from(position[2]);
+        point[0] -= position[0];
+        point[1] -= position[2];
     }
     let dabs = prepare_path(entry.terrain(), brush, &points)?;
     let slot = entry.slot();
@@ -426,9 +460,10 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         ComponentKind::Camera => scene.remove_camera(id)?,
         ComponentKind::MeshRenderer => scene.remove_mesh_renderer(id)?,
         ComponentKind::LodGroup => scene.set_lod_group(id, None)?,
-        ComponentKind::Collider | ComponentKind::RigidBody | ComponentKind::CharacterController => {
-            scene.remove_physics_component(id, kind)?
-        }
+        ComponentKind::Collider
+        | ComponentKind::RigidBody
+        | ComponentKind::CharacterController
+        | ComponentKind::Joint => scene.remove_physics_component(id, kind)?,
         ComponentKind::AudioSource => scene.remove_audio_source(id)?,
         ComponentKind::AudioZone => scene.remove_audio_zone(id)?,
         ComponentKind::AcousticShape => scene.remove_acoustic_shape(id)?,
@@ -436,6 +471,9 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         ComponentKind::Animator => scene.remove_animator(id)?,
         ComponentKind::ParticleEmitter => scene.remove_particle_emitter(id)?,
         ComponentKind::VolumetricFog => scene.remove_volumetric_fog(id)?,
+        ComponentKind::Spline => scene.remove_spline(id)?,
+        ComponentKind::SplineMesh => scene.remove_spline_mesh(id)?,
+        ComponentKind::TrailRenderer => scene.remove_trail_renderer(id)?,
         ComponentKind::NetworkIdentity => scene.remove_network_identity(id)?,
         ComponentKind::NetworkTransform => scene.remove_network_transform(id)?,
         ComponentKind::UiCanvas => scene.edit_object(id, None, |o| {
@@ -445,6 +483,8 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         _ => scene.edit_object(id, None, |object| {
             match kind {
                 ComponentKind::DirectionalLight => object.directional_light = None,
+                ComponentKind::Decal => object.decal = None,
+                ComponentKind::ReflectionProbe => object.reflection_probe = None,
                 ComponentKind::PointLight => object.point_light = None,
                 ComponentKind::SpotLight => object.spot_light = None,
                 ComponentKind::Environment => object.environment = None,
@@ -610,6 +650,10 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::MeshRenderer => parse!(MeshRenderer, MeshRenderer),
         ComponentKind::LodGroup => parse!(LodGroup, LodGroup),
         ComponentKind::DirectionalLight => parse!(DirectionalLightComponent, DirectionalLight),
+        ComponentKind::Decal => parse!(engine_scene::DecalComponent, Decal),
+        ComponentKind::ReflectionProbe => {
+            parse!(engine_scene::ReflectionProbeComponent, ReflectionProbe)
+        }
         ComponentKind::PointLight => parse!(PointLightComponent, PointLight),
         ComponentKind::SpotLight => parse!(SpotLightComponent, SpotLight),
         ComponentKind::Environment => parse!(EnvironmentComponent, Environment),
@@ -618,6 +662,7 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::CharacterController => {
             parse!(CharacterControllerComponent, CharacterController)
         }
+        ComponentKind::Joint => parse!(JointComponent, Joint),
         ComponentKind::AudioSource => parse!(AudioSourceComponent, AudioSource),
         ComponentKind::AudioZone => parse!(AudioZoneComponent, AudioZone),
         ComponentKind::AcousticShape => parse!(AcousticShapeComponent, AcousticShape),
@@ -630,6 +675,11 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::NetworkIdentity => parse!(NetworkIdentityComponent, NetworkIdentity),
         ComponentKind::NetworkTransform => parse!(NetworkTransformComponent, NetworkTransform),
         ComponentKind::UiCanvas => parse!(engine_scene::UiCanvasComponent, UiCanvas),
+        ComponentKind::Spline => parse!(engine_scene::SplineComponent, Spline),
+        ComponentKind::SplineMesh => parse!(engine_scene::SplineMeshComponent, SplineMesh),
+        ComponentKind::TrailRenderer => {
+            parse!(engine_scene::TrailRendererComponent, TrailRenderer)
+        }
     }
 }
 
@@ -662,6 +712,17 @@ fn merge_component_json(kind: ComponentKind, base: &mut Value, patch: Value) {
         }
         merge_json(base, remaining);
     } else {
+        // Позиция задана ровно одним полем: новое вытесняет прежнее другого вида.
+        if kind == ComponentKind::Transform
+            && let Some(base) = base.as_object_mut()
+        {
+            if patch.get("position").is_some() {
+                base.remove("position_parts");
+            }
+            if patch.get("position_parts").is_some() {
+                base.remove("position");
+            }
+        }
         merge_json(base, patch);
     }
 }
@@ -747,6 +808,135 @@ mod tests {
                 .unwrap()
                 .terrain_stroke_active()
         );
+    }
+
+    #[test]
+    fn spline_is_added_merged_validated_and_removed() {
+        let mut fixture = TempProject::new();
+        let created = call(
+            "create_object",
+            &json!({"kind": "empty"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let spline = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            scene.object(&id).unwrap().spline.clone()
+        };
+        let set = |merge: bool, value: Value, fixture: &mut TempProject| {
+            call(
+                "set_component",
+                &json!({"id": id, "kind": "spline", "merge": merge, "value": value}),
+                &mut fixture.state,
+            )
+        };
+        set(
+            false,
+            json!({"kind": "linear", "points": [{"position": [0.0, 0.0, 0.0]},
+                {"position": [3.0, 0.0, 0.0]}]}),
+            &mut fixture,
+        )
+        .unwrap();
+        set(true, json!({"closed": true}), &mut fixture).unwrap();
+        let edited = engine_scene::SplineComponent {
+            kind: engine_scene::SplineKind::Linear,
+            closed: true,
+            points: [[0.0; 3], [3.0, 0.0, 0.0]]
+                .map(engine_scene::SplinePoint::new)
+                .to_vec(),
+        };
+        assert_eq!(spline(&fixture), Some(edited.clone()));
+        let too_long = vec![json!({"position": [0.0, 0.0, 0.0]}); 1025];
+        set(true, json!({"points": too_long}), &mut fixture).unwrap_err();
+        set(true, json!({"kind": "cubic"}), &mut fixture).unwrap_err();
+        assert_eq!(spline(&fixture), Some(edited));
+        call(
+            "remove_component",
+            &json!({"id": id, "kind": "spline"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert_eq!(spline(&fixture), None);
+    }
+
+    #[test]
+    fn ribbons_are_merged_validated_and_removed() {
+        let mut fixture = TempProject::new();
+        let created = call(
+            "create_object",
+            &json!({"kind": "empty"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let object = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            scene.object(&id).unwrap().clone()
+        };
+        let set = |kind: &str, merge: bool, value: Value, fixture: &mut TempProject| {
+            call(
+                "set_component",
+                &json!({"id": id, "kind": kind, "merge": merge, "value": value}),
+                &mut fixture.state,
+            )
+        };
+        set("spline_mesh", false, json!({"width": 2.0}), &mut fixture).unwrap();
+        set(
+            "spline_mesh",
+            true,
+            json!({"tile_length": 0.0}),
+            &mut fixture,
+        )
+        .unwrap();
+        let mesh = object(&fixture).spline_mesh.unwrap();
+        assert_eq!((mesh.width, mesh.tile_length), (2.0, 0.0));
+        assert!(object(&fixture).spline.is_some());
+        set("spline_mesh", true, json!({"width": 0.0}), &mut fixture).unwrap_err();
+
+        set(
+            "trail_renderer",
+            false,
+            json!({"source": "blade", "blade_end": [0.0, 1.2, 0.0]}),
+            &mut fixture,
+        )
+        .unwrap();
+        set(
+            "trail_renderer",
+            true,
+            json!({"lifetime": 0.3, "fade_time": 0.2}),
+            &mut fixture,
+        )
+        .unwrap();
+        let expected = engine_scene::TrailRendererComponent {
+            source: engine_scene::TrailSource::Blade,
+            blade_end: [0.0, 1.2, 0.0],
+            lifetime: 0.3,
+            fade_time: 0.2,
+            ..Default::default()
+        };
+        assert_eq!(object(&fixture).trail_renderer, Some(expected.clone()));
+        set(
+            "trail_renderer",
+            true,
+            json!({"max_points": 1}),
+            &mut fixture,
+        )
+        .unwrap_err();
+        set("trail_renderer", true, json!({"points": []}), &mut fixture).unwrap_err();
+        assert_eq!(object(&fixture).trail_renderer, Some(expected));
+
+        for kind in ["trail_renderer", "spline_mesh"] {
+            call(
+                "remove_component",
+                &json!({"id": id, "kind": kind}),
+                &mut fixture.state,
+            )
+            .unwrap();
+        }
+        let object = object(&fixture);
+        assert!(object.trail_renderer.is_none() && object.spline_mesh.is_none());
+        assert!(object.spline.is_some());
     }
 
     #[test]
@@ -853,6 +1043,106 @@ mod tests {
                 .terrain_for_object(&id)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn transform_writes_keep_precise_axes_unless_they_change() {
+        let mut fixture = TempProject::new();
+        let created = call(
+            "create_object",
+            &json!({"kind": "empty"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let read = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            serde_json::to_value(scene.object(&id).unwrap().transform).unwrap()
+        };
+        let parts = json!({"sector":[9766,1,0],"offset":[-383.99,-423.9,2.0]});
+        let write = |fixture: &mut TempProject, tool: &str, value: Value| {
+            let arguments = if tool == "set_transform" {
+                json!({"id":id,"transform":value})
+            } else {
+                json!({"id":id,"kind":"transform","value":value})
+            };
+            call(tool, &arguments, &mut fixture.state)
+        };
+        let precise = |fixture: &TempProject| {
+            let transform = read(fixture);
+            assert!(transform.get("position").is_none(), "{transform}");
+            transform["position_parts"].clone()
+        };
+
+        write(
+            &mut fixture,
+            "set_component",
+            json!({"position_parts":parts}),
+        )
+        .unwrap();
+        let written = precise(&fixture);
+        assert_eq!(written["sector"], json!([9766, 1, 0]));
+
+        // Поворот без позиции и полная запись прочитанных f32 сохраняют части.
+        write(
+            &mut fixture,
+            "set_component",
+            json!({"rotation":[0.0,90.0,0.0]}),
+        )
+        .unwrap();
+        assert_eq!(precise(&fixture), written);
+        let shown = [10_000_000.0_f32, 600.1, 2.0];
+        for tool in ["set_transform", "set_component"] {
+            write(
+                &mut fixture,
+                tool,
+                json!({"position":shown,"rotation":[0.0,45.0,0.0],"scale":[2.0,2.0,2.0]}),
+            )
+            .unwrap();
+            assert_eq!(precise(&fixture), written, "{tool}");
+        }
+
+        // Изменена только Z: X и Y остаются точными.
+        write(
+            &mut fixture,
+            "set_component",
+            json!({"position":[shown[0],shown[1],3.0]}),
+        )
+        .unwrap();
+        let moved = precise(&fixture);
+        assert_eq!(moved["sector"], json!([9766, 1, 0]));
+        assert_eq!(moved["offset"][0], written["offset"][0]);
+        assert_eq!(moved["offset"][1], written["offset"][1]);
+        assert_eq!(moved["offset"][2], json!(3.0));
+
+        let before = read(&fixture);
+        let error = write(
+            &mut fixture,
+            "set_component",
+            json!({"position":[0.0,0.0,0.0],"position_parts":parts}),
+        )
+        .unwrap_err();
+        assert!(error.contains("position_parts"), "{error}");
+        assert_eq!(read(&fixture), before);
+        for field in ["position", "position_parts", "rotation", "scale"] {
+            for tool in ["set_transform", "set_component"] {
+                assert!(
+                    write(&mut fixture, tool, json!({field: null})).is_err(),
+                    "{tool} {field}"
+                );
+                assert_eq!(read(&fixture), before, "{tool} {field}");
+            }
+        }
+
+        // Все оси новые: позиция снова помещается в f32.
+        write(
+            &mut fixture,
+            "set_transform",
+            json!({"position":[1.0,2.0,3.0]}),
+        )
+        .unwrap();
+        assert_eq!(read(&fixture)["position"], json!([1.0, 2.0, 3.0]));
+        assert!(read(&fixture).get("position_parts").is_none());
     }
 
     #[test]
@@ -1033,7 +1323,7 @@ mod tests {
         .unwrap();
         call(
             "set_component",
-            &json!({"id":"camera","kind":"terrain","value":{"terrain":"/terrain.rveterrain", "collides":false, "physics_material":"/ground.rvephysmat"}}),
+            &json!({"id":"camera","kind":"terrain","value":{"terrain":"/terrain.rveterrain", "collides":false, "physics_material":"/ground.rvephysmat", "stream_distance":640.0}}),
             &mut fixture.state,
         )
         .unwrap();
@@ -1051,6 +1341,7 @@ mod tests {
         .unwrap();
         assert_eq!(value["collides"], false);
         assert_eq!(value["physics_material"], "/ground.rvephysmat");
+        assert_eq!(value["stream_distance"], 640.0);
         assert_eq!(
             component_value(
                 Component::read(scene.object("camera").unwrap(), ComponentKind::Terrain).unwrap()
@@ -1149,6 +1440,56 @@ mod tests {
                 .audio_zone
                 .is_some()
         );
+    }
+
+    #[test]
+    fn joint_can_be_added_merged_removed_and_undone_through_mcp() {
+        let mut fixture = TempProject::new();
+        for (kind, value) in [
+            ("collider", json!({})),
+            ("rigid_body", json!({"kind":"dynamic"})),
+            ("joint", json!({"kind":"hinge","limits_deg":[-30.0,30.0]})),
+        ] {
+            call(
+                "set_component",
+                &json!({"id":"camera","kind":kind,"merge":false,"value":value}),
+                &mut fixture.state,
+            )
+            .unwrap();
+        }
+        call(
+            "set_component",
+            &json!({"id":"camera","kind":"joint","value":{"break_force":200.0}}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let joint = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            scene.object("camera").unwrap().joint.clone()
+        };
+        let merged = joint(&fixture).unwrap();
+        assert_eq!(merged.kind, engine_scene::JointType::Hinge);
+        assert_eq!(merged.limits_deg, Some([-30.0, 30.0]));
+        assert_eq!(merged.break_force, Some(200.0));
+
+        let error = call(
+            "set_component",
+            &json!({"id":"camera","kind":"joint","value":{"connected":"missing"}}),
+            &mut fixture.state,
+        )
+        .unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(joint(&fixture), Some(merged.clone()));
+
+        call(
+            "remove_component",
+            &json!({"id":"camera","kind":"joint"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert!(joint(&fixture).is_none());
+        assert!(fixture.state.scene.as_mut().unwrap().undo());
+        assert_eq!(joint(&fixture), Some(merged));
     }
 
     #[test]
@@ -1324,6 +1665,50 @@ mod tests {
                 .unwrap(),
             document
         );
+    }
+
+    #[test]
+    fn lod_group_switches_to_screen_size_and_refuses_mixed_thresholds() {
+        let mut fixture = TempProject::new();
+        let model = "models/cube.fbx";
+        for (kind, value) in [
+            ("mesh_renderer", json!({"model": model})),
+            (
+                "lod_group",
+                json!({"levels": [{"model": model, "distance": 10.0}], "cull_distance": 20.0}),
+            ),
+        ] {
+            call(
+                "set_component",
+                &json!({"id": "camera", "kind": kind, "value": value}),
+                &mut fixture.state,
+            )
+            .unwrap();
+        }
+        let screen = json!({
+            "mode": "screen_size",
+            "levels": [{"model": model, "screen_size": 0.5}],
+            "cull_screen_size": 0.1
+        });
+        // Слияние сохраняет cull_distance прежнего режима.
+        let error = call(
+            "set_component",
+            &json!({"id": "camera", "kind": "lod_group", "value": screen.clone()}),
+            &mut fixture.state,
+        )
+        .unwrap_err();
+        assert!(error.contains("cull_distance"), "{error}");
+        call(
+            "set_component",
+            &json!({"id": "camera", "kind": "lod_group", "merge": false, "value": screen}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let scene = fixture.state.scene.as_ref().unwrap();
+        let group = scene.object("camera").unwrap().lod_group.clone().unwrap();
+        assert_eq!(group.mode, engine_scene::LodMode::ScreenSize);
+        assert_eq!(group.levels[0].screen_size, Some(0.5));
+        assert_eq!(group.cull_distance, None);
     }
 
     #[test]

@@ -107,6 +107,7 @@ impl BenchmarkRecorder {
                 low_latency: capabilities.low_latency,
                 present_fence: capabilities.present_fence,
                 transfer_queue: capabilities.transfer_queue,
+                bindless_materials: capabilities.bindless_materials,
             },
             reflex_requested,
             presented: 0,
@@ -238,6 +239,7 @@ impl BenchmarkRecorder {
                 discrete: gpu.discrete,
                 present_fence: gpu.present_fence,
                 transfer_queue: gpu.transfer_queue,
+                bindless_materials: gpu.bindless_materials,
             },
             frame_interval_ms: summarize(self.frame_interval),
             cpu_ms: CpuReport {
@@ -447,6 +449,8 @@ struct GpuReport {
     present_fence: bool,
     /// Загрузки шли в отдельной transfer-очереди (`Capabilities::transfer_queue`).
     transfer_queue: bool,
+    /// Материалы лежали в общих таблицах (`Capabilities::bindless_materials`).
+    bindless_materials: bool,
 }
 
 /// Серия в миллисекундах; без замеров `median` и `p95` равны `null`.
@@ -508,6 +512,7 @@ mod tests {
             low_latency: false,
             present_fence: false,
             transfer_queue: false,
+            bindless_materials: false,
         }
     }
 
@@ -688,18 +693,21 @@ mod tests {
         assert_eq!(value["gpu"]["name"], "Test GPU");
         assert_eq!(value["gpu"]["present_fence"], false);
         assert_eq!(value["gpu"]["transfer_queue"], false);
+        assert_eq!(value["gpu"]["bindless_materials"], false);
     }
 
     #[test]
-    fn benchmark_json_reports_present_fence_support() {
+    fn benchmark_json_reports_present_fence_and_bindless_support() {
         let base = Instant::now();
         let mut gpu = capabilities();
         gpu.present_fence = true;
+        gpu.bindless_materials = true;
         let mut recorder = BenchmarkRecorder::new(1, 0, &gpu, None);
         recorder.observe(observation(base, 0, true, None));
 
         let value = report_value(recorder);
         assert_eq!(value["gpu"]["present_fence"], true);
+        assert_eq!(value["gpu"]["bindless_materials"], true);
     }
 
     #[test]

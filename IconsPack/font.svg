@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Font">
   <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m3.8 18.8 5.6-14 5.5 14m-8.6-5h6.2"/>
-    <path d="M16.7 12.6q3.4-1.8 3.4 1.7v4.4m-.2-3.2q-4.1-.9-4.1 1.5 0 2.8 4 .5"/>
+    <path d="m3 18.8 5.2-14 5.2 14m-8.5-5h6.6"/>
+    <path d="M17.5 12.6q3.4-1.8 3.4 1.7v4.4m-.2-3.2q-4.1-.9-4.1 1.5 0 2.8 4 .5"/>
   </g>
 </svg>

@@ -1,0 +1,4 @@
+[properties]
+base_color = [0.02, 0.1, 0.1]
+emissive = [0.5, 3.6, 3.2]
+roughness = 0.5

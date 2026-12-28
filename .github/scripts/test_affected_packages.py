@@ -95,7 +95,8 @@ class PackageSelectionTests(unittest.TestCase):
 
     def test_shared_or_unrecognized_files_select_every_package(self):
         for path in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml",
-                     ".github/workflows/ci.yml", ".github/scripts/affected_packages.py",
+                     ".github/workflows/ci.yml", ".github/workflows/macos-nightly.yml",
+                     ".github/scripts/affected_packages.py",
                      "examples/demo-game/project.rveproject", "shared/input.bin",
                      "engine/deleted/src/lib.rs", "engine/audio-extra/lib.rs"]:
             with self.subTest(path=path):

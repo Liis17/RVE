@@ -24,6 +24,11 @@ pub enum GpuPass {
     Opaque,
     /// Inclusive opaque rendering time when cards share the pass; outside rendering.
     FoliageDraw,
+    /// Частицы-меши: spawn и симуляция владельца сразу после непрозрачной геометрии; отсутствует,
+    /// если вид не записал ни clear, ни spawn, ни шаг.
+    MeshParticleSimulation,
+    /// Частицы-меши вида: цвет, скорость и глубина; отсутствует, если видимых нет.
+    MeshParticleDraw,
     /// Skybox.
     Skybox,
     /// Полупрозрачные меши.
@@ -57,7 +62,7 @@ pub enum GpuPass {
 
 impl GpuPass {
     /// Число проходов, для которых записываются границы.
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 25;
     /// Все проходы в порядке выполнения.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Clusters,
@@ -69,6 +74,8 @@ impl GpuPass {
         Self::AmbientOcclusion,
         Self::Opaque,
         Self::FoliageDraw,
+        Self::MeshParticleSimulation,
+        Self::MeshParticleDraw,
         Self::Skybox,
         Self::Transparent,
         Self::Wireframe,
@@ -97,6 +104,8 @@ impl GpuPass {
             Self::AmbientOcclusion => "Ambient occlusion",
             Self::Opaque => "Opaque",
             Self::FoliageDraw => "FoliageDraw",
+            Self::MeshParticleSimulation => "Mesh particle sim",
+            Self::MeshParticleDraw => "Mesh particle draw",
             Self::Skybox => "Skybox",
             Self::Transparent => "Transparent",
             Self::Wireframe => "Wireframe",
@@ -241,22 +250,6 @@ impl DrawStats {
     }
 }
 
-#[cfg(test)]
-mod draw_stats_tests {
-    use super::DrawStats;
-
-    #[test]
-    fn draw_stats_count_terrain_draw_calls_and_patch_instances() {
-        let mut stats = DrawStats::default();
-        stats.record_terrain_draw(3);
-        stats.record_terrain_draw(2);
-        assert_eq!(stats.terrain_draw_calls, 2);
-        assert_eq!(stats.terrain_patches, 5);
-        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0, 0]);
-        assert_eq!(DrawStats::LABELS.len(), stats.values().len());
-    }
-}
-
 /// Запросы одного вида или вывода в пуле слота: `first` — начало, далее границы проходов.
 #[derive(Clone, Copy)]
 pub(crate) struct GpuMarks {
@@ -388,4 +381,20 @@ pub(crate) fn timestamp_duration(
     };
     let ticks = end.wrapping_sub(start) & mask;
     Duration::from_nanos((ticks as f64 * f64::from(period_ns)) as u64)
+}
+
+#[cfg(test)]
+mod draw_stats_tests {
+    use super::DrawStats;
+
+    #[test]
+    fn draw_stats_count_terrain_draw_calls_and_patch_instances() {
+        let mut stats = DrawStats::default();
+        stats.record_terrain_draw(3);
+        stats.record_terrain_draw(2);
+        assert_eq!(stats.terrain_draw_calls, 2);
+        assert_eq!(stats.terrain_patches, 5);
+        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0, 0]);
+        assert_eq!(DrawStats::LABELS.len(), stats.values().len());
+    }
 }

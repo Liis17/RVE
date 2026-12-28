@@ -93,6 +93,12 @@ Start with TOML `[shader]`, optional `lighting="lit"` (default) or `"unlit"` for
 
 Returns no value. Invalid GLSL fails compilation. Implement `void surface(inout Surface s)`. Read `vec2 uv`, `vec3 position` and `vec3 geometric_normal`. Set `vec3 albedo`, `normal`, `emissive` and float `opacity`, `metallic`, `roughness`, `occlusion` as needed. Numeric properties are available by name. Extra samples and per-fragment calculations affect every covered pixel.
 
+`s.position` is the absolute world position in metres, stored as 32-bit floats. It suits patterns tied to the world, but 10 000 km from the origin its step is 1 m. Use `rve_camera_relative_position()` for distances and directions from the camera.
+
+### `rve_camera_relative_position`
+
+`vec3 rve_camera_relative_position()` returns the vector from the camera to the fragment in world axes and metres. It takes no arguments and stays exact at any distance from the origin. For example, `length(rve_camera_relative_position())` is the distance to the camera, and a fade that starts at 20 m and ends at 40 m is `1.0 - smoothstep(20.0, 40.0, length(rve_camera_relative_position()))`.
+
 ### `sample_NAME`
 
 `vec4 sample_NAME(vec2 uv)` returns RGBA for the named texture or its fallback. An undeclared helper fails compilation.
@@ -173,7 +179,11 @@ albedo = "/textures/sign.png"
 
 ## Pitfalls
 
-Invalid cutoff, scale, shader header or property declarations can prevent loading. Unknown material properties can generate warnings and have no effect. Check property spelling and types when a default appears instead of an override. A surface function shades a mesh. For image filters use [screen shaders](screen-shaders.md).
+Invalid cutoff, scale, shader header or property declarations can prevent loading. Unknown material properties can generate warnings and have no effect. Check property spelling and types when a default appears instead of an override. A surface function shades a mesh.
+
+Names other than those listed here, including the `frame` block, its matrices and the `in_world_position` input, are internal. Matrices and vertex positions belong to one view and are measured from a point near its camera. A shader that multiplied `s.position` by `frame.view` or `frame.view_projection` no longer gets a correct result and must be rewritten with `rve_camera_relative_position()`. `distance(s.position, frame.camera_position.xyz)` still works near the origin, but loses precision far away: replace it with `length(rve_camera_relative_position())`.
+
+For image filters use [screen shaders](screen-shaders.md).
 
 ## See also
 

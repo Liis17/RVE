@@ -4,8 +4,14 @@ layout(location = 0) in vec3 in_position;
 layout(location = 1) in vec3 in_normal;
 layout(location = 2) in vec2 in_uv;
 layout(location = 3) in vec3 in_color;
+#ifdef TREE
+// Изгиб, трепет и фаза вершины дерева: binding 1. Меш дерева не бывает skinned, поэтому
+// позиция прошлого кадра ему не нужна.
+layout(location = 4) in vec3 in_tree;
+#else
 // Позиция прошлого кадра: binding 1. Для статического меша это тот же буфер.
 layout(location = 4) in vec3 in_previous_position;
+#endif
 // Данные экземпляра: binding 2 с шагом на instance. Столбцы model, матрицы нормалей
 // (верхний блок 3x3 переводит нормали модели в мировое пространство) и model прошлого кадра.
 layout(location = 5) in vec4 in_model_0;
@@ -31,6 +37,9 @@ layout(location = 8) out vec4 out_current_clip;
 layout(location = 9) out vec4 out_previous_clip;
 layout(location = 10) out vec4 out_tangent;
 layout(location = 11) flat out vec2 out_instance_film;
+#ifdef BINDLESS
+layout(location = 12) flat out uint out_material_index;
+#endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 view_projection;
@@ -48,7 +57,18 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cluster_params;
     mat4 previous_view_projection;
     vec4 render_params;
+#ifdef TREE
+    vec4 water_time;
+    vec4 wind;
+    vec4 wind_time;
+    vec4 previous_wind;
+    vec4 previous_wind_time;
+#endif
 } frame;
+
+#ifdef TREE
+// TREE_WIND_SHARED
+#endif
 
 // Одинаковая позиция в prepass и в основном проходе: глубина совпадает бит-в-бит для LESS_OR_EQUAL.
 invariant gl_Position;
@@ -66,18 +86,32 @@ void main() {
         in_previous_model_2,
         in_previous_model_3
     );
+#ifdef TREE
+    vec4 world_position = model * vec4(in_position
+        + tree_wind(frame.wind, frame.wind_time, frame.water_time.y, model, in_position, in_tree), 1.0);
+#else
     vec4 world_position = model * vec4(in_position, 1.0);
+#endif
     vec4 current_clip = frame.view_projection * world_position;
     gl_Position = current_clip;
     gl_Position.xy += frame.render_params.xy * current_clip.w;
     out_current_clip = current_clip;
+#ifdef TREE
+    out_previous_clip = frame.previous_view_projection * previous_model * vec4(in_position
+        + tree_wind(frame.previous_wind, frame.previous_wind_time, frame.water_time.y, previous_model,
+            in_position, in_tree), 1.0);
+#else
     out_previous_clip = frame.previous_view_projection
         * previous_model * vec4(in_previous_position, 1.0);
+#endif
     for (int cascade = 0; cascade < 4; ++cascade) {
         out_shadow_clip[cascade] = frame.shadow_view_projections[cascade] * world_position;
     }
     out_world_position = world_position.xyz;
     out_instance_film = vec2(in_normal_from_model_0.w, in_normal_from_model_1.w);
+#ifdef BINDLESS
+    out_material_index = uint(in_normal_from_model_2.w);
+#endif
     out_normal = normal_from_model * in_normal;
     out_uv = in_uv;
     out_color = in_color;

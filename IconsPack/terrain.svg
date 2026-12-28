@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Terrain">
   <g fill="none" stroke="#718d56" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m2.6 17.4 5.2-8.6 2.6 3.4L15.7 4l5.7 13.3-8.2 3Z" fill="#3a5038"/>
-    <path d="m12.9 8.6 2.7 1.6 1.5-1" stroke="#d9eac9"/>
-    <path d="m5.8 16.8 5.9.6 4.2-2.1"/>
+    <path d="M2 19 8 9l2.4 4L15 4l7 15Z" fill="#3a5038" stroke="none"/>
+    <path d="M12.24 9.4 15 4l2.8 6-1.9-.8-1.5 1.4Z" fill="#d9eac9" stroke="none"/>
+    <path d="M2 19 8 9l2.4 4L15 4l7 15Z"/>
   </g>
 </svg>

@@ -7,7 +7,9 @@ mod error;
 mod explain;
 #[cfg(windows)]
 mod ico;
+mod lit;
 mod models;
+mod navigation;
 mod platform;
 mod player;
 mod project;

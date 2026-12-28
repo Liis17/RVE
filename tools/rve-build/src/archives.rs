@@ -2,7 +2,9 @@ use crate::audio::AUDIO_CACHE_LIMIT_BYTES;
 use crate::error::BuildError;
 use crate::models::{
     MODEL_CACHE_LIMIT_BYTES, ModelPreparationMode, prune_audio_cache, prune_model_cache,
+    prune_navigation_cache,
 };
+use crate::navigation::{NAV_CACHE_LIMIT_BYTES, navigation_cache_dir};
 use crate::project::ProjectBuild;
 use crate::temporary::TempDir;
 use engine_files::VirtualPath;
@@ -138,7 +140,10 @@ pub(crate) fn build_project_archives(
         if Path::new(path.as_str())
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvetchunk"))
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("rvetchunk")
+                    || extension.eq_ignore_ascii_case("rvetfar")
+            })
         {
             input.codec = Some(Codec::None);
         }
@@ -211,11 +216,29 @@ pub(crate) fn build_project_archives(
         );
     }
     if project.model_preparation_mode == ModelPreparationMode::Build
+        && let Err(error) = crate::models::prune_cache_at(
+            &project.project_dir.join(".rve/texture-cache"),
+            "ktx2",
+            MODEL_CACHE_LIMIT_BYTES,
+            |p| fs::remove_file(p),
+        )
+    {
+        eprintln!("Lit cache: {error}");
+    }
+    if project.model_preparation_mode == ModelPreparationMode::Build
         && let Err(error) = prune_audio_cache(&project.project_dir, AUDIO_CACHE_LIMIT_BYTES)
     {
         eprintln!(
             "предупреждение: не удалось ограничить размер кеша готового звука {}: {error}",
             project.project_dir.join(".rve/audio-cache").display()
+        );
+    }
+    if project.model_preparation_mode == ModelPreparationMode::Build
+        && let Err(error) = prune_navigation_cache(&project.project_dir, NAV_CACHE_LIMIT_BYTES)
+    {
+        eprintln!(
+            "предупреждение: не удалось ограничить размер кеша навигации {}: {error}",
+            navigation_cache_dir(&project.project_dir).display()
         );
     }
 
@@ -236,7 +259,9 @@ pub(crate) mod tests {
         CatalogLimits, Codec,
     };
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
-    use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+    use engine_terrain::{
+        ChunkCoord, Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainLayer,
+    };
     use png::{BitDepth, ColorType, Encoder};
     use std::collections::BTreeMap;
     use std::fs;
@@ -510,6 +535,99 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn mesh_particle_models_of_a_scene_and_a_prefab_are_packed() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-mesh-particles").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        write_fixture_fbx(&assets.join("models/chunk.fbx"), None);
+        let debris = |id: &str, model: &str| {
+            format!(
+                "\n[[assets]]\npath = \"{model}\"\n[[objects]]\nid = \"{id}\"\n[objects.mesh_renderer]\nmodel = \"{model}\"\n[objects.particle_emitter]\nrender_mode = \"mesh\"\nshape = {{ kind = \"segment\", length = 4.0, angle = 0.4 }}\n"
+            )
+        };
+        fs::write(
+            assets.join("prefabs/debris.rveprefab"),
+            debris("chunks", "/models/chunk.fbx"),
+        )
+        .unwrap();
+        let scene = assets.join("scenes/main.rvescene");
+        let text = fs::read_to_string(&scene).unwrap()
+            + &debris("rocks", "/models/draft.fbx")
+            + "[[assets]]\npath = \"/prefabs/debris.rveprefab\"\n[[instances]]\nid = \"debris\"\nprefab = \"/prefabs/debris.rveprefab\"\n";
+        fs::write(&scene, text).unwrap();
+        let project = prepare_project(root.path()).unwrap();
+        let archives_dir = root.path().join("out-assets");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        validate_staged_archives(&archives_dir).unwrap();
+        let assignments = file_assignments(&registry);
+        for path in ["/models/draft.fbx", "/models/chunk.fbx"] {
+            assert_eq!(assignments[path], "scene-main");
+        }
+    }
+
+    #[test]
+    fn precise_scenes_are_packed_unchanged_with_one_warning_per_file() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-precise").unwrap();
+        create_demo_like_project(root.path());
+        assert_eq!(
+            prepare_project(root.path()).unwrap().precision_warnings,
+            Vec::<String>::new()
+        );
+        let assets = root.path().join("Assets");
+        let far = "position_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }";
+        let lock = format!("[[objects]]\nid = \"lock\"\n[objects.transform]\n{far}\n");
+        let door = "[[assets]]\npath = \"/prefabs/lock.rveprefab\"\n[[objects]]\nid = \"door\"\n[[instances]]\nid = \"lock\"\nparent = \"door\"\nprefab = \"/prefabs/lock.rveprefab\"\n";
+        fs::write(assets.join("prefabs/lock.rveprefab"), &lock).unwrap();
+        fs::write(assets.join("prefabs/door.rveprefab"), door).unwrap();
+        // Первая сцена содержит экземпляр, вторая и третья объявляют префаб только для spawn.
+        let declared = "[[assets]]\npath = \"/prefabs/door.rveprefab\"\n";
+        let main = assets.join("scenes/main.rvescene");
+        let scene = declared.to_owned()
+            + &fs::read_to_string(&main).unwrap()
+            + "[[instances]]\nid = \"door\"\nprefab = \"/prefabs/door.rveprefab\"\n";
+        fs::write(&main, &scene).unwrap();
+        let second = assets.join("scenes/second.rvescene");
+        let second_text = declared.to_owned() + &fs::read_to_string(&second).unwrap();
+        fs::write(&second, &second_text).unwrap();
+        fs::write(assets.join("scenes/draft.rvescene"), &second_text).unwrap();
+        let settings = root.path().join("project.rveproject");
+        let text = fs::read_to_string(&settings).unwrap();
+        fs::write(&settings, text.replace("enabled = false\n", "")).unwrap();
+
+        let project = prepare_project(root.path()).unwrap();
+        let warnings = &project.precision_warnings;
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("/scenes/main.rvescene: объект door.lock: "),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("/prefabs/door.rveprefab: объект lock: "),
+            "{warnings:?}"
+        );
+
+        let archives_dir = root.path().join("out-assets");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        let assignments = file_assignments(&registry);
+        for (path, expected) in [
+            ("/scenes/main.rvescene", scene.as_str()),
+            ("/prefabs/lock.rveprefab", lock.as_str()),
+        ] {
+            let archive =
+                Archive::open_file(archives_dir.join(format!("{}.rvepak", assignments[path])))
+                    .unwrap();
+            let packed = archive
+                .read_all(&VirtualPath::parse(path).unwrap())
+                .unwrap();
+            assert_eq!(String::from_utf8(packed).unwrap(), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn builds_and_validates_a_demo_like_archive_set_without_compiling_player() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-project").unwrap();
         create_demo_like_project(project_root.path());
@@ -575,6 +693,123 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn tree_and_external_leaves_load_from_the_registry() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-tree").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        let scene = assets.join("scenes/main.rvescene");
+        let source = fs::read_to_string(&scene)
+            .unwrap()
+            .replace("/models/shared.fbx", "/oak.rvetree");
+        fs::write(scene, source).unwrap();
+        let tree = assets.join("oak.rvetree");
+        fs::write(
+            &tree,
+            "version = 1\nstyle = 'ps1'\n[leaves]\ntexture = '/leaf.png'",
+        )
+        .unwrap();
+        let error = prepare_project(root.path()).err().unwrap().to_string();
+        assert!(
+            error.contains("/oak.rvetree") && error.contains("leaf.png"),
+            "{error}"
+        );
+        write_png(&assets.join("leaf.png"), 2, 2, [90, 140, 10, 255]);
+        let project = prepare_project(root.path()).unwrap();
+        let out = root.path().join("out");
+        build_project_archives(&project, &out, BuildCompression::default(), None).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: out,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let runtime = Assets::with_resources(resources.handle());
+        assert_eq!(
+            runtime.load_model("/oak.rvetree").unwrap(),
+            Assets::new(&assets).load_model("/oak.rvetree").unwrap()
+        );
+        resources.shutdown().unwrap();
+        fs::write(tree, "version = 2").unwrap();
+        let error = prepare_project(root.path()).err().unwrap().to_string();
+        assert!(error.contains("/oak.rvetree"), "{error}");
+    }
+
+    #[test]
+    fn decal_only_material_packs_its_png_and_lit_payload() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-decal-scene").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            r#"
+[[assets]]
+path = "/stamp.rvemat"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "stamp"
+[objects.decal]
+size = [1.0, 1.0, 1.0]
+material = "/stamp.rvemat"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            assets.join("stamp.rvemat"),
+            "[properties]\nbase_color_texture = '/textures/stamp.png'\n",
+        )
+        .unwrap();
+        write_png(&assets.join("textures/stamp.png"), 8, 8, [22, 64, 120, 128]);
+        let project = prepare_project(root.path()).unwrap();
+        for asset in [
+            "/stamp.rvemat",
+            "/textures/stamp.png",
+            "/rve/lit/v1/textures/stamp.png.maps",
+        ] {
+            let path = VirtualPath::parse(asset).unwrap();
+            assert_eq!(project.assignments[&path], "scene-main");
+            assert!(project.files.contains_key(&path));
+        }
+        assert!(
+            project
+                .files
+                .keys()
+                .any(|path| path.as_str().starts_with("rve/lit/v1/scene-main/")
+                    && path.as_str().ends_with(".ktx2"))
+        );
+    }
+
+    #[test]
+    fn lit_scene_keeps_png_and_inherits_its_archive() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-lit-scene").unwrap();
+        create_demo_like_project(root.path());
+        let scene = root.path().join("Assets/scenes/main.rvescene");
+        let source = fs::read_to_string(&scene).unwrap().replace(
+            "[objects.mesh_renderer]",
+            r#"[objects.mesh_renderer]
+ texture = "/textures/main-only.png""#,
+        );
+        fs::write(&scene, source).unwrap();
+        let project = prepare_project(root.path()).unwrap();
+        let original = VirtualPath::parse("/textures/main-only.png").unwrap();
+        let table =
+            VirtualPath::parse(&engine_assets::lit::manifest_path(original.as_str())).unwrap();
+        assert_eq!(project.assignments[&original], project.assignments[&table]);
+        assert_eq!(
+            fs::read(&project.files[&original]).unwrap(),
+            fs::read(root.path().join("Assets/textures/main-only.png")).unwrap()
+        );
+        assert!(
+            project
+                .files
+                .keys()
+                .any(|p| p.as_str().starts_with("rve/lit/v1/scene-main/")
+                    && p.as_str().ends_with(".ktx2"))
+        );
+    }
+
+    #[test]
     fn distribution_archive_contains_ready_model_at_its_original_path() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-ready-model").unwrap();
         create_demo_like_project(project_root.path());
@@ -617,6 +852,159 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
             expected_dependencies
         );
         resources.shutdown().unwrap();
+    }
+
+    #[test]
+    fn gltf_model_is_packed_ready_with_external_png_and_without_source_files() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-gltf").unwrap();
+        let assets = root.path().join("Assets");
+        for folder in ["scenes", "models", "textures"] {
+            fs::create_dir_all(assets.join(folder)).unwrap();
+        }
+        fs::write(
+            root.path().join("project.rveproject"),
+            "id = \"gltf-test\"\nname = \"glTF Test\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/main.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("bootstrap.rves"), "").unwrap();
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            "[[assets]]\npath = \"/models/wall.gltf\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"wall\"\n[objects.mesh_renderer]\nmodel = \"/models/wall.gltf\"\n",
+        )
+        .unwrap();
+        let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let uvs = [0.0_f32, 1.0, 1.0, 1.0, 0.0, 0.0];
+        let buffer: Vec<u8> = positions
+            .iter()
+            .chain(&uvs)
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        fs::write(assets.join("models/wall.bin"), buffer).unwrap();
+        fs::write(
+            assets.join("models/wall.jpg"),
+            include_bytes!("../../../engine/engine-assets/tests/fixtures/gltf/gradient.jpg"),
+        )
+        .unwrap();
+        write_png(&assets.join("textures/wall.png"), 2, 2, [90, 90, 90, 255]);
+        let gltf = r#"{
+            "asset": { "version": "2.0" },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "material": 0 }] }],
+            "materials": [{
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } },
+                "emissiveTexture": { "index": 1 }
+            }],
+            "textures": [{ "source": 0 }, { "source": 1 }],
+            "images": [{ "uri": "../textures/wall.png" }, { "uri": "wall.jpg" }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 24 }
+            ],
+            "buffers": [{ "uri": "wall.bin", "byteLength": 60 }]
+        }"#;
+        let model = assets.join("models/wall.gltf");
+        fs::write(&model, gltf).unwrap();
+
+        let expected = Assets::new(&assets)
+            .load_model("/models/wall.gltf")
+            .unwrap();
+        let project = prepare_project(root.path()).unwrap();
+        let out = root.path().join("out");
+        let registry =
+            build_project_archives(&project, &out, BuildCompression::default(), None).unwrap();
+        let packed: Vec<_> = registry
+            .assets()
+            .keys()
+            .map(|path| path.as_str())
+            .filter(|path| path.starts_with("models/") || path.starts_with("textures/"))
+            .collect();
+        assert_eq!(packed, ["models/wall.gltf", "textures/wall.png"]);
+
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: out,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let handle = resources.handle();
+        let bytes = handle
+            .read_all("/models/wall.gltf")
+            .and_then(|request| request.wait())
+            .unwrap();
+        assert!(is_prebuilt_model(&bytes));
+        assert_eq!(
+            Assets::with_resources(handle.clone())
+                .load_model("/models/wall.gltf")
+                .unwrap(),
+            expected
+        );
+        let player = Assets::with_resources(handle);
+        assert!(
+            player
+                .lit_manifest("/textures/wall.png", 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(player.lit_manifest("/models/wall.gltf", 0).is_err());
+        let table = player
+            .lit_manifest("/models/wall.gltf", usize::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.entries.len(), 2);
+        let probes = std::cell::Cell::new(0);
+        let stopped = player.lit_model("/models/wall.gltf", &table.entries, &|| {
+            probes.set(probes.get() + 1);
+            probes.get() > 2 + table.entries.len()
+        });
+        assert!(matches!(
+            stopped,
+            Err(engine_assets::AssetError::Cancelled { .. })
+        ));
+        assert!(
+            player
+                .lit_payload(&table.owner, &table.entries[0], 1)
+                .is_err()
+        );
+        let cooked = player
+            .lit_model("/models/wall.gltf", &table.entries, &|| false)
+            .unwrap();
+        assert!(cooked.textures.is_empty());
+        for e in &table.entries {
+            let t = player.lit_payload(&table.owner, e, usize::MAX).unwrap();
+            assert_eq!(t.map(), e.map);
+            let len = t.blocks().len();
+            assert!(player.lit_payload(&table.owner, e, len).is_ok());
+            assert!(player.lit_payload(&table.owner, e, len - 1).is_err());
+        }
+        resources.shutdown().unwrap();
+        let manifest =
+            VirtualPath::parse(&engine_assets::lit::manifest_path("models/wall.gltf")).unwrap();
+        let cold = fs::read(&project.files[&manifest]).unwrap();
+        let warm = prepare_project(root.path()).unwrap();
+        assert_eq!(cold, fs::read(&warm.files[&manifest]).unwrap());
+        write_png(&assets.join("textures/wall.png"), 1, 1, [218, 35, 85, 255]);
+        let changed = prepare_project(root.path()).unwrap();
+        assert_ne!(cold, fs::read(&changed.files[&manifest]).unwrap());
+        let source = VirtualPath::parse("/models/wall.gltf").unwrap();
+        assert_eq!(
+            fs::read(&project.files[&source]).unwrap(),
+            fs::read(&changed.files[&source]).unwrap()
+        );
+        assert_eq!(project.assignments[&source], project.assignments[&manifest]);
+
+        fs::write(
+            &model,
+            gltf.replace("\"byteLength\": 60", "\"byteLength\": 61"),
+        )
+        .unwrap();
+        let error = prepare_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("/models/wall.gltf"), "{error}");
     }
 
     #[test]
@@ -820,6 +1208,19 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     fn terrain_manifest_chunks_and_layer_png_are_packed_with_the_scene() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-terrain").unwrap();
         let expected_chunk = create_terrain_project(project_root.path());
+        // Устаревший файл проекта не должен попасть в архив.
+        let project_far = project_root
+            .path()
+            .join("Assets/terrain/island.chunks/far.rvetfar");
+        fs::write(&project_far, b"stale").unwrap();
+        fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n[geo]\npath = '/area.rvegeo'\n").unwrap();
+        let area = project_root.path().join("Assets/area.rvegeo");
+        fs::write(&area, b"editor-only area").unwrap();
+        fs::write(
+            project_root.path().join("Assets/heightmap.png"),
+            b"editor-only heightmap",
+        )
+        .unwrap();
         let project = prepare_project(project_root.path()).unwrap();
         let archives_dir = project_root.path().join("out-terrain");
         let registry =
@@ -831,12 +1232,57 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         assert_eq!(registry.assets()[&manifest_path], "scene-main");
         assert_eq!(registry.assets()[&chunk_path], "scene-main");
         assert_eq!(registry.assets()[&texture_path], "scene-main");
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/terrain/island.rveterraingen").unwrap())
+        );
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/heightmap.png").unwrap())
+        );
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/area.rvegeo").unwrap())
+        );
+        fs::remove_file(area).unwrap();
+        let project = prepare_project(project_root.path()).unwrap();
+        let without_area = project_root.path().join("out-without-area");
+        let rebuilt =
+            build_project_archives(&project, &without_area, BuildCompression::default(), None)
+                .unwrap();
+        assert_eq!(rebuilt.assets(), registry.assets());
 
         let archive = Archive::open_file(archives_dir.join("scene-main.rvepak")).unwrap();
         assert_eq!(archive.stat(&chunk_path).unwrap().codec, Codec::None);
         assert!(!archive.read_all(&manifest_path).unwrap().is_empty());
         assert_eq!(archive.read_all(&chunk_path).unwrap(), expected_chunk);
         assert!(!archive.read_all(&texture_path).unwrap().is_empty());
+
+        let far_path = VirtualPath::parse("/terrain/island.chunks/far.rvetfar").unwrap();
+        assert_eq!(registry.assets()[&far_path], "scene-main");
+        assert_eq!(archive.stat(&far_path).unwrap().codec, Codec::None);
+        let far = TerrainFar::decode(&archive.read_all(&far_path).unwrap()).unwrap();
+        let coord = ChunkCoord::new(0, 0);
+        let chunk = TerrainChunk::decode(&expected_chunk, coord).unwrap();
+        assert_eq!(far.chunks().len(), 1);
+        let record = far.chunk(coord).unwrap();
+        assert_eq!(record.file_len(), expected_chunk.len() as u64);
+        assert_eq!(*record.content_hash(), chunk.content_hash());
+        assert_eq!(fs::read(&project_far).unwrap(), b"stale");
+
+        // Без файла в проекте архив содержит те же дальние данные.
+        fs::remove_file(&project_far).unwrap();
+        let project = prepare_project(project_root.path()).unwrap();
+        let without_far = project_root.path().join("out-without-far");
+        build_project_archives(&project, &without_far, BuildCompression::default(), None).unwrap();
+        let rebuilt = Archive::open_file(without_far.join("scene-main.rvepak")).unwrap();
+        assert_eq!(
+            rebuilt.read_all(&far_path).unwrap(),
+            archive.read_all(&far_path).unwrap()
+        );
     }
 
     fn attach_foliage(root: &Path) {
@@ -871,6 +1317,40 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         let registry =
             build_project_archives(&project, &output, BuildCompression::default(), None).unwrap();
         let archive = Archive::open_file(output.join("scene-main.rvepak")).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: output.clone(),
+            source_mode: SourceMode::Registry,
+            ..Default::default()
+        })
+        .unwrap();
+        let assets = Assets::with_resources(resources.handle());
+        let source = "/terrain/island.rveterrain";
+        assert!(assets.lit_manifest(source, 2).is_err());
+        let table = assets.lit_manifest(source, 3).unwrap().unwrap();
+        let meta = table.terrain.unwrap();
+        assert_eq!(meta.size, [2, 2]);
+        assert!(meta.bc5 && !meta.layers[0].1);
+        assert_eq!(table.owner, "scene-main");
+        for e in &table.entries {
+            let tex = assets.lit_payload(&table.owner, e, usize::MAX).unwrap();
+            assert_eq!(tex.levels().count(), 2);
+            assert!(assets.lit_payload("wrong-owner", e, usize::MAX).is_err());
+        }
+        let card = assets
+            .lit_manifest("/textures/grass.png", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.entries[0].map, engine_assets::lit::LitMap::Base);
+        resources.shutdown().unwrap();
+        let check = crate::project::prepare_project_for_check(root.path()).unwrap();
+        assert_eq!(check.assignments, project.assignments);
+        let server = crate::project::prepare_project_for_server_build(root.path()).unwrap();
+        assert!(
+            !server
+                .assignments
+                .keys()
+                .any(|p| p.as_str().starts_with("rve/lit/"))
+        );
         for path in [
             "/textures/grass.png",
             "/rock.fbx",
@@ -883,6 +1363,70 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
                 !archive.read_all(&path).unwrap().is_empty() || path.as_str().ends_with("rvemat")
             );
         }
+    }
+
+    #[test]
+    fn terrain_foliage_trees_are_packed_with_their_textures() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-foliage-tree").unwrap();
+        create_terrain_project(root.path());
+        let assets = root.path().join("Assets");
+        let manifest = assets.join("terrain/island.rveterrain");
+        let source = fs::read_to_string(&manifest).unwrap();
+        let attach = |model: &str| {
+            let mut desc = TerrainDesc::from_toml(&source).unwrap();
+            let mut tree = engine_terrain::TerrainFoliageType::new(0, "Oak");
+            tree.kind = Some(engine_terrain::TerrainFoliageKind::Mesh);
+            tree.model = Some(model.into());
+            desc.foliage_types = vec![tree];
+            fs::write(&manifest, desc.to_toml().unwrap()).unwrap();
+        };
+        attach("/oak.obj");
+        let error = prepare_project(root.path()).unwrap_err().to_string();
+        for expected in [
+            "/terrain/island.rveterrain",
+            "/oak.obj",
+            ".fbx",
+            ".gltf",
+            ".glb",
+            ".rvetree",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+
+        attach("/oak.rvetree");
+        fs::write(
+            assets.join("oak.rvetree"),
+            "version = 1\nstyle = 'ps1'\n[leaves]\ntexture = '/leaf.png'",
+        )
+        .unwrap();
+        let error = prepare_project(root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains("leaf.png"), "{error}");
+
+        write_png(&assets.join("leaf.png"), 2, 2, [90, 140, 10, 255]);
+        let project = prepare_project(root.path()).unwrap();
+        let output = root.path().join("out");
+        let registry =
+            build_project_archives(&project, &output, BuildCompression::default(), None).unwrap();
+        for path in ["/oak.rvetree", "/leaf.png"] {
+            assert_eq!(
+                registry.assets()[&VirtualPath::parse(path).unwrap()],
+                "scene-main"
+            );
+        }
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: output,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            Assets::with_resources(resources.handle())
+                .load_model("/oak.rvetree")
+                .unwrap(),
+            Assets::new(&assets).load_model("/oak.rvetree").unwrap()
+        );
+        resources.shutdown().unwrap();
     }
 
     #[test]
@@ -1259,5 +1803,35 @@ mod prefab_list_tests {
         .unwrap_err();
         assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains("/rve/prefabs.toml"), "{error}");
+    }
+    #[test]
+    fn generated_demo_packs_runtime_terrain_without_generator_settings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/demo-game");
+        let project = prepare_project(&root).unwrap();
+        let output = TempDir::create(&std::env::temp_dir(), "rve-generated-demo-pak").unwrap();
+        let registry = build_project_archives(
+            &project,
+            &output.path().join("archives"),
+            BuildCompression::default(),
+            None,
+        )
+        .unwrap();
+        for path in [
+            "/terrain/generated.rveterrain",
+            "/terrain/generated.chunks/c_0_0.rvetchunk",
+            "/terrain/generated.layers/rock.png",
+        ] {
+            assert!(
+                registry
+                    .assets()
+                    .contains_key(&VirtualPath::parse(path).unwrap()),
+                "{path}"
+            );
+        }
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/terrain/generated.rveterraingen").unwrap())
+        );
     }
 }

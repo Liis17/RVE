@@ -32,6 +32,8 @@ impl Renderer {
         for (viewport, frame) in scenes {
             validate_debug_view(frame.debug_view, self.capabilities.wireframe)?;
             validate_draws(frame.draws, &self.meshes, &self.materials)?;
+            validate_particle_meshes(frame.particles, &self.meshes, &self.materials)?;
+            validate_ribbons(frame.ribbons, &self.materials)?;
             terrain::validate_terrain_frames(frame.terrains, |id| {
                 self.terrains
                     .resources
@@ -51,23 +53,24 @@ impl Renderer {
                 .extent;
             let render_extent = scaled_extent(extent, frame.view.render_scale);
             let view = effective_view_settings(frame.view, frame.debug_view);
-            let plan = self.viewports[viewport.0]
+            let temporal = &self.viewports[viewport.0]
                 .as_ref()
                 .ok_or_else(unknown_viewport)?
-                .temporal
-                .state
-                .plan(
-                    temporal_key(
-                        render_extent,
-                        extent,
-                        view.anti_aliasing,
-                        frame.debug_view.code(),
-                    ),
-                    multiply_4x4(frame.camera.projection, frame.camera.view),
-                    frame.reset_history,
-                );
+                .temporal;
+            let plan = temporal.state.plan(
+                temporal_key(
+                    render_extent,
+                    extent,
+                    view.anti_aliasing,
+                    frame.debug_view.code(),
+                ),
+                frame.origin,
+                multiply_4x4(frame.camera.projection, frame.camera.view),
+                frame.reset_history,
+            );
+            let previous_wind = temporal.foliage.previous_wind(plan.reset_history);
             prepared_scenes.push((
-                prepare_frame_with_temporal(frame, render_extent, Some(plan))?,
+                prepare_frame_with_temporal(frame, render_extent, Some(plan), previous_wind)?,
                 plan,
                 None::<String>,
                 0.0_f32,
@@ -128,6 +131,16 @@ impl Renderer {
         self.poll_uploads()?;
         self.flush_uploads()?;
         self.complete_frame_slot(frame_slot);
+        for ((viewport, frame), (set, _)) in scenes.iter().zip(&mut scene_environment_sets) {
+            *set =
+                self.prepare_probes(TemporalViewId::Viewport(*viewport), frame, frame_slot, *set)?;
+        }
+        if scenes
+            .iter()
+            .any(|(_, frame)| frame.view.post.ssr_requested(frame.debug_view))
+        {
+            self.ensure_ssr()?;
+        }
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,
@@ -364,6 +377,7 @@ impl Renderer {
             .overdraw_pipeline
             .ok_or(RenderError::InvalidState("overdraw pipeline отсутствует"))?;
         let wireframe_pipeline = self.wireframe_pipeline;
+        let tree_pipelines = self.tree_pipelines;
         let cluster_pipeline = self
             .cluster_pipeline
             .ok_or(RenderError::InvalidState("cluster pipeline отсутствует"))?;
@@ -511,7 +525,7 @@ impl Renderer {
                 &local_shadow_matrix_bytes(&prepared.local_shadow_matrices)?,
                 &prepared.cluster_bounds,
             )?;
-            let post_frame = PostFrame::new(
+            let mut post_frame = PostFrame::new(
                 &effective_view_settings(frame.view, frame.debug_view).post,
                 frame.debug_view,
                 (target.render_extent.width, target.render_extent.height),
@@ -531,6 +545,21 @@ impl Renderer {
                     ao_set_layout,
                 )?;
             }
+            post_frame.plan.ssr = self.ssr.prepare(
+                &instance,
+                &device,
+                self.physical_device,
+                &mut target.scene,
+                &mut entry.temporal.ssr,
+                ssr::Request {
+                    plan: *plan,
+                    frame,
+                    serial: frame_serial,
+                    bake: self
+                        .probes
+                        .generation_for(TemporalViewId::Viewport(*viewport)),
+                },
+            )?;
             prepare_fog(
                 &instance,
                 &device,
@@ -692,6 +721,7 @@ impl Renderer {
             .map(|entry| (entry.0, self.foliage_snapshot(entry.1)))
             .collect();
         let terrain_draws = self.prepare_terrain_views(&terrain_sources, frame_slot)?;
+        self.prepare_ribbons(rendered.iter().map(|entry| entry.1.ribbons))?;
 
         let acquire_started = Instant::now();
         let acquired = match acquire_image(
@@ -751,15 +781,17 @@ impl Renderer {
                 .and_then(|viewport| viewport.targets.get(frame_slot))
                 .is_some_and(Option::is_some);
             if !has_target {
-                particle_works.push(Vec::new());
+                particle_works.push(ParticleViewWorks::default());
                 continue;
             }
             particle_works.push(self.particles.plan_view(
                 entry.1.particles,
                 entry.1.particle_step,
+                entry.1.origin,
                 multiply_4x4(entry.1.camera.projection, entry.1.camera.view),
                 entry.1.debug_view,
                 entry.1.camera.position,
+                &self.meshes,
             )?);
         }
         // Индексы совпадают с `rendered`: пропущенный вид без размера не получает экземпляров.
@@ -767,8 +799,18 @@ impl Renderer {
             &instance,
             &device,
             self.physical_device,
+            &self.materials,
             rendered.iter().map(|entry| entry.1.draws),
         )?;
+        let ribbons = self.frames[frame_slot].write_ribbons(
+            &instance,
+            &device,
+            self.physical_device,
+            rendered
+                .iter()
+                .map(|entry| (entry.1.origin, entry.1.ribbons)),
+        )?;
+        let ribbon_pipeline = self.ribbon_pipeline;
         let shadow_image = self
             .shadow_image
             .as_ref()
@@ -823,11 +865,23 @@ impl Renderer {
                         prepass_pipeline.is_some()
                             && occlusion_culling_enabled(frame.debug_view, frame.draws)
                     });
+                    let particles = particle_pipelines.map(|pipelines| ParticlePass {
+                        wind: frame.wind,
+                        scene_time: frame.scene_time,
+                        works: &particle_works[index].billboards,
+                        pipelines,
+                        frame_set: *frame_set,
+                    });
+                    let mesh_particles = particles.map(|pass| ParticlePass {
+                        works: &particle_works[index].meshes,
+                        ..pass
+                    });
                     (
                         *viewport,
                         ShadowPass {
                             pipeline: shadow_pipeline,
                             local_pipeline: local_shadow_pipeline,
+                            tree_pipelines,
                             pipeline_layout,
                             frame_set: *frame_set,
                             environment_set: *environment_set,
@@ -842,6 +896,7 @@ impl Renderer {
                             },
                             shadow_cascades: frame.shadow_cascades,
                             local_shadow_matrices,
+                            mesh_particles,
                             stats: &draw_stats,
                         },
                         ScenePass {
@@ -850,6 +905,7 @@ impl Renderer {
                             blend_pipeline,
                             overdraw_pipeline,
                             wireframe_pipeline,
+                            tree_pipelines,
                             cluster_pipeline,
                             cluster_pipeline_layout,
                             skybox_pipeline: *skybox_pipeline,
@@ -909,19 +965,20 @@ impl Renderer {
                                     frame.debug_view,
                                 ),
                             occlusion: occlusion_pipelines,
+                            ssr: post_frame.plan.ssr.then_some(ssr::View {
+                                state: &self.ssr,
+                                settings: frame.view.post.ssr,
+                                projection: frame.camera.projection,
+                            }),
                             fog: fog_pipelines,
                             projection_scale: [
                                 frame.camera.projection[0][0],
                                 frame.camera.projection[1][1],
                             ],
                             terrain: &terrain_draws[index],
-                            particles: particle_pipelines.map(|pipelines| ParticlePass {
-                                wind: frame.wind,
-                                scene_time: frame.scene_time,
-                                works: &particle_works[index],
-                                pipelines,
-                                frame_set: *frame_set,
-                            }),
+                            particles,
+                            mesh_particles,
+                            ribbons: ribbons.pass(index, ribbon_pipeline),
                             stats: &draw_stats,
                         },
                         *tonemap_set,

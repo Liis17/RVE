@@ -11,7 +11,7 @@ RVE — игровой движок на Rust с рабочим оконным �
 
 | Заметка | Назначение |
 |---|---|
-| [[Engine/EngineCore]] | Счётчик времени игрового цикла |
+| [[Engine/EngineCore]] | Время игрового цикла, профилирование и мировые координаты по секторам |
 | [[Engine/EngineProject]] | Форматы bootstrap, настроек проекта игры и списка тяжёлых префабов |
 | [[Engine/SplashScreens]] | Сплешскрины перед стартовой сценой: `[splash]`, временная шкала, воспроизведение, player, редактор и сборка |
 | [[Engine/EngineWindow]] | Окно и цикл событий |
@@ -22,9 +22,12 @@ RVE — игровой движок на Rust с рабочим оконным �
 | [[Engine/EngineFiles]] | Канонические пути и позиционное чтение файлов |
 | [[Engine/EnginePak]] | Формат RVEPAK, builder manifest, CLI, межархивный каталог и кеш сжатых блоков |
 | [[Engine/EngineResources]] | Фоновое чтение loose и packed бинарных ресурсов |
-| [[Engine/EngineAssets]] | Пути ресурсов, загрузка моделей FBX, текстур PNG и Radiance HDR environments |
+| [[Engine/EngineTree]] | Деревья .rvetree, геометрия, UV и процедурные текстуры |
+| [[Engine/EngineAssets]] | Пути ресурсов, загрузка моделей FBX, glTF и .rvetree, текстур PNG и Radiance HDR environments |
 | [[Engine/EnginePhysics]] | Геометрия, столкновения, тела-чанки тирейна, solver и fixed-step physics world |
-| [[Engine/EngineNav]] | CPU-конвейер запекания навигационной сетки и бюджет его heightfield-стадий |
+| [[Engine/EngineNav]] | Навигационная сетка: запекание, формат `.rvenav`, запросы пути и сбор входа из сцены (`engine-nav-scene`) |
+| [[Engine/EngineTerrainGen]] | Генератор тирейна: настройки, шум, эрозия, карта высот, участок `.rvegeo`, дороги и правила |
+| [[Engine/EngineGeoImport]] | Импорт реальной местности: высоты GeoTIFF, объекты OSM, проекции, участок `.rvegeo` |
 | [[Engine/EngineTerrain]] | CPU-модель тирейна, manifest v2 и чанки v1, палитры слоёв, области и выборка поверхности |
 | [[Engine/EngineScene]] | Формат сцен `.rvescene`, runtime-граф `World`, префабы и физические, аудио- и акустические компоненты |
 | [[Engine/EngineSceneRender]] | CPU-мост компонентов сцены и тирейна к renderer descriptors и upload buffers |

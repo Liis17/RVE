@@ -5,8 +5,10 @@ use crate::{ScriptEventLevel, ScriptLoadOptions, ScriptTime};
 use engine_files::VirtualPath;
 use engine_gui::document::UiDocument;
 use engine_gui::events::{UiEvent, UiEventKind, UiValue};
+use engine_gui::input::UiInput;
 use engine_gui::system::{UiCanvasHandle, UiElementHandle};
 use engine_scene::{PrefabTemplate, SceneDocument, SpawnOptions, World};
+use epaint::Vec2;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -801,4 +803,76 @@ fn later_ui_registration_without_tables_keeps_the_language() {
         .unwrap();
     assert_eq!(host.ui().language(), Some("ru"));
     assert_eq!(title(&host, &world), "Меню");
+}
+
+const PANEL_UI: &str = r#"
+[[elements]]
+id = "pause"
+panel = { color = [10, 20, 30, 255] }
+"#;
+
+/// Скрипт меню закрывает свой канвас и просит сцену, как `menu.lua` игры.
+const LEAVE_LUA: &str = r#"
+local Menu = {}
+function Menu:on_start()
+  self.canvas = rve.ui.open("ui/panel.rveui")
+end
+function Menu:on_update(dt)
+  rve.ui.close(self.canvas)
+  rve.scene.load("next.rvescene")
+end
+return Menu
+"#;
+
+const HUD_LUA: &str = r#"
+local Hud = {}
+function Hud:on_start()
+  rve.ui.open("ui/panel.rveui"):find("pause"):set_visible(false)
+end
+return Hud
+"#;
+
+#[test]
+fn element_hidden_in_on_start_after_close_and_scene_switch_is_never_painted() {
+    let object = |script: &str| {
+        format!("[[objects]]\nid = \"ui\"\n[[objects.lite_scripts]]\npath = \"/{script}\"\n")
+    };
+    let sources = sources(&[("menu.lua", LEAVE_LUA), ("hud.lua", HUD_LUA)]);
+    let mut world = scene(&object("menu.lua"), &["menu.lua"]);
+    let mut host = ScriptHost::load(&world, "menu.rvescene", &sources, None).unwrap();
+    host.set_enabled_scenes(&["next.rvescene".to_owned()])
+        .unwrap();
+    host.register_ui_document(
+        VirtualPath::parse("ui/panel.rveui").unwrap(),
+        Arc::new(UiDocument::parse("ui/panel.rveui", PANEL_UI).unwrap()),
+    );
+    // Порядок кадра игры: ввод UI, скрипты, отрисовка.
+    let tick = |host: &mut ScriptHost| {
+        host.ui_mut()
+            .update(&UiInput::default(), 0.0, Vec2::new(640.0, 480.0));
+    };
+    let painted = |host: &mut ScriptHost| !host.ui_mut().paint().draw_list.vertices.is_empty();
+
+    tick(&mut host);
+    host.start(&mut world, ScriptTime::default());
+    assert!(painted(&mut host), "канвас меню виден");
+    tick(&mut host);
+    host.update(&mut world, 0.016, ScriptTime::default());
+    assert!(!painted(&mut host), "канвас меню закрыт");
+    assert_eq!(host.take_scene_request().as_deref(), Some("next.rvescene"));
+
+    let next = scene(&object("hud.lua"), &["hud.lua"]);
+    host.replace_scene(
+        &mut world,
+        next,
+        &sources,
+        "next.rvescene",
+        ScriptTime::default(),
+    )
+    .unwrap();
+    for frame in 0..3 {
+        tick(&mut host);
+        host.update(&mut world, 0.016, ScriptTime::default());
+        assert!(!painted(&mut host), "кадр {frame}: элемент скрыт");
+    }
 }

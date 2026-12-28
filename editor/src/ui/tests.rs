@@ -7,7 +7,10 @@ mod appearance_tests;
 #[path = "tests/backdrop.rs"]
 mod backdrop_tests;
 mod dock_pins;
+mod far_world;
 mod material_form;
+mod precise_position;
+mod spline_tools;
 mod workflow_panels;
 mod workspace_panels;
 
@@ -21,6 +24,7 @@ use crate::viewport::gizmo::GizmoTool;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use engine_assets::{Model, ModelMesh, ModelVertex};
 use engine_files::VirtualPath;
+use engine_scene::WorldPoint;
 use glam::Vec3;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -158,6 +162,7 @@ fn cube() -> Arc<Model> {
         [-1.0, 1.0, 1.0],
     ];
     Arc::new(Model {
+        lods: Vec::new(),
         meshes: vec![ModelMesh {
             vertices: positions
                 .map(|position| ModelVertex {
@@ -173,11 +178,17 @@ fn cube() -> Arc<Model> {
             ],
             material: Default::default(),
             skin: None,
+            tree: None,
         }],
         textures: Vec::new(),
         skeleton: None,
         animations: Vec::new(),
     })
+}
+
+/// Цель камеры Scene в координатах её вида.
+fn target(camera: &EditorCamera) -> Vec3 {
+    Vec3::from_array(camera.target.in_view(camera.origin()).unwrap())
 }
 
 const CUBE_POSITION: glam::Vec3 = glam::Vec3::new(3.0, 0.0, 0.0);
@@ -188,10 +199,10 @@ fn harness_with_cube() -> (Harness, String) {
     let scene = harness.scene_mut();
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let id = scene
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     let mut transform = scene.object(&id).unwrap().transform;
-    transform.position = CUBE_POSITION.to_array();
+    transform.position = CUBE_POSITION.into();
     scene
         .set_transforms(&[(id.clone(), transform)], None)
         .unwrap();
@@ -321,7 +332,13 @@ fn dragging_the_move_handle_moves_along_the_axis_as_one_undo_step() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let position = harness.scene().object(&id).unwrap().transform.position;
+    let position = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array();
     assert!(position[1] > 0.1, "{position:?}");
     assert_eq!(position[0], CUBE_POSITION.x);
     assert_eq!(position[2], CUBE_POSITION.z);
@@ -357,7 +374,10 @@ fn ctrl_click_builds_a_group_that_the_move_handle_drags_as_one_undo_step() {
     let scene = harness.scene_mut();
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let second = scene
-        .create_object(&NewObject::Mesh(model, second_position.to_array()), None)
+        .create_object(
+            &NewObject::Mesh(model, second_position.to_array().into()),
+            None,
+        )
         .unwrap();
     scene.select(None);
     harness.panel(Vec::new(), scene_view::show);
@@ -389,7 +409,15 @@ fn ctrl_click_builds_a_group_that_the_move_handle_drags_as_one_undo_step() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let y = |harness: &Harness, id: &str| harness.scene().object(id).unwrap().transform.position;
+    let y = |harness: &Harness, id: &str| {
+        harness
+            .scene()
+            .object(id)
+            .unwrap()
+            .transform
+            .position
+            .to_array()
+    };
     let (a, b) = (y(&harness, &first), y(&harness, &second));
     assert!(a[1] > 0.1, "{a:?}");
     assert!((a[1] - b[1]).abs() < 1e-5, "{a:?} {b:?}");
@@ -413,7 +441,13 @@ fn enabled_snapping_moves_the_object_in_whole_steps() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let y = harness.scene().object(&id).unwrap().transform.position[1];
+    let y = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array()[1];
     assert!(y >= 0.5, "{y}");
     assert!((y / 0.5 - (y / 0.5).round()).abs() < 1e-4, "{y}");
 }
@@ -463,7 +497,7 @@ fn free_flight_moves_without_mouse_motion_and_keeps_the_eye_fixed_after_stopping
     );
     h.panel(vec![key(egui::Key::W)], scene_view::show);
     let moved = h.state.camera;
-    assert!(moved.eye().distance(before.target) < before.distance);
+    assert!(moved.eye().distance(target(&before)) < before.distance);
     let mut release = key(egui::Key::W);
     if let Event::Key { pressed, .. } = &mut release {
         *pressed = false;
@@ -538,7 +572,7 @@ fn queued_numpad_frame_and_standard_view_apply_once_and_keep_the_target() {
     harness.scene_mut().select(Some(id.as_str()));
     harness.state.view_commands.push(ViewCommand::Frame);
     harness.shortcuts(Vec::new(), Modifiers::NONE);
-    assert!((harness.state.camera.target - CUBE_POSITION).length() < 1e-4);
+    assert!((target(&harness.state.camera) - CUBE_POSITION).length() < 1e-4);
     assert!(harness.state.view_commands.is_empty());
 
     let distance = harness.state.camera.distance;
@@ -548,9 +582,9 @@ fn queued_numpad_frame_and_standard_view_apply_once_and_keep_the_target() {
         .push(ViewCommand::Look(View::Right));
     harness.shortcuts(Vec::new(), Modifiers::NONE);
     let camera = harness.state.camera;
-    assert!((camera.target - CUBE_POSITION).length() < 1e-4);
+    assert!((target(&camera) - CUBE_POSITION).length() < 1e-4);
     assert_eq!(camera.distance, distance);
-    assert!((camera.eye() - camera.target).normalize().x > 0.999);
+    assert!((camera.eye() - target(&camera)).normalize().x > 0.999);
 }
 
 #[test]
@@ -595,7 +629,7 @@ fn numpad_zero_aligns_the_scene_camera_to_the_game_camera_or_does_nothing_withou
     let camera = harness.state.camera;
     assert!((camera.eye() - game.position).length() < 1e-3);
     let forward = (game.target - game.position).normalize();
-    assert!((camera.target - camera.eye()).normalize().dot(forward) > 0.999);
+    assert!((target(&camera) - camera.eye()).normalize().dot(forward) > 0.999);
 
     let before = EditorCamera { yaw: 1.0, ..camera };
     harness.state.camera = before;
@@ -606,8 +640,8 @@ fn numpad_zero_aligns_the_scene_camera_to_the_game_camera_or_does_nothing_withou
 }
 
 /// Полный кадр интерфейса, как в приложении: `ui::show` сам сбрасывает видимость панелей.
-fn full_frame(harness: &mut Harness, dock: &mut DockState<Tab>) {
-    let input = harness.input(Vec::new());
+fn full_frame(harness: &mut Harness, dock: &mut DockState<Tab>, events: Vec<Event>) {
+    let input = harness.input(events);
     let state = &mut harness.state;
     let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, dock));
     output.textures_delta.clear();
@@ -625,7 +659,7 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
     // Первые кадры раскладывают dock; панель Scene появляется в нём не сразу.
     for _ in 0..3 {
-        full_frame(&mut harness, &mut dock);
+        full_frame(&mut harness, &mut dock, Vec::new());
     }
     assert!(harness.state.scene_view.visible);
 
@@ -635,7 +669,7 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         .state
         .view_commands
         .push(ViewCommand::Look(View::Top));
-    full_frame(&mut harness, &mut dock);
+    full_frame(&mut harness, &mut dock, Vec::new());
     assert_eq!(harness.state.camera, before);
     assert!(harness.state.view_commands.is_empty());
 
@@ -643,9 +677,123 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         .state
         .view_commands
         .push(ViewCommand::Look(View::Front));
-    full_frame(&mut harness, &mut dock);
+    full_frame(&mut harness, &mut dock, Vec::new());
     assert_eq!(harness.state.camera.yaw, 0.0);
     assert_eq!(harness.state.camera.pitch, 0.0);
+}
+
+/// Play с двумя видами рядом: Scene слева, Game справа.
+fn play_beside_scene() -> (Harness, DockState<Tab>, String) {
+    let (mut harness, id) = harness_with_cube();
+    harness.scene_mut().select(Some(id.as_str()));
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/demo-game");
+    harness.state.project = Some(OpenProject::open(Path::new(dir)).unwrap());
+    let mut dock = DockState::new(vec![Tab::Scene]);
+    dock.main_surface_mut()
+        .split_right(egui_dock::NodeIndex::root(), 0.5, vec![Tab::Game]);
+    let document = harness.scene().document().clone();
+    harness.state.play =
+        Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
+    for _ in 0..3 {
+        full_frame(&mut harness, &mut dock, Vec::new());
+    }
+    assert!(harness.state.scene_view.visible && harness.state.game_view.visible);
+    (harness, dock, id)
+}
+
+#[test]
+fn scene_camera_flies_in_play_without_feeding_the_game_or_the_document() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    let revision = harness.scene().revision();
+    let game_camera = |harness: &mut Harness| {
+        let world = harness.state.world_mut().unwrap();
+        world.camera_of(world.active_camera()).unwrap().position
+    };
+    let game_before = game_camera(&mut harness);
+    let start = harness.state.camera;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    let game = harness.state.game_view.rect.unwrap().center();
+
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![button(scene, PointerButton::Secondary, true)],
+    );
+    assert!(harness.state.scene_camera_flying);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::W)]);
+    assert!(harness.state.camera.eye().distance(start.eye()) > 0.1);
+    // Курсор ушёл на Game с зажатой ПКМ: полёт продолжается, игра движения не получает.
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(game)]);
+    assert_ne!(harness.state.camera.yaw, start.yaw);
+    assert!(!harness.state.pointer_over_game());
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_eq!(input.mouse_delta(), [0.0; 2]);
+    assert_eq!(input.cursor(), [0.0; 2]);
+
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![button(game, PointerButton::Secondary, false)],
+    );
+    full_frame(&mut harness, &mut dock, Vec::new());
+    assert!(!harness.state.scene_camera_flying);
+    assert!(harness.state.pointer_over_game());
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_ne!(input.cursor(), [0.0; 2]);
+    assert_eq!(game_camera(&mut harness), game_before);
+    // Щелчок по Game возвращает ей фокус dock, а с ним и захват курсора.
+    let focused = |dock: &mut DockState<Tab>| dock.find_active_focused().map(|(_, tab)| *tab);
+    assert_eq!(focused(&mut dock), Some(Tab::Scene));
+    for pressed in [true, false] {
+        full_frame(
+            &mut harness,
+            &mut dock,
+            vec![button(game, PointerButton::Primary, pressed)],
+        );
+    }
+    assert_eq!(focused(&mut dock), Some(Tab::Game));
+    assert_eq!(harness.scene().revision(), revision);
+}
+
+#[test]
+fn scene_wheel_in_play_zooms_the_scene_camera_and_does_not_reach_the_game() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    harness.state.scroll_navigation = crate::gestures::ScrollNavigation::Mouse;
+    let distance = harness.state.camera.distance;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    for _ in 0..3 {
+        full_frame(&mut harness, &mut dock, Vec::new());
+    }
+    assert!(harness.state.camera.distance < distance);
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_eq!(input.wheel(), [0.0; 2]);
+}
+
+#[test]
+fn frame_selection_key_in_play_belongs_to_the_panel_under_the_pointer() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    let before = harness.state.camera;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    let game = harness.state.game_view.rect.unwrap().center();
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(game)]);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::F)]);
+    assert_eq!(harness.state.camera, before);
+
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::F)]);
+    assert!((target(&harness.state.camera) - CUBE_POSITION).length() < 1e-4);
 }
 
 #[test]
@@ -660,7 +808,7 @@ fn showing_the_inspector_keeps_hdr_light_colors_and_material_overrides_unchanged
         .unwrap();
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let mesh = scene
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     scene
         .set_material(
@@ -1552,7 +1700,7 @@ fn losing_the_selection_mid_drag_starts_a_new_history_entry() {
 
     let key = format!("{id}/gizmo");
     let moved = engine_scene::SceneTransform {
-        position: [9.0, 9.0, 9.0],
+        position: [9.0, 9.0, 9.0].into(),
         ..dragged
     };
     harness
@@ -1629,7 +1777,13 @@ fn dropping_a_model_on_the_scene_places_it_on_the_floor_under_the_cursor() {
     );
 
     let id = harness.state.pending_frame.clone().unwrap();
-    let position = harness.scene().object(&id).unwrap().transform.position;
+    let position = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array();
     assert_eq!(position[1], 0.0);
     let [width, height] = harness.state.scene_view.size;
     let view_projection = harness.state.camera.camera().view_projection(width, height);
@@ -2247,7 +2401,7 @@ fn reset_uses_schema_default_when_prefab_base_has_the_parameter() {
         .unwrap();
     harness
         .scene_mut()
-        .create_object(&NewObject::Prefab(prefab_path, [0.0; 3]), None)
+        .create_object(&NewObject::Prefab(prefab_path, [0.0; 3].into()), None)
         .unwrap();
     harness
         .state
@@ -2360,7 +2514,7 @@ fn hierarchy_marks_prefab_instances_and_does_not_drag_their_objects() {
         .create_object(
             &NewObject::Prefab(
                 VirtualPath::parse("/prefabs/door.rveprefab").unwrap(),
-                [0.0; 3],
+                [0.0; 3].into(),
             ),
             None,
         )
@@ -2396,6 +2550,76 @@ fn hierarchy_marks_prefab_instances_and_does_not_drag_their_objects() {
             .as_deref(),
         Some("door")
     );
+}
+
+#[test]
+fn speed_overlay_shows_a_centered_multiplier_then_expires() {
+    let mut h = Harness::new();
+    h.state.scene_camera_flying = true;
+    h.panel(vec![Event::PointerMoved(SCREEN.center())], scene_view::show);
+    let wheel = Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -1.0),
+        modifiers: Modifiers::NONE,
+    };
+    let labels = h.labels(vec![wheel], scene_view::show);
+    let (_, bounds) = labels.iter().find(|(text, _)| text == "1.2×").unwrap();
+    assert!(
+        bounds
+            .center()
+            .distance(h.state.scene_view.rect.unwrap().center())
+            < 2.0
+    );
+    h.time += 1.0;
+    assert!(
+        h.labels(vec![], scene_view::show)
+            .iter()
+            .any(|(text, _)| text == "1.2×")
+    );
+    h.time += 1.0;
+    assert!(
+        !h.labels(vec![], scene_view::show)
+            .iter()
+            .any(|(text, _)| text == "1.2×")
+    );
+}
+
+#[test]
+fn scene_flight_wheel_changes_speed_without_zoom_even_after_release() {
+    let (mut h, mut dock, _) = play_beside_scene();
+    let point = h.state.scene_view.rect.unwrap().center();
+    let revision = h.scene().revision();
+    let before = h.state.camera;
+    full_frame(
+        &mut h,
+        &mut dock,
+        vec![
+            Event::PointerMoved(point),
+            button(point, PointerButton::Secondary, true),
+        ],
+    );
+    let wheel = |y| Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, y),
+        modifiers: Modifiers::NONE,
+    };
+    full_frame(&mut h, &mut dock, vec![wheel(1.0)]);
+    assert!(h.state.camera.speed < before.speed);
+    full_frame(&mut h, &mut dock, vec![wheel(1000.0)]);
+    assert_eq!(
+        h.state.camera.speed,
+        *crate::viewport::camera::SPEED.start()
+    );
+    full_frame(
+        &mut h,
+        &mut dock,
+        vec![button(point, PointerButton::Secondary, false)],
+    );
+    full_frame(&mut h, &mut dock, Vec::new());
+    assert_eq!(h.state.camera.distance, before.distance);
+    assert_eq!(h.scene().revision(), revision);
 }
 
 #[test]
@@ -2514,7 +2738,7 @@ fn alt_command_drag_pans_without_orbit_or_document_edits() {
 }
 
 #[test]
-fn smart_zoom_frames_only_edit_scene_under_pointer_and_resets_when_hidden() {
+fn smart_zoom_frames_the_scene_under_pointer_also_in_play_and_resets_when_hidden() {
     let (mut h, id) = harness_with_cube();
     h.scene_mut().select(Some(&id));
     h.state.smart_zoom = true;
@@ -2522,14 +2746,13 @@ fn smart_zoom_frames_only_edit_scene_under_pointer_and_resets_when_hidden() {
         vec![Event::PointerMoved(pos2(640.0, 360.0))],
         scene_view::show,
     );
-    assert!((h.state.camera.target - CUBE_POSITION).length() < 1e-5);
+    assert!((target(&h.state.camera) - CUBE_POSITION).length() < 1e-5);
     let document = h.scene().document().clone();
     h.state.play =
         Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
-    h.state.camera.target = Vec3::splat(99.0);
-    let before = h.state.camera;
+    h.state.camera.target = WorldPoint::from_meters([99.0; 3]);
     h.panel(Vec::new(), scene_view::show);
-    assert_eq!(h.state.camera, before);
+    assert!((target(&h.state.camera) - CUBE_POSITION).length() < 1e-5);
     h.state.play = None;
     // Full UI without a project has no Scene panel, but still consumes the flag.
     let mut dock = default_layout();
@@ -2696,7 +2919,7 @@ fn double_clicking_a_hierarchy_row_selects_and_frames_it_without_renaming() {
     hierarchy_frame(&mut harness, Vec::new());
     assert_eq!(harness.state.hierarchy_rename, None);
     assert_eq!(harness.scene().selection(), Some(id.as_str()));
-    assert!((harness.state.camera.target - CUBE_POSITION).length() < 1e-4);
+    assert!((target(&harness.state.camera) - CUBE_POSITION).length() < 1e-4);
 }
 
 #[test]
@@ -2795,7 +3018,7 @@ fn scene_assets_remove_only_prefabs_without_an_instance() {
         .create_object(
             &NewObject::Prefab(
                 VirtualPath::parse("/prefabs/door.rveprefab").unwrap(),
-                [0.0; 3],
+                [0.0; 3].into(),
             ),
             None,
         )
@@ -2985,7 +3208,7 @@ fn an_inactive_parent_marks_its_whole_subtree_inactive_in_the_hierarchy() {
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let scene = harness.scene_mut();
     let child = scene
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     scene.set_parent(&child, Some("sun")).unwrap();
     assert!(scene.inactive_in_hierarchy().is_empty());
@@ -3723,6 +3946,7 @@ fn post_process_not_used_by_any_camera_opens_in_the_inspector() {
     let inspector = inspector_frame(&mut harness, Vec::new());
     position_of(&inspector, "Post Process");
     position_of(&inspector, "Exposure");
+    position_of(&inspector, "Screen Space Reflections (SSR)");
     position_of(&inspector, "Save");
 }
 
@@ -3975,6 +4199,51 @@ fn converting_an_image_replaces_the_source_with_a_png_and_selects_it() {
 }
 
 #[test]
+fn converting_a_jpeg_used_by_a_gltf_model_updates_its_uri() {
+    let (fixture, mut harness) = jpeg_fixture();
+    let gltf = "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"wall.jpg\",\"mimeType\":\"image/jpeg\"}]}";
+    fixture.write_asset("textures/house.gltf", gltf);
+    let convert = |harness: &mut Harness| {
+        asset_inspector::convert_image(
+            &mut harness.state,
+            "textures/wall.jpg",
+            "textures/wall.png",
+            |file| std::fs::remove_file(file),
+        );
+    };
+    // Файл с непонятными ссылками не даёт удалить исходник, а созданный PNG не мешает повтору.
+    let folder = fixture.0.join("Assets/textures");
+    fixture.write_asset("textures/broken.gltf", "{");
+    convert(&mut harness);
+    assert!(folder.join("wall.jpg").exists());
+    assert!(!folder.join("wall.png").exists());
+    std::fs::remove_file(folder.join("broken.gltf")).unwrap();
+
+    convert(&mut harness);
+    assert!(!folder.join("wall.jpg").exists());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("house.gltf")).unwrap(),
+        gltf.replace("wall.jpg", "wall.png")
+            .replace("image/jpeg", "image/png")
+    );
+}
+
+#[test]
+fn png_of_a_failed_conversion_is_removed_only_after_a_complete_rollback() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("wall.png", "created");
+    let png = fixture.0.join("Assets/wall.png");
+    let error = |restored| crate::asset_refs::RetargetError {
+        message: String::new(),
+        restored,
+    };
+    asset_inspector::discard_unused_png(&error(false), &png);
+    assert!(png.exists());
+    asset_inspector::discard_unused_png(&error(true), &png);
+    assert!(!png.exists());
+}
+
+#[test]
 fn failed_image_conversion_keeps_the_source_and_the_existing_png() {
     let (fixture, mut harness) = jpeg_fixture();
     fixture.write_asset("textures/wall.png", "keep");
@@ -4055,7 +4324,7 @@ fn showing_a_multi_part_mesh_leaves_the_scene_untouched() {
     let model = VirtualPath::parse("/multi.fbx").unwrap();
     let id = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     harness.scene_mut().select(Some(id.as_str()));
     harness
@@ -4132,8 +4401,17 @@ fn material_preview_without_a_selected_asset_shows_a_hint_instead_of_an_old_imag
     assert!(labels.iter().all(|(text, _)| text != hint), "{labels:?}");
 }
 
-fn create_panel(ui: &mut egui::Ui, state: &mut EditorState) {
-    crate::ui::project_panel::create_menu(ui, state, String::new());
+#[test]
+fn scene_camera_button_opens_editor_controls_on_the_right() {
+    let mut h = Harness::new();
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let button = labels.iter().find(|(name, _)| name == "Camera").unwrap().1;
+    assert!(button.center().x > SCREEN.center().x);
+    h.click(button.center(), scene_view::show);
+    let labels = h.labels(Vec::new(), scene_view::show);
+    for field in ["Speed", "FOV", "Post Process", "None"] {
+        assert!(labels.iter().any(|(text, _)| text == field), "{field}");
+    }
 }
 
 #[test]
@@ -4142,7 +4420,14 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
     assert!(h.state.scene_view.show_grid);
     let labels = h.labels(Vec::new(), scene_view::show);
     assert!(!labels.iter().any(|(text, _)| text == "Colliders"));
-    for name in ["Overlays", "Grid", "Colliders", "Audio Zones", "Acoustics"] {
+    for name in [
+        "Overlays",
+        "Grid",
+        "Colliders",
+        "Audio Zones",
+        "Acoustics",
+        "Splines",
+    ] {
         let labels = h.labels(Vec::new(), scene_view::show);
         let (_, rect) = labels
             .iter()
@@ -4154,6 +4439,7 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
     assert!(h.state.scene_view.show_colliders);
     assert!(h.state.scene_view.show_audio_zones);
     assert!(h.state.scene_view.show_acoustics);
+    assert!(h.state.scene_view.hide_splines);
     let labels = h.labels(Vec::new(), scene_view::show);
     assert!(labels.iter().any(|(text, _)| text == "Acoustics"));
     assert!(!labels.iter().any(|(text, _)| text == "Foliage"));
@@ -4162,14 +4448,23 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
 #[test]
 fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     let mut harness = Harness::new();
-    let labels = harness.labels(Vec::new(), create_panel);
+    let labels = project_panel_frame(&mut harness, Vec::new());
+    let root = last_position_of(&labels, "Assets");
+    for event in [
+        Event::PointerMoved(root),
+        button(root, PointerButton::Secondary, true),
+        button(root, PointerButton::Secondary, false),
+    ] {
+        project_panel_frame(&mut harness, vec![event]);
+    }
+    let labels = harness.labels(Vec::new(), project_panel::show);
     let button = labels
         .iter()
         .find(|(text, _)| text == "Create")
         .map(|(_, rect)| rect.center())
         .expect("кнопка Create в шапке");
-    harness.click(button, create_panel);
-    let labels = harness.labels(Vec::new(), create_panel);
+    harness.click(button, project_panel::show);
+    let labels = harness.labels(Vec::new(), project_panel::show);
     let count = |name: &str| labels.iter().filter(|(text, _)| text == name).count();
     assert_eq!(count("Create"), 1, "{labels:?}");
     assert_eq!(count("Material"), 1, "{labels:?}");
@@ -4688,7 +4983,10 @@ fn deleting_a_referenced_file_lists_unsaved_references_and_rename_without_update
     .unwrap();
     scene
         .create_object(
-            &NewObject::Mesh(VirtualPath::parse("/models/a.fbx").unwrap(), [0.0; 3]),
+            &NewObject::Mesh(
+                VirtualPath::parse("/models/a.fbx").unwrap(),
+                [0.0; 3].into(),
+            ),
             None,
         )
         .unwrap();
@@ -4886,7 +5184,7 @@ fn scene_press_routes_same_frame_wasd_away_from_a_number_edit() {
     let mut frames = |h: &mut Harness, events: Vec<Event>| {
         let raw = h.input(events);
         let state = &mut h.state;
-        let mut camera_before = state.camera.target;
+        let mut camera_before = target(&state.camera);
         let mut output = h.ctx.run_ui(raw, |ui| {
             state.scene_view.visible = true;
             state.scene_view.rect = Some(scene_rect);
@@ -4904,7 +5202,7 @@ fn scene_press_routes_same_frame_wasd_away_from_a_number_edit() {
             if state.scene_camera_flying && ui.input(|i| i.key_down(egui::Key::W)) {
                 state.camera.fly(0.25, 0.0, 0.0);
             }
-            camera_before = state.camera.target - camera_before;
+            camera_before = target(&state.camera) - camera_before;
         });
         output.textures_delta.clear();
         (
@@ -5012,15 +5310,15 @@ fn object_inspector_edits_one_shared_asset_without_per_object_copies() {
     let model = VirtualPath::parse("model.fbx").unwrap();
     let first = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3].into()), None)
         .unwrap();
     let second = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3].into()), None)
         .unwrap();
     let third = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     for (id, path) in [
         (&first, &shared),
@@ -5144,11 +5442,14 @@ fn setup_project_scene_drag() -> (ProjectFixture, Harness, String, String) {
     let path = VirtualPath::parse("/cube.fbx").unwrap();
     let a = h
         .scene_mut()
-        .create_object(&NewObject::Mesh(path.clone(), [-2.4, 0.0, 0.0]), None)
+        .create_object(
+            &NewObject::Mesh(path.clone(), [-2.4, 0.0, 0.0].into()),
+            None,
+        )
         .unwrap();
     let b = h
         .scene_mut()
-        .create_object(&NewObject::Mesh(path, [2.4, 0.0, 0.0]), None)
+        .create_object(&NewObject::Mesh(path, [2.4, 0.0, 0.0].into()), None)
         .unwrap();
     let scene_path = "main.rvescene";
     let file = fixture.0.join("Assets").join(scene_path);
@@ -5228,7 +5529,7 @@ fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it(
     let at = project_scene_panel(&h, Vec3::new(-2.3, 0.21, 0.0));
     start_project_drag(&mut h, "cube.fbx", at);
     let preview = h.state.placement_preview.clone().unwrap();
-    assert_eq!(preview.position, [-2.0, 0.0, 1.0]);
+    assert_eq!(preview.position, WorldPoint::from_meters([-2.0, 0.0, 1.0]));
     assert!(h.state.scene_material_drag.is_none());
     assert_eq!(h.scene().revision(), revision);
     assert_eq!(h.scene().selection(), Some(a.as_str()));
@@ -5245,10 +5546,40 @@ fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it(
     let id = h.scene().selection().unwrap();
     assert_eq!(
         h.scene().object(id).unwrap().transform.position,
-        preview.position
+        crate::viewport::placement::scene_position(preview.position)
     );
     assert!(h.scene_mut().undo());
     assert_eq!(h.scene().document().objects.len(), count);
+}
+
+#[test]
+fn tree_generator_protects_edits_and_clears_the_previous_preview() {
+    let fixture = ProjectFixture::new("");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.project_dialog = Some(project_panel::ProjectDialog::NewTree {
+        folder: String::new(),
+        name: "Oak".into(),
+    });
+    let input = h.input(vec![key(egui::Key::Enter)]);
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    assert!(fixture.0.join("Assets/Oak.rvetree").is_file());
+    assert!(h.state.tree_editor_requested);
+    h.panel(Vec::new(), super::tree_editor::show);
+    fixture.write_asset("Bush.rvetree", "version = 1");
+    h.state.tree_document.as_mut().unwrap().tree.style = engine_tree::TreeStyle::Ps1;
+    crate::tree_edit::open(&mut h.state, "Bush.rvetree");
+    assert_eq!(h.state.tree_pending_path.as_deref(), Some("Bush.rvetree"));
+    assert_eq!(h.state.tree_document.as_ref().unwrap().path, "Oak.rvetree");
+    h.state.tree_pending_path = None;
+    crate::tree_edit::save(&mut h.state).unwrap();
+    h.state.tree_preview.error = Some("old preview".into());
+    crate::tree_edit::open(&mut h.state, "Bush.rvetree");
+    assert_eq!(h.state.tree_document.as_ref().unwrap().path, "Bush.rvetree");
+    assert!(h.state.tree_preview.error.is_none());
 }
 
 #[test]
@@ -5485,7 +5816,9 @@ fn foliage_types_add_remove_use_history() {
 #[test]
 fn terrain_mouse_stroke_is_one_undo_record() {
     let mut h = terrain_brush_harness();
-    h.state.camera.focus(Vec3::new(128.0, 0.0, 128.0), 30.0);
+    h.state
+        .camera
+        .focus(WorldPoint::from_meters([128.0, 0.0, 128.0]), 30.0);
     h.state.terrain_tools.tool = 2;
     h.panel(Vec::new(), scene_view::show);
     let before = h
@@ -5592,6 +5925,38 @@ fn scene_wind_inspector_add_drag_remove_undo_redo() {
 }
 
 #[test]
+fn scene_navigation_inspector_adds_removes_and_rejects_invalid_settings() {
+    let mut h = Harness::new();
+    h.scene_mut().select(None);
+    let button = |h: &mut Harness, name: &str| {
+        h.labels(Vec::new(), inspector::show)
+            .iter()
+            .find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .1
+            .center()
+    };
+    let add = button(&mut h, "Add Navigation");
+    h.click(add, inspector::show);
+    assert_eq!(h.scene().document().navigation, Some(Default::default()));
+    button(&mut h, "Bake Navigation");
+
+    let invalid = engine_scene::SceneNavigation {
+        layer_mask: 0,
+        ..Default::default()
+    };
+    let revision = h.scene().revision();
+    assert!(h.scene_mut().set_navigation(Some(invalid), None).is_err());
+    assert_eq!(h.scene().revision(), revision);
+
+    let remove = button(&mut h, "Remove Navigation");
+    h.click(remove, inspector::show);
+    assert_eq!(h.scene().document().navigation, None);
+    assert!(h.scene_mut().undo());
+    assert_eq!(h.scene().document().navigation, Some(Default::default()));
+}
+
+#[test]
 fn invalid_scene_wind_does_not_change_history() {
     let mut h = Harness::new();
     let revision = h.scene().revision();
@@ -5673,8 +6038,10 @@ fn foliage_manifest_edits_validate_rebuild_and_group_history() {
     h.scene_mut()
         .set_terrain_manifest_by_path(path, desc.clone(), None)
         .unwrap();
+    desc.foliage_types[0].billboard_distance = 40.0;
     asset_inspector::set_foliage_kind(&mut desc.foliage_types[0], None);
     assert!(desc.foliage_types[0].model.is_none());
+    assert_eq!(desc.foliage_types[0].billboard_distance, 0.0);
     assert!(desc.foliage_types[0].materials.is_empty());
     h.scene_mut()
         .set_terrain_manifest_by_path(path, desc, None)
@@ -5763,4 +6130,720 @@ fn foliage_inspector_density_drag_is_one_undo_step() {
             .foliage_types
             .is_empty()
     );
+}
+
+#[test]
+fn terrain_generator_open_blocks_tools_and_escape_keeps_selection() {
+    let mut h = terrain_brush_harness();
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Generate…")
+        .unwrap()
+        .1
+        .center();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.scene_mut().begin_terrain_stroke(slot).unwrap();
+    h.state.terrain_tools.tool = 2;
+    h.click(at, scene_view::show);
+    assert!(!h.scene().terrain_stroke_active());
+    assert!(h.state.terrain_generate.session_open());
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    h.state.terrain_tools.tool = 1;
+    h.state.terrain_chunk_editing = true;
+    h.panel(Vec::new(), scene_view::show);
+    assert!(!h.state.terrain_chunk_editing);
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert!(!h.state.terrain_generate.session_open());
+    assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+    h.state.terrain_tools.tool = 2;
+    h.panel(Vec::new(), scene_view::show);
+    assert_eq!(h.state.terrain_tools.tool, 2);
+    assert!(h.scene().selection().is_some());
+}
+#[test]
+fn terrain_generator_window_preview_cancel() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    assert!(
+        !h.labels(Vec::new(), panel)
+            .iter()
+            .any(|(t, _)| t == "Terrain Generator")
+    );
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(t, _)| t == "Terrain Generator"));
+    assert!(labels.iter().any(|(t, _)| t == "Grid"));
+    for label in ["Generate All", "Apply Layers", "Apply Foliage"] {
+        assert!(labels.iter().any(|(text, _)| text == label));
+    }
+    let footer = labels
+        .iter()
+        .find(|(text, _)| text == "Generate All")
+        .unwrap()
+        .1;
+    h.panel(
+        vec![
+            Event::PointerMoved(pos2(450.0, 400.0)),
+            Event::MouseWheel {
+                phase: egui::TouchPhase::Move,
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2000.0),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        panel,
+    );
+    for _ in 0..10 {
+        h.panel(Vec::new(), panel);
+    }
+    let labels = h.labels(Vec::new(), panel);
+    assert_eq!(
+        labels
+            .iter()
+            .find(|(text, _)| text == "Generate All")
+            .unwrap()
+            .1,
+        footer
+    );
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Cancel")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    assert!(!h.state.terrain_generate.session_open());
+    assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+}
+
+#[test]
+fn terrain_generator_retry_preserves_document_and_allows_publication() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let entry = h.scene_mut().terrains_mut().iter_mut().next().unwrap();
+    let slot = entry.slot();
+    assert!(
+        entry
+            .sync_render::<(), _>(None, |_| Err("GPU upload failed"))
+            .is_err()
+    );
+    let original = entry.terrain().clone();
+    let revision = h.scene().revision();
+    let dirty = h.scene().is_dirty();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(text, _)| text == "GPU upload failed"));
+    let at = labels
+        .iter()
+        .find(|(text, _)| text == "Retry")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    let entry = h.scene_mut().terrains_mut().iter_mut().next().unwrap();
+    assert!(entry.render_error().is_none());
+    entry
+        .sync_render::<(), &str>(None, |_| {
+            Ok(crate::terrain_edit::TerrainPublication::Published {
+                resource: (),
+                complete: true,
+            })
+        })
+        .unwrap();
+    assert!(!entry.manifest_render_dirty());
+    assert_eq!(entry.terrain(), &original);
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().is_dirty(), dirty);
+}
+
+#[test]
+fn terrain_modal_blocks_undo_redo_save_delete_and_scene_edits() {
+    let mut h = terrain_brush_harness();
+    let revision = h.scene().revision();
+    let selection = h.scene().selection().map(str::to_owned);
+    h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+    for (key, modifiers) in [
+        (egui::Key::Z, Modifiers::COMMAND),
+        (egui::Key::Y, Modifiers::COMMAND),
+        (egui::Key::S, Modifiers::COMMAND),
+        (egui::Key::Delete, Modifiers::NONE),
+        (egui::Key::D, Modifiers::COMMAND),
+    ] {
+        h.press(key, modifiers);
+    }
+    assert!(h.state.actions.is_empty());
+    assert!(
+        h.state
+            .edit_scene(|scene| scene.create_object(&NewObject::Empty, None))
+            .is_none()
+    );
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().selection(), selection.as_deref());
+}
+
+#[test]
+fn terrain_confirmation_starts_only_on_confirm() {
+    fn settings_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    fn confirm_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::modal(ui.ctx(), state);
+    }
+    for confirm in [false, true] {
+        let mut h = terrain_brush_harness();
+        let _project = TemporaryAudioProject::with_events(&mut h, &[]);
+        let slot = h
+            .scene()
+            .terrain_for_object(h.scene().selection().unwrap())
+            .unwrap()
+            .slot();
+        h.state.terrain_generate.open(slot);
+        h.panel(Vec::new(), settings_panel);
+        let revision = h.scene().revision();
+        let dirty = h.scene().is_dirty();
+        h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+        h.panel(Vec::new(), confirm_panel);
+        let labels = h.labels(Vec::new(), confirm_panel);
+        let generate = labels
+            .iter()
+            .find(|(text, _)| text == "Generate")
+            .unwrap()
+            .1;
+        let cancel = labels.iter().find(|(text, _)| text == "Cancel").unwrap().1;
+        assert_eq!(generate.center().y, cancel.center().y);
+        assert!(generate.right() <= cancel.left());
+        let label = if confirm { "Generate" } else { "Cancel" };
+        let at = labels
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap()
+            .1
+            .center();
+        h.click(at, confirm_panel);
+        assert!(h.state.terrain_generate.confirmation.is_none());
+        assert_eq!(h.state.terrain_generate.is_running(), confirm);
+        assert_eq!(h.state.terrain_generate.modal_slot, confirm.then_some(slot));
+        assert_eq!(h.scene().revision(), revision);
+        assert_eq!(h.scene().is_dirty(), dirty);
+        assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+        assert!(h.state.terrain_generate.window_settings.is_some());
+        h.state.terrain_generate.close();
+    }
+}
+
+#[test]
+fn terrain_confirmation_escape_cancels_without_starting() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::modal(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let _project = TemporaryAudioProject::with_events(&mut h, &[]);
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.state.terrain_generate.open(slot);
+    h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+    h.panel(Vec::new(), panel);
+    h.panel(vec![key(egui::Key::Escape)], panel);
+    assert!(h.state.terrain_generate.confirmation.is_none());
+    assert!(!h.state.terrain_generate.is_running());
+    assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+}
+
+#[test]
+fn terrain_generator_open_is_clean_and_seed_drag_and_preset_undo_once() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let entry = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap();
+    let slot = entry.slot();
+    let before = entry.generator().clone();
+    let dirty = h.scene().is_dirty();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert_eq!(h.scene().is_dirty(), dirty);
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+    let seed = labels.iter().find(|(t, _)| t == "Seed").unwrap().1;
+    let value = labels
+        .iter()
+        .find(|(t, r)| t == "0" && (r.center().y - seed.center().y).abs() < 3.0)
+        .unwrap()
+        .1
+        .center();
+    h.drag(
+        value,
+        value + vec2(35.0, 0.0),
+        PointerButton::Primary,
+        panel,
+    );
+    assert_ne!(
+        h.scene()
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .generator()
+            .settings()
+            .unwrap()
+            .seed,
+        0
+    );
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Hills")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    assert!(
+        matches!(h.scene().terrains().by_slot(slot).unwrap().generator().settings().unwrap().base,engine_terrain_gen::BaseSettings::Noise(n) if n.amplitude==60.0)
+    );
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+}
+
+#[test]
+fn terrain_generator_invalid_source_is_read_only() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let fixture = TemporaryAudioProject::with_events(
+        &mut h,
+        &[(
+            "Terrain.rveterraingen",
+            "[grid]\nsize=[64,64]\norigin=[0,0]",
+        )],
+    );
+    let root = h
+        .state
+        .project
+        .as_ref()
+        .unwrap()
+        .assets_dir
+        .root()
+        .to_owned();
+    h.scene_mut().reload_terrain_generators(
+        &crate::asset_watch::AssetChanges {
+            rescan: true,
+            ..Default::default()
+        },
+        &root,
+    );
+    let entry = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap();
+    let slot = entry.slot();
+    let before = entry.generator().clone();
+    assert!(matches!(
+        before,
+        crate::terrain_edit::GeneratorState::Invalid(_)
+    ));
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(t, _)| t.contains("read-only")));
+    assert!(!labels.iter().any(|(t, _)| t == "Randomize" || t == "Hills"));
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Terrain.rveterraingen")).unwrap(),
+        "[grid]\nsize=[64,64]\norigin=[0,0]"
+    );
+    drop(fixture);
+}
+
+/// Scrolls the panel until the label is visible and returns its center.
+fn scroll_to(h: &mut Harness, label: &str, panel: Panel) -> Pos2 {
+    for _ in 0..60 {
+        let labels = h.labels(Vec::new(), panel);
+        let footer = labels.iter().find(|(text, _)| text == "Preview");
+        let bottom = footer.map_or(SCREEN.bottom(), |(_, rect)| rect.top() - 20.0);
+        if let Some((_, rect)) = labels
+            .iter()
+            .find(|(text, rect)| text == label && rect.top() > 40.0 && rect.bottom() < bottom)
+        {
+            return rect.center();
+        }
+        h.panel(
+            vec![
+                Event::PointerMoved(pos2(450.0, 200.0)),
+                Event::MouseWheel {
+                    phase: egui::TouchPhase::Move,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -60.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            panel,
+        );
+        // Smooth scrolling ends before positions are used.
+        for _ in 0..10 {
+            h.panel(Vec::new(), panel);
+        }
+    }
+    panic!("{label} is not shown");
+}
+
+#[test]
+fn terrain_generator_edits_geo_settings_with_one_undo_each() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let settings = |h: &Harness| {
+        let entry = h.scene().terrains().by_path("Terrain.rveterrain").unwrap();
+        entry.generator().settings().unwrap()
+    };
+    let mut h = terrain_brush_harness();
+    let before = engine_terrain_gen::GeneratorSettings::from_toml(
+        "[geo]\npath='map.rvegeo'\n[[layers]]\nlayer=0",
+    )
+    .unwrap();
+    h.scene_mut()
+        .set_terrain_generator_by_path(
+            "Terrain.rveterrain",
+            crate::terrain_edit::GeneratorState::Loaded(before.clone()),
+            None,
+        )
+        .unwrap();
+    let slot = h
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap()
+        .slot();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let value = |h: &mut Harness, label: &str| {
+        let row = scroll_to(h, label, panel);
+        let labels = h.labels(Vec::new(), panel);
+        let row = labels
+            .iter()
+            .filter(|(_, rect)| (rect.center().y - row.y).abs() < 4.0 && rect.left() > row.x)
+            .min_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        row.unwrap().1.center()
+    };
+
+    let at = value(&mut h, "Height scale");
+    h.drag(at, at + vec2(35.0, 0.0), PointerButton::Primary, panel);
+    let changed = settings(&h).geo.unwrap();
+    assert!(changed.height_scale.unwrap() > 1.0 && changed.scale == 1.0);
+    let at = scroll_to(&mut h, "Follow Scale", panel);
+    h.click(at, panel);
+    assert_eq!(settings(&h), before);
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h).geo.unwrap(), changed);
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h), before);
+
+    let at = value(&mut h, "Roadside reach (m)");
+    h.drag(at, at - vec2(20.0, 0.0), PointerButton::Primary, panel);
+    assert!(settings(&h).geo.unwrap().roads.reach < 48.0);
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h), before);
+
+    let at = scroll_to(&mut h, "Except: nothing", panel);
+    h.click(at, panel);
+    for _ in 0..10 {
+        h.panel(Vec::new(), panel);
+    }
+    for class in ["Water", "Forest"] {
+        let at = scroll_to(&mut h, class, panel);
+        h.click(at, panel);
+    }
+    use engine_terrain_gen::GeoClass;
+    let rule = settings(&h).layers.remove(0);
+    assert_eq!(rule.exclude_areas, [GeoClass::Forest, GeoClass::Water]);
+    assert!(rule.areas.is_empty());
+    let labels = h.labels(Vec::new(), panel);
+    for label in [
+        "Except: Forest, Water",
+        "Inside: everywhere",
+        "Area falloff (m)",
+    ] {
+        assert!(labels.iter().any(|(text, _)| text == label), "{label}");
+    }
+    assert!(h.scene_mut().undo());
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h), before);
+}
+
+#[test]
+fn terrain_import_window_asks_before_overwriting_and_reports_the_result() {
+    use crate::terrain_geo_import::{Form, fixtures};
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_geo_import::show(ui.ctx(), state);
+    }
+    fn generator(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    fn click(h: &mut Harness, label: &str) {
+        let labels = h.labels(Vec::new(), panel);
+        let at = labels.iter().find(|(text, _)| text == label).unwrap().1;
+        h.click(at.center(), panel);
+    }
+    let mut h = terrain_brush_harness();
+    let project = TemporaryAudioProject::with_events(&mut h, &[("map.rvegeo", "old")]);
+    let sources = ["a.tif", "map.osm"].map(|name| project.0.join(name));
+    std::fs::write(&sources[0], fixtures::geotiff()).unwrap();
+    std::fs::write(&sources[1], fixtures::OSM).unwrap();
+    let slot = h
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap()
+        .slot();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), generator);
+    let at = scroll_to(&mut h, "Import…", generator);
+    h.click(at, generator);
+    let form: &mut Form = h.state.terrain_geo_import.form.as_mut().unwrap();
+    form.heights.push(sources[0].clone());
+    form.osm = Some(sources[1].clone());
+    form.center = fixtures::CENTER;
+    form.output = "map.rvegeo".into();
+    // Opening the window again keeps its contents.
+    h.click(at, generator);
+    let form = h.state.terrain_geo_import.form.as_ref().unwrap();
+    assert_eq!(form.heights.len(), 1);
+
+    h.panel(Vec::new(), panel);
+    click(&mut h, "Import");
+    assert!(!h.state.terrain_geo_import.is_running());
+    let file = h
+        .state
+        .project
+        .as_ref()
+        .unwrap()
+        .assets_dir
+        .root()
+        .join("map.rvegeo");
+    let labels = h.labels(Vec::new(), panel);
+    assert!(
+        labels
+            .iter()
+            .any(|(text, _)| text.contains("Undo does not restore"))
+    );
+    click(&mut h, "Keep File");
+    assert_eq!(std::fs::read(&file).unwrap(), b"old");
+    click(&mut h, "Import");
+    click(&mut h, "Overwrite");
+    assert!(h.state.terrain_geo_import.is_running());
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(text, _)| text == "Cancel"));
+    let state = &mut h.state;
+    state
+        .terrain_geo_import
+        .finish_for_tests(state.scene.as_mut(), false);
+    let labels = h.labels(Vec::new(), panel);
+    for label in [
+        "Imported map.rvegeo",
+        "Filled holes: 0.0%",
+        "Skipped objects: 0",
+        "Objects: Forest 1 · Road 1",
+        "© OpenStreetMap contributors",
+    ] {
+        assert!(
+            labels.iter().any(|(text, _)| text == label),
+            "{label}: {labels:?}"
+        );
+    }
+    assert!(h.scene_mut().undo());
+    let entry = h.scene().terrains().by_slot(slot).unwrap();
+    assert_eq!(
+        entry.generator(),
+        &crate::terrain_edit::GeneratorState::Missing
+    );
+
+    // Without its terrain an unused window closes.
+    h.state.terrain_geo_import.form = Some(Form::new(h.scene(), slot).unwrap());
+    h.state.scene = Some(EditorScene::new_untitled().unwrap());
+    h.panel(Vec::new(), panel);
+    assert!(h.state.terrain_geo_import.form.is_none());
+}
+
+#[test]
+fn terrain_generator_reports_missing_id_at_rule() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.scene_mut()
+        .set_terrain_generator_by_path(
+            "Terrain.rveterrain",
+            crate::terrain_edit::GeneratorState::Loaded(engine_terrain_gen::GeneratorSettings {
+                layers: vec![engine_terrain_gen::LayerRule {
+                    layer: 99,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let mut found = false;
+    for _ in 0..20 {
+        let labels = h.labels(Vec::new(), panel);
+        if labels.iter().any(|(text, _)| text == "Missing layer id 99") {
+            found = true;
+            break;
+        }
+        h.panel(
+            vec![
+                Event::PointerMoved(pos2(450.0, 400.0)),
+                Event::MouseWheel {
+                    phase: egui::TouchPhase::Move,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -100.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            panel,
+        );
+    }
+    assert!(found);
+}
+
+#[test]
+fn double_click_opens_assets_in_the_viewer_only_on_the_second_click() {
+    for name in [
+        "a.rveprefab",
+        "a.FBX",
+        "a.rvemat",
+        "a.rvetree",
+        "a.rveterrain",
+    ] {
+        let fixture = ProjectFixture::new("");
+        fixture.write_asset(name, "");
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let at = position_of(&project_panel_frame(&mut h, Vec::new()), name);
+        project_panel_frame(&mut h, vec![Event::PointerMoved(at)]);
+        for count in 0..2 {
+            for down in [true, false] {
+                project_panel_frame(&mut h, vec![button(at, PointerButton::Primary, down)]);
+            }
+            if count == 0 {
+                assert_eq!(h.state.inspected_asset.as_deref(), Some(name));
+                assert!(h.state.actions.is_empty());
+            }
+        }
+        assert_eq!(h.state.actions, [Action::OpenAsset(name.into())]);
+    }
+}
+
+#[test]
+fn asset_viewer_hierarchy_and_inspector_follow_child_selection() {
+    let mut h = Harness::new();
+    h.state.park_scene("robot.rveprefab".into());
+    h.state.scene = Some(
+        EditorScene::parse(
+            VirtualPath::parse("robot.rveprefab").unwrap(),
+            "[[objects]]\nid='robot'\n[[objects]]\nid='hand'\nname='Hand'\nparent='robot'\n",
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap(),
+    );
+    let labels = h.labels(vec![], asset_viewer::hierarchy);
+    assert!(!labels.iter().any(|(name, _)| name == "Camera"));
+    let at = labels
+        .iter()
+        .find(|(name, _)| name == "Hand")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, asset_viewer::hierarchy);
+    assert_eq!(h.scene().selection(), Some("hand"));
+    assert!(
+        h.labels(vec![], asset_viewer::inspector)
+            .iter()
+            .any(|(name, _)| name == "Hand")
+    );
+}
+
+#[test]
+fn asset_viewer_picks_mesh_parts_and_fits_all_children_of_an_empty_root() {
+    let mut h = Harness::new();
+    let fixture = ProjectFixture::new("");
+    open_asset_fixture(&mut h, &fixture);
+    h.state.park_scene("box.fbx".into());
+    h.state.scene = Some(
+        EditorScene::asset_preview(VirtualPath::parse("box.fbx").unwrap(), &fixture.0).unwrap(),
+    );
+    h.state.models.insert("box.fbx".into(), cube());
+    h.panel(vec![], asset_viewer::show);
+    asset_viewer::fit(&mut h.state);
+    let at = h.state.scene_view.rect.unwrap().center();
+    h.click(at, asset_viewer::show);
+    assert_eq!(
+        h.state.viewer.as_ref().unwrap().selection,
+        crate::asset_viewer::Selection::Mesh(0)
+    );
+    assert!(
+        h.labels(vec![], asset_viewer::inspector)
+            .iter()
+            .any(|(name, _)| name == "Triangles: 12")
+    );
+    let _ = h.state.restore_scene();
+    h.state.park_scene("tower.rveprefab".into());
+    h.state.scene = Some(
+        EditorScene::parse(
+            VirtualPath::parse("tower.rveprefab").unwrap(),
+            include_str!("../../../examples/demo-game/Assets/prefabs/tower.rveprefab"),
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap(),
+    );
+    h.state
+        .models
+        .insert("models/shared-cube.fbx".into(), cube());
+    h.panel(vec![], asset_viewer::show);
+    asset_viewer::fit(&mut h.state);
+    assert!((target(&h.state.camera).y - 1.05).abs() < 0.001);
 }

@@ -4,13 +4,18 @@
 
 use super::{event_messages, sources, world};
 use crate::host::ScriptHost;
-use crate::{ScriptFrameTime, ScriptTime};
+use crate::{ScriptFrameTime, ScriptLibrary, ScriptTime};
 use engine_physics::{
     ModelGeometry, ModelMesh, PhysicsSceneDesc, PhysicsSceneSync, Pose, QueryFilter,
     QueryOverrides, Shape, ShapeCache, StepDriver,
 };
 use engine_scene::{LocalTransform, ObjectEdit, ObjectHandle, World};
 use glam::{Quat, Vec3};
+
+mod far;
+mod joints;
+mod precise;
+mod ribbons;
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -29,12 +34,33 @@ impl Loop {
     }
 
     fn with_models(scene: &str, scripts: &[(&str, &str)], models: &[ModelGeometry]) -> Self {
-        let world = world(scene);
+        Self::build(scene, scripts, models, None)
+    }
+
+    fn build(
+        scene: &str,
+        scripts: &[(&str, &str)],
+        models: &[ModelGeometry],
+        library: Option<&ScriptLibrary>,
+    ) -> Self {
+        Self::prepare(scene, scripts, models, library, |_| {})
+    }
+
+    /// `prepare` меняет мир до построения физики.
+    fn prepare(
+        scene: &str,
+        scripts: &[(&str, &str)],
+        models: &[ModelGeometry],
+        library: Option<&ScriptLibrary>,
+        prepare: impl FnOnce(&mut World),
+    ) -> Self {
+        let mut world = world(scene);
+        prepare(&mut world);
         let desc = PhysicsSceneDesc::from_world(&world, models, Vec3::new(0.0, -9.81, 0.0), 60, 8)
             .unwrap();
         let (driver, bindings) = desc.build().unwrap();
         let sync = PhysicsSceneSync::new(&world, bindings).unwrap();
-        let mut host = ScriptHost::load(&world, "scene", &sources(scripts), None).unwrap();
+        let mut host = ScriptHost::load(&world, "scene", &sources(scripts), library).unwrap();
         host.set_physics_snapshot(driver.world().query_snapshot().unwrap(), sync.bindings());
         Self {
             world,
@@ -56,10 +82,16 @@ impl Loop {
         let messages = event_messages(&mut self.host);
         let mut commands = self.host.drain_physics_commands();
         commands.extend(self.sync.sync_world_commands(&mut self.world).unwrap());
-        let result = self.driver.advance_step(DT, commands).unwrap();
+        let joints = self.sync.sync_joints(&self.world, false);
+        let result = self
+            .driver
+            .advance_step_with_changes(DT, joints, commands)
+            .unwrap();
         self.sync
             .apply_physics_poses(&mut self.world, &result.poses)
             .unwrap();
+        self.sync
+            .apply_joint_breaks(&mut self.world, &result.events);
         self.host.set_physics_snapshot(
             self.driver.world().query_snapshot().unwrap(),
             self.sync.bindings(),
@@ -432,7 +464,9 @@ function Script:on_update()
   assert(crate:set_collider({shape="sphere", radius=0.75, trigger=true}))
   local collider = crate:get_collider()
   rve.log("shape " .. collider.shape .. " " .. tostring(collider.trigger))
+  assert(crate:set_rigid_body({ccd="on"}))
   assert(crate:set_rigid_body({kind="kinematic", mass=3.0}))
+  assert(crate:get_rigid_body().ccd=="on")
   rve.log("kind " .. crate:get_rigid_body().kind)
 end
 return Script
@@ -1292,4 +1326,59 @@ return Script
         !probe(1 << 2, 0.4),
         "the sphere written while inactive replaces the box"
     );
+}
+
+/// Прежний API скриптов видит `f32`, но не затирает точные координаты неизменённых осей.
+#[test]
+fn script_writes_keep_precise_axes_they_do_not_change() {
+    const SCENE: &str = r#"
+[[assets]]
+path = "/far.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "far"
+[objects.transform]
+position_parts = { sector = [9766, 0, 0], offset = [-383.99, 1.0, 0.0] }
+[[objects.lite_scripts]]
+path = "/far.lua"
+"#;
+    let meters = |x: f64, y: f64| engine_scene::WorldPosition::from_meters([x, y, 0.0]);
+    let run = |body: &str| {
+        let script = format!(
+            "local Script = {{}}\nfunction Script:on_update()\n{body}\nend\nreturn Script\n"
+        );
+        let mut scene = Loop::new(SCENE, &[("far.lua", script.as_str())]);
+        scene.step();
+        let far = scene.handle("far");
+        (
+            scene.world.exact_local_position(far),
+            *scene.world.local_transform(far).unwrap(),
+        )
+    };
+    // Замена только Y и только поворота.
+    let (position, _) =
+        run("local p = self.transform.position\nself.transform.position = {x=p.x, y=-3, z=p.z}");
+    assert_eq!(position, meters(10_000_000.01, -3.0));
+    let (position, transform) = run("self.transform.rotation = {x=0, y=30, z=0}");
+    assert_eq!(position, meters(10_000_000.01, 1.0));
+    assert_eq!(transform.rotation_deg.y, 30.0);
+    // Вторая отложенная запись сравнивается с первой, а не с миром: дробь не возвращается.
+    let (position, _) = run(
+        "local far = rve.find('far')\nlocal t = far:get_transform()\nlocal p = t.position\nt.position = {x=5, y=p.y, z=p.z}\nassert(far:set_transform(t))\nt.position = p\nassert(far:set_transform(t))",
+    );
+    assert_eq!(position, meters(10_000_000.0, 1.0));
+    // Ошибка вызова отбрасывает отложенную позу целиком.
+    let (position, _) = run("self.transform.position = {x=5, y=6, z=7}\nerror('rollback')");
+    assert_eq!(position, meters(10_000_000.01, 1.0));
+    // Мировая запись прочитанного значения ничего не меняет, замена Y сохраняет X.
+    let (position, _) = run(
+        "local far = rve.find('far')\nassert(far:set_world_position(far:get_world_position()))",
+    );
+    assert_eq!(position, meters(10_000_000.01, 1.0));
+    let (position, _) = run(
+        "local far = rve.find('far')\nlocal p = far:get_world_position()\nassert(far:set_world_position({x=p.x, y=9, z=p.z}))",
+    );
+    assert_eq!(position, meters(10_000_000.01, 9.0));
 }

@@ -6,7 +6,51 @@ A `.rveterrain` TOML manifest describes a grid of binary `.rvetchunk` files. The
 
 Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so neighbors share a boundary. Match heights and layer weights along that edge. A cell's surface consists of two triangles split from (0,0) to (1,1). Height sampling interpolates within the triangle containing the sample. Missing chunks leave gaps.
 
+For read-only surface queries in world space, see [Lua](../scripting/lua/terrain.md) and [Rust](../scripting/rust/terrain.md).
+
+### Layer and grass textures
+
+The largest width and largest height across all layer maps determine the shared array dimensions. The builder uses bilinear resampling, normalizes normals and reads the red channel for blend height. Albedo variation uses the mean linear color measured before compression. Missing normal and height maps use neutral values. A missing height map keeps height blending disabled for that layer.
+
+Each rendered terrain has a 512 MiB budget for its three layer arrays combined. The budget includes repeated layers, neutral defaults and every mip at the shared dimensions. Original textures in the editor, loose projects and older archives use RGBA8 for albedo and normals and R8 for blend height. Eight complete 2048×2048 layers fit in about 384 MiB. If the original arrays exceed the budget or the editor reports a GPU size limit, reduce the largest source dimensions or the layer count. Check both axes because different images can supply the largest width and height.
+
+The headless server validates each distinct layer PNG once per scene and keeps its dimensions. It loads the full terrain for physics and scripts without building render arrays, so the array budget does not apply. Individual PNG decode limits still apply.
+
+[Player archives](../build/archives.md#terrain-data) store albedo and grass cards as BC7 sRGB with linear alpha, blend heights as BC4 and tangent normals as BC5 XY. The shader reconstructs positive Z before rotation. A negative Z after resampling keeps the whole terrain normal array on the original RGBA path. Every compressed texture includes mips down to 1×1. Terrain geometry, elevation, weights, foliage placement, far data and mesh billboards are unchanged.
+
+### Chunk streaming
+
+The player and separate-process Play load full chunks around the active camera. At greater distances the surface uses a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor, embedded Play and dedicated server keep the whole terrain loaded.
+
+The default radius is the larger of eight times the resolved `lod_base_distance` and the longest `max_distance` among drawable foliage types. On a one-metre grid with default LOD settings and 300 m foliage, the radius is 480 m. A tree visible for 2 km can therefore increase memory use substantially. To limit the radius, enable **Custom Stream Distance** in the Terrain Inspector and set **Stream Distance** (initially 500 m, minimum 1 m in the Inspector). Foliage beyond the loaded chunks disappears even when its own draw distance is greater.
+
+Distance is measured horizontally to the nearest point on each chunk. Loading adds half a chunk width to the radius. Unloading requires another full width beyond that. Objects sharing a manifest use the largest radius and combine their regions. If additional instances exceed the available full slots, the closest chunks win and the player logs a warning. [Terrain collision](../physics/terrain-collision.md) also follows moving bodies independently of the camera.
+
 ## Reference
+
+### Derived far data
+
+For `Assets/terrain/hill.rveterrain`, Save writes `Assets/terrain/hill.chunks/far.rvetfar` (version 1). You may omit this derived file from source control. The loose player rebuilds it in memory if it is absent, unreadable, incompatible with the grid or chunk list, or any chunk file length differs. Save the terrain again to avoid this startup cost. Every listed chunk file must exist. An invalid or missing far file in a game archive fails scene loading (startup exit code 2).
+
+If a chunk changes without changing its file length, the player detects the content mismatch when it loads that chunk. It logs the path, keeps the distant surface and leaves collision pending. Reopen the project in the editor and save it, even if you made no edits. The editor compares the decoded chunks with the stored content hashes and replaces stale far data on Save. Rebuild packaged games. A failed read during streaming also leaves the chunk pending until scene reload.
+
+All multi-byte fields are little-endian. A 26-byte header stores ASCII `RVTF`, version 1 (`u16`), `cell_size` and `height_step` (two `f64` values matching the manifest), and the record count (`u32`, at most 1,024). One Zstandard frame contains records sorted by X then Z with no duplicate coordinates. Each record contains these fields in order.
+
+| Field | Storage | Meaning |
+|---|---|---|
+| Coordinates | 2 × `i32` | Chunk X and Z |
+| Height range and base | 3 × `i32` | Full minimum, full maximum and encoding base in height quanta |
+| Palette | 8 × `u8` | Layer IDs, with 255 for unused slots |
+| Content hash | 32 bytes | BLAKE3 of X, Z, base and the uncompressed chunk payload |
+| Heights hash | 32 bytes | BLAKE3 of ASCII `RVE terrain chunk heights v1`, one zero byte and all 257 × 257 absolute heights as `i32` quanta |
+| File length | `u64` | Size of the complete source chunk file in bytes |
+| Heights | 65 × 65 × `u16` | Every fourth vertex, relative to the base |
+| Normals | 65 × 65 × 2 × `i8` | X and Z components sampled from the full surface |
+| Weights | 65 × 65 × 8 × `u8` | Palette weights summing to 255 per vertex |
+
+### Generator settings
+
+The optional sibling `.rveterraingen` contains editor-only [generator settings](../editor/terrain-generation.md#settings-file), not runtime terrain data. The settings can use a `.rvegeo` [real-world area](../editor/real-world-terrain.md). Move it with the manifest and chunk folder through Project. Builds pack saved terrain chunks, not generator settings, `.rvegeo` areas or heightmaps used only for generation.
 
 ### Manifest
 
@@ -47,12 +91,13 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 | `max_distance` | number | card/unset: 80, mesh: 300 | Finite 1-2000 metres |
 | `fade_distance` | number | 10% of max_distance | Finite 0-max_distance metres |
 | `casts_shadow` | bool | card/unset: false, mesh: true | Shadow participation |
-| `wind_bend` | number | card/unset: 1, mesh: 0.3 | Finite 0-4; dimensionless wind response (see below) |
+| `wind_bend` | number | card/unset: 1, mesh: 0.3 | Finite 0-4; dimensionless wind response (see below). No effect on `.rvetree` models |
 | `texture` | path | required for card | Card only; PNG with sRGB color and alpha |
 | `alpha_cutoff` | number | 0.5 | Card only; finite 0-1 |
 | `width, height` | number | 1 | Card only; finite 0.01-20 metres |
-| `model` | path | required for mesh | Mesh only; FBX |
+| `model` | path | required for mesh | Mesh only; static `.fbx`, `.gltf`, `.glb` or `.rvetree` |
 | `materials` | path array | [] | Mesh only; .rvemat overrides per model part |
+| `billboard_distance` | number | `.rvetree`: 60, other models: 0 | Mesh only; finite 0–2000 metres. Farther instances are drawn as billboards (see below). 0 or a value of at least `max_distance` turns billboards off |
 
 Paths are validated as virtual paths without loading resources. Unknown fields, incompatible fields, missing required paths and invalid ranges reject the manifest with a type and field error. Default values are omitted when saving.
 
@@ -67,6 +112,10 @@ For example, a 1 m card with `wind_bend = 1` in steady 1 m/s wind has a
 0.25 m tip offset. A 0.6 m card with `wind_bend = 0.8` in steady 3 m/s wind
 has about 0.212 m tip offset; instance scale multiplies both height and offset.
 Zero wind or zero bend leaves foliage unchanged.
+
+A `.rvetree` model ignores `wind_bend`. It moves by its own [wind settings](../rendering/trees.md), like the same tree in a Mesh Renderer.
+
+With billboards, an instance farther from the camera than `billboard_distance` is drawn as two crossed vertical planes with pictures of the model from the front and from the side. The model and the billboard dissolve into each other over the next 10 m. The pictures are made while the terrain loads and are not stored on disk. `max_distance` and `fade_distance` apply to both forms. See [Trees in terrain foliage](../rendering/trees.md#trees-in-terrain-foliage) for appearance limits and performance advice.
 
 ### `[render]`
 
@@ -228,20 +277,50 @@ scale = [0.9, 1.4]
 wind_bend = 0.2
 ```
 
+### Forest palette
+
+Save as `Assets/terrain/forest.rveterrain`. Supply the PNG files and FBX, and create `Assets/trees/oak.rvetree` as described in [Tree models](../rendering/trees.md). Oaks are visible up to 1.5 km and become billboards after 80 m. The FBX rock has billboards turned on explicitly.
+
+```toml
+version = 2
+[[layers]]
+id = 0
+name = "Forest floor"
+albedo = "textures/forest-floor.png"
+[[foliage_types]]
+id = 0
+name = "Oak"
+kind = "mesh"
+model = "trees/oak.rvetree"
+density = 0.04
+scale = [0.8, 1.2]
+max_distance = 1500.0
+billboard_distance = 80.0
+[[foliage_types]]
+id = 1
+name = "Boulder"
+kind = "mesh"
+model = "models/boulder.fbx"
+density = 0.01
+max_distance = 800.0
+billboard_distance = 150.0
+wind_bend = 0.0
+```
+
 ## Pitfalls
 
-Wind displacement is limited to half the scaled card or mesh bounding-box height. Increasing `wind_bend` approaches that limit; it does not increase the height or move the base.
+Wind displacement is limited to half the scaled card or model bounding-box height. Increasing `wind_bend` approaches that limit; it does not increase the height or move the base.
 
-The player skips an individual foliage type if its PNG, FBX, or material cannot be loaded. Skinned models, Blend materials, and custom surface shaders are unsupported for foliage. One warning identifies the terrain resource and type; other types and the terrain surface remain available.
+The player skips an individual foliage type if its PNG, FBX, glTF, `.rvetree`, or material cannot be loaded. Skinned models, Blend materials, and custom surface shaders are unsupported for foliage. One warning identifies the terrain resource and type; other types and the terrain surface remain available.
 
 
 The builder validates foliage `texture`, `model` and `materials` dependencies and packages them with the terrain, including textures referenced by models and materials. Missing or invalid dependencies fail the build with exit code 2.
 
-Format version remains 2. Older SDKs reject new fields because unknown fields are forbidden. Files with only foliage id and name remain readable with unchanged output. Types without kind are not rendered.
+Format version remains 2. Older SDKs reject new fields because unknown fields are forbidden. Files with only foliage id and name remain readable with unchanged output. Types without kind are not rendered. Manifests written before `billboard_distance` existed read without changes and keep drawing FBX models at every distance. An older SDK rejects `billboard_distance` and does not support `.rvetree` foliage models.
 
 
 Terrain cannot be parented, placed inside a prefab or retained with `keep_on_load`. Translation is allowed. Rotation must stay zero and scale must stay one. Listing a coordinate requires its corresponding binary file.
 
 ## See also
 
-[Components](components.md) · [Assets](assets.md)
+[Tree models](../rendering/trees.md) · [Terrain tools](../editor/terrain-tools.md) · [Components](components.md) · [Assets](assets.md)

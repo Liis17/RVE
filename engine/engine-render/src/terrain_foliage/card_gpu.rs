@@ -150,6 +150,15 @@ impl Renderer {
             )
         }?;
         self.terrains.cards.layout = Some(layout);
+        self.build_cards(layout, false)
+    }
+    pub(crate) fn build_cards(
+        &mut self,
+        layout: vk::PipelineLayout,
+        mrt: bool,
+    ) -> Result<(), RenderError> {
+        let device = self.device()?.clone();
+        let mut created = Vec::new();
         let vertex = ShaderModule::new(
             &device,
             include_bytes!(concat!(env!("OUT_DIR"), "/foliage_card.vert.spv")),
@@ -165,13 +174,19 @@ impl Renderer {
                 "/foliage_card.shadow.local.vert.spv"
             )),
         )?;
+        let bindless = self.bindless.is_some();
         let fragment = ShaderModule::new(
             &device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/foliage_card.frag.spv")),
+            if mrt {
+                material_shader!("foliage_card.frag.ssr")
+            } else {
+                material_shader!("foliage_card.frag")
+            }
+            .select(bindless),
         )?;
         let depth = ShaderModule::new(
             &device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/foliage_card.depth.frag.spv")),
+            material_shader!("foliage_card.depth.frag").select(bindless),
         )?;
         let bindings = [vk::VertexInputBindingDescription::default()
             .stride(20)
@@ -210,6 +225,9 @@ impl Renderer {
             let (index, pass) = pass;
             let variant = select(pass, index == 2, false);
             let color = pass == Pass::Opaque;
+            if mrt && !color {
+                continue;
+            }
             let shadow = matches!(pass, Pass::Sun | Pass::Local);
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
@@ -238,7 +256,11 @@ impl Renderer {
                 .depth_write_enable(true)
                 .depth_compare_op(depth_compare(variant));
             let formats = if color {
-                vec![OFFSCREEN_FORMAT, VELOCITY_FORMAT]
+                if mrt {
+                    ssr::FORMATS.to_vec()
+                } else {
+                    vec![OFFSCREEN_FORMAT, VELOCITY_FORMAT]
+                }
             } else {
                 vec![]
             };
@@ -246,7 +268,7 @@ impl Renderer {
                 .iter()
                 .enumerate()
                 .map(|(i, _)| {
-                    vk::PipelineColorBlendAttachmentState::default().color_write_mask(if i == 0 {
+                    vk::PipelineColorBlendAttachmentState::default().color_write_mask(if i != 1 {
                         vk::ColorComponentFlags::RGBA
                     } else {
                         vk::ColorComponentFlags::R | vk::ColorComponentFlags::G
@@ -272,14 +294,24 @@ impl Renderer {
             // SAFETY: live shader modules, layouts and matching rendering formats.
             match unsafe { device.create_graphics_pipelines(self.pipeline_cache()?, &infos, None) }
             {
-                Ok(pipelines) => self.terrains.cards.pipelines.extend(pipelines),
+                Ok(pipelines) => created.extend(pipelines),
                 Err((pipelines, error)) => {
-                    for p in pipelines {
+                    for p in pipelines.into_iter().chain(created) {
                         unsafe { device.destroy_pipeline(p, None) };
                     }
                     return Err(error.into());
                 }
             }
+        }
+        if mrt {
+            self.ssr.variants.extend(
+                self.terrains.cards.pipelines[1..3]
+                    .iter()
+                    .copied()
+                    .zip(created),
+            );
+        } else {
+            self.terrains.cards.pipelines = created;
         }
         Ok(())
     }
@@ -316,11 +348,12 @@ impl CardSet {
         wind: super::Wind,
         time: f64,
         previous: crate::temporal_views::FoliageSnapshot,
+        origin: ViewOrigin,
     ) -> Result<(), RenderError> {
         let angle = wind.direction.to_radians();
         let old_angle = previous.wind.direction.to_radians();
-        let phase = super::wind::phase(wind, time);
-        let old_phase = super::wind::phase(previous.wind, previous.time);
+        let phase = super::wind::phase(wind, time, origin);
+        let old_phase = super::wind::phase(previous.wind, previous.time, origin);
         for ty in types {
             let data = [
                 angle.sin(),
@@ -346,10 +379,13 @@ impl CardSet {
             old_phase[0],
             old_phase[1],
             previous.wind.gust_frequency,
-            0.,
         ];
-        let bytes: Vec<u8> = old.into_iter().flat_map(f32::to_ne_bytes).collect();
         for ty in types {
+            let bytes: Vec<u8> = old
+                .into_iter()
+                .chain([ty.billboard_distance])
+                .flat_map(f32::to_ne_bytes)
+                .collect();
             self._types
                 .write_at(ty.id as usize * size_of::<card::TypeGpu>() + 64, &bytes)?;
         }
@@ -417,7 +453,7 @@ impl CardSet {
             (candidates, super::scatter::CANDIDATE_BYTES),
             (list, super::cull::ARENA_BYTES),
             (types.buffer, bytes.len()),
-            (ranges, super::cull::buffer_sizes(256)[3]),
+            (ranges, super::cull::RANGE_COUNT * 16),
         ]
         .into_iter()
         .enumerate()
@@ -530,6 +566,13 @@ pub(crate) fn draw_route(
         Pass::Local => (casts_shadow && layer < local).then_some((1 + sun + layer, layer)),
     }
 }
+/// Whether a part takes part in a pass, see [`Draw::cascades`].
+pub(crate) fn draws_part(pass: Pass, layer: usize, cascades: &std::ops::Range<usize>) -> bool {
+    match pass {
+        Pass::Sun => cascades.contains(&layer),
+        _ => cascades.start == 0,
+    }
+}
 pub(crate) struct Draw {
     pub(crate) type_id: u8,
     pub(crate) casts_shadow: bool,
@@ -537,17 +580,40 @@ pub(crate) struct Draw {
     pub(crate) local_count: usize,
     pub(crate) set: vk::DescriptorSet,
     pub(crate) material: vk::DescriptorSet,
+    pub(crate) material_index: u32,
     pub(crate) indirect: vk::Buffer,
     pub(crate) part_count: usize,
     pub(crate) command_index: usize,
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) pipelines: [vk::Pipeline; 5],
     pub(crate) vertices: vk::Buffer,
+    /// Wind stream of a part drawn by the tree shader.
+    pub(crate) tree: Option<vk::Buffer>,
+    /// Set for pipelines with a dynamic cull mode.
+    pub(crate) cull_mode: Option<vk::CullModeFlags>,
+    /// Cascades in which the part casts its shadow; one that skips the first is only drawn there.
+    pub(crate) cascades: std::ops::Range<usize>,
+    /// The billboard of the type, drawn from its far list.
+    pub(crate) far: bool,
     pub(crate) indices: vk::Buffer,
 }
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+    #[test]
+    fn every_cascade_gets_one_form_of_the_near_mesh() {
+        let (mesh, simplified) = (0..1, 1..usize::MAX);
+        for layer in 0..4 {
+            assert_eq!(draws_part(Pass::Sun, layer, &mesh), layer == 0);
+            assert_eq!(draws_part(Pass::Sun, layer, &simplified), layer != 0);
+            assert!(draws_part(Pass::Sun, layer, &(0..usize::MAX)));
+            // Simplified parts never show up in the view or in shadows of local lights.
+            for pass in [Pass::Prepass, Pass::Opaque, Pass::Local] {
+                assert!(draws_part(pass, layer, &mesh));
+                assert!(!draws_part(pass, layer, &simplified));
+            }
+        }
+    }
     #[test]
     fn main_early_only_and_shadow_casters() {
         for caster in [false, true] {

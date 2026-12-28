@@ -1,6 +1,6 @@
 use engine_render::DebugView;
 
-const VIEWS: [(DebugView, &str); 6] = [
+pub(crate) const VIEWS: [(DebugView, &str); 6] = [
     (DebugView::Lit, "Lit"),
     (DebugView::Wireframe, "Wireframe"),
     (DebugView::Normals, "Normals"),

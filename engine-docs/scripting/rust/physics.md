@@ -8,6 +8,14 @@ A ray uses a world origin, a nonzero direction and a distance. A successful miss
 
 Query the physics world from a callback. Use a ray for a line of sight and a shape query for an area.
 
+## Precise world queries
+
+`ctx.physics()` exposes `raycast64`, `raycast_with_options64`, `raycast_all64`, `overlap64` and `shape_cast64`. Use `[f64; 3]` for the origin or center. `PhysicsRaycastHit64::point` is also `[f64; 3]`.
+
+The shape helpers are `overlap_sphere64`, `overlap_box64`, `overlap_capsule64`, `sphere_cast64`, `box_cast64` and `capsule_cast64`. They use the same options, trigger and layer filters, pending collider enable and disable overrides, hit ordering and limits as the original queries. Directions, normals, dimensions, displacement, velocity, force and joint parameters retain single precision.
+
+`ctx.physics().contact_point64()` returns `Option<[f64; 3]>`. The precise contact is available only during the current `on_collision_enter`, on either side of the collision. The existing contact argument keeps its single-precision fields.
+
 ## Reference
 
 ### Physics
@@ -90,6 +98,26 @@ pub enum BodyKind {
 }
 ```
 
+### CcdMode
+
+`CcdMode::Auto` (default), `CcdMode::Off` and `CcdMode::On` select [continuous collision detection](../../physics/simulation.md#continuous-collision-detection). The mode is separate from `RigidBody`. Editing mass or kind keeps it.
+
+### Object::get_ccd
+
+```rust
+pub fn get_ccd(&self, ctx: &Context<'_>) -> Result<CcdMode, PhysicsError>;
+```
+
+Reads the current mode including staged writes. Unknown codes return `InvalidInput`.
+
+### Object::set_ccd
+
+```rust
+pub fn set_ccd(&self, ctx: &mut Context<'_>, mode: CcdMode) -> Result<(), PhysicsError>;
+```
+
+For a projectile, call `ctx.object().set_ccd(ctx, rve_sdk::CcdMode::On)?` in a function returning a physics result. Both calls require ABI 38. A missing callback returns `Unavailable` and a refused operation returns `Rejected`. Changes roll back with a failed callback.
+
 ### RigidBody
 
 Rigid body component values. Appended in ABI v18.
@@ -106,6 +134,103 @@ pub struct RigidBody {
     pub lock_rotation: bool,
 }
 ```
+
+### Joint
+
+Joint component of an object. An object owns at most one joint. See [Joints](../../physics/joints.md) for behavior. Appended in ABI v37.
+
+```rust
+use rve_sdk::{JointKind, Object};
+
+pub struct Joint {
+    pub kind: JointKind,
+    pub connected: Option<Object>,
+    pub anchor: [f32; 3],
+    pub connected_anchor: Option<[f32; 3]>,
+    pub axis: [f32; 3],
+    pub collide_connected: bool,
+    pub break_force: Option<f32>,
+    pub break_torque: Option<f32>,
+}
+```
+
+| Field | Default in `Joint::new` | Meaning |
+|---|---|---|
+| `kind` | argument | What the joint keeps |
+| `connected` | argument | Second object, `None` for the world |
+| `anchor` | `[0.0; 3]` | Point in the owner's local space |
+| `connected_anchor` | `None` | Point in the second object's local space, or a world position. `None` uses the owner's anchor at creation |
+| `axis` | `[0.0, 1.0, 0.0]` | Nonzero hinge axis in the owner's local space |
+| `collide_connected` | `false` | Allow contacts between the two bodies |
+| `break_force` | `None` | Positive force in newtons that breaks the joint |
+| `break_torque` | `None` | Positive torque in N·m that breaks the joint |
+
+### Joint::new
+
+Creates joint settings with the defaults above. It does not change any object.
+
+```rust
+pub fn new(kind: JointKind, connected: Option<Object>) -> Joint;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `kind` | `JointKind` | Required |
+| `connected` | `Option<Object>` | Second object or `None` |
+
+### JointKind
+
+What a joint keeps between its two bodies. Appended in ABI v37.
+
+```rust
+use rve_sdk::HingeMotor;
+
+pub enum JointKind {
+    Fixed,
+    BallSocket,
+    Hinge {
+        limits_deg: Option<[f32; 2]>,
+        motor: Option<HingeMotor>,
+    },
+    Distance { min: f32, max: f32 },
+    Spring {
+        rest_length: f32,
+        stiffness: f32,
+        damping: f32,
+    },
+}
+```
+
+`limits_deg` lies within −180..180 with the smaller value first. Distances need `0 <= min <= max` in metres. Spring values are nonnegative, in m, N/m and N·s/m.
+
+### HingeMotor
+
+Motor of a hinge joint. Appended in ABI v37.
+
+```rust
+pub struct HingeMotor {
+    pub speed_deg: f32,
+    pub max_torque: f32,
+}
+```
+
+`speed_deg` is the target speed around the axis in degrees per second. `max_torque` is the largest torque in N·m. A motor with zero torque is off and reads back as `None`.
+
+### JointBreak
+
+Argument of [`Script::on_joint_break`](script-trait.md#scripton_joint_break). Appended in ABI v37.
+
+```rust
+use rve_sdk::Object;
+
+pub struct JointBreak {
+    pub other: Option<Object>,
+    pub force: f32,
+    pub torque: f32,
+}
+```
+
+`other` is the second participant, `None` for a joint to the world. `force` is in newtons and `torque` in N·m.
 
 ### CharacterController
 
@@ -380,6 +505,55 @@ pub fn set_rigid_body(&self, ctx: &mut Context<'_>, body: RigidBody) -> Result<(
 |---|---|---|
 | `ctx` | `&mut Context<'_>` | Current callback only |
 | `body` | `RigidBody` | Required |
+
+### Object::joint
+
+Reads the joint component, including writes earlier in this callback. `Ok(None)` means the object owns no joint.
+
+```rust
+pub fn joint(&self, ctx: &Context<'_>) -> Result<Option<Joint>, PhysicsError>;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
+### Object::get_joint
+
+Reads the joint component. This name mirrors Lua's `get_joint` method.
+
+```rust
+pub fn get_joint(&self, ctx: &Context<'_>) -> Result<Option<Joint>, PhysicsError>;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
+### Object::set_joint
+
+Stages a joint for this object, replacing its current one. Either object may have been spawned in this callback. The joint is then created after the spawn. Returns `InvalidInput` for a break limit that is zero, negative or NaN. Other invalid values, missing colliders, a pair without a dynamic body and dead objects return `Rejected`.
+
+```rust
+pub fn set_joint(&self, ctx: &mut Context<'_>, joint: Joint) -> Result<(), PhysicsError>;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `joint` | `Joint` | Required |
+
+### Object::remove_joint
+
+Stages removal of the joint. `on_joint_break` is not called. Removing a missing joint succeeds.
+
+```rust
+pub fn remove_joint(&self, ctx: &mut Context<'_>) -> Result<(), PhysicsError>;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::controller
 
