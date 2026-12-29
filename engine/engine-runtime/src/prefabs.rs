@@ -1271,6 +1271,9 @@ pub(crate) fn load_prefab(
     template
         .check_spawnable()
         .map_err(|error| LoadError::Failed(error.to_string()))?;
+    if let Some(warning) = template.precision_warning() {
+        log::warn!("[scene] {warning}");
+    }
     let sound_events = load_prefab_sound_events(resources, &template, &interrupted)?;
     let assets = Assets::with_resources(resources.clone());
     let prepared = prepare_template(

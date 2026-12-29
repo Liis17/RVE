@@ -14,15 +14,30 @@ pub(crate) struct PrefabRenderResources {
 /// Track only static capture inputs. LOD switches and moving projectors must not
 /// trigger a synchronous six-face bake. The console has a separate viewport.
 #[derive(Default)]
-pub(super) struct ProbeDecals {
+pub(crate) struct ProbeDecals {
     projectors: Vec<engine_render::Decal>,
     layers: HashMap<ObjectHandle, u8>,
     terrains: Vec<TerrainFrame>,
 }
 
 impl ProbeDecals {
-    pub(super) fn changed(&mut self, snapshot: &FrameSnapshot) -> bool {
-        let projectors = snapshot.decals.iter().copied().filter(|d| d.is_static);
+    /// `receivers` — статические приёмники и их слои до отсечения игровой камерой.
+    pub(crate) fn changed(
+        &mut self,
+        snapshot: &FrameSnapshot,
+        receivers: &[(ObjectHandle, u8)],
+    ) -> bool {
+        // Перенос матрицы зависит от сектора камеры, место проектора задаёт точная позиция.
+        let world = |mut decal: engine_render::Decal| {
+            decal.model[3] = [0.0, 0.0, 0.0, 1.0];
+            decal
+        };
+        let projectors = snapshot
+            .decals
+            .iter()
+            .copied()
+            .filter(|d| d.is_static)
+            .map(world);
         let changed = self.projectors.iter().copied().ne(projectors.clone());
         if changed {
             self.projectors.clear();
@@ -33,22 +48,15 @@ impl ProbeDecals {
             self.terrains.clear();
             return changed;
         }
-        let receivers = snapshot
-            .object_motion
-            .iter()
-            .filter_map(|(&object, motion)| {
-                let draw = snapshot.draws.get(motion.draw_range.start)?;
-                (draw.is_static && draw.skin.is_none()).then_some((object, draw.layer))
-            });
-        let mut count = 0;
-        let mut dirty = changed || self.terrains != snapshot.terrains;
-        for (object, layer) in receivers.clone() {
-            count += 1;
-            dirty |= self.layers.get(&object) != Some(&layer);
-        }
-        if dirty || count != self.layers.len() {
+        let dirty = changed
+            || self.terrains != snapshot.terrains
+            || receivers.len() != self.layers.len()
+            || receivers
+                .iter()
+                .any(|(object, layer)| self.layers.get(object) != Some(layer));
+        if dirty {
             self.layers.clear();
-            self.layers.extend(receivers);
+            self.layers.extend(receivers.iter().copied());
             self.terrains.clone_from(&snapshot.terrains);
             return true;
         }
@@ -56,10 +64,58 @@ impl ProbeDecals {
     }
 }
 
+/// Зонды вида и меши для их запекания. Запекание ждёт снимка с мешами вокруг зондов: до него вид
+/// показывает прежние кубы, а новая сцена — кадр без зондов.
+fn probe_frame<'a>(
+    renderer: &mut Renderer,
+    view: Option<ViewportId>,
+    revision: &mut u64,
+    snapshot: &'a FrameSnapshot,
+) -> (
+    &'a [engine_render::ReflectionProbe],
+    Option<&'a [ProbeDraw]>,
+) {
+    let pending = renderer.probe_bake_pending(view, &snapshot.reflection_probes);
+    let (probes, draws, rebake) = plan_probe_frame(pending, revision, snapshot);
+    if rebake {
+        renderer.request_probe_bake(view);
+    }
+    (probes, draws)
+}
+
+/// Решение [`probe_frame`] без GPU: зонды кадра, меши для запекания и нужно ли печь заново.
+pub(crate) fn plan_probe_frame<'a>(
+    pending: bool,
+    revision: &mut u64,
+    snapshot: &'a FrameSnapshot,
+) -> (
+    &'a [engine_render::ReflectionProbe],
+    Option<&'a [ProbeDraw]>,
+    bool,
+) {
+    let probes = snapshot.reflection_probes.as_slice();
+    let stale = *revision != snapshot.probe_revision;
+    if probes.is_empty() || !(stale || pending) {
+        return (probes, None, false);
+    }
+    snapshot
+        .probe_wanted
+        .store(snapshot.probe_draws.is_none(), Ordering::Release);
+    match &snapshot.probe_draws {
+        Some(draws) => {
+            *revision = snapshot.probe_revision;
+            (probes, Some(draws), stale)
+        }
+        None if pending => (&[], None, false),
+        None => (probes, None, false),
+    }
+}
+
 pub(crate) struct VulkanBackend {
-    probe_decals: ProbeDecals,
+    /// Последние применённые [`FrameSnapshot::probe_revision`] окна и вида консоли.
+    probe_revision: u64,
     #[cfg(feature = "dev-console")]
-    console_probe_decals: ProbeDecals,
+    console_probe_revision: u64,
     pub(crate) renderer: Renderer,
     /// GPU-ресурсы тяжёлых префабов; `Renderer` выполняет создание и освобождение.
     pub(crate) prefabs: PrefabGpu<Renderer>,
@@ -117,9 +173,9 @@ impl VulkanBackend {
     ) -> Self {
         Self {
             renderer,
-            probe_decals: ProbeDecals::default(),
+            probe_revision: 0,
             #[cfg(feature = "dev-console")]
-            console_probe_decals: ProbeDecals::default(),
+            console_probe_revision: 0,
             prefabs: PrefabGpu::default(),
             debug_view,
             current_environment: None,
@@ -347,6 +403,7 @@ impl VulkanBackend {
         let shadow_cascades = snapshot.light.shadow.map_or_else(Vec::new, |settings| {
             cascade_view_projections(
                 snapshot.camera,
+                snapshot.origin,
                 width.max(1) as f32 / height.max(1) as f32,
                 Vec3::from_array(snapshot.light.direction),
                 settings,
@@ -626,9 +683,9 @@ impl RenderBackend for VulkanBackend {
         for (emitter, burst) in resolve_particle_commands(&self.particle_emitters, commands) {
             let outcome = match burst {
                 None => self.renderer.restart_particle_emitter(emitter),
-                Some((count, transform)) => {
-                    self.renderer.emit_particle_burst(emitter, count, transform)
-                }
+                Some((count, position, transform)) => self
+                    .renderer
+                    .emit_particle_burst(emitter, count, position, transform),
             };
             if let Err(error) = outcome {
                 log::error!("команда эмиттера частиц не применена: {error}");
@@ -666,9 +723,7 @@ impl RenderBackend for VulkanBackend {
         height: u32,
     ) -> Result<FrameOutcome, String> {
         self.queue_screenshots();
-        if !snapshot.reflection_probes.is_empty() && self.probe_decals.changed(snapshot) {
-            self.renderer.request_probe_bake(None);
-        }
+        let probes = probe_frame(&mut self.renderer, None, &mut self.probe_revision, snapshot);
         if let Some(output) = &snapshot.terrain_output {
             output.publish(&mut self.renderer, &self.scene_terrains)?;
         }
@@ -679,6 +734,7 @@ impl RenderBackend for VulkanBackend {
             &self.renderer,
             &snapshot.draws,
             &snapshot.terrains,
+            snapshot.origin,
             snapshot.camera.position,
             snapshot.sim_time,
             snapshot.wind,
@@ -695,6 +751,7 @@ impl RenderBackend for VulkanBackend {
             .filter_map(|instance| {
                 Some(ParticleEmitterFrame {
                     emitter: *self.particle_emitters.get(&instance.object)?,
+                    position: instance.position,
                     transform: instance.transform,
                     emitting: instance.emitting,
                     mesh: instance.mesh.clone(),
@@ -707,6 +764,9 @@ impl RenderBackend for VulkanBackend {
             .map_err(|error| error.to_string())?;
         let ui_primitives = self.game_ui.primitives(&snapshot.ui);
         let frame = Frame {
+            origin: snapshot.origin,
+            light_positions: &snapshot.local_light_positions,
+            probe_draws: probes.1,
             scene_time: snapshot.sim_time,
             wind: snapshot.wind,
             joint_palettes: &joint_palettes,
@@ -747,7 +807,7 @@ impl RenderBackend for VulkanBackend {
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
             decals: &snapshot.decals,
-            reflection_probes: &snapshot.reflection_probes,
+            reflection_probes: probes.0,
             particle_step,
             ribbons: snapshot.ribbons.frame(),
         };
@@ -855,9 +915,12 @@ impl RenderBackend for VulkanBackend {
             }
         };
 
-        if !snapshot.reflection_probes.is_empty() && self.console_probe_decals.changed(snapshot) {
-            self.renderer.request_probe_bake(Some(viewport));
-        }
+        let probes = probe_frame(
+            &mut self.renderer,
+            Some(viewport),
+            &mut self.console_probe_revision,
+            snapshot,
+        );
         let (light, shadow_cascades, environment) = self.frame_lighting(snapshot, width, height)?;
         let joint_palettes = palette_refs(snapshot);
         self.game_ui
@@ -865,6 +928,9 @@ impl RenderBackend for VulkanBackend {
             .map_err(|error| error.to_string())?;
         let game_ui = self.game_ui.primitives(&snapshot.ui);
         let scene = Frame {
+            origin: snapshot.origin,
+            light_positions: &snapshot.local_light_positions,
+            probe_draws: probes.1,
             scene_time: snapshot.sim_time,
             wind: snapshot.wind,
             joint_palettes: &joint_palettes,
@@ -905,7 +971,7 @@ impl RenderBackend for VulkanBackend {
             terrains: &snapshot.terrains,
             fog_volumes: &snapshot.fog_volumes,
             decals: &snapshot.decals,
-            reflection_probes: &snapshot.reflection_probes,
+            reflection_probes: probes.0,
             particle_step: 0.0,
             ribbons: snapshot.ribbons.frame(),
         };

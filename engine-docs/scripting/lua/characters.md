@@ -143,7 +143,7 @@ Read the last successful motor step. A missing snapshot means the motor has not 
 
 `object:npc_status() -> table?`
 
-Read the last navigation status. A missing snapshot means there is no active local NPC status for this object. The `state` field is `idle`, `moving`, `waiting` at a patrol stop, `in_reach` during chase or `finished`. A finished status includes `result` with the navigation outcome and `reason` on failure.
+Read the last navigation status. A missing snapshot means there is no active local NPC status for this object. The `state` field is `idle`, `moving`, `waiting` at a patrol stop or while a path request is pending, `in_reach` during chase or `finished`. A finished status includes `result` with the navigation outcome and `reason` on failure.
 
 ### `object:observation`
 

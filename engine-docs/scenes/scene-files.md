@@ -68,11 +68,25 @@ Other object tables attach [components](components.md). Declare all directly ref
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `position` | vec3 | [0,0,0] | Finite local XYZ displacement |
+| `position` | vec3 | [0,0,0] | Finite local XYZ displacement in metres |
+| `position_parts` | table | absent | Exact local displacement, see [precise positions](#precise-positions). Excludes `position` |
 | `rotation` | vec3 | [0,0,0] | Finite Euler angles in degrees |
 | `scale` | vec3 | [1,1,1] | Finite XYZ scale factors |
 
 The parent world transform multiplies the local transform. Prefer uniform parent scale for rotating children.
+
+### Precise positions
+
+`position` stores three 32-bit floats. They keep centimetres only near the parent: at 10 000 km the step between neighbouring values is 1 m. `position_parts` splits every axis into a sector and an offset and keeps centimetres at any supported distance.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `sector` | integer vec3 | required | Signed 32-bit sector indices. Sector centres are 1024 m apart |
+| `offset` | vec3 | required | Finite metres from the sector centre, at least -512 and less than 512 |
+
+One axis equals `sector * 1024 + offset` metres. Use exactly one of `position` and `position_parts`: both together, an unknown key or an offset outside the range fails validation. The fields work the same way in `[objects.transform]`, `[instances.transform]` and [override transforms](prefabs.md#instancesoverridestransform).
+
+The editor chooses the field when it saves. It writes `position` when the three 32-bit floats restore the exact coordinates without any loss, otherwise `position_parts`. Files with `position` open unchanged and are never converted on their own.
 
 ### `[[instances]]`
 
@@ -149,6 +163,27 @@ model = "/models/cube.fbx"
 shape = "box"
 ```
 
+### A marker 10 000 km from the origin
+
+The marker stands at X = 10 000 000.01 m. The child keeps an ordinary position relative to it.
+
+```toml
+[[objects]]
+id = "view"
+[objects.camera]
+
+[[objects]]
+id = "marker"
+[objects.transform]
+position_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }
+
+[[objects]]
+id = "sign"
+parent = "marker"
+[objects.transform]
+position = [0.0, 2.5, 0.0]
+```
+
 ### Change scenes after five seconds
 
 Save the minimal scene as `Assets/scenes/next.rvescene` and enable it in the [project](../project/README.md). In the starting scene attach one of the following scripts to the camera. For Lua declare `/scripts/next.lua` in assets, save this file under `Assets/scripts/` and add `[[objects.lite_scripts]]` with `path = "/scripts/next.lua"`.
@@ -222,6 +257,10 @@ id = "camera"
 ## Pitfalls
 
 Wind is a visual effect without network synchronization. This format stores parameters; rendering support depends on the consuming subsystem. Do not put `[wind]` in a `.rveprefab`.
+
+Precise positions keep coordinates exact in files, in the editor, in the object hierarchy, in rendering, physics, terrain collision, navigation and sound. Every view draws the scene relative to its own camera, so a 1 cm shift stays visible 10 000 km from the origin in the player, Scene, Game and captures. Bodies far apart are simulated at the same time with the same accuracy, wherever the camera is. Scripts and network replication still use 32-bit world coordinates. Far from the origin objects moved by scripts can jump between representable positions, query points from scripts are rounded and network peers can diverge. The editor, player, dedicated server and `rve-build` print one warning per loaded scene or prefab that uses `position_parts` or whose 32-bit world position differs from the exact one by more than 0.1 mm. The warning does not stop loading or packaging.
+
+Engine versions without precise positions reject files that contain `position_parts`. Keep a backup before you share such a project with an older version, or move the objects so that every position fits `position` and save the scene again.
 
 Request a scene change during an update callback. The loader checks the enabled project scenes and runs after the frame. Only a successful load changes the current scene. Invalid paths and requests outside update callbacks are refused. See [Lua](../scripting/lua/README.md) and [Rust](../scripting/rust/README.md) for lifecycle details.
 

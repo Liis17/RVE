@@ -217,7 +217,7 @@ fn player_prefab_keeps_its_camera_and_visibility_when_more_cameras_are_added() {
         .create_object(
             &NewObject::Prefab(
                 VirtualPath::parse("player.rveprefab").unwrap(),
-                [4., 0.86, 0.],
+                [4., 0.86, 0.].into(),
             ),
             None,
         )

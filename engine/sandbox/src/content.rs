@@ -384,6 +384,7 @@ impl Content {
         };
         cascade_view_projections(
             camera,
+            engine_scene::ViewOrigin::Absolute,
             width.max(1) as f32 / height.max(1) as f32,
             shadows_light_direction(elapsed),
             shadow_settings,

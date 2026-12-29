@@ -55,7 +55,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     }
     tools.push(ToolSpec::new(
         "set_transform",
-        "Replace an object's transform.",
+        "Replace an object's transform. Axes of `position` equal to the f32 value read back keep their precise part; pass `position_parts` {sector:[i32;3], offset:[f32;3]} instead of `position` to set exact coordinates (axis = sector * 1024 m + offset, offset in [-512, 512)).",
         json!({"type":"object","properties":{"id":{"type":"string"},"transform":{"type":"object"}},"required":["id","transform"],"additionalProperties":false}),
         Permission::EditScene,
     ));
@@ -176,7 +176,9 @@ fn select_objects(arguments: &Value, state: &mut EditorState) -> Result<Value, S
 
 fn create_object(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
     let kind_name = required_string(arguments, "kind")?;
-    let position = optional_position(arguments, "position")?.unwrap_or([0.0; 3]);
+    let position = optional_position(arguments, "position")?
+        .unwrap_or([0.0; 3])
+        .into();
     let kind = match kind_name {
         "empty" => NewObject::Empty,
         "camera" => NewObject::Camera,
@@ -256,11 +258,33 @@ fn change_id(arguments: &Value, state: &mut EditorState) -> Result<Value, String
 
 fn set_transform(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
     let id = required_string(arguments, "id")?;
-    let transform: SceneTransform = parse_value(arguments.get("transform"), "transform")?;
+    let mut transform: SceneTransform = parse_value(arguments.get("transform"), "transform")?;
     let scene = scene_mut(state)?;
+    if has_position(arguments.get("transform")) {
+        keep_precise_axes(scene, id, &mut transform);
+    }
     scene.end_continuous_edit();
     scene.set_transform(id, transform, None)?;
     Ok(json!({"id": id}))
+}
+
+/// Запись содержит координаты `f32` в поле `position`, а не точные `position_parts`.
+fn has_position(transform: Option<&Value>) -> bool {
+    transform.is_some_and(|transform| transform.get("position").is_some())
+}
+
+/// Оси `position`, равные прочитанному через MCP значению `f32`, сохраняют точную позицию.
+fn keep_precise_axes(
+    scene: &crate::scene_edit::EditorScene,
+    id: &str,
+    transform: &mut SceneTransform,
+) {
+    if let Some(object) = scene.object(id) {
+        transform.position = object
+            .transform
+            .position
+            .merged(transform.position.to_array());
+    }
 }
 
 fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
@@ -310,7 +334,12 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
     {
         return Err("Create the controller in Hierarchy before editing its settings".into());
     }
-    let component = component_from_value(kind, value)?;
+    let mut component = component_from_value(kind, value)?;
+    if let Component::Transform(transform) = &mut component
+        && has_position(Some(patch))
+    {
+        keep_precise_axes(scene_mut(state)?, id, transform);
+    }
     if let Component::Terrain(terrain) = &component {
         let root = state
             .project
@@ -404,10 +433,11 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         .object(id)
         .ok_or("object was not found")?
         .transform
-        .position;
+        .position
+        .to_meters();
     for point in &mut points {
-        point[0] -= f64::from(position[0]);
-        point[1] -= f64::from(position[2]);
+        point[0] -= position[0];
+        point[1] -= position[2];
     }
     let dabs = prepare_path(entry.terrain(), brush, &points)?;
     let slot = entry.slot();
@@ -705,6 +735,17 @@ fn merge_component_json(kind: ComponentKind, base: &mut Value, patch: Value) {
         }
         merge_json(base, remaining);
     } else {
+        // Позиция задана ровно одним полем: новое вытесняет прежнее другого вида.
+        if kind == ComponentKind::Transform
+            && let Some(base) = base.as_object_mut()
+        {
+            if patch.get("position").is_some() {
+                base.remove("position_parts");
+            }
+            if patch.get("position_parts").is_some() {
+                base.remove("position");
+            }
+        }
         merge_json(base, patch);
     }
 }
@@ -1088,6 +1129,106 @@ mod tests {
                 .terrain_for_object(&id)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn transform_writes_keep_precise_axes_unless_they_change() {
+        let mut fixture = TempProject::new();
+        let created = call(
+            "create_object",
+            &json!({"kind": "empty"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let read = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            serde_json::to_value(scene.object(&id).unwrap().transform).unwrap()
+        };
+        let parts = json!({"sector":[9766,1,0],"offset":[-383.99,-423.9,2.0]});
+        let write = |fixture: &mut TempProject, tool: &str, value: Value| {
+            let arguments = if tool == "set_transform" {
+                json!({"id":id,"transform":value})
+            } else {
+                json!({"id":id,"kind":"transform","value":value})
+            };
+            call(tool, &arguments, &mut fixture.state)
+        };
+        let precise = |fixture: &TempProject| {
+            let transform = read(fixture);
+            assert!(transform.get("position").is_none(), "{transform}");
+            transform["position_parts"].clone()
+        };
+
+        write(
+            &mut fixture,
+            "set_component",
+            json!({"position_parts":parts}),
+        )
+        .unwrap();
+        let written = precise(&fixture);
+        assert_eq!(written["sector"], json!([9766, 1, 0]));
+
+        // Поворот без позиции и полная запись прочитанных f32 сохраняют части.
+        write(
+            &mut fixture,
+            "set_component",
+            json!({"rotation":[0.0,90.0,0.0]}),
+        )
+        .unwrap();
+        assert_eq!(precise(&fixture), written);
+        let shown = [10_000_000.0_f32, 600.1, 2.0];
+        for tool in ["set_transform", "set_component"] {
+            write(
+                &mut fixture,
+                tool,
+                json!({"position":shown,"rotation":[0.0,45.0,0.0],"scale":[2.0,2.0,2.0]}),
+            )
+            .unwrap();
+            assert_eq!(precise(&fixture), written, "{tool}");
+        }
+
+        // Изменена только Z: X и Y остаются точными.
+        write(
+            &mut fixture,
+            "set_component",
+            json!({"position":[shown[0],shown[1],3.0]}),
+        )
+        .unwrap();
+        let moved = precise(&fixture);
+        assert_eq!(moved["sector"], json!([9766, 1, 0]));
+        assert_eq!(moved["offset"][0], written["offset"][0]);
+        assert_eq!(moved["offset"][1], written["offset"][1]);
+        assert_eq!(moved["offset"][2], json!(3.0));
+
+        let before = read(&fixture);
+        let error = write(
+            &mut fixture,
+            "set_component",
+            json!({"position":[0.0,0.0,0.0],"position_parts":parts}),
+        )
+        .unwrap_err();
+        assert!(error.contains("position_parts"), "{error}");
+        assert_eq!(read(&fixture), before);
+        for field in ["position", "position_parts", "rotation", "scale"] {
+            for tool in ["set_transform", "set_component"] {
+                assert!(
+                    write(&mut fixture, tool, json!({field: null})).is_err(),
+                    "{tool} {field}"
+                );
+                assert_eq!(read(&fixture), before, "{tool} {field}");
+            }
+        }
+
+        // Все оси новые: позиция снова помещается в f32.
+        write(
+            &mut fixture,
+            "set_transform",
+            json!({"position":[1.0,2.0,3.0]}),
+        )
+        .unwrap();
+        assert_eq!(read(&fixture)["position"], json!([1.0, 2.0, 3.0]));
+        assert!(read(&fixture).get("position_parts").is_none());
     }
 
     #[test]

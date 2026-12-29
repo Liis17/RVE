@@ -3,11 +3,12 @@
 use std::collections::{HashMap, VecDeque};
 
 use engine_locomotion::{EventKind, LocomotionEvent};
-use engine_physics::{BodyHandle, BodyKind, QueryFilter, Ray};
-use engine_scene::{ObjectHandle, VisionComponent, World, WorldObject};
-use glam::Vec3;
+use engine_physics::{BodyHandle, BodyKind, ExactPosition, QueryFilter};
+use engine_scene::{ObjectHandle, VisionComponent, World, WorldObject, WorldPoint};
+use glam::{DVec3, Vec3};
 
 use crate::physics::PhysicsScriptState;
+use crate::transaction::query_ray;
 
 const MAX_WATCHES: usize = 4096;
 const MAX_NOISES: usize = 256;
@@ -33,14 +34,18 @@ pub(crate) enum NoiseKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Noise {
     pub source: Option<ObjectHandle>,
-    pub position: Vec3,
+    pub position: DVec3,
     /// Дальность при пороге 1 без препятствий, в метрах.
     pub radius: f32,
     pub kind: NoiseKind,
 }
 
 impl Noise {
-    pub(crate) fn locomotion(source: ObjectHandle, position: Vec3, event: LocomotionEvent) -> Self {
+    pub(crate) fn locomotion(
+        source: ObjectHandle,
+        position: DVec3,
+        event: LocomotionEvent,
+    ) -> Self {
         Self {
             source: Some(source),
             position,
@@ -165,10 +170,11 @@ impl Perception {
             let sample = if active {
                 watch.remaining = vision.interval;
                 let matrix = world.world_matrix(observer).unwrap();
-                let eye = matrix.transform_point3(vision.eye_offset.into());
+                let eye = world_position(world, observer)
+                    + matrix.transform_vector3(vision.eye_offset.into());
                 let forward = matrix.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
-                let point = world.world_matrix(target).unwrap().w_axis.truncate();
-                let offset = point - eye;
+                let point = world_position(world, target);
+                let offset = point.local(eye);
                 let mut sample = Observation {
                     distance: offset.length(),
                     ..Observation::default()
@@ -238,7 +244,7 @@ impl Perception {
                 remaining: 0.0,
             });
             if cursor.remaining <= 0.0 && cursor.next < self.noises.len() {
-                let position = world.world_matrix(listener).unwrap().w_axis.truncate();
+                let position = world_position(world, listener);
                 for mut noise in self.noises.iter().skip(cursor.next).copied() {
                     // При переполнении продолжим с первого непрочитанного звука.
                     if self.events.len() == MAX_EVENTS {
@@ -248,12 +254,13 @@ impl Perception {
                     if noise.source == Some(listener) {
                         continue;
                     }
-                    let distance = position.distance(noise.position);
+                    let source = ExactPosition::from_meters(noise.position);
+                    let distance = source.local(position).length();
                     if distance > hearing.range || distance * hearing.threshold > noise.radius {
                         continue;
                     }
                     let mut strength = noise.radius / distance.max(0.001);
-                    if rays.blocked(position, noise.position, listener, noise.source) {
+                    if rays.blocked(position, source, listener, noise.source) {
                         strength *= hearing.occluded_multiplier;
                     }
                     if strength >= hearing.threshold {
@@ -279,6 +286,13 @@ impl Perception {
     }
 }
 
+fn world_position(world: &World, object: ObjectHandle) -> ExactPosition {
+    match world.world_point(object).unwrap() {
+        WorldPoint::Exact(position) => position.into(),
+        WorldPoint::Meters(meters) => Vec3::from(meters).into(),
+    }
+}
+
 fn detection_range(vision: VisionComponent, light: f32, velocity: Vec3, crouch: f32) -> f32 {
     let pose = 1.0 - (1.0 - vision.crouch_multiplier) * crouch.clamp(0., 1.);
     let brightness = vision.shadow_multiplier + (1. - vision.shadow_multiplier) * light;
@@ -296,19 +310,19 @@ struct Rays<'a> {
 impl Rays<'_> {
     fn blocked(
         &mut self,
-        from: Vec3,
-        to: Vec3,
+        from: ExactPosition,
+        to: ExactPosition,
         receiver: ObjectHandle,
         source: Option<ObjectHandle>,
     ) -> bool {
-        let delta = to - from;
+        let delta = to.local(from);
         if delta.length_squared() <= 1e-10 {
             return false;
         }
         let Ok(snapshot) = self.physics.snapshot() else {
             return true;
         };
-        let Ok(ray) = Ray::new(from, delta, delta.length()) else {
+        let Ok(ray) = query_ray(from, delta, delta.length()) else {
             return true;
         };
         self.excluded.clear();
@@ -318,7 +332,7 @@ impl Rays<'_> {
         }
         !matches!(
             snapshot.raycast_with_enabled_overrides(
-                &ray,
+                ray,
                 QueryFilter::default(),
                 &self.excluded,
                 &self.enabled
@@ -347,7 +361,7 @@ fn light_at(
     lights: &[&WorldObject],
     rays: &mut Rays<'_>,
     target: ObjectHandle,
-    point: Vec3,
+    point: ExactPosition,
 ) -> f32 {
     let mut light = 0.0;
     let brightness = |rgb: [f32; 3]| Vec3::from(rgb).max_element();
@@ -365,8 +379,8 @@ fn light_at(
                 light += brightness(sun.color);
             }
         }
-        let position = matrix.w_axis.truncate();
-        let offset = point - position;
+        let position = world_position(world, obj.handle);
+        let offset = point.local(position);
         let distance = offset.length();
         let mut local = 0.0;
         if let Some(lamp) = obj.point_light

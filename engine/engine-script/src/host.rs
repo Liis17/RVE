@@ -348,7 +348,7 @@ enum Phase {
 struct ScriptPhysicsEvent {
     kind: ScriptPhysicsEventKind,
     other: ObjectHandle,
-    point: glam::Vec3,
+    point: engine_physics::ExactPosition,
     normal: glam::Vec3,
 }
 
@@ -964,6 +964,34 @@ impl ScriptHost {
         self.physics.borrow_mut().queue_events(events);
     }
 
+    /// One-shot interests from successful controller calls. No movement is replayed.
+    pub fn drain_terrain_requests(&mut self) -> Vec<(engine_physics::WorldBounds, u32)> {
+        self.physics
+            .borrow_mut()
+            .terrain_requests
+            .drain()
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Keep each sweep tied to a live, enabled controller even when the
+    /// worker consumes a later tick before processing this one.
+    pub fn drain_terrain_controllers(
+        &mut self,
+        bindings: &[PhysicsSceneBinding],
+    ) -> HashMap<engine_physics::BodyHandle, Option<(engine_physics::WorldBounds, u32)>> {
+        let mut physics = self.physics.borrow_mut();
+        let mut requests = std::mem::take(&mut physics.terrain_requests);
+        bindings
+            .iter()
+            .filter(|b| {
+                b.character_controller.is_some()
+                    && physics.collider_enabled(b.body).unwrap_or(false)
+            })
+            .map(|b| (b.body, requests.remove(&b.body)))
+            .collect()
+    }
+
     /// Drains commands committed by successful script callbacks.
     pub fn drain_physics_commands(&mut self) -> Vec<PhysicsCommand> {
         self.physics.borrow_mut().drain_commands()
@@ -1288,7 +1316,12 @@ impl ScriptHost {
     /// прежнюю. Вызывающий код меняет её сразу после создания хоста и после успешного
     /// [`Self::replace_scene`]: старые `on_destroy` видят прежнюю сетку, новые `on_start` — новую.
     pub fn set_navigation(&mut self, graph: Option<Arc<engine_nav::NavGraph>>) {
-        self.scene_state.borrow_mut().navigation = graph;
+        self.scene_state.borrow_mut().navigation = graph.map(crate::navigation::Navigation::Graph);
+    }
+
+    /// Как [`Self::set_navigation`], но для сетки с точными координатами, которая читается частями.
+    pub fn set_navigation_map(&mut self, map: Option<Arc<engine_nav::NavMap>>) {
+        self.scene_state.borrow_mut().navigation = map.map(crate::navigation::Navigation::Map);
     }
 
     /// Имя текущей сцены: путь, с которым она загружена или на который заменена.
@@ -1433,6 +1466,7 @@ impl ScriptHost {
             replacement.added, planned.added,
             "scene replacement must assign the handles planned on the copy"
         );
+        self.physics.borrow_mut().terrain_requests.clear();
         self.cancel_requests_of(world, &previous_name, &doomed, &doomed_ids);
         self.forget_despawned(&replacement.removed);
         self.rename_script_sources(&previous_name, scene_name);
@@ -3134,21 +3168,21 @@ impl ScriptHost {
                     first,
                     second,
                     ScriptPhysicsEventKind::CollisionExit,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
                 PhysicsEvent::TriggerEnter { first, second } => Some((
                     first,
                     second,
                     ScriptPhysicsEventKind::TriggerEnter,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
                 PhysicsEvent::TriggerExit { first, second } => Some((
                     first,
                     second,
                     ScriptPhysicsEventKind::TriggerExit,
-                    glam::Vec3::ZERO,
+                    engine_physics::ExactPosition::ZERO,
                     glam::Vec3::ZERO,
                 )),
             };
@@ -3208,7 +3242,7 @@ impl ScriptHost {
                     Phase::PhysicsEvent(ScriptPhysicsEvent {
                         kind: ScriptPhysicsEventKind::TriggerStay,
                         other,
-                        point: glam::Vec3::ZERO,
+                        point: engine_physics::ExactPosition::ZERO,
                         normal: glam::Vec3::ZERO,
                     }),
                 );
@@ -3370,6 +3404,14 @@ impl ScriptHost {
             instance_enabled: instance.user_enabled,
             cursor: *cursor,
         });
+        if let Phase::PhysicsEvent(ScriptPhysicsEvent {
+            kind: ScriptPhysicsEventKind::CollisionEnter,
+            point,
+            ..
+        }) = phase
+        {
+            transaction.contact_point64 = point.to_world().map(|_| point.to_meters().to_array());
+        }
         transaction.set_fixed_update_dt(match phase {
             Phase::FixedUpdate(dt) => Some(dt),
             _ => None,
@@ -3500,7 +3542,7 @@ impl ScriptHost {
                                                 LitePhysicsEvent {
                                                     callback: event.kind.callback_name(),
                                                     other: event.other,
-                                                    point: event.point,
+                                                    point: event.point.to_vec3(),
                                                     normal: event.normal,
                                                     has_contact: matches!(
                                                         event.kind,
@@ -3803,7 +3845,7 @@ impl ScriptHost {
                             time,
                             event.kind.abi_kind(),
                             other,
-                            event.point.to_array(),
+                            event.point.to_vec3().to_array(),
                             event.normal.to_array(),
                             call,
                         )

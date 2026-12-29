@@ -12,8 +12,7 @@ use crate::console::LogLevel;
 use crate::state::EditorState;
 use engine_mcp::{Permission, ToolCall, ToolResult, ToolSpec};
 use engine_render::{CaptureTicket, CapturedImage};
-use engine_scene::camera::Camera;
-use engine_scene::{CameraSettings, PostProcessSettings, ScreenShaderRef, World};
+use engine_scene::{CameraSettings, PostProcessSettings, ScreenShaderRef, World, WorldCamera};
 use flume::{TryRecvError, TrySendError};
 use serde_json::{Value, json};
 use std::ops::RangeInclusive;
@@ -340,7 +339,7 @@ pub(crate) struct OffscreenFrame {
 
 /// Камера и настройки кадра, выбранные render для вида задачи.
 pub(crate) struct CaptureCamera {
-    pub(crate) camera: Camera,
+    pub(crate) camera: WorldCamera,
     pub(crate) settings: CameraSettings,
     pub(crate) post: PostProcessSettings,
     /// Вид Scene: постобработка и DebugView панели Scene, без сетки в списке отрисовки.
@@ -567,7 +566,7 @@ fn note_presented(plan: &mut CapturePlan) {
 pub(crate) fn object_camera(world: &World, id: &str) -> Option<CaptureCamera> {
     let handle = world.handle(id)?;
     Some(CaptureCamera {
-        camera: world.camera_of(handle)?,
+        camera: world.world_camera_of(handle)?,
         settings: world.camera_settings(handle).copied().unwrap_or_default(),
         post: world.post_process(handle).cloned().unwrap_or_default(),
         scene_like: false,

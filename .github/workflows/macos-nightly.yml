@@ -1,0 +1,81 @@
+name: macOS nightly
+
+# PR checks run on Windows only, so dev is linted and tested on macOS here once a day.
+# GitHub reads the schedule and the manual trigger from the default branch (mommy):
+# this file takes effect only after it reaches mommy, and dev is checked out explicitly.
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  dev:
+    name: Find unchecked dev commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+      checked: ${{ steps.marker.outputs.cache-hit }}
+    steps:
+      - name: Check out dev
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: dev
+      # The macOS job saves this marker only after a successful check of the commit.
+      - name: Look up successful check
+        id: marker
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: macos-nightly-checked
+          key: macos-nightly-${{ steps.checkout.outputs.commit }}
+          lookup-only: true
+
+  check:
+    name: Clippy and test dev (macos-latest)
+    needs: dev
+    # A manual run always checks dev, even when the commit has already passed.
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.dev.outputs.checked != 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.dev.outputs.sha }}
+      - name: Create build directory
+        run: mkdir -p build
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Select Rust stable
+        run: rustup default stable
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> build"
+      - name: Clippy
+        id: clippy
+        working-directory: build
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Report test failures even when Clippy fails; the job still fails.
+      - name: Test
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        working-directory: build
+        run: cargo test --workspace --locked
+      - name: Create success marker
+        run: touch macos-nightly-checked
+      - name: Save success marker
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: macos-nightly-checked
+          key: macos-nightly-${{ needs.dev.outputs.sha }}

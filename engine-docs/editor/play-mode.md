@@ -16,7 +16,11 @@ Play uses the current scene including unsaved scene edits. With no scene or a pr
 
 Terrain collision for the starting scene uses the editor's current CPU terrain data. Scenes requested later with `rve.scene.load` read terrain assets from disk. Preparation and insertion use the same terrain snapshot; failed preparation retains the current scene. Activation restores chunk collision from that snapshot, and chunk-body-limit warnings appear in Console. Changes to terrain during Play do not rebuild collision: Stop and restart to test them. See [Terrain collision](../physics/terrain-collision.md).
 
-**Navigation mesh**. A scene with a `[navigation]` section uses the `.rvenav` file next to it. If the mesh is missing or was baked from other settings or geometry, Console shows a warning and path queries report that navigation is unavailable. Play does not bake: use [Bake Navigation](scene-editing.md#scene-navigation) before starting. Process Play uses the same file.
+**Navigation mesh**. A scene with a `[navigation]` section uses the `.rvenav` file next to it. If the mesh is missing or was baked from other settings or geometry, Console shows a warning and path queries report that navigation is unavailable. Play does not bake: use [Bake Navigation](scene-editing.md#scene-navigation) before starting. Process Play uses a copy made at start, removed together with the temporary scene. It is accepted only if it matches the scene as edited, including unsaved changes.
+
+**Baked acoustics**. A `.rveacoustics` file next to the scene is used the same way in both modes. If it was baked by an earlier engine version, Console shows a warning at start and reverb is computed in real time: run **Bake acoustics** again.
+
+**Precise positions**. Console shows one warning when a scene or a prefab available for spawning uses [precise positions](../scenes/scene-files.md#precise-positions), and one more for each on-demand prefab that needs them. Play starts as usual. With **Process on** the player reports the same warning.
 
 ### Process on
 

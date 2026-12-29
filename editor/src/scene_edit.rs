@@ -11,7 +11,7 @@ use engine_scene::{
     LodGroup, MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin,
     ParamValue, ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
     ProceduralSkyComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
-    SceneTransform, SpotLightComponent,
+    ScenePosition, SceneTransform, SceneWarning, SpotLightComponent,
 };
 use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -96,9 +96,9 @@ pub enum NewObject {
     Character(CharacterRole),
     Primitive(crate::primitive_assets::Primitive),
     /// Модель и локальная позиция нового объекта.
-    Mesh(VirtualPath, [f32; 3]),
+    Mesh(VirtualPath, ScenePosition),
     /// Экземпляр префаба и локальная позиция его корня.
-    Prefab(VirtualPath, [f32; 3]),
+    Prefab(VirtualPath, ScenePosition),
 }
 
 /// Вид компонента для меню Reset/Copy/Paste в Inspector.
@@ -414,6 +414,10 @@ pub struct EditorScene {
     coalesce: Option<String>,
     /// Растёт при каждом изменении документа; потребители по нему обновляют производные данные.
     revision: u64,
+    /// Ревизия последней проверки точности позиций; `None` — ещё не проверялась.
+    precision_checked: Option<u64>,
+    /// Предупреждение о точности уже показано: оно выводится один раз на открытую сцену.
+    precision_warned: bool,
     /// Текст файла на диске на момент открытия, сохранения или последнего перечитывания;
     /// `None` — неизвестен (новая сцена или восстановление из автосохранения).
     disk_text: Option<String>,
@@ -529,6 +533,8 @@ impl EditorScene {
             redo: Vec::new(),
             coalesce: None,
             revision: 0,
+            precision_checked: None,
+            precision_warned: false,
             disk_text: None,
             terrains: EditorTerrains::default(),
             stroke: None,
@@ -1111,6 +1117,24 @@ impl EditorScene {
         self.revision
     }
 
+    /// Предупреждение о точности позиций, одно на открытую сцену: при открытии или после правки,
+    /// в которой впервые появились точные позиции. Вызывается каждый кадр, поэтому работает
+    /// только для новой ревизии, а после правок не пересчитывает мировые матрицы.
+    pub fn take_precision_warning(&mut self) -> Option<SceneWarning> {
+        if self.precision_warned || self.precision_checked == Some(self.revision) {
+            return None;
+        }
+        let opened = self.precision_checked.is_none();
+        self.precision_checked = Some(self.revision);
+        let mut objects = self.view().objects.iter();
+        if !opened && !objects.any(|object| object.transform.position.needs_parts()) {
+            return None;
+        }
+        let warning = self.view().precision_warning();
+        self.precision_warned = warning.is_some();
+        warning
+    }
+
     /// Активный объект выделения.
     pub fn selection(&self) -> Option<&str> {
         self.selection.last().map(String::as_str)
@@ -1507,7 +1531,7 @@ impl EditorScene {
                 NewObject::VolumetricFog => {
                     let fog = engine_scene::VolumetricFogComponent::default();
                     // Нижняя грань нового объёма лежит на уровне родителя.
-                    object.transform.position = [0.0, fog.size[1] * 0.5, 0.0];
+                    object.transform.position = [0.0, fog.size[1] * 0.5, 0.0].into();
                     object.volumetric_fog = Some(fog);
                 }
                 NewObject::Mesh(path, position) => {
@@ -1543,17 +1567,17 @@ impl EditorScene {
             albedo_path.as_str().trim_start_matches('/').to_owned(),
             albedo_png,
         )]);
-        self.create_terrain_object(path, terrain, created_files, position, "Terrain")
+        self.create_terrain_object(path, terrain, created_files, position.into(), "Terrain")
     }
 
     pub fn create_terrain_from_asset(
         &mut self,
         path: VirtualPath,
         terrain: Terrain,
-        position: [f32; 3],
+        position: impl Into<ScenePosition>,
         object_name: &str,
     ) -> Result<String, String> {
-        self.create_terrain_object(path, terrain, BTreeMap::new(), position, object_name)
+        self.create_terrain_object(path, terrain, BTreeMap::new(), position.into(), object_name)
     }
 
     fn create_terrain_object(
@@ -1561,7 +1585,7 @@ impl EditorScene {
         path: VirtualPath,
         terrain: Terrain,
         created_files: BTreeMap<String, Vec<u8>>,
-        position: [f32; 3],
+        position: ScenePosition,
         object_name: &str,
     ) -> Result<String, String> {
         self.commit_terrain_stroke();
@@ -3448,20 +3472,43 @@ fn is_empty_material(material: &MaterialOverride) -> bool {
         && material.occlusion_strength.is_none()
 }
 
+/// Окончание имени временного файла [`write_atomic`]; наблюдатель Assets пропускает такие файлы.
+pub(crate) const ATOMIC_TEMP_SUFFIX: &str = ".rve-tmp";
+
+/// Заменяет файл целиком через временный файл рядом с ним. При ошибке прежнее содержимое
+/// остаётся на месте, а временный файл удаляется.
 pub fn write_atomic(file: &Path, contents: &[u8]) -> Result<(), String> {
+    write_atomic_with(file, |output| {
+        std::io::Write::write_all(output, contents)
+            .map_err(|error| format!("{}: {error}", file.display()))
+    })
+}
+
+/// Пишет файл частями рядом с `file` и заменяет его только после успеха `write`.
+pub fn write_atomic_with<T>(
+    file: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<T, String>,
+) -> Result<T, String> {
     let describe = |error: std::io::Error| format!("{}: {error}", file.display());
     let name = file
         .file_name()
         .ok_or_else(|| format!("{}: нет имени файла", file.display()))?;
     let mut temporary_name = name.to_owned();
-    temporary_name.push(".tmp");
+    temporary_name.push(ATOMIC_TEMP_SUFFIX);
     let temporary = file.with_file_name(temporary_name);
-    fs::write(&temporary, contents)
-        .and_then(|()| fs::rename(&temporary, file))
-        .map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            describe(error)
-        })
+    // Остаток прерванной записи или ссылка на этом месте не должны получить новое содержимое.
+    let _ = fs::remove_file(&temporary);
+    let mut output = fs::File::create_new(&temporary).map_err(describe)?;
+    let written = write(&mut output);
+    drop(output);
+    let result = written.and_then(|value| {
+        fs::rename(&temporary, file).map_err(describe)?;
+        Ok(value)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn find_object_mut<'a>(
@@ -3598,11 +3645,51 @@ fn unique_id(document: &SceneDocument, base: &str, reserved: &HashSet<String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_scene::LodLevel;
+    use engine_scene::{LodLevel, ScenePosition, WorldPosition};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scene() -> EditorScene {
         EditorScene::new_untitled().unwrap()
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn interrupted_atomic_write_keeps_the_previous_file_and_no_temporary_file() {
+        let directory = TempDir::new();
+        let file = directory.0.join("asset.rveui");
+        write_atomic(&file, b"old").unwrap();
+
+        let error = write_atomic_with(&file, |output| {
+            std::io::Write::write_all(output, b"ne").map_err(|error| error.to_string())?;
+            Err::<(), _>("disk full".to_owned())
+        })
+        .unwrap_err();
+        assert!(error.contains("disk full"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(file_names(&directory.0), ["asset.rveui"]);
+
+        // Остаток прежнего аварийного завершения не мешает следующей записи.
+        fs::write(directory.0.join("asset.rveui.rve-tmp"), "partial").unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(file_names(&directory.0), ["asset.rveui"]);
+    }
+
+    #[test]
+    fn failed_atomic_replace_removes_the_temporary_file() {
+        let directory = TempDir::new();
+        let target = directory.0.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "user").unwrap();
+        assert!(write_atomic(&target, b"new").is_err());
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"user");
+        assert_eq!(file_names(&directory.0), ["target"]);
     }
 
     #[test]
@@ -3639,6 +3726,73 @@ mod tests {
     }
 
     #[test]
+    fn saving_switches_position_fields_and_keeps_the_rest_of_the_file() {
+        let dir =
+            std::env::temp_dir().join(format!("rve-editor-precise-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("far.rvescene");
+        let far = ScenePosition::from(WorldPosition::from_meters([600.1, 0.0, 0.0]).unwrap());
+        for (start, field) in [
+            (
+                "# старая сцена\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\n[[objects]]\nid = \"far\" # объект\n[objects.transform]\nposition = [600.1, 0.0, 0.0]\nrotation = [0.0, 45.0, 0.0] # угол\n",
+                "position = [600.1, 0.0, 0.0]\n",
+            ),
+            (
+                "# старая сцена\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\n[[objects]]\nid = \"far\" # объект\ntransform = { position = [600.1, 0.0, 0.0], rotation = [0.0, 45.0, 0.0], scale = [1.0, 1.0, 1.0] } # угол\n",
+                "position = [600.1, 0.0, 0.0]",
+            ),
+        ] {
+            let virtual_path = path("far.rvescene");
+            std::fs::write(&file, start).unwrap();
+            let mut scene = EditorScene::parse(virtual_path.clone(), start, no_prefabs()).unwrap();
+            scene.disk_text = Some(start.to_owned());
+            let original = scene.object("far").unwrap().transform;
+            assert!(!original.position.needs_parts());
+            scene.save(&file, virtual_path.clone()).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), start);
+
+            // Из position в position_parts.
+            let precise = SceneTransform {
+                position: far,
+                ..original
+            };
+            scene.set_transform("far", precise, None).unwrap();
+            for _ in 0..3 {
+                scene.save(&file, virtual_path.clone()).unwrap();
+                let text = std::fs::read_to_string(&file).unwrap();
+                assert!(text.contains("position_parts"), "{text}");
+                assert!(!text.contains(field), "{text}");
+                for kept in ["# старая сцена", "# объект", "rotation = [0.0, 45.0, 0.0]"]
+                {
+                    assert!(text.contains(kept), "{kept}: {text}");
+                }
+                scene = EditorScene::parse(virtual_path.clone(), &text, no_prefabs()).unwrap();
+                scene.disk_text = Some(text);
+                assert_eq!(scene.object("far").unwrap().transform, precise);
+            }
+
+            // И обратно; неудачная запись не трогает ни файл, ни правку.
+            scene.set_transform("far", original, None).unwrap();
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                scene
+                    .save(&dir.join("missing/far.rvescene"), virtual_path.clone())
+                    .is_err()
+            );
+            assert!(scene.is_dirty());
+            assert_eq!(scene.object("far").unwrap().transform, original);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+            scene.save(&file, virtual_path.clone()).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("position_parts"), "{text}");
+            assert!(text.contains("# старая сцена"), "{text}");
+            let reopened = EditorScene::parse(virtual_path, &text, no_prefabs()).unwrap();
+            assert_eq!(reopened.object("far").unwrap().transform, original);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ui_canvas_component_is_undoable_and_registers_its_document() {
         let mut scene = scene();
         let id = scene.create_object(&NewObject::Empty, None).unwrap();
@@ -3669,12 +3823,12 @@ mod tests {
     }
 
     fn position(scene: &EditorScene, id: &str) -> [f32; 3] {
-        scene.object(id).unwrap().transform.position
+        scene.object(id).unwrap().transform.position.to_array()
     }
 
     fn moved(x: f32) -> SceneTransform {
         SceneTransform {
-            position: [x, 0.0, 0.0],
+            position: [x, 0.0, 0.0].into(),
             ..SceneTransform::default()
         }
     }
@@ -3723,14 +3877,17 @@ mod tests {
         let mut scene = scene();
         let model = path("/models/My Cube.v2.fbx");
         let first = scene
-            .create_object(&NewObject::Mesh(model.clone(), [1.0, 0.0, 2.0]), None)
+            .create_object(
+                &NewObject::Mesh(model.clone(), [1.0, 0.0, 2.0].into()),
+                None,
+            )
             .unwrap();
         assert_eq!(
             scene.object(&first).unwrap().transform.position,
             [1.0, 0.0, 2.0]
         );
         scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         assert_eq!(first, "My-Cube");
         assert_eq!(scene.document().assets.len(), 1);
@@ -4364,7 +4521,10 @@ mod tests {
     fn lod_group_registers_assets_and_supports_undo_redo() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/models/base.fbx"), [0.0; 3]), None)
+            .create_object(
+                &NewObject::Mesh(path("/models/base.fbx"), [0.0; 3].into()),
+                None,
+            )
             .unwrap();
         let group = LodGroup {
             levels: vec![LodLevel {
@@ -4407,7 +4567,7 @@ mod tests {
     fn invalid_lod_level_count_and_order_roll_back_with_validation_messages() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let before = scene.document().to_toml().unwrap();
         let seven = LodGroup {
@@ -4456,7 +4616,7 @@ mod tests {
     fn removing_mesh_renderer_also_removes_lod_group_and_history_restores_both() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/base.fbx"), [0.0; 3].into()), None)
             .unwrap();
         scene
             .set_lod_group(
@@ -4547,7 +4707,7 @@ mod tests {
     fn material_override_registers_textures_and_empty_override_is_removed() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let mut textured = material(Some(0.3));
         textured.normal_texture = Some(path("/textures/n.png"));
@@ -4584,7 +4744,7 @@ mod tests {
     fn invalid_material_values_and_objects_without_mesh_are_rejected() {
         let mut scene = scene();
         let id = scene
-            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/m.fbx"), [0.0; 3].into()), None)
             .unwrap();
         let error = scene
             .set_material(&id, Some(material(Some(1.5))), None)
@@ -4605,7 +4765,7 @@ mod tests {
     fn pasted_components_register_assets_and_reset_keeps_the_mesh_model() {
         let mut scene = scene();
         let source = scene
-            .create_object(&NewObject::Mesh(path("/a.fbx"), [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(path("/a.fbx"), [0.0; 3].into()), None)
             .unwrap();
         scene
             .set_mesh(&source, path("/a.fbx"), Some(path("/t.png")))
@@ -5102,7 +5262,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let clip = VirtualPath::parse("anims/walk.fbx").unwrap();
         let animator = AnimatorComponent {
@@ -5155,7 +5315,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let speed = |scene: &EditorScene| {
             scene
@@ -5205,7 +5365,7 @@ mod tests {
         let mut scene = scene();
         let model = VirtualPath::parse("models/hero.fbx").unwrap();
         let id = scene
-            .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+            .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
             .unwrap();
         let original = AnimatorComponent {
             markers: vec![engine_scene::AnimationMarker {
@@ -7088,7 +7248,7 @@ mod tests {
         let mut scene = scene();
         let a = scene.create_object(&NewObject::Empty, None).unwrap();
         let invalid = SceneTransform {
-            position: [f32::NAN, 0.0, 0.0],
+            position: [f32::NAN, 0.0, 0.0].into(),
             ..SceneTransform::default()
         };
         let result = scene.set_transforms(
@@ -7114,7 +7274,7 @@ mod tests {
         let mut source = scene();
         let parent = source
             .create_object(
-                &NewObject::Mesh(path("/models/a.fbx"), [1.0, 0.0, 0.0]),
+                &NewObject::Mesh(path("/models/a.fbx"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -7215,7 +7375,7 @@ mod tests {
             .unwrap();
         let door = path("/prefabs/door.rveprefab");
         scene
-            .create_object(&NewObject::Prefab(door.clone(), [0.0; 3]), None)
+            .create_object(&NewObject::Prefab(door.clone(), [0.0; 3].into()), None)
             .unwrap();
         let revision = scene.revision();
 

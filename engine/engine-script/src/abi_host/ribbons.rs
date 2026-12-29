@@ -142,6 +142,36 @@ pub(super) unsafe extern "C" fn host_trail_add_point(
     })
 }
 
+pub(super) unsafe extern "C" fn host_trail_add_point64(
+    ctx: *mut c_void,
+    object: u64,
+    position: *const [f64; 3],
+    normal: *const [f32; 3],
+) -> bool {
+    guarded(ctx, false, |context| {
+        if position.is_null() || normal.is_null() {
+            context.error = Some("trail_add_point received a null vector pointer".to_owned());
+            return false;
+        }
+        // SAFETY: both pointers were checked non-null and are readable for this synchronous callback.
+        let (position, normal) = unsafe { (*position, *normal) };
+        let Some(object) = live_object(context, object, "trail_add_point") else {
+            return false;
+        };
+        let result = engine_scene::WorldPosition::from_meters(position)
+            .ok_or("invalid trail point")
+            .and_then(|p| {
+                TrailCommand::add_world_point(
+                    engine_scene::WorldPoint::Exact(p),
+                    Vec3::from_array(normal),
+                )
+            })
+            .map_err(str::to_owned)
+            .and_then(|command| context.transaction.stage_trail_command(object, command));
+        finish_staged(context, result)
+    })
+}
+
 pub(super) unsafe extern "C" fn host_trail_command(
     ctx: *mut c_void,
     object: u64,

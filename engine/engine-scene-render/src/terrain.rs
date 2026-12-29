@@ -325,6 +325,124 @@ pub fn terrain_far_chunk_data<'a>(
         .collect()
 }
 
+/// Pin the same material means as the renderer, for both PNG and cooked arrays.
+pub fn terrain_hierarchy<'a, 'i>(
+    coverage: &'a engine_terrain::TerrainCoverage<'a>,
+    indices: impl IntoIterator<Item = &'i engine_terrain::FarRegionIndex>,
+    maps: &TerrainLayerMaps,
+) -> Result<engine_terrain::FarHierarchy<'a>, String> {
+    let means = terrain_material_means(maps)?;
+    engine_terrain::FarHierarchy::new(coverage, indices, &means).map_err(|e| e.to_string())
+}
+pub fn terrain_material_means(maps: &TerrainLayerMaps) -> Result<Vec<[f32; 3]>, String> {
+    maps.layers
+        .iter()
+        .map(|layer| {
+            let [r, g, b, _] = match &layer.cooked {
+                Some(c) => c.mean,
+                None => {
+                    engine_render::average_srgb_rgba8(&layer.albedo).map_err(|e| e.to_string())?
+                }
+            };
+            Ok::<_, String>([r, g, b])
+        })
+        .collect()
+}
+
+pub fn terrain_hierarchy_config(
+    hierarchy: &engine_terrain::FarHierarchy<'_>,
+    budget: engine_render::TerrainHierarchyBudget,
+) -> engine_render::TerrainHierarchyConfig {
+    let desc = hierarchy.description();
+    engine_render::TerrainHierarchyConfig {
+        revision: hierarchy.revision().clone(),
+        steps: [desc.cell_size, desc.height_step],
+        materials: hierarchy.materials().to_vec(),
+        budget,
+    }
+}
+
+fn page_data<'a>(
+    hierarchy: &engine_terrain::FarHierarchy<'_>,
+    tile: &'a engine_terrain::FarTile,
+) -> Result<engine_render::TerrainPageData<'a>, String> {
+    if !std::sync::Arc::ptr_eq(tile.revision(), hierarchy.revision()) {
+        return Err("foreign far tile".into());
+    }
+    let key = tile.key();
+    let leaf = if let Some(chunk) = tile.leaf() {
+        Some(RenderTerrainFarChunkData {
+            coord: [key.x, key.z],
+            base: chunk.base(),
+            heights: chunk.height_offsets(),
+            normals: chunk.normals(),
+            palette: palette_indices(hierarchy.description(), chunk.palette())?,
+            weights: chunk.vertex_weights(),
+        })
+    } else {
+        None
+    };
+    Ok(engine_render::TerrainPageData {
+        revision: tile.revision(),
+        key: engine_render::TerrainPageKey {
+            level: key.level,
+            coord: [key.x, key.z],
+        },
+        rows: tile.rows(),
+        range: tile.height_range_q(),
+        heights: tile.heights(),
+        normals: tile.normals(),
+        rgba: tile.rgba(),
+        leaf,
+    })
+}
+
+/// Worker-side conversion. No renderer or traversal of the manifest is needed.
+pub fn prepare_terrain_page(
+    hierarchy: &engine_terrain::FarHierarchy<'_>,
+    tile: &engine_terrain::FarTile,
+    format: &std::sync::Arc<engine_render::TerrainChunkFormat>,
+) -> Result<engine_render::PreparedTerrainPage, String> {
+    engine_render::PreparedTerrainPage::new(format, page_data(hierarchy, tile)?, None)
+        .map_err(|e| e.to_string())
+}
+
+/// Prepare the L0 and full slot together, checking the exact sources used for
+/// border normals, including the diagonal across a region corner.
+pub fn prepare_full_terrain_page<'a>(
+    hierarchy: &engine_terrain::FarHierarchy<'_>,
+    tile: &engine_terrain::FarTile,
+    format: &std::sync::Arc<engine_render::TerrainChunkFormat>,
+    source: impl Fn(ChunkCoord) -> Option<(&'a engine_terrain::FarRegionIndex, &'a TerrainChunk)>,
+) -> Result<engine_render::PreparedTerrainPage, String> {
+    let data = page_data(hierarchy, tile)?;
+    let c = tile.leaf().ok_or("expected L0")?.coord();
+    let mut halo = std::collections::BTreeMap::new();
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let n = ChunkCoord::new(c.x + dx, c.z + dz);
+            if hierarchy.contains(n) {
+                let (index, chunk) = source(n).ok_or_else(|| format!("missing full source {n}"))?;
+                if chunk.coord() != n {
+                    return Err("wrong halo source".into());
+                }
+                hierarchy
+                    .validate_full(index, chunk)
+                    .map_err(|e| e.to_string())?;
+                halo.insert(n, chunk);
+            }
+        }
+    }
+    hierarchy
+        .description()
+        .validate_seams(&halo)
+        .map_err(|e| e.to_string())?;
+    let buffers = terrain_chunk_data_from(hierarchy.description(), c, |n| halo.get(&n).copied())?;
+    let full = engine_render::PreparedTerrainChunk::new(format, [c.x, c.z], &buffers.render_data())
+        .map_err(|e| e.to_string())?;
+    engine_render::PreparedTerrainPage::new(format, data, Some(full)).map_err(|e| e.to_string())
+}
+
 /// Returns changed chunks and loaded neighbors whose height borders need republishing.
 pub fn terrain_publish_group(terrain: &Terrain, changed: &[ChunkCoord]) -> Vec<ChunkCoord> {
     let mut group = BTreeSet::new();
@@ -466,7 +584,7 @@ pub fn terrain_render_desc<'a>(
         });
     }
     Ok(RenderTerrainDesc {
-        cell_size: desc.cell_size as f32,
+        cell_size: desc.cell_size,
         height_step: desc.height_step,
         chunk_capacity,
         lod_base_distance: settings.lod_base_distance,
@@ -1078,6 +1196,226 @@ mod tests {
                     super::terrain_chunk_data_reference(&terrain, coord)
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+    use engine_terrain::{FarRegionCoord, FarRegionHeader, TerrainCoverage, TerrainLayer};
+    use std::sync::Arc;
+    #[test]
+    fn terrain_hierarchy_rejects_cross_region_full_seam_between_l0_samples() {
+        let a = ChunkCoord::new(-1, 0);
+        let b = ChunkCoord::new(0, 0);
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(7, "ground", "ground.png")]);
+        desc.chunks = vec![a, b];
+        let coverage = TerrainCoverage::new(&desc).unwrap();
+        let maps = terrain_layer_maps(&[TerrainLayerImages {
+            albedo: TerrainImage {
+                size: [1; 2],
+                rgba: &[255; 4],
+            },
+            normal: None,
+            height: None,
+        }])
+        .unwrap();
+        let mut layers = Vec::new();
+        let format = Arc::new(engine_render::TerrainChunkFormat::for_hierarchy(
+            &terrain_render_desc(&desc, &maps, 4, &mut layers).unwrap(),
+        ));
+        // Each provider supplies an internally consistent halo. They disagree at z=2, outside the normal stencil at 0 and 4.
+        let region = |c| {
+            let r = FarRegionCoord::of(c);
+            let chunk = |key: ChunkCoord| {
+                let mut chunk = TerrainChunk::new(key, 7).unwrap();
+                if c == b {
+                    chunk
+                        .set_height_q(if key == a { 256 } else { 0 }, 2, 21)
+                        .unwrap();
+                }
+                chunk
+            };
+            let bytes = coverage.build_region(r, |k| Ok((chunk(k), 5000))).unwrap();
+            let header = coverage
+                .decode_header(r, bytes.len() as u64, &bytes[..64])
+                .unwrap();
+            let index = header
+                .decode_index(&bytes[64..header.index_range().end as usize])
+                .unwrap();
+            let frame = bytes[index.entry(c).unwrap().range.start as usize..].to_vec();
+            (index, frame, chunk(c))
+        };
+        let (ia, ba, ca) = region(a);
+        let (ib, bb, cb) = region(b);
+        let h = terrain_hierarchy(&coverage, [&ia, &ib], &maps).unwrap();
+        let pa = h.decode_page(&ia, a, &ba).unwrap();
+        let pb = h.decode_page(&ib, b, &bb).unwrap();
+        let tile = h.leaf(&pa, |_| Some(&pb)).unwrap();
+        h.validate_full(&ia, &ca).unwrap();
+        h.validate_full(&ib, &cb).unwrap();
+        assert!(
+            engine_terrain::TerrainSeams::new(&ca)
+                .validate(&engine_terrain::TerrainSeams::new(&cb))
+                .is_err()
+        );
+        assert!(
+            prepare_full_terrain_page(&h, &tile, &format, |c| Some(if c == a {
+                (&ia, &ca)
+            } else {
+                (&ib, &cb)
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn terrain_hierarchy_full_checks_every_halo_hash_even_when_own_grid_is_unchanged() {
+        let a = ChunkCoord::new(-1, -1);
+        let b = ChunkCoord::new(0, 0);
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(7, "test", "a.png")]);
+        desc.chunks = vec![a, b];
+        let coverage = TerrainCoverage::new(&desc).unwrap();
+        let maps = terrain_layer_maps(&[TerrainLayerImages {
+            albedo: TerrainImage {
+                size: [1; 2],
+                rgba: &[255, 80, 50, 255],
+            },
+            normal: None,
+            height: None,
+        }])
+        .unwrap();
+        let mut layers = Vec::new();
+        let render = terrain_render_desc(&desc, &maps, 4, &mut layers).unwrap();
+        let format = Arc::new(engine_render::TerrainChunkFormat::new(&render));
+        let region = |c| {
+            let r = FarRegionCoord::of(c);
+            let bytes = coverage
+                .build_region(r, |key| Ok((TerrainChunk::new(key, 7)?, 5000)))
+                .unwrap();
+            let len = bytes.len() as u64;
+            let bytes_for =
+                |range: std::ops::Range<u64>| &bytes[range.start as usize..range.end as usize];
+            let header = coverage
+                .decode_header(r, len, bytes_for(FarRegionHeader::range(len).unwrap()))
+                .unwrap();
+            let index = header
+                .decode_index(bytes_for(header.index_range()))
+                .unwrap();
+            let page = bytes_for(index.entry(c).unwrap().range.clone()).to_vec();
+            (index, page)
+        };
+        let (ia, ba) = region(a);
+        let (ib, bb) = region(b);
+        let h = terrain_hierarchy(&coverage, [&ia, &ib], &maps).unwrap();
+        let pa = h.decode_page(&ia, a, &ba).unwrap();
+        let pb = h.decode_page(&ib, b, &bb).unwrap();
+        let tile = h.leaf(&pa, |_| Some(&pb)).unwrap();
+        let ca = TerrainChunk::new(a, 7).unwrap();
+        let cb = TerrainChunk::new(b, 7).unwrap();
+        let valid = prepare_full_terrain_page(&h, &tile, &format, |c| {
+            Some(if c == a { (&ia, &ca) } else { (&ib, &cb) })
+        })
+        .unwrap();
+        assert!(
+            valid.memory_bytes()
+                > prepare_terrain_page(&h, &tile, &format)
+                    .unwrap()
+                    .memory_bytes()
+        );
+        assert!(prepare_full_terrain_page(&h, &tile, &format, |_| Some((&ia, &ca))).is_err());
+        let mut heights = vec![0; 257 * 257];
+        heights[257 * 100 + 100] = 1;
+        let changed = |c| {
+            TerrainChunk::from_parts(
+                c,
+                heights.clone(),
+                *ca.palette(),
+                ca.vertex_weights().to_vec(),
+                vec![engine_terrain::FoliageCell::EMPTY; 256 * 256],
+            )
+            .unwrap()
+        };
+        let stale_a = changed(a);
+        let stale_b = changed(b);
+        for (left, right) in [(&stale_a, &cb), (&ca, &stale_b)] {
+            assert!(
+                prepare_full_terrain_page(&h, &tile, &format, |c| Some(if c == a {
+                    (&ia, left)
+                } else {
+                    (&ib, right)
+                }))
+                .is_err()
+            );
+        }
+        let other = terrain_hierarchy(&coverage, [&ia, &ib], &maps).unwrap();
+        assert!(prepare_terrain_page(&other, &tile, &format).is_err());
+    }
+
+    #[test]
+    fn terrain_hierarchy_full_packs_only_owned_heights_but_keeps_wide_halo() {
+        let coords = [ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(7, "rock", "a.png")]);
+        desc.chunks = coords.to_vec();
+        let chunks = coords.map(|c| {
+            let flat = TerrainChunk::new(c, 7).unwrap();
+            let mut q = vec![0; 257 * 257];
+            for z in 0..257 {
+                if c.x == 0 {
+                    q[z * 257 + 255] = -40000;
+                } else {
+                    q[z * 257 + 1] = 40000;
+                }
+            }
+            TerrainChunk::from_parts(
+                c,
+                q,
+                *flat.palette(),
+                flat.vertex_weights().to_vec(),
+                vec![engine_terrain::FoliageCell::EMPTY; 256 * 256],
+            )
+            .unwrap()
+        });
+        let coverage = TerrainCoverage::new(&desc).unwrap();
+        let region = FarRegionCoord::of(coords[0]);
+        let raw = coverage
+            .build_region(region, |c| Ok((chunks[c.x as usize].clone(), 5000)))
+            .unwrap();
+        let bytes = |r: std::ops::Range<u64>| &raw[r.start as usize..r.end as usize];
+        let len = raw.len() as u64;
+        let head = coverage
+            .decode_header(region, len, bytes(FarRegionHeader::range(len).unwrap()))
+            .unwrap();
+        let index = head.decode_index(bytes(head.index_range())).unwrap();
+        let maps = terrain_layer_maps(&[TerrainLayerImages {
+            albedo: TerrainImage {
+                size: [1; 2],
+                rgba: &[100; 4],
+            },
+            normal: None,
+            height: None,
+        }])
+        .unwrap();
+        let h = terrain_hierarchy(&coverage, [&index], &maps).unwrap();
+        let mut layers = Vec::new();
+        let render = terrain_render_desc(&desc, &maps, 4, &mut layers).unwrap();
+        let legacy = Arc::new(engine_render::TerrainChunkFormat::new(&render));
+        let format = Arc::new(engine_render::TerrainChunkFormat::for_hierarchy(&render));
+        let pages = coords.map(|c| {
+            h.decode_page(&index, c, bytes(index.entry(c).unwrap().range.clone()))
+                .unwrap()
+        });
+        for (i, c) in coords.into_iter().enumerate() {
+            let tile = h.leaf(&pages[i], |n| Some(&pages[n.x as usize])).unwrap();
+            let source = |n: ChunkCoord| Some((&index, &chunks[n.x as usize]));
+            assert!(prepare_full_terrain_page(&h, &tile, &legacy, source).is_err());
+            let prepared = prepare_full_terrain_page(&h, &tile, &format, source).unwrap();
+            assert!(prepared.memory_bytes() > 257 * 257 * 12);
+            assert_eq!(
+                tile.height_range_q(),
+                if c.x == 0 { [-40000, 0] } else { [0, 40000] }
+            );
         }
     }
 }

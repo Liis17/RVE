@@ -65,6 +65,8 @@ Offsets start at the standing feet, with −Z forward at zero yaw. Crouching low
 
 Bake a [navigation mesh](navigation.md) for the scene. Use world positions at ground level. **Arrival radius** (`arrival_radius`, 0.2 m) controls proximity to a goal. **Repath interval** (`repath_interval`, 0.25 s) limits how often a moving goal can trigger another search. Both must be positive.
 
+When a navigation tile is still loading, the NPC waits for the original path request to finish. If the target moved, the NPC checks its new position before reporting arrival. A missing map or a permanent read error ends the command with a failure.
+
 A script chooses a destination, a repeating patrol with waits, or an object to chase. Vision and Hearing never start or switch these commands. Read the status and events in [Lua](../scripting/lua/characters.md) or [Rust](../scripting/rust/characters.md).
 
 | Situation | What to expect |

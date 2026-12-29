@@ -1,10 +1,16 @@
 use super::*;
 use PerceptionEvent::*;
 use engine_physics::PhysicsSceneDesc;
-use engine_scene::SceneDocument;
+use engine_scene::{SceneDocument, WorldPosition};
 use glam::Quat;
 
 fn fixture(extra: &str) -> (World, PhysicsScriptState, ObjectHandle, ObjectHandle) {
+    let (world, sensor, target) = scene(extra);
+    let physics = snapshot(&world);
+    (world, physics, sensor, target)
+}
+
+fn scene(extra: &str) -> (World, ObjectHandle, ObjectHandle) {
     let doc = SceneDocument::parse(
         "senses",
         &format!(
@@ -27,15 +33,19 @@ position=[0.0,0.0,-8.0]
     )
     .unwrap();
     let world = World::from_document(&doc).unwrap();
-    let (driver, bindings) = PhysicsSceneDesc::from_world(&world, &[], Vec3::ZERO, 60, 8)
+    let sensor = world.handle("sensor").unwrap();
+    let target = world.handle("target").unwrap();
+    (world, sensor, target)
+}
+
+fn snapshot(world: &World) -> PhysicsScriptState {
+    let (driver, bindings) = PhysicsSceneDesc::from_world(world, &[], Vec3::ZERO, 60, 8)
         .unwrap()
         .build()
         .unwrap();
     let mut physics = PhysicsScriptState::default();
     physics.set_snapshot(driver.world().query_snapshot().unwrap(), &bindings);
-    let sensor = world.handle("sensor").unwrap();
-    let target = world.handle("target").unwrap();
-    (world, physics, sensor, target)
+    physics
 }
 
 const LAMP: &str = r#"
@@ -57,6 +67,54 @@ half_extents=[1.0,2.0,0.1]
 "#;
 fn stationary(_: ObjectHandle) -> (Vec3, f32) {
     (Vec3::ZERO, 0.)
+}
+
+#[test]
+fn far_away_vision_light_and_hearing_preserve_meter_offsets_and_occlusion() {
+    let (mut world, observer, target) = scene(&format!("{LAMP}{WALL}"));
+    let wall = world.handle("wall").unwrap();
+    let origin = DVec3::splat(1_000_000_010.0);
+    let point = origin - DVec3::Z * 8.0;
+    for (object, position) in [
+        (observer, origin),
+        (target, point),
+        (wall, origin - DVec3::Z * 4.0),
+        (world.handle("lamp").unwrap(), point + DVec3::Y * 5.0),
+    ] {
+        let position = WorldPosition::from_meters(position.to_array()).unwrap();
+        world
+            .set_exact_root_pose(object, position, Quat::IDENTITY)
+            .unwrap();
+    }
+    let mut physics = snapshot(&world);
+    let noise = Noise {
+        position: point,
+        ..sound(target, 12.0)
+    };
+    let mut senses = Perception::default();
+    assert!(senses.watch(observer, target));
+    assert!(senses.emit(noise));
+    senses.tick(&world, &physics, 0.1, stationary);
+    assert!(senses.take_events().is_empty());
+
+    let body = physics.binding(wall).unwrap().body;
+    physics.commit([], [], [(body, false)], []);
+    assert!(senses.emit(noise));
+    senses.tick(&world, &physics, 0.1, stationary);
+    let sample = senses.observation(observer, target).unwrap();
+    assert_eq!(sample.distance, 8.0);
+    assert_eq!(sample.light, 0.5);
+    assert_eq!(
+        senses.take_events(),
+        [
+            Appeared { observer, target },
+            Heard {
+                listener: observer,
+                noise,
+                strength: 1.5
+            }
+        ]
+    );
 }
 
 #[test]
@@ -177,7 +235,7 @@ fn field_of_view_range_and_lifecycle_use_world_space() {
 fn sound(source: ObjectHandle, radius: f32) -> Noise {
     Noise {
         source: Some(source),
-        position: Vec3::NEG_Z * 8.,
+        position: DVec3::NEG_Z * 8.,
         radius,
         kind: NoiseKind::Custom,
     }
@@ -217,7 +275,7 @@ interval=0.5
     for kind in [EventKind::LeftStep, EventKind::HeavyLanding] {
         let noise = Noise::locomotion(
             target,
-            Vec3::NEG_Z * 8.,
+            DVec3::NEG_Z * 8.,
             LocomotionEvent { kind, noise: 12. },
         );
         assert!(senses.emit(noise));
@@ -250,7 +308,7 @@ fn hearing_excludes_own_body_and_source_and_attenuates_behind_wall() {
         sound(listener, 40.),
         sound(target, 24.),
         Noise {
-            position: Vec3::Z * 25.,
+            position: DVec3::Z * 25.,
             ..sound(target, 80.)
         },
     ] {

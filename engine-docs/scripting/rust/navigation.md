@@ -4,7 +4,13 @@ Find paths over the navigation mesh baked for the current scene.
 
 ## Concepts
 
-Bake the [navigation mesh](../../scenes/navigation.md) first. A path is a list of world points on the surface; walk from one to the next in straight lines. The query runs immediately and returns its result in the same call. It works on the dedicated server. All types except `Context` are in `rve_sdk::navigation`. Needs script ABI 36.
+Bake the [navigation mesh](../../scenes/navigation.md) first. A path is a list of world points on the surface; walk from one to the next in straight lines. On a small mesh the query returns its result in the same call. A [large mesh](../../scenes/navigation.md#concepts) is read in the background: until the answer is ready the query returns `NavError::Unavailable`, and a later call with the same points returns the path. It works on the dedicated server. All types except `Context` are in `rve_sdk::navigation`. Needs script ABI 36.
+
+## Precise path points
+
+`ctx.navigation().find_path64(from, to)` takes two `[f64; 3]` points and returns `Result<NavPath64, NavError>`. Each element in `points` is an absolute `[f64; 3]` in metres.
+
+The 256-point limit and complete and partial statuses still apply. For a streamed map, repeat the request with the same endpoints while the result is unavailable. A manually installed single-precision `NavGraph` always reports unavailable for this method. Use `find_path` for that graph.
 
 ## Reference
 
@@ -73,11 +79,11 @@ pub enum NavError {
 
 | Variant | Meaning |
 |---|---|
-| `Unavailable` | The scene has no usable mesh, or the script is still being created. Query from `on_start` or later |
+| `Unavailable` | The scene has no usable mesh, a large mesh has no answer yet, reading it failed, or the script is still being created. Query from `on_start` or later and repeat the call with the same points |
 | `StartOffMesh` | No surface under `from` within the baked agent height |
-| `SearchLimit` | The search visited 65,536 polygons without an answer |
+| `SearchLimit` | The search made 65,536 steps without an answer |
 | `PathTooLong` | The path needs more than 256 points |
-| `InvalidPoint` | A coordinate is not finite. The host checks both points before looking for a mesh |
+| `InvalidPoint` | A coordinate is not finite, which the host checks before looking for a mesh, or it is far outside any possible world |
 
 Implements `std::error::Error` and `Display`.
 
@@ -164,6 +170,8 @@ The same calls in [Lua](../lua/navigation.md).
 - An object pivot in the middle of a tall body can be higher above the floor than the agent height. Subtract the pivot offset before the query.
 - A path is a snapshot. Moving bodies and spawned objects are not on the mesh; combine paths with a [character controller](physics.md#charactercontroller) for collisions.
 - Each query costs time on the scripts thread. Spread queries of many agents over several frames.
+- On a large mesh keep the start and the goal and repeat the call with the same values until the answer comes. The current position of a moving object starts a new search each time, and a long search may then never deliver its answer. See the [Lua example](../lua/navigation.md#collect-the-answer-on-a-large-mesh).
+- Points are 32-bit numbers. 10,000 km from the origin they are rounded to about 1 metre, although the search itself is exact.
 - Libraries built with ABI 36 do not load on older hosts.
 
 ## See also

@@ -514,7 +514,7 @@ fn record_terrain_batches(
         });
         let selected = decal.map_or(pipeline, |(_, p)| p);
         let descriptor_sets = [frame_set, batch.descriptor_set, environment_set];
-        // SAFETY: each set matches the terrain pipeline's set 0-2 layout and the 32-byte push range.
+        // SAFETY: each set matches the terrain pipeline's set 0-2 layout and the 48-byte push range.
         unsafe {
             device.cmd_bind_descriptor_sets(
                 command_buffer,

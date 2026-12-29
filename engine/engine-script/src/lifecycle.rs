@@ -597,10 +597,11 @@ pub(crate) fn check_spawn_request(
         ));
     }
     let options = &args.options;
-    if [options.position, options.rotation_deg, options.scale]
-        .into_iter()
-        .flatten()
-        .any(|value| !value.is_finite())
+    if options.position.is_some_and(|p| !p.is_finite())
+        || [options.rotation_deg, options.scale]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.is_finite())
         || args.velocity.is_some_and(|value| !value.is_finite())
     {
         return Err("spawn transform and velocity must be finite".to_owned());

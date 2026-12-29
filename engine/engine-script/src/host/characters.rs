@@ -10,7 +10,7 @@ use engine_locomotion::{
     pose::{Face, Pose},
 };
 use engine_scene::{CharacterControllerComponent, LocomotionSettings, PlayerCameraMode};
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +34,7 @@ struct Body {
     standing: CharacterControllerComponent,
     motor: Locomotion,
     pose: Pose,
+    pose_origin: Option<engine_physics::ExactPosition>,
     control: Control,
 }
 
@@ -242,10 +243,10 @@ impl CharacterData {
                             self.queue.push(Request::Noise(noise));
                             continue;
                         }
-                        let Some(position) = world.world_position(source) else {
+                        let Some(position) = world.world_point(source) else {
                             continue;
                         };
-                        noise.position = position;
+                        noise.position = DVec3::from_array(position.to_meters());
                     }
                     *overflow |= !self.perception.emit(noise);
                 }
@@ -374,6 +375,7 @@ impl Characters {
                         host.physics.borrow().grounded(h),
                     ),
                     pose: Pose::default(),
+                    pose_origin: None,
                     control: Control::default(),
                 }
             });
@@ -409,7 +411,7 @@ impl Characters {
                 let waiting =
                     matches!(nav.command(), Some(NpcCommand::Chase(t)) if world.is_reserved(*t));
                 if !waiting {
-                    let step = nav.tick(world, &host.physics.borrow(), graph.as_deref(), h, dt);
+                    let step = nav.tick(world, &host.physics.borrow(), graph.as_ref(), h, dt);
                     direction = step.direction;
                     if let Some(event) = step.event {
                         host.transaction
@@ -479,7 +481,9 @@ impl Characters {
                         data.publish(h, CharacterEvent::Motion(event));
                         overflow |= !data.perception.emit(Noise::locomotion(
                             h,
-                            world.world_position(h).unwrap(),
+                            DVec3::from_array(
+                                world.current_exact_world_position(h).unwrap().to_meters(),
+                            ),
                             event,
                         ));
                     }
@@ -500,6 +504,8 @@ impl Characters {
             });
         }
         self.overflow_reported = overflow;
+        // Обновить точные позиции капсул перед лучами IK и камеры.
+        world.recalculate_world_matrices();
         self.pose(host, world, dt);
         host.transaction
             .characters

@@ -169,7 +169,7 @@ pub(crate) fn scripts_thread(
     };
     scripts.set_audio_spatializer(spatializer);
     scripts.set_fog_quality(fog_quality);
-    scripts.set_navigation(navigation);
+    scripts.set_navigation_map(navigation);
     if let Some(path) = save_path
         && let Err(error) = scripts.load_save_file(&path, &save_schema)
     {
@@ -344,6 +344,7 @@ pub(crate) fn scripts_thread(
     let mut animation = build_animation(&world, &gpu_scene);
     // История выбора LOD активной камеры для гистерезиса между кадрами.
     let mut lod_selector = LodSelector::default();
+    let mut probe_inputs = ProbeInputs::default();
     let mut ribbons = RibbonBuilder::default();
     drop_mismatched_skins(&world, &mut gpu_scene, &animation);
     animation.apply(scripts.drain_animation_requests());
@@ -432,7 +433,7 @@ pub(crate) fn scripts_thread(
                 Ok(PhysicsWait::Idle) => {}
                 Ok(PhysicsWait::Step(result)) => {
                     if !gpu_scene.terrain_streams.is_empty() {
-                        moving = Some(result.snapshot.moving_bounds().collect());
+                        moving = Some(result.snapshot.terrain_demand().collect());
                     }
                     if let Err(error) = apply_physics_step(&mut scripts, &mut world, sync, result) {
                         status.record_failure(format!("ошибка синхронизации физики: {error}"));
@@ -683,6 +684,7 @@ pub(crate) fn scripts_thread(
         log_animation_warnings(&mut animation);
         let world_changes_started = Instant::now();
         net::apply(&mut network, &mut world, &mut scripts);
+        let previous_generation = scene_switch.committed_generation();
         for (path, error) in scene_switch.apply(SceneCommit {
             world: &mut world,
             scripts: &mut scripts,
@@ -700,6 +702,9 @@ pub(crate) fn scripts_thread(
             sequence: frame_number,
         }) {
             scripts.report_scene_failure(&path, &error);
+        }
+        if scene_switch.committed_generation() != previous_generation {
+            moving = None;
         }
         print_script_events(scripts.drain_events());
         spawned_roots.extend(apply_world_changes(
@@ -726,8 +731,23 @@ pub(crate) fn scripts_thread(
             &mut published_catalog_generation,
         );
         let sync_started = Instant::now();
+        if physics_sync.is_none()
+            && let Err(e) = crate::terrain_stream::Worker::sync(
+                &mut terrain_worker,
+                &gpu_scene,
+                None,
+                &mut Vec::new(),
+                None,
+                Default::default(),
+            )
+        {
+            status.record_failure(format!("terrain streaming: {e}"));
+            let _ = render_tx.send(RenderControl::Shutdown);
+            break;
+        }
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
             let mut commands = scripts.drain_physics_commands();
+            spawn_physics.insert_returned(sync, &mut world);
             let mut changes = std::mem::take(&mut spawn_physics.changes);
             match sync.sync_world_commands(&mut world) {
                 Ok(world_commands) => {
@@ -746,11 +766,19 @@ pub(crate) fn scripts_thread(
                 }
             }
             commands.append(&mut spawn_physics.velocities);
+            let requests =
+                scripts.drain_terrain_controllers(if gpu_scene.terrain_streams.is_empty() {
+                    &[]
+                } else {
+                    sync.bindings()
+                });
             if let Err(error) = crate::terrain_stream::Worker::sync(
                 &mut terrain_worker,
                 &gpu_scene,
-                sync,
+                Some(sync),
                 &mut changes,
+                moving.take(),
+                requests,
             ) {
                 status.record_failure(format!("terrain streaming: {error}"));
                 let _ = render_tx.send(RenderControl::Shutdown);
@@ -772,6 +800,9 @@ pub(crate) fn scripts_thread(
             sync_started.elapsed(),
         );
         if background {
+            if let Some(worker) = &terrain_worker {
+                worker.update(&world.build_frame().0);
+            }
             world.recalculate_world_matrices();
             world.advance_trails(dt);
             particle_queue.push_tick(&world, particle_commands.drain(..));
@@ -814,8 +845,11 @@ pub(crate) fn scripts_thread(
         let snapshot_started = Instant::now();
         let terrain_output = terrain_worker
             .as_ref()
-            .map(|worker| worker.update(&scene_frame, moving.take()));
+            .map(|worker| worker.update(&scene_frame));
         timings.terrain.clone_from(&terrain_output);
+        let origin = scene_frame.world_camera.origin();
+        let scene_frame = scene_frame.into_view(origin);
+        let probe_draws = probe_inputs.collect(&scene_frame, &world, &gpu_scene);
         let made = make_snapshot(
             scene_frame,
             &world,
@@ -826,6 +860,8 @@ pub(crate) fn scripts_thread(
         )
         .map(|mut snapshot| {
             snapshot.terrain_output = terrain_output;
+            snapshot.probe_draws = probe_draws;
+            probe_inputs.finish(&mut snapshot);
             snapshot.sim_time = sim_time;
             snapshot.particle_commands = std::mem::take(&mut particle_queue);
             snapshot.ui = ui_paint;
@@ -876,7 +912,10 @@ pub(crate) fn scripts_thread(
         );
         match sent {
             SendOutcome::Sent => prefab_loads.set_last_sent_seq(frame_number),
-            SendOutcome::Background => {
+            SendOutcome::Background { delivered } => {
+                if delivered {
+                    prefab_loads.set_last_sent_seq(frame_number);
+                }
                 next_background_tick = clock.now().saturating_add(interval);
                 continue;
             }
@@ -944,7 +983,10 @@ pub(crate) fn load_script_library(
 
 pub(crate) enum SendOutcome {
     Sent,
-    Background,
+    /// Рендер ушёл в паузу; `delivered` — снимок всё же попал в канал кадров.
+    Background {
+        delivered: bool,
+    },
     Shutdown,
     Disconnected,
 }
@@ -954,10 +996,20 @@ pub(crate) enum ScriptSelection {
     Control(Result<ScriptControl, flume::RecvError>),
 }
 
+/// Попала ли в канал кадров хотя бы одна копия снимка. Вызывается, когда `Selector` уже завершён:
+/// недоставленную копию он уничтожил, а доставленная лежит в канале или отмечена рендером.
+/// `Arc::get_mut` синхронизируется с освобождением копии, поэтому отметка рендера уже видна.
+fn snapshot_delivered(snapshot: &mut Arc<FrameSnapshot>) -> bool {
+    Arc::get_mut(snapshot).is_none_or(|snapshot| snapshot.taken.load(Ordering::Acquire))
+}
+
+/// Отправляет снимок, не переставая принимать control-сообщения. `Selector` может выбрать control,
+/// когда снимок уже доставлен, поэтому снимок может уйти повторно: рендер отбрасывает повтор
+/// по `sequence`.
 pub(crate) fn send_snapshot(
     frame_tx: &Sender<Arc<FrameSnapshot>>,
     control_rx: &Receiver<ScriptControl>,
-    snapshot: Arc<FrameSnapshot>,
+    mut snapshot: Arc<FrameSnapshot>,
     background: &mut bool,
     #[cfg(feature = "dev-console")] pending_console_commands: &mut PendingConsoleCommands,
     #[cfg(not(feature = "dev-console"))] _: &mut PendingConsoleCommands,
@@ -977,7 +1029,9 @@ pub(crate) fn send_snapshot(
             ScriptSelection::Control(Ok(ScriptControl::Background(value))) => {
                 *background = value;
                 if value {
-                    return SendOutcome::Background;
+                    return SendOutcome::Background {
+                        delivered: snapshot_delivered(&mut snapshot),
+                    };
                 }
             }
             #[cfg(feature = "dev-console")]

@@ -46,7 +46,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         // Ошибка сохранения остаётся в документе и видна в нижней строке окна.
         Some(BarAction::Save) => drop(tree_edit::save(state)),
         Some(BarAction::Place) => {
-            let position = state.camera.target.to_array();
+            let position = crate::viewport::placement::scene_position(state.camera.target);
             state.create_from_asset(&path, None, position);
             if let Some(id) = state.pending_frame.clone() {
                 state.name_new_object(id);

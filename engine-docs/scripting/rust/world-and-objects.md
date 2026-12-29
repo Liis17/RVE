@@ -6,6 +6,23 @@ Use local coordinates for relative motion. Resolve object IDs in the current sce
 
 Object IDs locate scene objects. Handles refer to particular instances. The local transform is relative to the parent, while world queries use the phase snapshot.
 
+## Precise positions in metres
+
+With SDK 0.42.0, `Object::local_position64(ctx)` and `Object::world_position64(ctx)` return `Option<[f64; 3]>`. An unavailable precise position yields `None`. Both `set_local_position64(ctx, point)` and `set_world_position64(ctx, point)` take `[f64; 3]` and return `bool`. Static, pending and dead objects reject writes, as do non-finite or out-of-range values. `Object::world_matrix` retains its `f32` translation. Use `world_position64` to measure small movements at distance.
+
+```rust
+if let Some(mut p) = object.world_position64(ctx) {
+    p[0] += 0.01;
+    assert!(object.set_world_position64(ctx, p));
+}
+```
+
+`SpawnOptions::position64([x, y, z])` overrides the local position of the prefab root even when a parent is supplied. The last call to `position` or `position64` wins. The override is in place before physics registration and the first `on_start`, including deferred loads.
+
+Local getters see earlier local writes in this call. World getters read committed transforms, including the current parent chain. The engine commits all local poses first, then applies hierarchy and world edits in request order. A world write therefore wins over a local write even when the local call came later. A failed conversion through a singular parent rolls back the whole callback, including queued spawns and physics commands. A valid local offset can still be stored when the absolute position cannot be computed.
+
+Legacy transform writes preserve each axis that matches the pending local float value bit for bit. Legacy world writes first compare each axis with the matrix translation shown when the request was staged. A match restores that committed precise axis, even after a parent moved or a precise world write was queued. Otherwise a match with the current matrix translation keeps the current precise axis. A different float explicitly replaces it. An exact setter always replaces all three axes.
+
 ## Reference
 
 ### Scene wind
@@ -784,7 +801,7 @@ pub fn set_transform(&self, ctx: &mut Context<'_>, transform: Transform) -> bool
 
 ### Object::world_matrix
 
-Returns this object's column-major world matrix snapshot.
+Returns this object's column-major world matrix snapshot. For precise translation use [`Object::world_position64`](#precise-positions-in-metres).
 
 ```rust
 pub fn world_matrix(&self, ctx: &mut Context<'_>) -> Option<[f32; 16]>;
@@ -1268,7 +1285,7 @@ Handle `None` from `wind()` when the host callback or active world is unavailabl
 Runtime wind changes are not saved, reset when the scene changes and are not
 synchronized over the network. Guests require a host with the same or a newer ABI:
 older hosts reject them during loading. The current host accepts guests with
-ABI 3 through 42.
+ABI 3 through 43.
 
 After destruction, reacquire the object by ID. Copying a world position into a local transform requires an untransformed parent or conversion to parent space.
 

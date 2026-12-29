@@ -41,7 +41,7 @@ fn pair_joint(
     JointDesc::from_poses(
         kind,
         (body, world.body_pose(body).unwrap()),
-        Some((connected, world.body_pose(connected).unwrap())),
+        Some((connected, world.body_pose(connected).unwrap().into())),
         anchor,
         Vec3::Y,
     )
@@ -71,7 +71,7 @@ fn pendulum_keeps_its_length_at_every_rate() {
             bob,
             Vec3::new(-2.0, 0.0, 0.0),
         );
-        assert_eq!(desc.connected_anchor, pivot);
+        assert_eq!((desc.world_origin + desc.connected_anchor).to_vec3(), pivot);
         world.insert_joint(JointHandle(1), desc).unwrap();
         let mut lowest = f32::MAX;
         for _ in 0..hz * 10 {
@@ -106,7 +106,7 @@ fn hinge_limits_stop_within_a_degree_and_the_axis_stays_aligned() {
                 [PhysicsCommand::AddForce {
                     body: door,
                     force: push,
-                    point: Some(driver.world().body_pose(door).unwrap().position),
+                    point: Some(driver.world().body_pose(door).unwrap().position.into()),
                 }],
             )
             .unwrap();
@@ -188,6 +188,7 @@ fn spring_settles_at_its_static_extension_and_stays_finite_when_stiff() {
         };
         let mut desc = world_joint(&world, kind, body, Vec3::ZERO);
         desc.connected_anchor = Vec3::ZERO;
+        desc.world_origin = crate::ExactPosition::ZERO;
         world.insert_joint(JointHandle(1), desc).unwrap();
         for _ in 0..600 {
             world.step_fixed(1.0 / 60.0).unwrap();
@@ -212,6 +213,7 @@ fn distance_limits_work_as_a_rope_and_a_rod() {
         Vec3::ZERO,
     );
     rope_desc.connected_anchor = Vec3::ZERO;
+    rope_desc.world_origin = crate::ExactPosition::ZERO;
     let mut rod_desc = world_joint(
         &world,
         JointKind::Distance { min: 1.0, max: 1.0 },
@@ -219,6 +221,7 @@ fn distance_limits_work_as_a_rope_and_a_rod() {
         Vec3::ZERO,
     );
     rod_desc.connected_anchor = Vec3::new(5.0, 0.0, 0.0);
+    rod_desc.world_origin = crate::ExactPosition::ZERO;
     world.insert_joint(JointHandle(1), rope_desc).unwrap();
     world.insert_joint(JointHandle(2), rod_desc).unwrap();
     for frame in 0..300 {
@@ -388,7 +391,7 @@ fn unsolvable_rows_leave_poses_finite() {
     let mut locked = cube(at(0.0, 0.0, 0.0));
     locked.lock_rotation = true;
     let first = world.insert_body(locked.clone()).unwrap();
-    locked.pose = at(0.0, 3.0, 0.0);
+    locked.pose = at(0.0, 3.0, 0.0).into();
     let second = world.insert_body(locked).unwrap();
     let hinge = JointKind::Hinge {
         limits: Some([-0.5, 0.5]),
@@ -662,6 +665,7 @@ fn dragged_slow_body_never_crosses_a_thin_wall() {
     let rod = JointKind::Distance { min: 2.5, max: 2.5 };
     let mut desc = pair_joint(&world, rod, fast, slow, Vec3::ZERO);
     desc.connected_anchor = Vec3::ZERO;
+    desc.world_origin = crate::ExactPosition::ZERO;
     world.insert_joint(JointHandle(1), desc).unwrap();
     let mut driver = StepDriver::new(world, 60, 8).unwrap();
     driver
@@ -703,6 +707,7 @@ fn fast_connected_pair_stops_at_a_thin_wall() {
         let mut desc = pair_joint(&world, kind, slow, fast, Vec3::ZERO);
         if let JointKind::Distance { .. } = kind {
             desc.connected_anchor = Vec3::ZERO;
+            desc.world_origin = crate::ExactPosition::ZERO;
         }
         world.insert_joint(JointHandle(1), desc).unwrap();
         let mut driver = StepDriver::new(world, 60, 8).unwrap();
@@ -862,6 +867,7 @@ fn a_disabled_distance_or_spring_row_neither_pushes_nor_breaks() {
             ball(at(1.0, 0.0, 0.0)),
             |world, body| JointDesc {
                 connected_anchor: Vec3::ZERO,
+                world_origin: crate::ExactPosition::ZERO,
                 ..world_joint(world, loaded, body, Vec3::ZERO)
             },
             force,

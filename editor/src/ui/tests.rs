@@ -6,8 +6,12 @@ mod transform_controls;
 mod appearance_tests;
 #[path = "tests/backdrop.rs"]
 mod backdrop_tests;
+mod clipboard;
 mod dock_pins;
+mod far_world;
+mod hierarchy_rows;
 mod material_form;
+mod precise_position;
 mod spline_tools;
 mod workflow_panels;
 mod workspace_panels;
@@ -22,6 +26,7 @@ use crate::viewport::gizmo::GizmoTool;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use engine_assets::{Model, ModelMesh, ModelVertex};
 use engine_files::VirtualPath;
+use engine_scene::WorldPoint;
 use glam::Vec3;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -183,6 +188,11 @@ fn cube() -> Arc<Model> {
     })
 }
 
+/// Цель камеры Scene в координатах её вида.
+fn target(camera: &EditorCamera) -> Vec3 {
+    Vec3::from_array(camera.target.in_view(camera.origin()).unwrap())
+}
+
 const CUBE_POSITION: glam::Vec3 = glam::Vec3::new(3.0, 0.0, 0.0);
 
 /// Сцена с кубом вдали от маркеров камеры и света.
@@ -191,10 +201,10 @@ fn harness_with_cube() -> (Harness, String) {
     let scene = harness.scene_mut();
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let id = scene
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     let mut transform = scene.object(&id).unwrap().transform;
-    transform.position = CUBE_POSITION.to_array();
+    transform.position = CUBE_POSITION.into();
     scene
         .set_transforms(&[(id.clone(), transform)], None)
         .unwrap();
@@ -324,7 +334,13 @@ fn dragging_the_move_handle_moves_along_the_axis_as_one_undo_step() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let position = harness.scene().object(&id).unwrap().transform.position;
+    let position = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array();
     assert!(position[1] > 0.1, "{position:?}");
     assert_eq!(position[0], CUBE_POSITION.x);
     assert_eq!(position[2], CUBE_POSITION.z);
@@ -335,6 +351,95 @@ fn dragging_the_move_handle_moves_along_the_axis_as_one_undo_step() {
         scene.object(&id).unwrap().transform.position,
         CUBE_POSITION.to_array()
     );
+}
+
+/// Куб, второй объект над ним и ребёнок куба выделены; инструмент — Scale.
+fn harness_with_scaled_group() -> (Harness, [String; 3], Pos2) {
+    let (mut harness, cube) = harness_with_cube();
+    let scene = harness.scene_mut();
+    let other = scene.create_object(&NewObject::Empty, None).unwrap();
+    let child = scene.create_object(&NewObject::Empty, Some(&cube)).unwrap();
+    let at = |position: [f32; 3]| engine_scene::SceneTransform {
+        position: position.into(),
+        ..Default::default()
+    };
+    scene
+        .set_transforms(
+            &[
+                (other.clone(), at([3.0, 2.0, 0.0])),
+                (child.clone(), at([0.0, 0.5, 0.0])),
+            ],
+            None,
+        )
+        .unwrap();
+    scene.select(Some(&other));
+    scene.add_to_selection(&child);
+    scene.add_to_selection(&cube);
+    harness.state.tool = GizmoTool::Scale;
+    harness.panel(Vec::new(), scene_view::show);
+    let pivot = CUBE_POSITION + Vec3::Y;
+    let handle = pivot.distance(harness.state.camera.eye()) * 0.18;
+    let grab = harness.project(pivot + Vec3::Y * handle * 0.8);
+    (harness, [cube, other, child], grab)
+}
+
+#[test]
+fn group_scale_drag_moves_objects_from_the_center_once_and_is_one_undo_step() {
+    let (mut harness, ids, grab) = harness_with_scaled_group();
+    let transforms = |harness: &Harness| {
+        ids.clone()
+            .map(|id| harness.scene().object(&id).unwrap().transform)
+    };
+    let before = transforms(&harness);
+    harness.drag(
+        grab,
+        grab - vec2(0.0, 40.0),
+        PointerButton::Primary,
+        scene_view::show,
+    );
+    let [cube, other, child] = transforms(&harness);
+    let factor = cube.scale[1];
+    assert!(factor > 1.05, "{factor}");
+    assert!((other.scale[1] - factor).abs() < 1e-4);
+    assert!((cube.position.to_array()[1] - (1.0 - factor)).abs() < 1e-3);
+    assert!((other.position.to_array()[1] - (1.0 + factor)).abs() < 1e-3);
+    // Ребёнок выделенного куба меняется только вместе с ним.
+    assert_eq!(child, before[2]);
+    assert!(harness.scene_mut().undo());
+    assert_eq!(transforms(&harness), before);
+}
+
+#[test]
+fn undo_during_a_group_scale_drag_restores_positions_and_scales() {
+    let (mut harness, ids, grab) = harness_with_scaled_group();
+    let transforms = |harness: &Harness| {
+        ids.clone()
+            .map(|id| harness.scene().object(&id).unwrap().transform)
+    };
+    let before = transforms(&harness);
+    let press = button(grab, PointerButton::Primary, true);
+    let end = grab - vec2(0.0, 40.0);
+    for event in [
+        Event::PointerMoved(grab),
+        press,
+        Event::PointerMoved(grab - vec2(0.0, 20.0)),
+        Event::PointerMoved(end),
+    ] {
+        harness.panel(vec![event], scene_view::show);
+    }
+    assert!(harness.state.gizmo_drag.is_some());
+    assert_ne!(transforms(&harness), before);
+    toolbar::undo(&mut harness.state);
+    // Кнопка ещё нажата: отменённое перетаскивание не возобновляется.
+    harness.panel(
+        vec![Event::PointerMoved(end - vec2(0.0, 20.0))],
+        scene_view::show,
+    );
+    harness.panel(
+        vec![button(end, PointerButton::Primary, false)],
+        scene_view::show,
+    );
+    assert_eq!(transforms(&harness), before);
 }
 
 impl Harness {
@@ -360,7 +465,10 @@ fn ctrl_click_builds_a_group_that_the_move_handle_drags_as_one_undo_step() {
     let scene = harness.scene_mut();
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let second = scene
-        .create_object(&NewObject::Mesh(model, second_position.to_array()), None)
+        .create_object(
+            &NewObject::Mesh(model, second_position.to_array().into()),
+            None,
+        )
         .unwrap();
     scene.select(None);
     harness.panel(Vec::new(), scene_view::show);
@@ -392,7 +500,15 @@ fn ctrl_click_builds_a_group_that_the_move_handle_drags_as_one_undo_step() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let y = |harness: &Harness, id: &str| harness.scene().object(id).unwrap().transform.position;
+    let y = |harness: &Harness, id: &str| {
+        harness
+            .scene()
+            .object(id)
+            .unwrap()
+            .transform
+            .position
+            .to_array()
+    };
     let (a, b) = (y(&harness, &first), y(&harness, &second));
     assert!(a[1] > 0.1, "{a:?}");
     assert!((a[1] - b[1]).abs() < 1e-5, "{a:?} {b:?}");
@@ -416,7 +532,13 @@ fn enabled_snapping_moves_the_object_in_whole_steps() {
         PointerButton::Primary,
         scene_view::show,
     );
-    let y = harness.scene().object(&id).unwrap().transform.position[1];
+    let y = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array()[1];
     assert!(y >= 0.5, "{y}");
     assert!((y / 0.5 - (y / 0.5).round()).abs() < 1e-4, "{y}");
 }
@@ -466,7 +588,7 @@ fn free_flight_moves_without_mouse_motion_and_keeps_the_eye_fixed_after_stopping
     );
     h.panel(vec![key(egui::Key::W)], scene_view::show);
     let moved = h.state.camera;
-    assert!(moved.eye().distance(before.target) < before.distance);
+    assert!(moved.eye().distance(target(&before)) < before.distance);
     let mut release = key(egui::Key::W);
     if let Event::Key { pressed, .. } = &mut release {
         *pressed = false;
@@ -541,7 +663,7 @@ fn queued_numpad_frame_and_standard_view_apply_once_and_keep_the_target() {
     harness.scene_mut().select(Some(id.as_str()));
     harness.state.view_commands.push(ViewCommand::Frame);
     harness.shortcuts(Vec::new(), Modifiers::NONE);
-    assert!((harness.state.camera.target - CUBE_POSITION).length() < 1e-4);
+    assert!((target(&harness.state.camera) - CUBE_POSITION).length() < 1e-4);
     assert!(harness.state.view_commands.is_empty());
 
     let distance = harness.state.camera.distance;
@@ -551,9 +673,9 @@ fn queued_numpad_frame_and_standard_view_apply_once_and_keep_the_target() {
         .push(ViewCommand::Look(View::Right));
     harness.shortcuts(Vec::new(), Modifiers::NONE);
     let camera = harness.state.camera;
-    assert!((camera.target - CUBE_POSITION).length() < 1e-4);
+    assert!((target(&camera) - CUBE_POSITION).length() < 1e-4);
     assert_eq!(camera.distance, distance);
-    assert!((camera.eye() - camera.target).normalize().x > 0.999);
+    assert!((camera.eye() - target(&camera)).normalize().x > 0.999);
 }
 
 #[test]
@@ -598,7 +720,7 @@ fn numpad_zero_aligns_the_scene_camera_to_the_game_camera_or_does_nothing_withou
     let camera = harness.state.camera;
     assert!((camera.eye() - game.position).length() < 1e-3);
     let forward = (game.target - game.position).normalize();
-    assert!((camera.target - camera.eye()).normalize().dot(forward) > 0.999);
+    assert!((target(&camera) - camera.eye()).normalize().dot(forward) > 0.999);
 
     let before = EditorCamera { yaw: 1.0, ..camera };
     harness.state.camera = before;
@@ -762,7 +884,7 @@ fn frame_selection_key_in_play_belongs_to_the_panel_under_the_pointer() {
 
     full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
     full_frame(&mut harness, &mut dock, vec![key(egui::Key::F)]);
-    assert!((harness.state.camera.target - CUBE_POSITION).length() < 1e-4);
+    assert!((target(&harness.state.camera) - CUBE_POSITION).length() < 1e-4);
 }
 
 #[test]
@@ -777,7 +899,7 @@ fn showing_the_inspector_keeps_hdr_light_colors_and_material_overrides_unchanged
         .unwrap();
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let mesh = scene
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     scene
         .set_material(
@@ -1333,6 +1455,7 @@ fn start_screen_opens_an_existing_recent_project_and_skips_missing_ones() {
     let missing = std::path::PathBuf::from("this/project/does/not/exist");
     harness.state.recent_projects = vec![missing, demo.clone()];
     harness.panel(Vec::new(), show_welcome);
+    harness.state.recent_checks.wait(0);
     // Строки списка находятся просмотром центра экрана сверху вниз.
     for y in (240..720).step_by(4) {
         harness.click(pos2(640.0, y as f32), show_welcome);
@@ -1553,55 +1676,6 @@ fn ctrl_shift_z_redoes_instead_of_undoing() {
 }
 
 #[test]
-fn copy_puts_objects_on_the_os_clipboard_and_paste_inserts_them() {
-    let mut harness = Harness::new();
-    harness.scene_mut().select(Some("camera"));
-    let input = harness.input(vec![Event::Copy]);
-    let state = &mut harness.state;
-    let mut output = harness.ctx.run_ui(input, |ui| {
-        toolbar::handle_shortcuts(ui.ctx(), state);
-    });
-    output.textures_delta.clear();
-    let copied = output
-        .platform_output
-        .commands
-        .iter()
-        .find_map(|command| match command {
-            egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        })
-        .expect("Copy кладёт текст в буфер ОС");
-
-    harness.shortcuts(vec![Event::Paste(copied.clone())], Modifiers::NONE);
-    let scene = harness.scene();
-    assert_eq!(scene.document().objects.len(), 3);
-    let pasted = scene.selection().unwrap();
-    assert_ne!(pasted, "camera");
-    assert!(scene.object(pasted).unwrap().camera.is_some());
-
-    // Чужой текст и вставка в текстовое поле объектов не создают.
-    harness.shortcuts(vec![Event::Paste("hello".to_owned())], Modifiers::NONE);
-    assert_eq!(harness.scene().document().objects.len(), 3);
-    assert_eq!(harness.state.log.entries().count(), 0);
-    let text_id = egui::Id::new("focused_text");
-    let mut text = String::new();
-    let input = harness.input(Vec::new());
-    let mut output = harness.ctx.run_ui(input, |ui| {
-        ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
-        ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
-    });
-    output.textures_delta.clear();
-    let input = harness.input(vec![Event::Paste(copied)]);
-    let state = &mut harness.state;
-    let mut output = harness.ctx.run_ui(input, |ui| {
-        ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
-        toolbar::handle_shortcuts(ui.ctx(), state);
-    });
-    output.textures_delta.clear();
-    assert_eq!(harness.scene().document().objects.len(), 3);
-}
-
-#[test]
 fn escape_that_closes_a_text_field_keeps_the_selection() {
     let mut harness = Harness::new();
     harness.scene_mut().select(Some("camera"));
@@ -1669,7 +1743,7 @@ fn losing_the_selection_mid_drag_starts_a_new_history_entry() {
 
     let key = format!("{id}/gizmo");
     let moved = engine_scene::SceneTransform {
-        position: [9.0, 9.0, 9.0],
+        position: [9.0, 9.0, 9.0].into(),
         ..dragged
     };
     harness
@@ -1746,7 +1820,13 @@ fn dropping_a_model_on_the_scene_places_it_on_the_floor_under_the_cursor() {
     );
 
     let id = harness.state.pending_frame.clone().unwrap();
-    let position = harness.scene().object(&id).unwrap().transform.position;
+    let position = harness
+        .scene()
+        .object(&id)
+        .unwrap()
+        .transform
+        .position
+        .to_array();
     assert_eq!(position[1], 0.0);
     let [width, height] = harness.state.scene_view.size;
     let view_projection = harness.state.camera.camera().view_projection(width, height);
@@ -2364,7 +2444,7 @@ fn reset_uses_schema_default_when_prefab_base_has_the_parameter() {
         .unwrap();
     harness
         .scene_mut()
-        .create_object(&NewObject::Prefab(prefab_path, [0.0; 3]), None)
+        .create_object(&NewObject::Prefab(prefab_path, [0.0; 3].into()), None)
         .unwrap();
     harness
         .state
@@ -2477,7 +2557,7 @@ fn hierarchy_marks_prefab_instances_and_does_not_drag_their_objects() {
         .create_object(
             &NewObject::Prefab(
                 VirtualPath::parse("/prefabs/door.rveprefab").unwrap(),
-                [0.0; 3],
+                [0.0; 3].into(),
             ),
             None,
         )
@@ -2709,13 +2789,13 @@ fn smart_zoom_frames_the_scene_under_pointer_also_in_play_and_resets_when_hidden
         vec![Event::PointerMoved(pos2(640.0, 360.0))],
         scene_view::show,
     );
-    assert!((h.state.camera.target - CUBE_POSITION).length() < 1e-5);
+    assert!((target(&h.state.camera) - CUBE_POSITION).length() < 1e-5);
     let document = h.scene().document().clone();
     h.state.play =
         Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
-    h.state.camera.target = Vec3::splat(99.0);
+    h.state.camera.target = WorldPoint::from_meters([99.0; 3]);
     h.panel(Vec::new(), scene_view::show);
-    assert!((h.state.camera.target - CUBE_POSITION).length() < 1e-5);
+    assert!((target(&h.state.camera) - CUBE_POSITION).length() < 1e-5);
     h.state.play = None;
     // Full UI without a project has no Scene panel, but still consumes the flag.
     let mut dock = default_layout();
@@ -2882,7 +2962,7 @@ fn double_clicking_a_hierarchy_row_selects_and_frames_it_without_renaming() {
     hierarchy_frame(&mut harness, Vec::new());
     assert_eq!(harness.state.hierarchy_rename, None);
     assert_eq!(harness.scene().selection(), Some(id.as_str()));
-    assert!((harness.state.camera.target - CUBE_POSITION).length() < 1e-4);
+    assert!((target(&harness.state.camera) - CUBE_POSITION).length() < 1e-4);
 }
 
 #[test]
@@ -2981,7 +3061,7 @@ fn scene_assets_remove_only_prefabs_without_an_instance() {
         .create_object(
             &NewObject::Prefab(
                 VirtualPath::parse("/prefabs/door.rveprefab").unwrap(),
-                [0.0; 3],
+                [0.0; 3].into(),
             ),
             None,
         )
@@ -3171,7 +3251,7 @@ fn an_inactive_parent_marks_its_whole_subtree_inactive_in_the_hierarchy() {
     let model = VirtualPath::parse("/cube.fbx").unwrap();
     let scene = harness.scene_mut();
     let child = scene
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     scene.set_parent(&child, Some("sun")).unwrap();
     assert!(scene.inactive_in_hierarchy().is_empty());
@@ -4287,7 +4367,7 @@ fn showing_a_multi_part_mesh_leaves_the_scene_untouched() {
     let model = VirtualPath::parse("/multi.fbx").unwrap();
     let id = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     harness.scene_mut().select(Some(id.as_str()));
     harness
@@ -4946,7 +5026,10 @@ fn deleting_a_referenced_file_lists_unsaved_references_and_rename_without_update
     .unwrap();
     scene
         .create_object(
-            &NewObject::Mesh(VirtualPath::parse("/models/a.fbx").unwrap(), [0.0; 3]),
+            &NewObject::Mesh(
+                VirtualPath::parse("/models/a.fbx").unwrap(),
+                [0.0; 3].into(),
+            ),
             None,
         )
         .unwrap();
@@ -5144,7 +5227,7 @@ fn scene_press_routes_same_frame_wasd_away_from_a_number_edit() {
     let mut frames = |h: &mut Harness, events: Vec<Event>| {
         let raw = h.input(events);
         let state = &mut h.state;
-        let mut camera_before = state.camera.target;
+        let mut camera_before = target(&state.camera);
         let mut output = h.ctx.run_ui(raw, |ui| {
             state.scene_view.visible = true;
             state.scene_view.rect = Some(scene_rect);
@@ -5162,7 +5245,7 @@ fn scene_press_routes_same_frame_wasd_away_from_a_number_edit() {
             if state.scene_camera_flying && ui.input(|i| i.key_down(egui::Key::W)) {
                 state.camera.fly(0.25, 0.0, 0.0);
             }
-            camera_before = state.camera.target - camera_before;
+            camera_before = target(&state.camera) - camera_before;
         });
         output.textures_delta.clear();
         (
@@ -5270,15 +5353,15 @@ fn object_inspector_edits_one_shared_asset_without_per_object_copies() {
     let model = VirtualPath::parse("model.fbx").unwrap();
     let first = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3].into()), None)
         .unwrap();
     let second = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3].into()), None)
         .unwrap();
     let third = harness
         .scene_mut()
-        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .create_object(&NewObject::Mesh(model, [0.0; 3].into()), None)
         .unwrap();
     for (id, path) in [
         (&first, &shared),
@@ -5402,11 +5485,14 @@ fn setup_project_scene_drag() -> (ProjectFixture, Harness, String, String) {
     let path = VirtualPath::parse("/cube.fbx").unwrap();
     let a = h
         .scene_mut()
-        .create_object(&NewObject::Mesh(path.clone(), [-2.4, 0.0, 0.0]), None)
+        .create_object(
+            &NewObject::Mesh(path.clone(), [-2.4, 0.0, 0.0].into()),
+            None,
+        )
         .unwrap();
     let b = h
         .scene_mut()
-        .create_object(&NewObject::Mesh(path, [2.4, 0.0, 0.0]), None)
+        .create_object(&NewObject::Mesh(path, [2.4, 0.0, 0.0].into()), None)
         .unwrap();
     let scene_path = "main.rvescene";
     let file = fixture.0.join("Assets").join(scene_path);
@@ -5486,7 +5572,7 @@ fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it(
     let at = project_scene_panel(&h, Vec3::new(-2.3, 0.21, 0.0));
     start_project_drag(&mut h, "cube.fbx", at);
     let preview = h.state.placement_preview.clone().unwrap();
-    assert_eq!(preview.position, [-2.0, 0.0, 1.0]);
+    assert_eq!(preview.position, WorldPoint::from_meters([-2.0, 0.0, 1.0]));
     assert!(h.state.scene_material_drag.is_none());
     assert_eq!(h.scene().revision(), revision);
     assert_eq!(h.scene().selection(), Some(a.as_str()));
@@ -5503,7 +5589,7 @@ fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it(
     let id = h.scene().selection().unwrap();
     assert_eq!(
         h.scene().object(id).unwrap().transform.position,
-        preview.position
+        crate::viewport::placement::scene_position(preview.position)
     );
     assert!(h.scene_mut().undo());
     assert_eq!(h.scene().document().objects.len(), count);
@@ -5773,7 +5859,9 @@ fn foliage_types_add_remove_use_history() {
 #[test]
 fn terrain_mouse_stroke_is_one_undo_record() {
     let mut h = terrain_brush_harness();
-    h.state.camera.focus(Vec3::new(128.0, 0.0, 128.0), 30.0);
+    h.state
+        .camera
+        .focus(WorldPoint::from_meters([128.0, 0.0, 128.0]), 30.0);
     h.state.terrain_tools.tool = 2;
     h.panel(Vec::new(), scene_view::show);
     let before = h
@@ -6800,5 +6888,5 @@ fn asset_viewer_picks_mesh_parts_and_fits_all_children_of_an_empty_root() {
         .insert("models/shared-cube.fbx".into(), cube());
     h.panel(vec![], asset_viewer::show);
     asset_viewer::fit(&mut h.state);
-    assert!((h.state.camera.target.y - 1.05).abs() < 0.001);
+    assert!((target(&h.state.camera).y - 1.05).abs() < 0.001);
 }

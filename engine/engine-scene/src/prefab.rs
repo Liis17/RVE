@@ -19,9 +19,10 @@ use crate::document::{
     CameraComponent, CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
     DocumentKind, EnvironmentComponent, MaterialAlphaMode, MaterialOverride, ParamValue,
     PointLightComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
-    SceneTransform, SpotLightComponent, mesh_collider_model, option_virtual_path_serde,
-    require_asset_path, require_extension, require_model_extension, valid_ascii_name,
-    validate_environment, validate_material_override, validate_screen_shaders, virtual_path_serde,
+    SceneTransform, SpotLightComponent, TransformFields, mesh_collider_model,
+    option_virtual_path_serde, require_asset_path, require_extension, require_model_extension,
+    valid_ascii_name, validate_environment, validate_material_override, validate_screen_shaders,
+    virtual_path_serde,
 };
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
 use crate::joint::{JointComponent, joint_problem};
@@ -31,13 +32,14 @@ use crate::network::{
 };
 use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
 use crate::physics_material::resolve_collider_material;
+use crate::position::ScenePosition;
 use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
 use crate::ribbon::{
     SplineMeshComponent, TrailRendererComponent, validate_spline_mesh, validate_trail_renderer,
 };
 use crate::spline::{SplineComponent, spline_problem};
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
-use crate::world::topological_order;
+use crate::world::{SceneWarning, topological_order};
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -146,15 +148,31 @@ pub struct PrefabOverride {
 }
 
 /// Частичная замена transform: заданные поля заменяются, остальные сохраняются.
+/// Позиция, как и в [`SceneTransform`], задаётся полем `position` или `position_parts`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "TransformFields", into = "TransformFields")]
 pub struct TransformOverride {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<ScenePosition>,
     pub rotation: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<[f32; 3]>,
+}
+
+impl TryFrom<TransformFields> for TransformOverride {
+    type Error = String;
+
+    fn try_from(fields: TransformFields) -> Result<Self, String> {
+        Ok(Self {
+            position: fields.position()?,
+            rotation: fields.rotation,
+            scale: fields.scale,
+        })
+    }
+}
+
+impl From<TransformOverride> for TransformFields {
+    fn from(value: TransformOverride) -> Self {
+        Self::new(value.position, value.rotation, value.scale)
+    }
 }
 
 /// Замена модели и текстуры; материал сливается по заданным полям.
@@ -607,6 +625,26 @@ pub struct PrefabTemplate {
     pub(crate) instance_roots: Vec<usize>,
     /// Причина, по которой префаб нельзя заспавнить; `None`, если ограничений нет.
     spawn_rejection: Option<SceneError>,
+    precision_warning: Option<SceneWarning>,
+}
+
+/// Предупреждения о точности позиций за одну загрузку: раскрытая сцена и шаблоны для spawn.
+/// Шаблон, экземпляры которого уже вошли в предупреждение сцены (`instanced`), не повторяется.
+pub fn precision_warnings<'a>(
+    document: &SceneDocument,
+    templates: impl IntoIterator<Item = (&'a str, &'a PrefabTemplate)>,
+    instanced: &[VirtualPath],
+) -> Vec<SceneWarning> {
+    let scene = document.precision_warning();
+    let reported = |path: &str| {
+        scene.is_some() && instanced.iter().any(|instanced| instanced.as_str() == path)
+    };
+    let templates = templates
+        .into_iter()
+        .filter(|(path, _)| !reported(path))
+        .filter_map(|(_, template)| template.precision_warning().cloned())
+        .collect::<Vec<_>>();
+    scene.into_iter().chain(templates).collect()
 }
 
 impl PrefabTemplate {
@@ -652,6 +690,10 @@ impl PrefabTemplate {
         let expanded = expand(&document, &mut load)?.document;
         let label = expanded.source_label().to_owned();
         let spawn_rejection = spawn_rejection(&expanded.objects, &label);
+        let precision_warning = expanded.precision_warning().map(|mut warning| {
+            warning.object_id = local_id(&warning.object_id).to_owned();
+            warning
+        });
 
         let index_of = expanded
             .objects
@@ -722,6 +764,7 @@ impl PrefabTemplate {
             root,
             instance_roots,
             spawn_rejection,
+            precision_warning,
         })
     }
 
@@ -731,6 +774,13 @@ impl PrefabTemplate {
     /// префаб нельзя использовать как экземпляр сцены.
     pub fn check_spawnable(&self) -> Result<(), SceneError> {
         self.spawn_rejection.clone().map_or(Ok(()), Err)
+    }
+
+    /// Предупреждение о точности позиций раскрытого префаба, посчитанное при [`Self::load`];
+    /// см. [`SceneDocument::precision_warning`]. Id объекта указан относительно корня, у корня
+    /// он пустой.
+    pub fn precision_warning(&self) -> Option<&SceneWarning> {
+        self.precision_warning.as_ref()
     }
 
     /// Читает `.rvephysmat` коллайдеров объектов шаблона и заполняет их разрешённые материалы.

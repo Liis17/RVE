@@ -444,7 +444,7 @@ mod tests {
         AcousticBakeSettings, AcousticBakeShape, bake_acoustics_to_file,
     };
     use crate::acoustic_scene::{
-        AcousticGroupKey, AcousticShapeInstance, bake_meshes, triangulate,
+        AcousticGroupKey, AcousticPlacement, AcousticShapeInstance, bake_meshes, triangulate,
     };
     use crate::steam::backend::SteamBackend;
     use crate::steam::loader::SteamApi;
@@ -460,6 +460,16 @@ mod tests {
             .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
         let api = Arc::new(SteamApi::load(std::path::Path::new(&path)).unwrap());
         SteamContext::new(api).unwrap()
+    }
+
+    /// The baked room stands 10,000 km from the world origin.
+    const FAR_SECTOR: [i32; 3] = [9_765, 0, -9_766];
+
+    fn far_placement(offset: [f32; 3]) -> AcousticPlacement {
+        AcousticPlacement {
+            position: engine_scene::WorldPosition::from_parts(FAR_SECTOR, offset).unwrap(),
+            basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
     }
 
     fn slab(center: [f32; 3], half_extents: [f32; 3]) -> MeshData {
@@ -574,6 +584,7 @@ mod tests {
             ir_size,
             serial: 1,
             device_generation: 1,
+            epoch: Default::default(),
         };
         let axes = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]);
         let mut impulse = [0.0; ACOUSTIC_BLOCK_FRAMES];
@@ -619,27 +630,16 @@ mod tests {
                 role: Some(AcousticShapeRole::Detail),
                 ..AcousticShapeComponent::default()
             };
-            let mut transform = [0.0; 16];
-            transform[0] = 1.0;
-            transform[5] = 1.0;
-            transform[10] = 1.0;
-            transform[15] = 1.0;
-            transform[12..15].copy_from_slice(&center);
             shapes.push(AcousticBakeShape {
                 geometry: AcousticShapeInstance {
                     object: ObjectHandle::from_abi(index as u64 + 1).unwrap(),
                     instance: None,
                     shape,
-                    transform,
+                    placement: far_placement(center),
                 },
                 material: engine_scene::AcousticMaterialAsset::default(),
             });
         }
-        let mut probe_transform = [0.0; 16];
-        probe_transform[0] = 1.0;
-        probe_transform[5] = 1.0;
-        probe_transform[10] = 1.0;
-        probe_transform[15] = 1.0;
         let inputs = AcousticBakeInputs {
             shapes,
             probes: vec![AcousticBakeProbeVolume {
@@ -649,7 +649,7 @@ mod tests {
                     spacing: 2.0,
                     height: 1.2,
                 },
-                transform: probe_transform,
+                placement: far_placement([0.0; 3]),
             }],
             settings: AcousticBakeSettings::default(),
         };
@@ -680,6 +680,7 @@ mod tests {
             crate::acoustic_bake::BakedAcoustics::decode(&serialized_file, inputs.input_hash())
                 .unwrap();
         assert!(!decoded.batches().is_empty(), "bake contains a probe batch");
+        assert_eq!(decoded.batches()[0].origin, FAR_SECTOR);
 
         let context = context();
         let mut simulator = SteamSimulator::new(Arc::clone(&context), RATE, 1).unwrap();
@@ -692,7 +693,7 @@ mod tests {
             },
             AcousticShapeRole::Detail,
         );
-        for mesh in bake_meshes(&inputs, &roles) {
+        for mesh in bake_meshes(&inputs, &roles, FAR_SECTOR) {
             simulator.add_mesh(&mesh).unwrap();
         }
         simulator.commit();
@@ -711,6 +712,7 @@ mod tests {
             ir_size,
             serial: 1,
             device_generation: 1,
+            epoch: Default::default(),
         };
         let axes = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]);
         let mut impulse = [0.0; ACOUSTIC_BLOCK_FRAMES];

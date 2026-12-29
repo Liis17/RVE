@@ -1,4 +1,4 @@
-//! Native character requests and snapshots, ABI v42.
+//! Native character requests and snapshots, ABI v43.
 use super::{finish_staged, guarded};
 use crate::lifecycle::ObjectState;
 use crate::npc::{NpcCommand, NpcResult, NpcStatus, PatrolStop};
@@ -284,7 +284,7 @@ fn event(value: CharacterEvent) -> RveCharacterEvent {
                 NoiseKind::Landing => rve_sdk::NoiseKind::Landing as u32,
                 NoiseKind::Custom => rve_sdk::NoiseKind::Custom as u32,
             };
-            raw.position = noise.position.to_array();
+            raw.position = noise.position.as_vec3().to_array();
             raw.radius = noise.radius;
             raw.strength = strength;
         }

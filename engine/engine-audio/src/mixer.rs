@@ -14,7 +14,7 @@ use crate::decode::Clip;
 use crate::effects::Bus;
 use crate::stream::{Frame, PlaybackId, Pull, StreamReader};
 use crate::virtual_voices::{MAX_TRANSITIONS_PER_TICK, MAX_VIRTUAL_VOICES};
-use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
+use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId, WorldPosition};
 use std::f32::consts::FRAC_PI_4;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -158,8 +158,89 @@ pub(crate) enum PlaybackEvent {
     StartRejected(PlaybackId),
 }
 
-/// Позиция, правая и передняя оси слушателя.
+/// Позиция, правая и передняя оси слушателя относительно выбранного начала координат.
 pub(crate) type Listener = ([f32; 3], [f32; 3], [f32; 3]);
+
+/// Слушатель с точной мировой позицией.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WorldListener {
+    pub position: WorldPosition,
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
+}
+
+impl WorldListener {
+    /// Слушатель в координатах относительно `origin`.
+    pub fn at(&self, origin: WorldPosition) -> Listener {
+        (offset_from(self.position, origin), self.right, self.forward)
+    }
+
+    /// Слушатель в начале собственных координат: пара к [`Self::offset_to`].
+    pub fn local(&self) -> Listener {
+        ([0.0; 3], self.right, self.forward)
+    }
+
+    pub fn offset_to(&self, emitter: WorldPosition) -> [f32; 3] {
+        offset_from(emitter, self.position)
+    }
+}
+
+impl Default for WorldListener {
+    fn default() -> Self {
+        Self {
+            position: world_origin(),
+            right: [0.0; 3],
+            forward: [0.0; 3],
+        }
+    }
+}
+
+pub(crate) fn world_origin() -> WorldPosition {
+    WorldPosition::from_parts([0; 3], [0.0; 3]).expect("начало мира представимо")
+}
+
+/// Точная разность позиций, округлённая до `f32` один раз.
+pub(crate) fn offset_from(position: WorldPosition, origin: WorldPosition) -> [f32; 3] {
+    position.relative_to(origin).map(|value| value as f32)
+}
+
+/// Точная позиция по метрам `f32`. Значение за краем мира прижимается к краю: там звук всё равно
+/// не слышен. `None` для нечислового значения.
+pub(crate) fn position_from_meters(meters: [f32; 3]) -> Option<WorldPosition> {
+    let edge = f64::from(i32::MAX) * 1024.0;
+    if !meters.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    WorldPosition::from_meters(meters.map(|value| f64::from(value).clamp(-edge, edge)))
+}
+
+/// Сдвиг за одну запись, после которого прежние результаты симуляции непригодны.
+const JUMP_DISTANCE: f64 = 64.0;
+
+fn jumped(previous: WorldPosition, next: WorldPosition) -> bool {
+    next.relative_to(previous)
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        > JUMP_DISTANCE * JUMP_DISTANCE
+}
+
+const POSITION_WORDS: usize = 6;
+
+fn position_words(position: WorldPosition) -> [u32; POSITION_WORDS] {
+    let (sector, offset) = position.parts();
+    std::array::from_fn(|index| match index {
+        0..3 => sector[index] as u32,
+        _ => offset[index - 3].to_bits(),
+    })
+}
+
+fn position_from_words(words: &[u32]) -> Option<WorldPosition> {
+    WorldPosition::from_parts(
+        std::array::from_fn(|axis| words[axis] as i32),
+        std::array::from_fn(|axis| f32::from_bits(words[axis + 3])),
+    )
+}
 
 /// Затухание за спиной слушателя: доля громкости, которую убирают при полностью заднем звуке.
 const BEHIND_ATTENUATION: f32 = 0.25;
@@ -181,10 +262,6 @@ impl<const N: usize> SeqSlot<N> {
         }
     }
 
-    fn store(&self, values: [f32; N]) {
-        self.store_bits(values.map(f32::to_bits));
-    }
-
     fn store_bits(&self, values: [u32; N]) {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
@@ -196,11 +273,6 @@ impl<const N: usize> SeqSlot<N> {
     }
 
     /// Возвращает согласованное значение или `None`, если писатель не успел закончить запись.
-    fn try_load(&self) -> Option<[f32; N]> {
-        self.try_load_bits()
-            .map(|values| values.map(f32::from_bits))
-    }
-
     fn try_load_bits(&self) -> Option<[u32; N]> {
         for _ in 0..SEQ_READ_ATTEMPTS {
             let before = self.seq.load(Ordering::Acquire);
@@ -220,14 +292,29 @@ impl<const N: usize> SeqSlot<N> {
 
 /// Tag that ties a direct-path result to one lane owner and one output device. A lane owner
 /// is a logical voice; every clip it plays (including `.rvesound` children) shares the lane.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DirectTag {
     pub lane_generation: u32,
+    /// Counts the lane's position jumps.
+    pub emitter_generation: u32,
+    pub listener: ListenerEpoch,
     pub device_generation: u64,
 }
 
-const DIRECT_WORDS: usize = 10;
-const REVERB_WORDS: usize = 8;
+/// World and listener state a simulation result was computed for. A result from another epoch
+/// describes another place and is dropped by the callback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ListenerEpoch {
+    /// Counts world replacements.
+    pub scene: u32,
+    /// Counts listener position jumps.
+    pub listener: u32,
+    /// Counts changes of the simulated scene: coordinate origin, meshes and probe batch.
+    pub scene_state: u32,
+}
+
+const DIRECT_WORDS: usize = 14;
+const REVERB_WORDS: usize = 11;
 
 fn split(value: u64) -> [u32; 2] {
     [value as u32, (value >> 32) as u32]
@@ -240,7 +327,10 @@ fn join(low: u32, high: u32) -> u64 {
 /// Последние позиции излучателей и слушателя. Не очередь: новые значения перезаписывают старые.
 /// Здесь же лежат последние результаты акустической симуляции для callback.
 pub struct Spatial {
-    emitters: [SeqSlot<3>; MAX_VIRTUAL_VOICES],
+    /// Точные позиции: три номера сектора и три смещения.
+    emitters: [SeqSlot<POSITION_WORDS>; MAX_VIRTUAL_VOICES],
+    /// Растёт при скачке излучателя; пишется после позиции, читается до неё.
+    emitter_generations: [AtomicU32; MAX_VIRTUAL_VOICES],
     /// Растёт при каждом выделении полосы; отсекает результаты прежнего владельца.
     lane_generations: [AtomicU32; MAX_VIRTUAL_VOICES],
     /// Позиция излучателя записана после последнего выделения полосы.
@@ -251,8 +341,20 @@ pub struct Spatial {
     reverb: SeqSlot<REVERB_WORDS>,
     /// Serial of the newest reverb IR the callback has switched to.
     reverb_ack: AtomicU64,
-    /// Позиция слушателя, его правая и передняя оси (`[px, py, pz, rx, ry, rz, fx, fy, fz]`).
-    listener: SeqSlot<9>,
+    /// Точная позиция слушателя, его правая и передняя оси.
+    listener: SeqSlot<{ POSITION_WORDS + 6 }>,
+    /// Растёт при скачке слушателя; пишется после позиции, читается до неё.
+    listener_generation: AtomicU32,
+    /// Растёт при замене мира.
+    scene_generation: AtomicU32,
+    /// Состояние акустической сцены, для которого уже опубликованы прямые результаты. Все три
+    /// состояния пишет только `rve-acoustics`.
+    direct_scene_state: AtomicU32,
+    /// Состояние, для которого callback берёт новую реверберацию; меняется вместе со сценой.
+    reverb_scene_state: AtomicU32,
+    /// Самое раннее состояние, взятая реверберация которого ещё звучит. Движение геометрии его
+    /// не меняет.
+    reverb_kept_since: AtomicU32,
     /// Писатели (игровой поток, редактор, любые клоны хендла) выстраиваются в очередь здесь.
     /// Callback только читает и эту блокировку не берёт.
     writers: Mutex<()>,
@@ -262,57 +364,160 @@ impl Spatial {
     pub fn new() -> Self {
         Self {
             emitters: std::array::from_fn(|_| SeqSlot::new()),
+            emitter_generations: std::array::from_fn(|_| AtomicU32::new(0)),
             lane_generations: std::array::from_fn(|_| AtomicU32::new(0)),
             positioned: std::array::from_fn(|_| AtomicBool::new(false)),
             direct: std::array::from_fn(|_| SeqSlot::new()),
             reverb: SeqSlot::new(),
             reverb_ack: AtomicU64::new(0),
             listener: SeqSlot::new(),
+            listener_generation: AtomicU32::new(0),
+            scene_generation: AtomicU32::new(0),
+            direct_scene_state: AtomicU32::new(0),
+            reverb_scene_state: AtomicU32::new(0),
+            reverb_kept_since: AtomicU32::new(0),
             writers: Mutex::new(()),
         }
     }
 
-    /// Пишет позицию излучателя. Писатели сериализуются блокировкой `writers`.
-    pub fn set_emitter(&self, lane: usize, position: [f32; 3]) {
+    /// Пишет позицию излучателя и сообщает, был ли это скачок. Писатели сериализуются
+    /// блокировкой `writers`.
+    pub(crate) fn set_emitter_at(&self, lane: usize, position: WorldPosition) -> bool {
         let _writer = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = self.emitters.get(lane) {
-            slot.store(position);
-            self.positioned[lane].store(true, Ordering::Release);
+        let Some(slot) = self.emitters.get(lane) else {
+            return false;
+        };
+        let jump = self.positioned[lane].load(Ordering::Acquire)
+            && self
+                .emitter_at(lane)
+                .is_some_and(|previous| jumped(previous, position));
+        slot.store_bits(position_words(position));
+        self.positioned[lane].store(true, Ordering::Release);
+        if jump {
+            self.emitter_generations[lane].fetch_add(1, Ordering::AcqRel);
+        }
+        jump
+    }
+
+    /// Пишет позицию излучателя в метрах; нечисловая позиция игнорируется.
+    pub fn set_emitter(&self, lane: usize, position: [f32; 3]) {
+        if let Some(position) = position_from_meters(position) {
+            self.set_emitter_at(lane, position);
         }
     }
 
     /// Позиция излучателя, если её записали после последнего выделения полосы.
-    pub(crate) fn fresh_emitter(&self, lane: usize) -> Option<[f32; 3]> {
+    pub(crate) fn fresh_emitter(&self, lane: usize) -> Option<WorldPosition> {
         if !self.positioned.get(lane)?.load(Ordering::Acquire) {
             return None;
         }
-        self.emitter(lane)
+        self.emitter_at(lane)
     }
 
     /// Позиция излучателя; `None`, если писатель сейчас меняет её (вызывающий берёт прежнюю).
+    pub(crate) fn emitter_at(&self, lane: usize) -> Option<WorldPosition> {
+        position_from_words(&self.emitters.get(lane)?.try_load_bits()?)
+    }
+
+    /// Как [`Self::emitter_at`], в метрах `f32`.
     pub fn emitter(&self, lane: usize) -> Option<[f32; 3]> {
-        self.emitters.get(lane)?.try_load()
+        self.emitter_at(lane)
+            .map(|position| offset_from(position, world_origin()))
     }
 
-    /// Пишет слушателя. Писатели сериализуются блокировкой `writers`.
-    pub fn set_listener(&self, position: [f32; 3], right: [f32; 3], forward: [f32; 3]) {
+    /// Пишет слушателя и сообщает, был ли это скачок. Писатели сериализуются блокировкой
+    /// `writers`.
+    pub(crate) fn set_listener_at(&self, listener: WorldListener) -> bool {
         let _writer = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        self.listener.store([
-            position[0],
-            position[1],
-            position[2],
-            right[0],
-            right[1],
-            right[2],
-            forward[0],
-            forward[1],
-            forward[2],
-        ]);
+        let jump = self
+            .listener()
+            .is_some_and(|previous| jumped(previous.position, listener.position));
+        let position = position_words(listener.position);
+        self.listener
+            .store_bits(std::array::from_fn(|index| match index {
+                0..6 => position[index],
+                6..9 => listener.right[index - 6].to_bits(),
+                _ => listener.forward[index - 9].to_bits(),
+            }));
+        if jump {
+            self.listener_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        jump
     }
 
-    pub(crate) fn listener(&self) -> Option<Listener> {
-        let [px, py, pz, rx, ry, rz, fx, fy, fz] = self.listener.try_load()?;
-        Some(([px, py, pz], [rx, ry, rz], [fx, fy, fz]))
+    /// Пишет слушателя с позицией в метрах; нечисловая позиция игнорируется.
+    pub fn set_listener(&self, position: [f32; 3], right: [f32; 3], forward: [f32; 3]) {
+        if let Some(position) = position_from_meters(position) {
+            self.set_listener_at(WorldListener {
+                position,
+                right,
+                forward,
+            });
+        }
+    }
+
+    pub(crate) fn listener(&self) -> Option<WorldListener> {
+        let words = self.listener.try_load_bits()?;
+        let axis = |start: usize| std::array::from_fn(|index| f32::from_bits(words[start + index]));
+        Some(WorldListener {
+            position: position_from_words(&words)?,
+            right: axis(6),
+            forward: axis(9),
+        })
+    }
+
+    /// Отмечает замену мира; результаты прежнего мира сразу становятся чужими.
+    pub(crate) fn replace_scene(&self) -> u32 {
+        self.scene_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Эпоха, прямые результаты которой callback принимает.
+    pub(crate) fn direct_epoch(&self) -> ListenerEpoch {
+        self.epoch(&self.direct_scene_state)
+    }
+
+    /// Эпоха, новую реверберацию которой callback принимает.
+    pub(crate) fn reverb_epoch(&self) -> ListenerEpoch {
+        self.epoch(&self.reverb_scene_state)
+    }
+
+    fn epoch(&self, scene_state: &AtomicU32) -> ListenerEpoch {
+        ListenerEpoch {
+            scene: self.scene_generation.load(Ordering::Acquire),
+            listener: self.listener_generation.load(Ordering::Acquire),
+            scene_state: scene_state.load(Ordering::Acquire),
+        }
+    }
+
+    /// Объявляет прямые результаты прежних состояний акустической сцены устаревшими. Вызывается
+    /// после публикации новых, поэтому callback не остаётся без результата между ними.
+    pub(crate) fn accept_direct(&self, scene_state: u32) {
+        self.direct_scene_state
+            .store(scene_state, Ordering::Release);
+    }
+
+    /// Запрещает callback впервые брать реверберацию прежних состояний. Взятую не обрывает.
+    pub(crate) fn expire_reverb(&self, scene_state: u32) {
+        self.reverb_scene_state
+            .store(scene_state, Ordering::Release);
+    }
+
+    /// Обрывает и взятую реверберацию состояний до `scene_state`. Вызывается после публикации
+    /// новой, как [`Self::accept_direct`].
+    pub(crate) fn keep_reverb_since(&self, scene_state: u32) {
+        self.reverb_kept_since.store(scene_state, Ordering::Release);
+    }
+
+    pub(crate) fn reverb_kept_since(&self) -> u32 {
+        self.reverb_kept_since.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn emitter_generation(&self, lane: usize) -> u32 {
+        self.emitter_generations
+            .get(lane)
+            .map_or(0, |generation| generation.load(Ordering::Acquire))
     }
 
     /// Marks a lane as newly allocated; results for its previous owner become stale.
@@ -343,8 +548,12 @@ impl Spatial {
             params.air_absorption[1].to_bits(),
             params.air_absorption[2].to_bits(),
             tag.lane_generation,
+            tag.emitter_generation,
+            tag.listener.scene,
+            tag.listener.listener,
             device_low,
             device_high,
+            tag.listener.scene_state,
         ]);
     }
 
@@ -354,7 +563,13 @@ impl Spatial {
         Some((
             DirectTag {
                 lane_generation: words[7],
-                device_generation: join(words[8], words[9]),
+                emitter_generation: words[8],
+                listener: ListenerEpoch {
+                    scene: words[9],
+                    listener: words[10],
+                    scene_state: words[13],
+                },
+                device_generation: join(words[11], words[12]),
             },
             DirectParams {
                 occlusion: float(0),
@@ -377,6 +592,9 @@ impl Spatial {
             serial_high,
             device_low,
             device_high,
+            ir.epoch.scene,
+            ir.epoch.listener,
+            ir.epoch.scene_state,
         ]);
     }
 
@@ -389,6 +607,11 @@ impl Spatial {
             ir_size: words[3] as i32,
             serial,
             device_generation: join(words[6], words[7]),
+            epoch: ListenerEpoch {
+                scene: words[8],
+                listener: words[9],
+                scene_state: words[10],
+            },
         })
     }
 
@@ -444,6 +667,8 @@ struct Voice {
     acoustic_selected: bool,
     /// Latest direct-path simulation result accepted for this voice.
     direct: DirectParams,
+    /// Место и владелец, для которых действует `direct`.
+    direct_tag: DirectTag,
     /// Whether the voice has produced any output, so its first acoustic block has no route fade.
     has_rendered: bool,
     emitter_slot: usize,
@@ -458,7 +683,7 @@ struct Voice {
     /// Fade-in при запуске и fade-out при остановке.
     envelope: Envelope,
     /// Последняя прочитанная позиция излучателя: используется, пока писатель её меняет.
-    emitter_position: [f32; 3],
+    emitter_position: WorldPosition,
 }
 
 /// Огибающая голоса: множитель `0..=1`, который меняется на `step` за кадр.
@@ -601,11 +826,13 @@ pub struct Mixer {
     reverb_bus: [f32; ACOUSTIC_BLOCK_FRAMES],
     /// Reverb IR the callback currently uses; its source is held by `rve-acoustics`.
     reverb_ir: Option<ReverbIr>,
+    /// The current IR belongs to the current world and listener place.
+    reverb_current: bool,
     ended: EndedQueue,
     /// Кольца стрим-голосов, которые ждут возврата потоку `rve-audio`.
     retired: [Option<RetiredStream>; RETIRED_CAPACITY],
     /// Последний согласованный слушатель: используется, пока писатель его меняет.
-    listener: Listener,
+    listener: WorldListener,
     #[cfg(test)]
     retired_overflows: usize,
     #[cfg(test)]
@@ -636,13 +863,14 @@ impl Mixer {
             acoustic_sample_position: 0,
             reverb_bus: [0.0; ACOUSTIC_BLOCK_FRAMES],
             reverb_ir: None,
+            reverb_current: false,
             ended: EndedQueue {
                 items: [None; ENDED_CAPACITY],
                 deadlines: [0; ENDED_CAPACITY],
                 len: 0,
             },
             retired: std::array::from_fn(|_| None),
-            listener: ([0.0; 3], [0.0; 3], [0.0; 3]),
+            listener: WorldListener::default(),
             #[cfg(test)]
             retired_overflows: 0,
             #[cfg(test)]
@@ -905,6 +1133,7 @@ impl Mixer {
             dsp_slot,
             acoustic_selected: false,
             direct: DirectParams::NEUTRAL,
+            direct_tag: DirectTag::default(),
             has_rendered: false,
             emitter_slot: emitter,
             lane_generation: self.spatial.lane_generation(emitter),
@@ -912,7 +1141,7 @@ impl Mixer {
             lowpass: [0.0; 2],
             dry_lowpass: [0.0; 2],
             envelope: Envelope::start(fade_in),
-            emitter_position: [0.0; 3],
+            emitter_position: world_origin(),
         });
     }
 
@@ -1013,7 +1242,7 @@ impl Mixer {
 
     fn select_acoustic_voices(
         &mut self,
-        listener: Listener,
+        listener: WorldListener,
     ) -> ([bool; VOICE_SLOTS], [bool; TAIL_SLOTS]) {
         let mut selected_voices = [false; VOICE_SLOTS];
         let mut selected_tails = [false; TAIL_SLOTS];
@@ -1025,21 +1254,17 @@ impl Mixer {
                 if voice.spatial_blend <= 0.0 || voice.distances.is_none() {
                     continue;
                 }
-                if let Some(emitter) = self.spatial.emitter(voice.emitter_slot) {
+                if let Some(emitter) = self.spatial.emitter_at(voice.emitter_slot) {
                     voice.emitter_position = emitter;
                 }
+                let offset = listener.offset_to(voice.emitter_position);
                 let gains = spatial_gains(
-                    voice.emitter_position,
-                    listener,
+                    offset,
+                    listener.local(),
                     voice.distances.expect("spatial voice checked above"),
                     voice.spatial_blend,
                     voice.rolloff,
                 );
-                let offset = [
-                    voice.emitter_position[0] - listener.0[0],
-                    voice.emitter_position[1] - listener.0[1],
-                    voice.emitter_position[2] - listener.0[2],
-                ];
                 let distance =
                     (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
                 let hrtf_attenuation = 1.0
@@ -1091,38 +1316,55 @@ impl Mixer {
             return;
         };
         let device_generation = backend.device_generation();
+        // Read before the results: a state accepted in between leaves the current ones in use.
+        let epoch = self.spatial.direct_epoch();
+        let kept_since = self.spatial.reverb_kept_since();
+        let reverb_epoch = self.spatial.reverb_epoch();
         for voice in self.voices.iter_mut().flatten() {
             if voice.distances.is_none() || voice.emitter_slot == NO_EMITTER {
                 continue;
             }
-            let Some((tag, params)) = self.spatial.direct(voice.emitter_slot) else {
-                continue;
+            let current = DirectTag {
+                lane_generation: voice.lane_generation,
+                emitter_generation: self.spatial.emitter_generation(voice.emitter_slot),
+                listener: epoch,
+                device_generation,
             };
-            if tag
-                == (DirectTag {
-                    lane_generation: voice.lane_generation,
-                    device_generation,
-                })
-            {
-                voice.direct = params;
+            match self.spatial.direct(voice.emitter_slot) {
+                Some((tag, params)) if tag == current => voice.direct = params,
+                // The voice, listener or world jumped, or the simulated scene changed without a new
+                // result for this voice: the last one is for another place.
+                _ if voice.direct_tag != current => voice.direct = DirectParams::NEUTRAL,
+                _ => {}
             }
+            voice.direct_tag = current;
         }
         if let Some(ir) = self.spatial.reverb()
             && ir.device_generation == device_generation
+            && ir.epoch == reverb_epoch
             && self.reverb_ir.map(|current| current.serial) != Some(ir.serial)
         {
             self.reverb_ir = Some(ir);
             self.spatial.acknowledge_reverb(ir.serial);
         }
+        // New sound does not excite the room of another place; the tail already in it fades out.
+        // Moved geometry does not cut the IR in use: the next planned run replaces it.
+        self.reverb_current = self.reverb_ir.is_some_and(|ir| {
+            (ir.epoch.scene, ir.epoch.listener) == (reverb_epoch.scene, reverb_epoch.listener)
+                && ir.epoch.scene_state.wrapping_sub(kept_since) as i32 >= 0
+        });
     }
 
     /// Sends the block's reverb bus through the listener-centric IR into the master mix.
-    fn mix_reverb(&mut self, stereo: &mut [f32], listener: Listener) {
+    fn mix_reverb(&mut self, stereo: &mut [f32], listener: WorldListener) {
         let (Some(backend), Some(ir)) = (self.acoustic.as_deref_mut(), self.reverb_ir) else {
             return;
         };
-        let right = listener.1;
-        let ahead = listener.2;
+        if !self.reverb_current {
+            self.reverb_bus.fill(0.0);
+        }
+        let right = listener.right;
+        let ahead = listener.forward;
         let up = [
             right[1] * ahead[2] - right[2] * ahead[1],
             right[2] * ahead[0] - right[0] * ahead[2],
@@ -1449,17 +1691,17 @@ fn mix_voice(
     frames: usize,
     spatial_direct: Option<f32>,
     spatial: &Spatial,
-    listener: Listener,
+    listener: WorldListener,
     mut reverb: Option<(&mut [f32; ACOUSTIC_BLOCK_FRAMES], f32)>,
 ) -> Option<usize> {
     let gains = match voice.distances {
         Some(distances) => {
-            if let Some(emitter) = spatial.emitter(voice.emitter_slot) {
+            if let Some(emitter) = spatial.emitter_at(voice.emitter_slot) {
                 voice.emitter_position = emitter;
             }
             spatial_gains(
-                voice.emitter_position,
-                listener,
+                listener.offset_to(voice.emitter_position),
+                listener.local(),
                 distances,
                 voice.spatial_blend,
                 voice.rolloff,
@@ -1567,38 +1809,34 @@ fn mix_voice_acoustic(
     voice: &mut Voice,
     stereo: &mut [f32],
     spatial: &Spatial,
-    listener: Listener,
+    listener: WorldListener,
     backend: &mut dyn AcousticBackend,
     reverb: &mut [f32; ACOUSTIC_BLOCK_FRAMES],
     config: AcousticMixConfig,
 ) -> Option<usize> {
     let distances = voice.distances?;
-    if let Some(emitter) = spatial.emitter(voice.emitter_slot) {
+    if let Some(emitter) = spatial.emitter_at(voice.emitter_slot) {
         voice.emitter_position = emitter;
     }
+    let offset = listener.offset_to(voice.emitter_position);
     let gains = spatial_gains(
-        voice.emitter_position,
-        listener,
+        offset,
+        listener.local(),
         distances,
         voice.spatial_blend,
         voice.rolloff,
     );
-    let offset = [
-        voice.emitter_position[0] - listener.0[0],
-        voice.emitter_position[1] - listener.0[1],
-        voice.emitter_position[2] - listener.0[2],
-    ];
     let distance = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
     let up = [
-        listener.1[1] * listener.2[2] - listener.1[2] * listener.2[1],
-        listener.1[2] * listener.2[0] - listener.1[0] * listener.2[2],
-        listener.1[0] * listener.2[1] - listener.1[1] * listener.2[0],
+        listener.right[1] * listener.forward[2] - listener.right[2] * listener.forward[1],
+        listener.right[2] * listener.forward[0] - listener.right[0] * listener.forward[2],
+        listener.right[0] * listener.forward[1] - listener.right[1] * listener.forward[0],
     ];
     let direction = if distance > f32::EPSILON && distance.is_finite() {
         [
-            dot(offset, listener.1) / distance,
+            dot(offset, listener.right) / distance,
             dot(offset, up) / distance,
-            -dot(offset, listener.2) / distance,
+            -dot(offset, listener.forward) / distance,
         ]
     } else {
         [0.0, 0.0, -1.0]
@@ -1997,4 +2235,4 @@ pub(crate) fn group_index(group: AudioGroup) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

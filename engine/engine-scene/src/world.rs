@@ -15,7 +15,7 @@ use crate::document::{
     DirectionalLightComponent, EnvironmentComponent, HeavyScript, LiteScript, LodGroup,
     MAX_SCREEN_SHADER_PARAMS, ParamValue, PointLightComponent, RigidBodyComponent, RigidBodyKind,
     SceneDocument, SceneError, SceneObject, ScreenShaderRef, SpotLightComponent,
-    camera_from_matrix, light_direction_from_matrix, valid_ascii_name,
+    light_direction_from_matrix, valid_ascii_name, world_camera_from_matrix,
 };
 use crate::fog::VolumetricFogComponent;
 use crate::joint::{
@@ -25,6 +25,7 @@ use crate::light::ShadowSettings;
 use crate::network::{NetworkIdentityComponent, NetworkTransformComponent};
 use crate::particles::{ParticleEmitterComponent, ParticleRenderMode};
 use crate::physics_material::{resolve_collider_material, resolve_material};
+use crate::position::{ExactCache, ScenePosition};
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
 use crate::ribbon::{
@@ -34,7 +35,9 @@ use crate::spline::{SplineComponent, spline_problem};
 use crate::terrain::{TerrainComponent, TerrainInstance};
 use crate::trail::{TrailCommand, TrailState, blade_edges};
 use crate::ui_canvas::UiCanvasComponent;
+use crate::view::{WorldCamera, matrix_in_view};
 use crate::{ReflectionProbeComponent, ReflectionProbeInstance};
+use engine_core::position::{ViewOrigin, WorldPoint, WorldPosition};
 use engine_files::VirtualPath;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use std::cell::RefCell;
@@ -245,10 +248,45 @@ impl LocalTransform {
 impl From<crate::document::SceneTransform> for LocalTransform {
     fn from(transform: crate::document::SceneTransform) -> Self {
         Self {
-            position: Vec3::from_array(transform.position),
+            position: Vec3::from_array(transform.position.to_array()),
             rotation_deg: Vec3::from_array(transform.rotation),
             scale: Vec3::from_array(transform.scale),
         }
+    }
+}
+
+/// Снимок локальной позы: трансформация `f32` и точная позиция, проекцией которой служит
+/// `transform().position`. [`World::set_local_pose`] возвращает снимок без потерь.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalPose {
+    transform: LocalTransform,
+    position: ScenePosition,
+}
+
+impl LocalPose {
+    pub fn transform(&self) -> LocalTransform {
+        self.transform
+    }
+
+    pub fn position(&self) -> ScenePosition {
+        self.position
+    }
+
+    /// Полная запись прежнего API: оси позиции, побитово равные прежним `f32`, сохраняют точное
+    /// значение; см. [`ScenePosition::merged`].
+    #[must_use]
+    pub fn with_transform(self, transform: LocalTransform) -> Self {
+        Self {
+            transform,
+            position: self.position.merged(transform.position.to_array()),
+        }
+    }
+
+    /// Явно заменяет позицию вместе с её проекцией `f32`.
+    pub fn with_position(mut self, position: ScenePosition) -> Self {
+        self.transform.position = Vec3::from_array(position.to_array());
+        self.position = position;
+        self
     }
 }
 
@@ -270,6 +308,8 @@ pub struct WorldObject {
     /// Трансформация и родитель неизменны; см. [`crate::document::SceneObject::is_static`].
     pub is_static: bool,
     pub transform: LocalTransform,
+    /// Точная локальная позиция; `transform.position` — её представление `f32`.
+    pub exact_position: ScenePosition,
     pub mesh_renderer: Option<crate::document::MeshRenderer>,
     pub terrain: Option<TerrainComponent>,
     pub lod_group: Option<LodGroup>,
@@ -383,8 +423,8 @@ pub enum LocalLightState {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct LastValidLocalLights {
-    point: Option<LocalLightState>,
-    spot: Option<LocalLightState>,
+    point: Option<(LocalLightState, WorldPoint)>,
+    spot: Option<(LocalLightState, WorldPoint)>,
 }
 
 /// Экземпляр меша с handle объекта и мировой матрицей.
@@ -397,6 +437,8 @@ pub struct MeshInstance {
     /// Live Lit ripple override. None inherits each part's material asset.
     pub ripple_strength: Option<f32>,
     pub model: Mat4,
+    /// Точное мировое размещение.
+    pub position: WorldPoint,
 }
 
 /// Объёмный туман объекта с мировой матрицей на текущий кадр.
@@ -404,6 +446,8 @@ pub struct MeshInstance {
 pub struct FogVolumeInstance {
     pub object: ObjectHandle,
     pub model: Mat4,
+    /// Точное мировое размещение.
+    pub position: WorldPoint,
     pub fog: VolumetricFogComponent,
 }
 
@@ -413,6 +457,8 @@ pub struct ParticleEmitterInstance {
     pub wind_influence: f32,
     pub object: ObjectHandle,
     pub model: Mat4,
+    /// Точное мировое размещение.
+    pub position: WorldPoint,
     /// Рождаются ли новые частицы; `false` после `particles:stop()` (симуляция продолжается).
     pub emitting: bool,
     /// Отрисовка модели объекта частицами; `None` у billboard-эмиттера.
@@ -429,9 +475,16 @@ pub struct ParticleMeshInstance {
 }
 
 /// Данные мирового пространства для отрисовки одного кадра сцены.
+///
+/// [`World::build_frame`] возвращает мировые координаты `f32`. Копию для вида камеры с точными
+/// координатами даёт [`SceneFrame::into_view`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneFrame {
+    /// Точка отсчёта матриц и позиций `f32` этого кадра.
+    pub origin: ViewOrigin,
     pub camera: Camera,
+    /// Активная камера с точной позицией.
+    pub world_camera: WorldCamera,
     pub view: CameraSettings,
     /// Постобработка активной камеры.
     pub post_process: PostProcessSettings,
@@ -439,6 +492,8 @@ pub struct SceneFrame {
     pub screen_shaders: Vec<ScreenShaderRef>,
     pub light: LightState,
     pub local_lights: Vec<LocalLightState>,
+    /// Точные размещения `local_lights` в том же порядке.
+    pub local_light_positions: Vec<WorldPoint>,
     pub environment: Option<EnvironmentState>,
     pub meshes: Vec<MeshInstance>,
     /// Эмиттеры частиц в порядке объектов сцены.
@@ -468,11 +523,22 @@ pub struct SceneWarning {
     pub message: String,
 }
 
+impl std::fmt::Display for SceneWarning {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: ", self.source)?;
+        // У корня префаба пустой id.
+        if !self.object_id.is_empty() {
+            write!(formatter, "объект {}: ", self.object_id)?;
+        }
+        formatter.write_str(&self.message)
+    }
+}
+
 /// Параметры spawn: переопределяют transform и имя корня, задают родителя и id.
 /// Неуказанные поля берутся из префаба.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpawnOptions {
-    pub position: Option<Vec3>,
+    pub position: Option<ScenePosition>,
     pub rotation_deg: Option<Vec3>,
     pub scale: Option<Vec3>,
     pub parent: Option<ObjectHandle>,
@@ -507,6 +573,9 @@ pub struct World {
     topological_order: Vec<usize>,
     world_matrices: Vec<Mat4>,
     world_rotations: Vec<Quat>,
+    /// Точные положения и базисы `f64` по плотным индексам; обновляются вместе с
+    /// `world_matrices`, но от матриц `f32` не зависят.
+    exact_caches: Vec<ExactCache>,
     /// Метка «локальная трансформация или родитель изменились, кеш не пересчитан» по плотным
     /// индексам, параллельно `world_matrices`. Объект пересчитывается, если он помечен или его
     /// родитель пересчитан в этом проходе.
@@ -514,12 +583,14 @@ pub struct World {
     /// Есть хотя бы одна метка; при `false` пересчёт выходит сразу.
     any_dirty: bool,
     active_camera: ObjectHandle,
-    last_valid_camera: Option<(Camera, CameraSettings)>,
+    last_valid_camera: Option<(WorldCamera, CameraSettings)>,
     last_valid_light: LightState,
     last_valid_local_lights: Vec<LastValidLocalLights>,
     last_valid_environment: Option<EnvironmentState>,
     invalid_basis_reported: HashSet<ObjectHandle>,
     invalid_probe_reported: HashSet<ObjectHandle>,
+    /// Объекты, о выходе которых за диапазон точных координат уже сообщено, отдельно для камеры.
+    out_of_range_reported: HashSet<(ObjectHandle, bool)>,
     /// Номер для генерации id `<stem>@<serial>`.
     spawn_serial: u64,
     /// Объекты, у которых действующая активность изменилась; см. [`World::take_activity_changes`].
@@ -598,6 +669,13 @@ impl World {
             calculate_world_matrices(&transforms, &parents, &object_ids, document.source_label())?;
         let world_rotations = calculate_world_rotations(&transforms, &parents, &order);
         let object_count = objects.len();
+        let exact_caches = calculate_exact_caches(
+            objects
+                .iter()
+                .map(|object| (object.transform, object.exact_position)),
+            &parents,
+            &order,
+        );
         // Предпочитаем камеру, помеченную активной и действующую в иерархии: объект и все его
         // предки активны.
         let hierarchy_active = |index: usize| {
@@ -651,6 +729,7 @@ impl World {
                 .collect(),
             world_matrices,
             world_rotations,
+            exact_caches,
             dirty: vec![false; object_count],
             any_dirty: false,
             active_camera: objects[active_index].handle,
@@ -663,6 +742,7 @@ impl World {
             last_valid_local_lights: vec![LastValidLocalLights::default(); object_count],
             invalid_basis_reported: HashSet::new(),
             invalid_probe_reported: HashSet::new(),
+            out_of_range_reported: HashSet::new(),
             last_valid_environment: None,
             spawn_serial: 0,
             activity_changes: Vec::new(),
@@ -670,6 +750,8 @@ impl World {
             trail_time: 0.0,
         };
         let _ = world.build_frame();
+        // Предупреждения этого кадра никто не получил: их повторит первый настоящий кадр.
+        world.out_of_range_reported.clear();
         Ok(world)
     }
 
@@ -864,10 +946,14 @@ impl World {
             self.indices_by_id.insert(object.id.clone(), object.handle);
             self.invalid_basis_reported.remove(&object.handle);
             self.invalid_probe_reported.remove(&object.handle);
+            for camera in [false, true] {
+                self.out_of_range_reported.remove(&(object.handle, camera));
+            }
             self.last_valid_local_lights
                 .push(previous.last_valid_local_lights[source_index]);
             self.world_matrices.push(Mat4::IDENTITY);
             self.world_rotations.push(Quat::IDENTITY);
+            self.exact_caches.push(ExactCache::UNKNOWN);
             self.dirty.push(true);
             self.any_dirty = true;
             if let Some(paths) = previous.spawned_material_paths.get(&object.handle) {
@@ -894,6 +980,7 @@ impl World {
         self.asset_paths.extend(added_paths);
         self.recalculate_world_matrices();
         let _ = self.build_frame();
+        self.out_of_range_reported.clear();
         Ok(appended)
     }
 
@@ -1049,6 +1136,7 @@ impl World {
             self.objects.push(adopted);
             self.world_matrices.push(scene.world_matrices[index]);
             self.world_rotations.push(scene.world_rotations[index]);
+            self.exact_caches.push(scene.exact_caches[index]);
             // Кеш сцены мог содержать отложенные правки, поэтому вставленные объекты помечаются.
             self.dirty.push(true);
             self.any_dirty = true;
@@ -1074,7 +1162,8 @@ impl World {
         self.world_rotations.get(self.dense(handle)?).copied()
     }
 
-    /// Заменяет локальную трансформацию объекта, сохраняя углы Эйлера в градусах.
+    /// Заменяет локальную трансформацию объекта, сохраняя углы Эйлера в градусах. Ось позиции,
+    /// которая не отличается от [`World::local_transform`], сохраняет точное значение.
     pub fn set_local_transform(
         &mut self,
         handle: ObjectHandle,
@@ -1082,9 +1171,42 @@ impl World {
     ) -> Result<(), SceneError> {
         let index = self.live_index_or_error(handle)?;
         self.reject_static(index)?;
-        self.objects[index].transform = transform;
-        self.mark_dirty(index);
+        let pose = self.pose_at(index).with_transform(transform);
+        self.write_pose(index, pose);
         Ok(())
+    }
+
+    /// Точная локальная поза для последующего возврата через [`World::set_local_pose`].
+    pub fn local_pose(&self, handle: ObjectHandle) -> Option<LocalPose> {
+        self.dense(handle).map(|index| self.pose_at(index))
+    }
+
+    /// Записывает позу целиком, включая точную позицию, без сравнения с текущей.
+    pub fn set_local_pose(
+        &mut self,
+        handle: ObjectHandle,
+        pose: LocalPose,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        self.reject_static(index)?;
+        self.write_pose(index, pose);
+        Ok(())
+    }
+
+    fn pose_at(&self, index: usize) -> LocalPose {
+        let object = &self.objects[index];
+        LocalPose {
+            transform: object.transform,
+            position: object.exact_position,
+        }
+    }
+
+    /// Единственная запись локальной позы: проекция `f32` и точная позиция меняются вместе.
+    fn write_pose(&mut self, index: usize, pose: LocalPose) {
+        let object = &mut self.objects[index];
+        object.transform = pose.transform;
+        object.exact_position = pose.position;
+        self.mark_dirty(index);
     }
 
     /// Статический ли объект; `None` для неизвестного handle.
@@ -1115,16 +1237,28 @@ impl World {
         })
     }
 
-    /// Sets world pose on a root object while preserving its local scale.
+    /// Sets world pose on a root object while preserving its local scale. A position axis equal
+    /// to the current `f32` value keeps its precise coordinate.
     pub fn set_root_pose(
         &mut self,
         handle: ObjectHandle,
         position: Vec3,
         rotation: Quat,
     ) -> Result<(), SceneError> {
-        self.write_root_pose(handle, position, rotation)?;
+        self.write_root_pose(handle, position, None, rotation)?;
         self.recalculate_world_matrices();
         Ok(())
+    }
+
+    /// Как [`World::set_root_pose`], но с точной позицией: сравнения с текущим `f32` нет.
+    pub fn set_exact_root_pose(
+        &mut self,
+        handle: ObjectHandle,
+        position: WorldPosition,
+        rotation: Quat,
+    ) -> Result<(), SceneError> {
+        self.set_exact_root_poses([(handle, position, rotation)])
+            .map_err(|(_, error)| error)
     }
 
     /// Sets root poses in input order, preserving scales. Updates world transforms once for
@@ -1134,12 +1268,30 @@ impl World {
         &mut self,
         poses: impl IntoIterator<Item = (ObjectHandle, Vec3, Quat)>,
     ) -> Result<(), (usize, SceneError)> {
+        self.write_root_poses(poses.into_iter().map(|(h, p, q)| (h, p, None, q)))
+    }
+
+    /// Пакетная запись точных поз с теми же правилами, что у [`World::set_root_poses`].
+    pub fn set_exact_root_poses(
+        &mut self,
+        poses: impl IntoIterator<Item = (ObjectHandle, WorldPosition, Quat)>,
+    ) -> Result<(), (usize, SceneError)> {
+        self.write_root_poses(poses.into_iter().map(|(h, p, q)| {
+            let shown = ScenePosition::from(p).to_array().into();
+            (h, shown, Some(p), q)
+        }))
+    }
+
+    fn write_root_poses(
+        &mut self,
+        poses: impl Iterator<Item = (ObjectHandle, Vec3, Option<WorldPosition>, Quat)>,
+    ) -> Result<(), (usize, SceneError)> {
         let mut changed = false;
         let result = poses
-            .into_iter()
             .enumerate()
-            .try_for_each(|(i, (handle, p, q))| {
-                self.write_root_pose(handle, p, q).map_err(|e| (i, e))?;
+            .try_for_each(|(i, (handle, p, exact, q))| {
+                self.write_root_pose(handle, p, exact, q)
+                    .map_err(|e| (i, e))?;
                 changed = true;
                 Ok(())
             });
@@ -1153,6 +1305,7 @@ impl World {
         &mut self,
         handle: ObjectHandle,
         position: Vec3,
+        exact: Option<WorldPosition>,
         rotation: Quat,
     ) -> Result<(), SceneError> {
         let length_squared = rotation.length_squared();
@@ -1170,7 +1323,7 @@ impl World {
 
         let index = self.live_index_or_error(handle)?;
         self.reject_static(index)?;
-        let object = &mut self.objects[index];
+        let object = &self.objects[index];
         if object.parent.is_some() {
             return Err(SceneError::new(
                 &self.source_label,
@@ -1180,10 +1333,16 @@ impl World {
         }
 
         let (yaw, pitch, roll) = rotation.normalize().to_euler(EulerRot::YXZ);
-        object.transform.position = position;
-        object.transform.rotation_deg =
-            Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI);
-        self.mark_dirty(index);
+        let transform = LocalTransform {
+            position,
+            rotation_deg: Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI),
+            scale: object.transform.scale,
+        };
+        let mut pose = self.pose_at(index).with_transform(transform);
+        if let Some(exact) = exact {
+            pose = pose.with_position(exact.into());
+        }
+        self.write_pose(index, pose);
         Ok(())
     }
 
@@ -1196,7 +1355,42 @@ impl World {
         let object = self.object(handle)?;
         object.camera.as_ref()?;
         let settings = object.camera_settings.unwrap_or_default();
-        camera_from_matrix(self.world_matrix(handle)?, settings)
+        crate::document::camera_from_matrix(self.world_matrix(handle)?, settings)
+    }
+
+    /// То же, что [`Self::camera_of`], вместе с точной мировой позицией.
+    pub fn world_camera_of(&self, handle: ObjectHandle) -> Option<WorldCamera> {
+        let index = self.dense(handle)?;
+        let object = &self.objects[index];
+        object.camera.as_ref()?;
+        world_camera_from_matrix(
+            self.world_matrices[index],
+            self.world_point_at(index),
+            object.camera_settings.unwrap_or_default(),
+        )
+    }
+
+    /// Мировое размещение объекта после последнего пересчёта: точное, если оно представимо.
+    pub fn world_point(&self, handle: ObjectHandle) -> Option<WorldPoint> {
+        self.dense(handle).map(|index| self.world_point_at(index))
+    }
+
+    fn world_point_at(&self, index: usize) -> WorldPoint {
+        self.exact_caches[index].position().map_or_else(
+            || WorldPoint::Meters(self.world_matrices[index].w_axis.truncate().to_array()),
+            WorldPoint::Exact,
+        )
+    }
+
+    /// Матрица объекта в координатах вида `origin`; `None`, если объекта нет или его позиция
+    /// не представима в точном виде.
+    pub fn view_matrix(&self, handle: ObjectHandle, origin: ViewOrigin) -> Option<Mat4> {
+        let index = self.dense(handle)?;
+        matrix_in_view(
+            self.world_matrices[index],
+            self.world_point_at(index),
+            origin,
+        )
     }
 
     /// Звуковой источник объекта, если у него есть `audio_source`.
@@ -1604,6 +1798,9 @@ impl World {
         self.trail_time += f64::from(dt);
         let now = self.trail_time;
         let active = self.active_flags();
+        let points = (0..self.objects.len())
+            .map(|index| self.world_point_at(index))
+            .collect::<Vec<_>>();
         for (index, object) in self.objects.iter_mut().enumerate() {
             let Some(settings) = &object.trail_renderer else {
                 continue;
@@ -1611,7 +1808,7 @@ impl World {
             if !active[index] || !settings.emitting {
                 object.trail.break_section();
             } else if settings.source == TrailSource::Blade {
-                match blade_edges(settings, self.world_matrices[index]) {
+                match blade_edges(settings, self.world_matrices[index], points[index]) {
                     Some(edges) => object.trail.push(settings, edges, Vec3::ZERO, now),
                     None => object.trail.break_section(),
                 }
@@ -1870,6 +2067,7 @@ impl World {
     /// Полный безусловный пересчёт: эталон для проверки инкрементального пересчёта.
     #[cfg(test)]
     fn recalculate_all_for_test(&mut self) {
+        self.exact_caches.fill(ExactCache::UNKNOWN);
         for position in 0..self.topological_order.len() {
             let index = self.topological_order[position];
             let parent = self.parent_index(index);
@@ -1895,9 +2093,19 @@ impl World {
             Some(parent) => (self.world_rotations[parent] * local_rotation).normalize(),
             None => local_rotation,
         };
+        let position = self.objects[index].exact_position;
+        ExactCache::update(
+            &mut self.exact_caches,
+            index,
+            parent,
+            position,
+            transform.rotation_deg,
+            transform.scale,
+        );
     }
 
-    /// Строит кадр и возвращает первые предупреждения о невалидных базисах.
+    /// Строит кадр и возвращает первые предупреждения о невалидных базисах и позициях вне
+    /// диапазона точных координат. Кадр один на все виды: их копии даёт [`SceneFrame::into_view`].
     /// Для камеры или света сохраняется последнее валидное динамическое состояние.
     /// Камера кадра задаётся `active_camera`; при невалидном базисе используется последнее валидное состояние.
     pub fn build_frame(&mut self) -> (SceneFrame, Vec<SceneWarning>) {
@@ -1915,6 +2123,15 @@ impl World {
         }
         let mut light = self.last_valid_light;
         let mut local_lights = Vec::new();
+        let mut local_light_positions = Vec::new();
+        let points = (0..self.objects.len())
+            .map(|index| self.world_point_at(index))
+            .collect::<Vec<_>>();
+        for (index, point) in points.iter().enumerate() {
+            if point.exact().is_none() && self.world_matrices[index].is_finite() {
+                self.warn_out_of_range(index, active[index], &mut warnings);
+            }
+        }
 
         for (index, &is_active) in active.iter().enumerate() {
             let matrix = self.world_matrices[index];
@@ -1925,7 +2142,7 @@ impl World {
             let point_settings = self.objects[index].point_light.filter(|_| lights_on);
             let spot_settings = self.objects[index].spot_light.filter(|_| lights_on);
             if let Some(settings) = camera_settings {
-                if let Some(value) = camera_from_matrix(matrix, settings) {
+                if let Some(value) = world_camera_from_matrix(matrix, points[index], settings) {
                     let state = (value, settings);
                     camera_state = Some(state);
                     self.last_valid_camera = Some(state);
@@ -1944,13 +2161,16 @@ impl World {
             }
             if let Some(settings) = point_settings {
                 if let Some(position) = local_light_position_from_matrix(matrix) {
-                    self.last_valid_local_lights[index].point = Some(LocalLightState::Point {
-                        position,
-                        color: settings.color,
-                        intensity: settings.intensity,
-                        range: settings.range,
-                        shadows: settings.shadows,
-                    });
+                    self.last_valid_local_lights[index].point = Some((
+                        LocalLightState::Point {
+                            position,
+                            color: settings.color,
+                            intensity: settings.intensity,
+                            range: settings.range,
+                            shadows: settings.shadows,
+                        },
+                        points[index],
+                    ));
                 } else {
                     self.warn_invalid_basis(index, "точечного света", &mut warnings);
                 }
@@ -1962,32 +2182,34 @@ impl World {
                     local_light_position_from_matrix(matrix),
                     light_direction_from_matrix(matrix),
                 ) {
-                    self.last_valid_local_lights[index].spot = Some(LocalLightState::Spot {
-                        position,
-                        direction,
-                        color: settings.color,
-                        intensity: settings.intensity,
-                        range: settings.range,
-                        inner_angle_deg: settings.inner_angle_deg,
-                        outer_angle_deg: settings.outer_angle_deg,
-                        shadows: settings.shadows,
-                    });
+                    self.last_valid_local_lights[index].spot = Some((
+                        LocalLightState::Spot {
+                            position,
+                            direction,
+                            color: settings.color,
+                            intensity: settings.intensity,
+                            range: settings.range,
+                            inner_angle_deg: settings.inner_angle_deg,
+                            outer_angle_deg: settings.outer_angle_deg,
+                            shadows: settings.shadows,
+                        },
+                        points[index],
+                    ));
                 } else {
                     self.warn_invalid_basis(index, "spot света", &mut warnings);
                 }
             } else {
                 self.last_valid_local_lights[index].spot = None;
             }
-            if let Some(state) = self.last_valid_local_lights[index].point {
+            let last = self.last_valid_local_lights[index];
+            for (state, position) in [last.point, last.spot].into_iter().flatten() {
                 local_lights.push(state);
-            }
-            if let Some(state) = self.last_valid_local_lights[index].spot {
-                local_lights.push(state);
+                local_light_positions.push(position);
             }
         }
 
         // from_document проверяет сцену и сразу фиксирует её первый валидный базис камеры.
-        let (camera, view) =
+        let (world_camera, view) =
             camera_state.expect("World::from_document initializes the validated camera");
         let meshes = self
             .objects
@@ -2010,6 +2232,7 @@ impl World {
                     wetness: material.and_then(|m| m.wetness),
                     ripple_strength: material.and_then(|m| m.ripple_strength),
                     model: self.world_matrices[index],
+                    position: points[index],
                 }
             })
             .collect();
@@ -2023,6 +2246,7 @@ impl World {
                 object: object.handle,
                 emitting: object.particles_playing,
                 model: self.world_matrices[index],
+                position: points[index],
                 mesh: object.renders_mesh_particles().then(|| {
                     let material = object
                         .mesh_renderer
@@ -2046,6 +2270,7 @@ impl World {
                 decals.push(crate::DecalInstance {
                     object: object.handle,
                     model: self.world_matrices[index],
+                    position: points[index],
                     decal: decal.clone(),
                     is_static: object.is_static,
                 });
@@ -2053,7 +2278,7 @@ impl World {
             let Some(probe) = object.reflection_probe else {
                 continue;
             };
-            match probe.instance(object.handle, self.world_matrices[index]) {
+            match probe.instance(object.handle, self.world_matrices[index], points[index]) {
                 Ok(mut instance) => {
                     instance.scene = self.probe_scene;
                     reflection_probes.push(instance)
@@ -2081,6 +2306,7 @@ impl World {
                 Some(FogVolumeInstance {
                     object: object.handle,
                     model: self.world_matrices[index],
+                    position: points[index],
                     fog: object.volumetric_fog?,
                 })
             })
@@ -2096,6 +2322,7 @@ impl World {
                     layer: object.layer,
                     path: component.terrain.clone(),
                     origin: self.world_matrices[index].w_axis.truncate().to_array(),
+                    position: points[index],
                     casts_shadow: component.casts_shadow,
                 })
             })
@@ -2135,12 +2362,15 @@ impl World {
 
         (
             SceneFrame {
-                camera,
+                origin: ViewOrigin::Absolute,
+                camera: world_camera.absolute,
+                world_camera,
                 view,
                 post_process,
                 screen_shaders,
                 light,
                 local_lights,
+                local_light_positions,
                 environment,
                 meshes,
                 particle_emitters,
@@ -2151,6 +2381,45 @@ impl World {
             },
             warnings,
         )
+    }
+
+    /// Сообщает один раз на объект, что точный вид пропускает его пространственные компоненты,
+    /// и один раз на камеру, что её вид рисуется прежним способом.
+    fn warn_out_of_range(&mut self, index: usize, active: bool, warnings: &mut Vec<SceneWarning>) {
+        let object = &self.objects[index];
+        let spatial = active
+            && (object.mesh_renderer.is_some()
+                || object.point_light.is_some()
+                || object.spot_light.is_some()
+                || object.volumetric_fog.is_some()
+                || object.decal.is_some()
+                || object.reflection_probe.is_some()
+                || object.particle_emitter.is_some()
+                || object.trail_renderer.is_some()
+                || object.spline_mesh.is_some()
+                || object.terrain.is_some());
+        for (camera, present, message) in [
+            (
+                false,
+                spatial,
+                "мировая позиция вне диапазона точных координат: меши, локальный свет, туман, \
+                 декали, зонды, частицы, ленты и тирейн объекта не рисуются",
+            ),
+            (
+                true,
+                object.camera.is_some(),
+                "позиция камеры вне диапазона точных координат: её вид рисуется в прежних \
+                 координатах f32",
+            ),
+        ] {
+            if present && self.out_of_range_reported.insert((object.handle, camera)) {
+                warnings.push(SceneWarning {
+                    source: self.source_label.clone(),
+                    object_id: object.id.clone(),
+                    message: message.to_owned(),
+                });
+            }
+        }
     }
 
     fn warn_invalid_basis(
@@ -2273,10 +2542,11 @@ impl World {
                 format!("превышен лимит живых объектов {MAX_LIVE_OBJECTS}"),
             ));
         }
-        if [options.position, options.rotation_deg, options.scale]
-            .into_iter()
-            .flatten()
-            .any(|value| !value.is_finite())
+        if options.position.is_some_and(|p| !p.is_finite())
+            || [options.rotation_deg, options.scale]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_finite())
         {
             return Err(SceneError::new(
                 source,
@@ -2390,14 +2660,18 @@ impl World {
             }
             let mut spawned = world_object(handle, &scene_object, parent);
             if is_root {
+                if let Some(position) = options.position {
+                    spawned.transform.position = Vec3::from_array(position.to_array());
+                    spawned.exact_position = position;
+                }
                 let transform = &mut spawned.transform;
-                transform.position = options.position.unwrap_or(transform.position);
                 transform.rotation_deg = options.rotation_deg.unwrap_or(transform.rotation_deg);
                 transform.scale = options.scale.unwrap_or(transform.scale);
             }
             self.objects.push(spawned);
             self.world_matrices.push(Mat4::IDENTITY);
             self.world_rotations.push(Quat::IDENTITY);
+            self.exact_caches.push(ExactCache::UNKNOWN);
             self.dirty.push(false);
             self.last_valid_local_lights
                 .push(LastValidLocalLights::default());
@@ -2510,6 +2784,9 @@ impl World {
             self.indices_by_id.remove(&object.id);
             self.invalid_basis_reported.remove(&object.handle);
             self.invalid_probe_reported.remove(&object.handle);
+            for camera in [false, true] {
+                self.out_of_range_reported.remove(&(object.handle, camera));
+            }
             if object.directional_light.is_some() {
                 self.last_valid_light = LightState::default();
             }
@@ -2530,6 +2807,7 @@ impl World {
         }
         retain_unmarked(&mut self.world_matrices, &removed);
         retain_unmarked(&mut self.world_rotations, &removed);
+        retain_unmarked(&mut self.exact_caches, &removed);
         retain_unmarked(&mut self.dirty, &removed);
         self.any_dirty = self.dirty.contains(&true);
         retain_unmarked(&mut self.last_valid_local_lights, &removed);
@@ -2631,6 +2909,7 @@ fn world_object(
         layer: object.layer,
         is_static: object.is_static,
         transform: object.transform.into(),
+        exact_position: object.transform.position,
         mesh_renderer: object.mesh_renderer.clone(),
         terrain: object.terrain.clone(),
         lod_group: object.lod_group.clone(),
@@ -2715,6 +2994,28 @@ fn calculate_world_rotations(
     world_rotations
 }
 
+/// Точные положения объектов в том же порядке, что и [`calculate_world_matrices`].
+pub(crate) fn calculate_exact_caches(
+    poses: impl IntoIterator<Item = (LocalTransform, ScenePosition)>,
+    parents: &[Option<usize>],
+    order: &[usize],
+) -> Vec<ExactCache> {
+    let poses = poses.into_iter().collect::<Vec<_>>();
+    let mut caches = vec![ExactCache::UNKNOWN; poses.len()];
+    for &index in order {
+        let (transform, position) = poses[index];
+        ExactCache::update(
+            &mut caches,
+            index,
+            parents[index],
+            position,
+            transform.rotation_deg,
+            transform.scale,
+        );
+    }
+    caches
+}
+
 fn rotation_quat(transform: LocalTransform) -> Quat {
     let rotation = transform.rotation_deg * (std::f32::consts::PI / 180.0);
     Quat::from_euler(EulerRot::YXZ, rotation.y, rotation.x, rotation.z).normalize()
@@ -2789,6 +3090,8 @@ mod spawn_tests;
 mod component_tests;
 #[cfg(test)]
 mod dirty_tests;
+#[cfg(test)]
+mod exact_tests;
 #[cfg(test)]
 mod hierarchy_tests;
 #[cfg(test)]

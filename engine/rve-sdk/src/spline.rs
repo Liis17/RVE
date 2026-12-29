@@ -77,6 +77,15 @@ pub struct SplineSample {
     pub distance: f32,
 }
 
+/// Curve sample with a precise absolute position in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplineSample64 {
+    pub position: [f64; 3],
+    pub tangent: Vec3,
+    pub t: f32,
+    pub distance: f32,
+}
+
 /// Reason a spline call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplineError {
@@ -260,6 +269,14 @@ impl Object {
         self.query_spline(ctx, RVE_SPLINE_BY_T, t)
     }
 
+    pub fn sample_spline64(
+        &self,
+        ctx: &Context<'_>,
+        t: f32,
+    ) -> Result<Option<SplineSample64>, SplineError> {
+        self.query_spline64(ctx, RVE_SPLINE_BY_T, t)
+    }
+
     /// Samples the curve at a distance in world metres from its first point. An open curve clamps the
     /// distance, a closed one wraps it. `Ok(None)` means there is no spline or it has no points.
     pub fn sample_spline_distance(
@@ -268,6 +285,14 @@ impl Object {
         distance: f32,
     ) -> Result<Option<SplineSample>, SplineError> {
         self.query_spline(ctx, RVE_SPLINE_BY_DISTANCE, distance)
+    }
+
+    pub fn sample_spline_distance64(
+        &self,
+        ctx: &Context<'_>,
+        distance: f32,
+    ) -> Result<Option<SplineSample64>, SplineError> {
+        self.query_spline64(ctx, RVE_SPLINE_BY_DISTANCE, distance)
     }
 
     fn query_spline(
@@ -282,6 +307,24 @@ impl Object {
         let code = unsafe { callback(ctx.host.call_ctx(), self.handle, mode, value, &mut sample) };
         Ok(found(code)?.then_some(SplineSample {
             position: vec3(sample.position),
+            tangent: vec3(sample.tangent),
+            t: sample.t,
+            distance: sample.distance,
+        }))
+    }
+
+    fn query_spline64(
+        &self,
+        ctx: &Context<'_>,
+        mode: u32,
+        value: f32,
+    ) -> Result<Option<SplineSample64>, SplineError> {
+        let callback = ctx.host.spline_sample64.ok_or(SplineError::Unavailable)?;
+        let mut sample = crate::abi::RveSplineSample64::default();
+        // SAFETY: the output lives for this synchronous call.
+        let code = unsafe { callback(ctx.host.call_ctx(), self.handle, mode, value, &mut sample) };
+        Ok(found(code)?.then_some(SplineSample64 {
+            position: sample.position,
             tangent: vec3(sample.tangent),
             t: sample.t,
             distance: sample.distance,

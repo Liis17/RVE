@@ -7,9 +7,7 @@ use super::{
     ActiveCall, method_argument, method_arguments, object_alive, vector_table, with_active_call,
 };
 use crate::transaction::{SplineParameter, SplinePointEdit};
-use engine_scene::{
-    MAX_SPLINE_POINTS, ObjectHandle, SplineComponent, SplineKind, SplinePoint, SplineSample,
-};
+use engine_scene::{MAX_SPLINE_POINTS, ObjectHandle, SplineComponent, SplineKind, SplinePoint};
 use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
 
 pub(super) fn add_methods(
@@ -126,6 +124,8 @@ pub(super) fn add_methods(
             SplineParameter::T as fn(f32) -> SplineParameter,
         ),
         ("spline_sample_distance", SplineParameter::Distance),
+        ("spline_sample64", SplineParameter::T),
+        ("spline_sample_distance64", SplineParameter::Distance),
     ] {
         let active = active_call.clone();
         object.set(
@@ -141,12 +141,25 @@ pub(super) fn add_methods(
                 if !object_alive(&active, handle)? {
                     return Ok(None);
                 }
+                if name.ends_with("64") {
+                    let sample = with_active_call(&active, |tx| {
+                        tx.sample_spline64(handle, parameter(value))
+                            .map_err(LuaError::runtime)
+                    })?;
+                    return sample
+                        .map(|s| {
+                            sample_table(lua, s.position.to_array(), s.tangent, s.t, s.distance)
+                        })
+                        .transpose();
+                }
                 let sample = with_active_call(&active, |transaction| {
                     transaction
                         .sample_spline(handle, parameter(value))
                         .map_err(LuaError::runtime)
                 })?;
-                sample.map(|sample| sample_table(lua, sample)).transpose()
+                sample
+                    .map(|s| sample_table(lua, s.position.to_array(), s.tangent, s.t, s.distance))
+                    .transpose()
             })?,
         )?;
     }
@@ -256,11 +269,17 @@ fn spline_table(lua: &Lua, spline: &SplineComponent) -> mlua::Result<Table> {
     Ok(table)
 }
 
-fn sample_table(lua: &Lua, sample: SplineSample) -> mlua::Result<Table> {
+fn sample_table<T: Copy + Into<f64>>(
+    lua: &Lua,
+    position: [T; 3],
+    tangent: glam::Vec3,
+    t: f32,
+    distance: f32,
+) -> mlua::Result<Table> {
     let table = lua.create_table()?;
-    table.set("position", vector_table(lua, sample.position.to_array())?)?;
-    table.set("tangent", vector_table(lua, sample.tangent.to_array())?)?;
-    table.set("t", f64::from(sample.t))?;
-    table.set("distance", f64::from(sample.distance))?;
+    table.set("position", vector_table(lua, position)?)?;
+    table.set("tangent", vector_table(lua, tangent.to_array())?)?;
+    table.set("t", f64::from(t))?;
+    table.set("distance", f64::from(distance))?;
     Ok(table)
 }

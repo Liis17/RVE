@@ -139,6 +139,7 @@ impl SceneLoader {
             &assets,
             path,
             self.normal_chains,
+            &self.physics,
             interrupted,
         )?;
         if interrupted() {
@@ -532,7 +533,7 @@ struct PendingScene {
     ui: PreparedUi,
     physics_geometry: Vec<engine_physics::ModelGeometry>,
     physics_shapes: engine_physics::ShapeCache,
-    navigation: Option<Arc<engine_nav::NavGraph>>,
+    navigation: Option<Arc<engine_nav::NavMap>>,
 }
 
 /// Всё, что нужно для применения замены на scripts thread.
@@ -567,6 +568,7 @@ impl SceneCommit<'_> {
 /// Состояние замены сцены на scripts thread.
 #[derive(Default)]
 pub(crate) struct SceneSwitch {
+    committed: u64,
     /// Поколение последней заявки. Ответы более старых поколений отбрасываются.
     generation: u64,
     /// Заявка, которая ждёт GPU-ответа; новая заявка её заменяет.
@@ -583,6 +585,10 @@ impl SceneSwitch {
             owned: initial,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn committed_generation(&self) -> u64 {
+        self.committed
     }
 
     /// Регистрирует поколение запроса до CPU-подготовки, чтобы она могла выполняться вне потока
@@ -686,6 +692,8 @@ impl SceneSwitch {
                 let live = SceneGpuIds::of_table(ctx.gpu_scene);
                 ctx.release(ids.minus(&live), 0);
                 failures.push((path, error));
+            } else {
+                self.committed = reply.generation;
             }
         }
         failures
@@ -751,7 +759,7 @@ impl SceneSwitch {
             &pending.path,
             ctx.time,
         )?;
-        ctx.scripts.set_navigation(pending.navigation);
+        ctx.scripts.set_navigation_map(pending.navigation);
         ctx.scripts.set_terrains(table.script_terrains());
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
@@ -1445,8 +1453,9 @@ return Script
                 models: &[],
                 terrain: &|_| None,
             };
-            let mesh = engine_nav_scene::bake(inputs, &|| false).unwrap();
-            dir.write_bytes(&format!("levels/{name}.rvenav"), &mesh.to_bytes().unwrap());
+            let mut file = std::io::Cursor::new(Vec::new());
+            engine_nav_scene::bake(inputs, &mut file, &|| false).unwrap();
+            dir.write_bytes(&format!("levels/{name}.rvenav"), file.get_ref());
         }
     }
 
@@ -1475,6 +1484,12 @@ return Script
         write_nav_scene(&rig._dir, "nav_rejected", 50.0, missing, Some(50.0));
         write_nav_scene(&rig._dir, "nav_stale", 0.0, "", Some(50.0));
         write_nav_scene(&rig._dir, "nav_missing", 0.0, "", None);
+        // Файл прежней версии формата: сцена открывается, но без сетки.
+        write_nav_scene(&rig._dir, "nav_old", 0.0, "", Some(0.0));
+        let old = rig._dir.root().join("levels/nav_old.rvenav");
+        let mut bytes = std::fs::read(&old).unwrap();
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&old, bytes).unwrap();
 
         let mut switch = |name: &str| {
             rig.load(&format!("levels/{name}.rvescene")).unwrap();
@@ -1499,6 +1514,17 @@ return Script
                 0,
                 vec![
                     "nav destroy 50".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
+        );
+        switch("nav_a");
+        assert_eq!(
+            switch("nav_old"),
+            (
+                0,
+                vec![
+                    "nav destroy 0".to_owned(),
                     "nav start unavailable".to_owned()
                 ]
             )
@@ -1712,7 +1738,9 @@ return Script
             )
         );
 
+        assert_eq!(rig.switch.committed_generation(), 0);
         assert!(rig.commit().is_empty());
+        assert_eq!(rig.switch.committed_generation(), upload_a.generation);
         assert_eq!(rig.host.current_scene(), "levels/b.rvescene");
     }
 
@@ -2622,7 +2650,7 @@ return Script
             let engine_physics::BodyChange::Insert { desc, .. } = change else {
                 panic!("removal after insertion")
             };
-            assert_eq!(desc.pose.position.y, 5.);
+            assert_eq!(desc.pose.position.to_meters().y, 5.);
         }
         let names = rig.names();
         let changes = rig.spawn_physics.changes.len();
@@ -2646,7 +2674,9 @@ return Script
             engine_physics::ShapeCache::default();
         let names = rig.names();
         let bindings = rig.physics.as_ref().unwrap().bindings().to_vec();
+        let owner = rig.switch.committed_generation();
         let failures = rig.commit();
+        assert_eq!(rig.switch.committed_generation(), owner);
         assert_eq!(failures.len(), 1);
         assert!(failures[0].1.contains("terrain"));
         assert_eq!(rig.names(), names);

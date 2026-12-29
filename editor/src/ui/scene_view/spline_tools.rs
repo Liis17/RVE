@@ -197,6 +197,7 @@ pub(super) fn draw(ui: &egui::Ui, state: &mut EditorState, view_projection: Mat4
         .as_ref()
         .map(|scene| scene.selected_ids().to_vec())
         .unwrap_or_default();
+    let origin = state.camera.origin();
     let Some(world) = state.world_mut() else {
         return;
     };
@@ -214,7 +215,7 @@ pub(super) fn draw(ui: &egui::Ui, state: &mut EditorState, view_projection: Mat4
         if !(show_all || is_selected) || world.active_in_hierarchy(object.handle) != Some(true) {
             continue;
         }
-        let Some(matrix) = world.world_matrix(object.handle) else {
+        let Some(matrix) = world.view_matrix(object.handle, origin) else {
             continue;
         };
         let stroke = Stroke::new(if is_selected { 2.0 } else { 1.2 }, LINE_COLOR);
@@ -329,9 +330,10 @@ pub(super) fn show(
     let Some(id) = state.spline_edit.as_ref().map(|edit| edit.object.clone()) else {
         return false;
     };
+    let view_origin = state.camera.origin();
     let Some((matrix, _)) = state
         .world_mut()
-        .and_then(|world| world_matrices(world, &id))
+        .and_then(|world| view_matrices(world, &id, view_origin))
     else {
         return true;
     };
@@ -356,17 +358,16 @@ pub(super) fn show(
         let step = (state.snap.enabled || modifiers.command).then_some(state.snap.move_step);
         if (down || released)
             && let Some(ray) = pointer.and_then(|pointer| view.ray(pointer))
+            && let Some(ray) = drag.ray_from(ray, view_origin)
+            // У объекта с нулевым масштабом мировое смещение не переводится в локальное.
             && let Some(poses) = drag.update(ray, step)
         {
-            let position = Vec3::from_array(poses[0].1.position);
-            // У объекта с нулевым масштабом мировое смещение не переводится в локальное.
-            if position.is_finite() {
-                let point = move_part(start, part, position, !modifiers.shift);
-                let key = format!("{id}/spline-point");
-                edit_spline(state, &id, Some(&key), |spline| {
-                    spline.points[index] = point
-                });
-            }
+            let position = Vec3::from_array(poses[0].1.position.to_array());
+            let point = move_part(start, part, position, !modifiers.shift);
+            let key = format!("{id}/spline-point");
+            edit_spline(state, &id, Some(&key), |spline| {
+                spline.points[index] = point
+            });
         }
         if down {
             dragged = Some(drag.handle);
@@ -443,17 +444,18 @@ pub(super) fn show(
         let target = DragTarget {
             id,
             start: engine_scene::SceneTransform {
-                position: local.to_array(),
+                position: local.into(),
                 ..Default::default()
             },
             parent_world: matrix,
             parent_rotation: Quat::IDENTITY,
-            world_position: origin,
+            view_position: origin,
         };
         edit.drag = GizmoDrag::begin(
             GizmoTool::Move,
             handle,
             ray,
+            view_origin,
             frame,
             Vec3::ZERO,
             vec![target],

@@ -1,5 +1,6 @@
 //! Локальные зонды и эталонная математика для отражённого луча.
 use crate::{ObjectHandle, SceneError};
+use engine_core::position::WorldPoint;
 use glam::{Mat3, Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,10 @@ pub enum ReflectionProbeComponent {
 pub struct ReflectionProbeInstance {
     pub scene: u64,
     pub object: ObjectHandle,
+    /// Центр в координатах кадра.
     pub center: Vec3,
+    /// Точный мировой центр.
+    pub position: WorldPoint,
     pub axes: Mat3,
     /// Для сферы каждая компонента равна мировому радиусу.
     pub half_extents: Vec3,
@@ -57,6 +61,7 @@ impl ReflectionProbeComponent {
         self,
         object: ObjectHandle,
         model: Mat4,
+        position: WorldPoint,
     ) -> Result<ReflectionProbeInstance, &'static str> {
         let [x, y, z] = [model.x_axis, model.y_axis, model.z_axis].map(|v| v.truncate());
         let scale = Vec3::new(x.length(), y.length(), z.length());
@@ -88,6 +93,7 @@ impl ReflectionProbeComponent {
             scene: 0,
             object,
             center: model.w_axis.truncate(),
+            position,
             axes: Mat3::from_cols(x, y, z),
             half_extents,
             sphere,
@@ -262,7 +268,7 @@ mod tests {
         };
         let id = ObjectHandle::from_abi(1).unwrap();
         let scale = Mat4::from_scale(Vec3::new(1., 2., 1.));
-        assert!(sphere.instance(id, scale).is_err());
+        assert!(sphere.instance(id, scale, WorldPoint::default()).is_err());
         let cube = ReflectionProbeComponent::Box {
             size: [2.; 3],
             blend_distance: 1.,
@@ -272,7 +278,7 @@ mod tests {
             scale * Mat4::from_rotation_z(0.4),
             Mat4::from_scale(Vec3::splat(0.5)),
         ] {
-            assert!(cube.instance(id, m).is_err());
+            assert!(cube.instance(id, m, WorldPoint::default()).is_err());
         }
     }
     #[test]
@@ -282,7 +288,11 @@ mod tests {
                 radius: 1.,
                 blend_distance: 1.,
             }
-            .instance(ObjectHandle::from_abi(id).unwrap(), Mat4::IDENTITY)
+            .instance(
+                ObjectHandle::from_abi(id).unwrap(),
+                Mat4::IDENTITY,
+                WorldPoint::default(),
+            )
             .unwrap()
         });
         for x in [0., 0.75, 1., 2.] {
@@ -316,7 +326,7 @@ mod tests {
                 let m = Mat4::from_translation(center)
                     * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
                 let probe = shape
-                    .instance(ObjectHandle::from_abi(1).unwrap(), m)
+                    .instance(ObjectHandle::from_abi(1).unwrap(), m, WorldPoint::default())
                     .unwrap();
                 let expected = if probe.sphere {
                     Vec3::new(0.5, 0.75_f32.sqrt(), 0.)

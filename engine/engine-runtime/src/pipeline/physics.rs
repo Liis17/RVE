@@ -16,6 +16,8 @@ pub(crate) fn apply_physics_step(
     }
     sync.apply_physics_poses(world, &result.poses)
         .map_err(|error| error.to_string())?;
+    sync.apply_lost_bodies(world, &result.lost)
+        .map_err(|error| error.to_string())?;
     sync.record_interpolation(
         &result.poses,
         &result.previous_poses,
@@ -72,6 +74,12 @@ pub(crate) struct SpawnPhysics {
 }
 
 impl SpawnPhysics {
+    /// Возвращает тела объектам, которые выходили за границы мира и возвращены в него извне.
+    pub(crate) fn insert_returned(&mut self, sync: &mut PhysicsSceneSync, world: &mut World) {
+        let inserted = sync.insert_returned_objects(world, &self.geometry, &mut self.shapes);
+        self.changes.extend(inserted);
+    }
+
     /// Stages bodies for a replacement scene. The caller uses cloned bindings,
     /// so any rejection leaves the live scene and pending changes untouched.
     pub(crate) fn insert_scene_bodies(

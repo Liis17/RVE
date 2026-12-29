@@ -6,9 +6,11 @@ use super::loader::SteamApi;
 use crate::acoustic::REVERB_DURATION_SECONDS;
 use crate::acoustic_bake::{
     AcousticBakeCancellation, AcousticBakeInputs, BakedAcoustics, BakedProbeBatch,
-    group_generated_probe_volumes_by_auto_state,
+    group_generated_probe_volumes_by_auto_state, probe_origins,
 };
-use crate::acoustic_scene::{AcousticGroupKey, bake_group_bounds, bake_meshes};
+use crate::acoustic_scene::{
+    AcousticGroupKey, AcousticOrigin, bake_group_bounds, bake_meshes, origin_position,
+};
 use engine_scene::AcousticShapeRole;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -49,61 +51,84 @@ fn bake_locked(
 ) -> Result<BakedAcoustics, String> {
     let api = Arc::new(SteamApi::load(library_path)?);
     let context = SteamContext::new(Arc::clone(&api))?;
-    let bounds = bake_group_bounds(&inputs.shapes);
-    let all_detail = bounds
-        .keys()
-        .map(|key| (key.clone(), AcousticShapeRole::Detail))
+    if inputs.probes.is_empty() {
+        return Err("acoustic bake has no probe volumes".to_owned());
+    }
+    let volume_origins = probe_origins(&inputs.probes);
+    let mut origins = volume_origins.clone();
+    origins.sort_unstable();
+    origins.dedup();
+    let bounds = origins
+        .iter()
+        .map(|origin| (*origin, bake_group_bounds(&inputs.shapes, *origin)))
         .collect::<HashMap<_, _>>();
-    let geometry = bake_meshes(inputs, &all_detail);
-    let _probe_scene = SceneOwner::new(Arc::clone(&context), &geometry)?;
 
-    let mut probe_volumes = Vec::new();
+    // Every origin has its own batches with coordinates relative to it.
+    let mut states = Vec::new();
     let mut probe_count = 0;
-    for volume in &inputs.probes {
-        if cancellation.is_cancelled() {
-            return Err("acoustic bake was cancelled".to_owned());
+    for &origin in &origins {
+        let all_detail = bounds[&origin]
+            .keys()
+            .map(|key| (key.clone(), AcousticShapeRole::Detail))
+            .collect::<HashMap<_, _>>();
+        let geometry = bake_meshes(inputs, &all_detail, origin);
+        let probe_scene = SceneOwner::new(Arc::clone(&context), &geometry)?;
+        let mut probe_volumes = Vec::new();
+        for (volume, _) in inputs
+            .probes
+            .iter()
+            .zip(&volume_origins)
+            .filter(|(_, volume_origin)| **volume_origin == origin)
+        {
+            if cancellation.is_cancelled() {
+                return Err("acoustic bake was cancelled".to_owned());
+            }
+            let array = ProbeArrayOwner::new(Arc::clone(&context))?;
+            let mut params = IPLProbeGenerationParams {
+                generation_type: IPLProbeGenerationType::IPL_PROBEGENERATIONTYPE_UNIFORMFLOOR,
+                spacing: volume.component.spacing,
+                height: volume.component.height,
+                transform: generation_transform(volume, origin),
+            };
+            unsafe {
+                (api.probe_array_generate_probes)(array.handle, probe_scene.scene, &mut params);
+            }
+            let count = unsafe { (api.probe_array_get_num_probes)(array.handle) };
+            if count < 0 {
+                return Err("Steam Audio returned an invalid generated probe count".to_owned());
+            }
+            probe_count += count as usize;
+            if probe_count > MAX_PROBES_PER_BAKE {
+                return Err(format!(
+                    "acoustic bake exceeds {MAX_PROBES_PER_BAKE} probes; increase spacing or reduce probe volume size"
+                ));
+            }
+            probe_volumes.push(
+                (0..count)
+                    .map(|index| unsafe { (api.probe_array_get_probe)(array.handle, index) })
+                    .collect(),
+            );
         }
-        let array = ProbeArrayOwner::new(Arc::clone(&context))?;
-        let mut params = IPLProbeGenerationParams {
-            generation_type: IPLProbeGenerationType::IPL_PROBEGENERATIONTYPE_UNIFORMFLOOR,
-            spacing: volume.component.spacing,
-            height: volume.component.height,
-            transform: generation_transform(volume),
-        };
-        unsafe {
-            (api.probe_array_generate_probes)(array.handle, _probe_scene.scene, &mut params);
+        for (state_key, probes) in
+            group_generated_probe_volumes_by_auto_state(inputs, origin, probe_volumes)?
+        {
+            states.push((origin, state_key, probes));
         }
-        let count = unsafe { (api.probe_array_get_num_probes)(array.handle) };
-        if count < 0 {
-            return Err("Steam Audio returned an invalid generated probe count".to_owned());
-        }
-        probe_count += count as usize;
-        if probe_count > MAX_PROBES_PER_BAKE {
-            return Err(format!(
-                "acoustic bake exceeds {MAX_PROBES_PER_BAKE} probes; increase spacing or reduce probe volume size"
-            ));
-        }
-        probe_volumes.push(
-            (0..count)
-                .map(|index| unsafe { (api.probe_array_get_probe)(array.handle, index) })
-                .collect(),
-        );
     }
 
-    let states = group_generated_probe_volumes_by_auto_state(inputs, probe_volumes)?;
     let batch_count = states.len();
     let mut batches = Vec::with_capacity(batch_count);
-    for (index, (state_key, state_probes)) in states.into_iter().enumerate() {
+    for (index, (origin, state_key, state_probes)) in states.into_iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err("acoustic bake was cancelled".to_owned());
         }
         let first = state_probes[0].center;
         let roles = roles_at_position(
-            &bounds,
+            &bounds[&origin],
             [first.x, first.y, first.z],
             inputs.settings.acoustic_group_margin,
         );
-        let meshes = bake_meshes(inputs, &roles);
+        let meshes = bake_meshes(inputs, &roles, origin);
         let scene = SceneOwner::new(Arc::clone(&context), &meshes)?;
         let batch = ProbeBatchOwner::new(Arc::clone(&context))?;
         for probe in state_probes {
@@ -156,6 +181,7 @@ fn bake_locked(
         let bytes = unsafe { std::slice::from_raw_parts(data, size) }.to_vec();
         batches.push(BakedProbeBatch {
             state_key,
+            origin,
             data: bytes,
         });
     }
@@ -186,7 +212,11 @@ fn roles_at_position(
         .collect()
 }
 
-fn generation_transform(volume: &crate::acoustic_bake::AcousticBakeProbeVolume) -> IPLMatrix4x4 {
+fn generation_transform(
+    volume: &crate::acoustic_bake::AcousticBakeProbeVolume,
+    origin: AcousticOrigin,
+) -> IPLMatrix4x4 {
+    let transform = volume.placement.matrix(origin_position(origin));
     let half = volume.component.half_extents;
     let local = [
         2.0 * half[0],
@@ -210,7 +240,7 @@ fn generation_transform(volume: &crate::acoustic_bake::AcousticBakeProbeVolume) 
     for column in 0..4 {
         for row in 0..4 {
             composed[column * 4 + row] = (0..4)
-                .map(|inner| volume.transform[inner * 4 + row] * local[column * 4 + inner])
+                .map(|inner| transform[inner * 4 + row] * local[column * 4 + inner])
                 .sum();
         }
     }

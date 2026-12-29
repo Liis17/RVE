@@ -1,4 +1,4 @@
-//! Native Player and NPC control and object sensors (script ABI 42).
+//! Native Player and NPC control and object sensors (script ABI 43).
 use crate::abi::*;
 use crate::{Context, Object, Vec3, navigation::NavError};
 

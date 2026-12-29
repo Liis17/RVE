@@ -1,10 +1,14 @@
 //! Probe-based reverb baking and the `.rveacoustics` sidecar format.
 
 use crate::acoustic::REVERB_DURATION_SECONDS;
-use crate::acoustic_scene::{AcousticGroupKey, AcousticShapeInstance, bake_group_bounds};
+use crate::acoustic_scene::{
+    AcousticGroupKey, AcousticOrigin, AcousticPlacement, AcousticShapeInstance, bake_group_bounds,
+    origin_reaches,
+};
+use crate::mixer::offset_from;
 use engine_scene::{
     AcousticMaterialAsset, AcousticProbesComponent, AcousticShapeKind, AcousticShapeRole,
-    ObjectHandle, World, acoustic_probes_problem, acoustic_shape_problem,
+    ObjectHandle, World, WorldPosition, acoustic_probes_problem, acoustic_shape_problem,
 };
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -13,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-pub const ACOUSTIC_BAKE_FORMAT_VERSION: u32 = 1;
+pub const ACOUSTIC_BAKE_FORMAT_VERSION: u32 = 2;
 pub const MAX_ACOUSTIC_BAKE_STATES: usize = 8;
 const MAGIC: &[u8; 8] = b"RVEACST\0";
 pub(crate) const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
@@ -39,28 +43,18 @@ pub struct AcousticBakeShape {
 pub struct AcousticBakeProbeVolume {
     pub object: ObjectHandle,
     pub component: AcousticProbesComponent,
-    pub transform: [f32; 16],
+    pub placement: AcousticPlacement,
 }
 
 impl AcousticBakeProbeVolume {
-    pub fn contains(&self, position: [f32; 3]) -> bool {
-        let m = &self.transform;
-        if position.iter().any(|value| !value.is_finite())
-            || m.iter().any(|value| !value.is_finite())
-        {
-            return false;
-        }
-        let (a, b, c) = (m[0], m[4], m[8]);
-        let (d, e, f) = (m[1], m[5], m[9]);
-        let (g, h, i) = (m[2], m[6], m[10]);
+    pub fn contains(&self, position: WorldPosition) -> bool {
+        let [[a, d, g], [b, e, h], [c, f, i]] = self.placement.basis;
         let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
         if !determinant.is_finite() || determinant.abs() <= f32::EPSILON {
             return false;
         }
         let inverse = 1.0 / determinant;
-        let dx = position[0] - m[12];
-        let dy = position[1] - m[13];
-        let dz = position[2] - m[14];
+        let [dx, dy, dz] = offset_from(position, self.placement.position);
         let local = [
             ((e * i - f * h) * dx + (c * h - b * i) * dy + (b * f - c * e) * dz) * inverse,
             ((f * g - d * i) * dx + (a * i - c * g) * dy + (c * d - a * f) * dz) * inverse,
@@ -68,6 +62,36 @@ impl AcousticBakeProbeVolume {
         ];
         (0..3).all(|axis| local[axis].abs() <= self.component.half_extents[axis])
     }
+}
+
+/// Local origin of every volume's probe batches, in input order. The choice depends only on the
+/// volume positions, so the baker and the runtime agree on it. Close volumes share an origin.
+pub(crate) fn probe_origins(probes: &[AcousticBakeProbeVolume]) -> Vec<AcousticOrigin> {
+    let mut order = (0..probes.len()).collect::<Vec<_>>();
+    order.sort_by(|&left, &right| {
+        let (left_sector, left) = probes[left].placement.position.parts();
+        let (right_sector, right) = probes[right].placement.position.parts();
+        left_sector.cmp(&right_sector).then_with(|| {
+            (0..3)
+                .map(|axis| left[axis].total_cmp(&right[axis]))
+                .find(|order| order.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    let mut used: Vec<AcousticOrigin> = Vec::new();
+    let mut origins = vec![[0; 3]; probes.len()];
+    for index in order {
+        let position = probes[index].placement.position;
+        origins[index] = used
+            .iter()
+            .copied()
+            .find(|origin| origin_reaches(*origin, position))
+            .unwrap_or_else(|| {
+                used.push(position.parts().0);
+                position.parts().0
+            });
+    }
+    origins
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,16 +185,12 @@ pub fn snapshot_acoustic_bake_inputs(
             if let Some(problem) = acoustic_shape_problem(shape) {
                 return Err(format!("{}: {problem}", object.id));
             }
-            let matrix = world
-                .world_matrix(object.handle)
-                .ok_or_else(|| format!("{}: acoustic shape has no world transform", object.id))?;
-            let transform = matrix.to_cols_array();
-            if transform.iter().any(|value| !value.is_finite()) {
-                return Err(format!(
-                    "{}: acoustic shape transform is not finite",
+            let placement = AcousticPlacement::of(world, object.handle).ok_or_else(|| {
+                format!(
+                    "{}: acoustic shape transform is not finite or lies outside the world",
                     object.id
-                ));
-            }
+                )
+            })?;
             let material = match &shape.material {
                 Some(path) => load_material(path.as_str())
                     .map_err(|error| format!("{}: {error}", path.as_str()))?,
@@ -185,7 +205,7 @@ pub fn snapshot_acoustic_bake_inputs(
                         .and_then(|instance| world.object(instance))
                         .map(|instance| instance.id.clone()),
                     shape: shape.clone(),
-                    transform,
+                    placement,
                 },
                 material,
             });
@@ -194,23 +214,16 @@ pub fn snapshot_acoustic_bake_inputs(
             if let Some(problem) = acoustic_probes_problem(&component) {
                 return Err(format!("{}: {problem}", object.id));
             }
-            let matrix = world.world_matrix(object.handle).ok_or_else(|| {
+            let placement = AcousticPlacement::of(world, object.handle).ok_or_else(|| {
                 format!(
-                    "{}: acoustic probe volume has no world transform",
+                    "{}: acoustic probe transform is not finite or lies outside the world",
                     object.id
                 )
             })?;
-            let transform = matrix.to_cols_array();
-            if transform.iter().any(|value| !value.is_finite()) {
-                return Err(format!(
-                    "{}: acoustic probe transform is not finite",
-                    object.id
-                ));
-            }
             probes.push(AcousticBakeProbeVolume {
                 object: object.handle,
                 component,
-                transform,
+                placement,
             });
         }
     }
@@ -285,9 +298,7 @@ fn shape_bytes(shape: &AcousticBakeShape) -> Vec<u8> {
             None => bytes.push(0),
         }
     }
-    for value in shape.geometry.transform {
-        push_f32(&mut bytes, value);
-    }
+    push_placement(&mut bytes, &shape.geometry.placement);
     for value in shape.material.absorption {
         push_f32(&mut bytes, value);
     }
@@ -305,10 +316,23 @@ fn probe_bytes(probe: &AcousticBakeProbeVolume) -> Vec<u8> {
     }
     push_f32(&mut bytes, probe.component.spacing);
     push_f32(&mut bytes, probe.component.height);
-    for value in probe.transform {
-        push_f32(&mut bytes, value);
-    }
+    push_placement(&mut bytes, &probe.placement);
     bytes
+}
+
+/// Exact position parts, so a move that `f32` world coordinates cannot show changes the hash.
+fn push_placement(bytes: &mut Vec<u8>, placement: &AcousticPlacement) {
+    let (sector, offset) = placement.position.parts();
+    for value in sector {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in offset {
+        // Negative zero is the same place.
+        push_f32(bytes, value + 0.0);
+    }
+    for value in placement.basis.into_iter().flatten() {
+        push_f32(bytes, value);
+    }
 }
 
 fn push_f32(bytes: &mut Vec<u8>, value: f32) {
@@ -381,7 +405,18 @@ impl AcousticBakeStateKey {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BakedProbeBatch {
     pub state_key: AcousticBakeStateKey,
+    /// World sector whose centre is the origin of the batch's coordinates.
+    pub origin: [i32; 3],
     pub data: Vec<u8>,
+}
+
+/// Identifies a batch inside one `.rveacoustics` file: geometry state and coordinate origin.
+pub type AcousticBatchId = (AcousticBakeStateKey, [i32; 3]);
+
+impl BakedProbeBatch {
+    pub fn id(&self) -> AcousticBatchId {
+        (self.state_key, self.origin)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -407,8 +442,8 @@ impl BakedAcoustics {
         &self.batches
     }
 
-    pub fn batch(&self, key: AcousticBakeStateKey) -> Option<&BakedProbeBatch> {
-        self.batches.iter().find(|batch| batch.state_key == key)
+    pub fn batch(&self, id: AcousticBatchId) -> Option<&BakedProbeBatch> {
+        self.batches.iter().find(|batch| batch.id() == id)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -421,8 +456,17 @@ impl BakedAcoustics {
         bytes.extend_from_slice(&(self.batches.len() as u32).to_le_bytes());
         for batch in &self.batches {
             bytes.extend_from_slice(batch.state_key.as_bytes());
+            for sector in batch.origin {
+                bytes.extend_from_slice(&sector.to_le_bytes());
+            }
             bytes.extend_from_slice(&(batch.data.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(blake3::hash(&batch.data).as_bytes());
+            let mut hash = batch_hasher(
+                batch.state_key.as_bytes(),
+                batch.origin,
+                batch.data.len() as u64,
+            );
+            hash.update(&batch.data);
+            bytes.extend_from_slice(hash.finalize().as_bytes());
             bytes.extend_from_slice(&batch.data);
         }
         if bytes.len() > MAX_FILE_BYTES {
@@ -432,6 +476,14 @@ impl BakedAcoustics {
     }
 
     pub fn decode(bytes: &[u8], expected_input_hash: [u8; 32]) -> Result<Self, String> {
+        Self::parse(bytes, Some(expected_input_hash))
+    }
+
+    /// Validates the container; the caller compares [`Self::input_hash`] when no hash is given.
+    pub(crate) fn parse(
+        bytes: &[u8],
+        expected_input_hash: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(".rveacoustics exceeds the supported file size".to_owned());
         }
@@ -446,7 +498,7 @@ impl BakedAcoustics {
             return Err(".rveacoustics was baked by a different Steam Audio version".to_owned());
         }
         let input_hash: [u8; 32] = cursor.read(32)?.try_into().expect("fixed header size");
-        if input_hash != expected_input_hash {
+        if expected_input_hash.is_some_and(|expected| expected != input_hash) {
             return Err(".rveacoustics inputs are stale".to_owned());
         }
         let count = cursor.u32()? as usize;
@@ -458,14 +510,24 @@ impl BakedAcoustics {
             let state_key = AcousticBakeStateKey::from_bytes(
                 cursor.read(32)?.try_into().expect("fixed state key size"),
             );
+            let mut origin = [0; 3];
+            for sector in &mut origin {
+                *sector = cursor.u32()? as i32;
+            }
             let data_len = usize::try_from(cursor.u64()?)
                 .map_err(|_| ".rveacoustics batch is too large".to_owned())?;
             let digest: [u8; 32] = cursor.read(32)?.try_into().expect("fixed digest size");
             let data = cursor.read(data_len)?.to_vec();
-            if blake3::hash(&data).as_bytes() != &digest {
+            let mut hash = batch_hasher(state_key.as_bytes(), origin, data_len as u64);
+            hash.update(&data);
+            if hash.finalize().as_bytes() != &digest {
                 return Err(".rveacoustics contains a damaged probe batch".to_owned());
             }
-            batches.push(BakedProbeBatch { state_key, data });
+            batches.push(BakedProbeBatch {
+                state_key,
+                origin,
+                data,
+            });
         }
         if !cursor.is_empty() {
             return Err(".rveacoustics has trailing data".to_owned());
@@ -478,6 +540,18 @@ impl BakedAcoustics {
     }
 }
 
+/// Digest of a batch: its key, origin and length, then its data. A damaged key or origin would
+/// otherwise silently attach the data to another geometry state or place.
+fn batch_hasher(state_key: &[u8; 32], origin: [i32; 3], data_len: u64) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new();
+    hash.update(state_key);
+    for sector in origin {
+        hash.update(&sector.to_le_bytes());
+    }
+    hash_u64(&mut hash, data_len);
+    hash
+}
+
 fn validate_batches(batches: &[BakedProbeBatch]) -> Result<(), String> {
     if batches.is_empty() || batches.len() > MAX_BATCHES {
         return Err(".rveacoustics must contain a supported number of probe batches".to_owned());
@@ -485,7 +559,7 @@ fn validate_batches(batches: &[BakedProbeBatch]) -> Result<(), String> {
     let mut keys = HashSet::with_capacity(batches.len());
     if batches
         .iter()
-        .any(|batch| batch.data.is_empty() || !keys.insert(batch.state_key))
+        .any(|batch| batch.data.is_empty() || !keys.insert(batch.id()))
     {
         return Err(".rveacoustics contains an empty or duplicate probe batch".to_owned());
     }
@@ -546,28 +620,23 @@ pub fn load_validated_probe_batches<T>(
         .collect()
 }
 
-/// Returns the matching baked state only while the original geometry and an in-volume auto
-/// group configuration are still active.
+/// Returns the baked batch for the current geometry state and the origin of the probe volume the
+/// listener is in. `None` as a key means an explicit group mode the bake does not know.
 pub fn select_baked_reverb_state(
     state_key: Option<AcousticBakeStateKey>,
-    listener_in_volume: bool,
-    geometry_unchanged: bool,
+    volume_origin: Option<[i32; 3]>,
     batches: &[BakedProbeBatch],
-    failed_keys: &HashSet<AcousticBakeStateKey>,
-) -> Option<AcousticBakeStateKey> {
-    if !listener_in_volume || !geometry_unchanged {
-        return None;
-    }
-    let key = state_key?;
-    (batches.iter().any(|batch| batch.state_key == key) && !failed_keys.contains(&key))
-        .then_some(key)
+) -> Option<AcousticBatchId> {
+    let id = (state_key?, volume_origin?);
+    batches.iter().any(|batch| batch.id() == id).then_some(id)
 }
 
 pub(crate) fn group_generated_probes_by_auto_state(
     inputs: &AcousticBakeInputs,
+    origin: AcousticOrigin,
     probes: impl IntoIterator<Item = crate::steam::ffi::IPLSphere>,
 ) -> Result<Vec<(AcousticBakeStateKey, Vec<crate::steam::ffi::IPLSphere>)>, String> {
-    let bounds = bake_group_bounds(&inputs.shapes);
+    let bounds = bake_group_bounds(&inputs.shapes, origin);
     let mut grouped = std::collections::BTreeMap::new();
     for probe in probes {
         let position = [probe.center.x, probe.center.y, probe.center.z];
@@ -604,18 +673,14 @@ pub(crate) fn group_generated_probes_by_auto_state(
 
 pub(crate) fn group_generated_probe_volumes_by_auto_state(
     inputs: &AcousticBakeInputs,
+    origin: AcousticOrigin,
     volumes: impl IntoIterator<Item = Vec<crate::steam::ffi::IPLSphere>>,
 ) -> Result<Vec<(AcousticBakeStateKey, Vec<crate::steam::ffi::IPLSphere>)>, String> {
     let mut grouped = std::collections::BTreeMap::new();
-    let mut any_volume = false;
     for probes in volumes {
-        any_volume = true;
-        for (key, probes) in group_generated_probes_by_auto_state(inputs, probes)? {
+        for (key, probes) in group_generated_probes_by_auto_state(inputs, origin, probes)? {
             grouped.entry(key).or_insert_with(Vec::new).extend(probes);
         }
-    }
-    if !any_volume {
-        return Err("acoustic bake has no probe volumes".to_owned());
     }
     Ok(grouped.into_iter().collect())
 }
@@ -635,6 +700,83 @@ pub fn acoustic_bake_sidecar_path(scene_path: &Path) -> Option<PathBuf> {
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("rvescene"))
         .then(|| scene_path.with_extension("rveacoustics"))
+}
+
+/// Whether the file is a complete bake of these inputs. Reads it in small blocks: a bake may take
+/// hundreds of megabytes. A missing, damaged or stale file gives `false`.
+pub fn baked_acoustics_file_is_current(
+    path: &Path,
+    expected_input_hash: [u8; 32],
+) -> io::Result<bool> {
+    let check = || -> io::Result<bool> {
+        let file = fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        verify_baked_acoustics(io::BufReader::new(file), size, expected_input_hash)
+    };
+    match check() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Ok(false)
+        }
+        result => result,
+    }
+}
+
+/// The checks of [`BakedAcoustics::decode`] without keeping the batches.
+fn verify_baked_acoustics(
+    mut reader: impl Read,
+    size: u64,
+    expected_input_hash: [u8; 32],
+) -> io::Result<bool> {
+    fn array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        reader.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    if size > MAX_FILE_BYTES as u64
+        || &array::<8>(&mut reader)? != MAGIC
+        || u32::from_le_bytes(array(&mut reader)?) != ACOUSTIC_BAKE_FORMAT_VERSION
+        || u32::from_le_bytes(array(&mut reader)?) != crate::steam::ffi::STEAMAUDIO_VERSION
+        || array::<32>(&mut reader)? != expected_input_hash
+    {
+        return Ok(false);
+    }
+    let count = u32::from_le_bytes(array(&mut reader)?) as usize;
+    if count == 0 || count > MAX_BATCHES {
+        return Ok(false);
+    }
+    let mut ids = HashSet::with_capacity(count);
+    for _ in 0..count {
+        let key: [u8; 32] = array(&mut reader)?;
+        let mut origin = [0; 3];
+        for sector in &mut origin {
+            *sector = i32::from_le_bytes(array(&mut reader)?);
+        }
+        let data_len = u64::from_le_bytes(array(&mut reader)?);
+        let digest: [u8; 32] = array(&mut reader)?;
+        let mut hash = batch_hasher(&key, origin, data_len);
+        let read = io::copy(&mut reader.by_ref().take(data_len), &mut hash)?;
+        if data_len == 0
+            || read != data_len
+            || hash.finalize().as_bytes() != &digest
+            || !ids.insert((key, origin))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(reader.read(&mut [0])? == 0)
+}
+
+/// Whether the file is a bake of another format version, which must be baked again.
+pub fn baked_acoustics_file_is_outdated(path: &Path) -> bool {
+    let mut header = [0; 12];
+    fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
+        && &header[..8] == MAGIC
+        && header[8..] != ACOUSTIC_BAKE_FORMAT_VERSION.to_le_bytes()
 }
 
 /// Reads a `.rveacoustics` sidecar without allocating more than its supported size.
@@ -882,6 +1024,19 @@ mod tests {
         )
     }
 
+    fn moved(shape: &AcousticShapeInstance, x: f64) -> WorldPosition {
+        shape.placement.position.translated([x, 0.0, 0.0]).unwrap()
+    }
+
+    fn at(position: [f64; 3]) -> WorldPosition {
+        WorldPosition::from_meters(position).unwrap()
+    }
+
+    fn placed(x: f32) -> AcousticPlacement {
+        AcousticPlacement::from_matrix(crate::acoustic_scene::tests::translation([x, 0.0, 0.0]))
+            .unwrap()
+    }
+
     #[test]
     fn input_hash_covers_acoustic_inputs_and_ignores_object_names_and_other_components() {
         let base = snapshot_acoustic_bake_inputs(
@@ -902,7 +1057,7 @@ mod tests {
         changed.shapes[0].geometry.shape.radius += 0.25;
         assert_ne!(base.input_hash(), changed.input_hash());
         changed = base.clone();
-        changed.shapes[0].geometry.transform[12] += 1.0;
+        changed.shapes[0].geometry.placement.position = moved(&base.shapes[0].geometry, 1.0);
         assert_ne!(base.input_hash(), changed.input_hash());
         changed = base.clone();
         changed.shapes[0].material.absorption[0] += 0.1;
@@ -969,7 +1124,7 @@ mod tests {
             },
             radius: 0.1,
         };
-        let bake_key = group_generated_probes_by_auto_state(&inputs, [probe])
+        let bake_key = group_generated_probes_by_auto_state(&inputs, [0; 3], [probe])
             .unwrap()
             .remove(0)
             .0;
@@ -983,7 +1138,7 @@ mod tests {
                 .collect(),
             |_| AcousticMaterialAsset::default(),
         );
-        runtime.set_listener([0.0; 3]);
+        runtime.set_listener(at([0.0; 3]));
         runtime.plan();
         assert_eq!(Some(bake_key), runtime.baked_state_key());
     }
@@ -1112,13 +1267,13 @@ mod tests {
         )
         .unwrap()
         .probes[0];
-        assert!(probe.contains([0.0, 0.0, 0.0]));
-        assert!(!probe.contains([4.0, 0.0, 0.0]));
+        assert!(probe.contains(at([0.0, 0.0, 0.0])));
+        assert!(!probe.contains(at([4.0, 0.0, 0.0])));
 
         let mut shifted = probe;
-        shifted.transform[12] = 5.0;
-        assert!(shifted.contains([5.0, 0.0, 0.0]));
-        assert!(!shifted.contains([0.0, 0.0, 0.0]));
+        shifted.placement.position = at([5.0, 0.0, 0.0]);
+        assert!(shifted.contains(at([5.0, 0.0, 0.0])));
+        assert!(!shifted.contains(at([0.0, 0.0, 0.0])));
     }
 
     fn baked(hash: [u8; 32]) -> BakedAcoustics {
@@ -1126,6 +1281,7 @@ mod tests {
             hash,
             vec![BakedProbeBatch {
                 state_key: AcousticBakeStateKey::from_bytes([3; 32]),
+                origin: [9_765, 0, -9_766],
                 data: vec![1, 2, 3, 4],
             }],
         )
@@ -1158,44 +1314,135 @@ mod tests {
     }
 
     #[test]
-    fn runtime_source_selection_requires_matching_state_volume_and_original_geometry() {
+    fn runtime_source_selection_requires_matching_state_and_volume_origin() {
         let key = AcousticBakeStateKey::from_bytes([3; 32]);
+        let origin = [9_765, 0, -9_766];
         let batches = baked([7; 32]).batches;
-        let failed = HashSet::new();
         assert_eq!(
-            select_baked_reverb_state(Some(key), true, true, &batches, &failed),
-            Some(key)
+            select_baked_reverb_state(Some(key), Some(origin), &batches),
+            Some((key, origin))
         );
+        let other = AcousticBakeStateKey::from_bytes([9; 32]);
+        for (key, volume, batches) in [
+            (Some(other), Some(origin), &batches[..]),
+            (Some(key), Some([0; 3]), &batches[..]),
+            (Some(key), None, &batches[..]),
+            (None, Some(origin), &batches[..]),
+            (Some(key), Some(origin), &[][..]),
+        ] {
+            assert_eq!(select_baked_reverb_state(key, volume, batches), None);
+        }
+    }
+
+    #[test]
+    fn the_first_format_version_is_rejected_before_its_body_is_read() {
+        let mut old = baked([7; 32]).encode().unwrap();
+        old[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        old.truncate(52);
         assert_eq!(
-            select_baked_reverb_state(
-                Some(AcousticBakeStateKey::from_bytes([9; 32])),
-                true,
-                true,
-                &batches,
-                &failed
-            ),
-            None
+            BakedAcoustics::decode(&old, [7; 32]).unwrap_err(),
+            ".rveacoustics format version is not supported"
         );
+    }
+
+    #[test]
+    fn the_streamed_check_agrees_with_the_decoder() {
+        let valid = baked([7; 32]).encode().unwrap();
+        let check = |bytes: &[u8], hash| {
+            let result = verify_baked_acoustics(bytes, bytes.len() as u64, hash);
+            assert_eq!(
+                result.is_ok_and(|current| current),
+                BakedAcoustics::decode(bytes, hash).is_ok()
+            );
+            BakedAcoustics::decode(bytes, hash).is_ok()
+        };
+        assert!(check(&valid, [7; 32]));
+        assert!(!check(&valid, [8; 32]));
+        for length in 0..valid.len() {
+            assert!(!check(&valid[..length], [7; 32]), "{length}");
+        }
+        let mut longer = valid.clone();
+        longer.push(0);
+        assert!(!check(&longer, [7; 32]));
+        for index in 0..valid.len() {
+            let mut damaged = valid.clone();
+            damaged[index] ^= 0x80;
+            assert!(!check(&damaged, [7; 32]), "{index}");
+        }
+    }
+
+    #[test]
+    fn one_state_may_have_a_batch_for_every_origin_but_not_two_for_one() {
+        let batch = baked([7; 32]).batches.remove(0);
+        let other_origin = BakedProbeBatch {
+            origin: [0; 3],
+            ..batch.clone()
+        };
+        let file = BakedAcoustics::new([7; 32], vec![batch.clone(), other_origin.clone()]).unwrap();
+        let decoded = BakedAcoustics::decode(&file.encode().unwrap(), [7; 32]).unwrap();
+        assert_eq!(decoded, file);
+        assert_eq!(decoded.batch(other_origin.id()), Some(&other_origin));
+        assert!(BakedAcoustics::new([7; 32], vec![batch.clone(), batch]).is_err());
+    }
+
+    /// `[objects.transform]` of a group's root far from the origin and its child shape.
+    fn far_scene(sector: i32, child: &str) -> World {
+        world(&format!(
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n\
+             [[objects]]\nid = \"root\"\n[objects.transform]\nposition_parts = {{ sector = [{sector}, 0, {sector}], offset = [3.25, 0.0, 0.0] }}\n\
+             [[objects]]\nid = \"wall\"\nparent = \"root\"\n[objects.transform]\nposition = [{child}, 0.0, 0.0]\n[objects.acoustic_shape]\nhalf_extents = [4.0, 2.0, 4.0]\n\
+             [[objects]]\nid = \"probes\"\nparent = \"root\"\n[objects.acoustic_probes]\nhalf_extents = [3.0, 1.0, 3.0]\nspacing = 2.0\nheight = 1.5\n"
+        ))
+    }
+
+    #[test]
+    fn the_input_hash_sees_a_centimeter_in_the_hierarchy_ten_thousand_kilometers_away() {
+        for sector in [0, 9_765, -9_766] {
+            let hash = |child: &str| {
+                snapshot_acoustic_bake_inputs(
+                    &far_scene(sector, child),
+                    AcousticBakeSettings::default(),
+                    material,
+                )
+                .unwrap()
+                .input_hash()
+            };
+            assert_eq!(hash("1.0"), hash("1.0"));
+            assert_ne!(hash("1.0"), hash("1.01"), "sector {sector}");
+        }
+    }
+
+    #[test]
+    fn volumes_share_a_near_origin_and_the_choice_ignores_their_order() {
+        let volume = |index: u64, position: [f64; 3]| AcousticBakeProbeVolume {
+            object: ObjectHandle::from_abi(index + 1).unwrap(),
+            component: AcousticProbesComponent {
+                half_extents: [1.0; 3],
+                spacing: 1.0,
+                height: 1.5,
+            },
+            placement: AcousticPlacement {
+                position: at(position),
+                ..placed(0.0)
+            },
+        };
+        let far = 9_765.0 * 1024.0;
+        let mut volumes = vec![
+            volume(0, [far + 500.0, 0.0, 0.0]),
+            // The next sector, still within the reach of the first origin.
+            volume(1, [far + 600.0, 0.0, 0.0]),
+            volume(2, [far + 1_500.0, 0.0, 0.0]),
+            volume(3, [-far, 0.0, 3.0]),
+        ];
+        let origins = probe_origins(&volumes);
         assert_eq!(
-            select_baked_reverb_state(Some(key), false, true, &batches, &failed),
-            None
+            origins,
+            [[9_765, 0, 0], [9_765, 0, 0], [9_766, 0, 0], [-9_765, 0, 0]]
         );
-        assert_eq!(
-            select_baked_reverb_state(None, true, true, &batches, &failed),
-            None
-        );
-        assert_eq!(
-            select_baked_reverb_state(Some(key), true, true, &[], &failed),
-            None
-        );
-        assert_eq!(
-            select_baked_reverb_state(Some(key), true, false, &batches, &failed),
-            None
-        );
-        assert_eq!(
-            select_baked_reverb_state(Some(key), true, true, &batches, &HashSet::from([key])),
-            None
-        );
+        volumes.reverse();
+        let mut reversed = probe_origins(&volumes);
+        reversed.reverse();
+        assert_eq!(reversed, origins);
     }
 
     #[test]
@@ -1225,25 +1472,17 @@ mod tests {
     #[test]
     fn more_than_eight_probe_group_states_returns_a_useful_error() {
         let shapes = (0..9)
-            .map(|index| {
-                let mut transform = [0.0; 16];
-                transform[0] = 1.0;
-                transform[5] = 1.0;
-                transform[10] = 1.0;
-                transform[15] = 1.0;
-                transform[12] = index as f32 * 100.0;
-                AcousticBakeShape {
-                    geometry: AcousticShapeInstance {
-                        object: ObjectHandle::from_abi(index + 1).unwrap(),
-                        instance: None,
-                        shape: engine_scene::AcousticShapeComponent {
-                            group: format!("group-{index}"),
-                            ..engine_scene::AcousticShapeComponent::default()
-                        },
-                        transform,
+            .map(|index| AcousticBakeShape {
+                geometry: AcousticShapeInstance {
+                    object: ObjectHandle::from_abi(index + 1).unwrap(),
+                    instance: None,
+                    shape: engine_scene::AcousticShapeComponent {
+                        group: format!("group-{index}"),
+                        ..engine_scene::AcousticShapeComponent::default()
                     },
-                    material: AcousticMaterialAsset::default(),
-                }
+                    placement: placed(index as f32 * 100.0),
+                },
+                material: AcousticMaterialAsset::default(),
             })
             .collect();
         let inputs =
@@ -1256,7 +1495,7 @@ mod tests {
             },
             radius: 0.1,
         });
-        let error = match group_generated_probes_by_auto_state(&inputs, probes) {
+        let error = match group_generated_probes_by_auto_state(&inputs, [0; 3], probes) {
             Ok(_) => panic!("expected the bake state limit to be exceeded"),
             Err(error) => error,
         };
@@ -1267,25 +1506,17 @@ mod tests {
     #[test]
     fn state_limit_applies_to_each_volume_and_identical_states_share_a_batch() {
         let shapes = (0..9)
-            .map(|index| {
-                let mut transform = [0.0; 16];
-                transform[0] = 1.0;
-                transform[5] = 1.0;
-                transform[10] = 1.0;
-                transform[15] = 1.0;
-                transform[12] = index as f32 * 100.0;
-                AcousticBakeShape {
-                    geometry: AcousticShapeInstance {
-                        object: ObjectHandle::from_abi(index + 1).unwrap(),
-                        instance: None,
-                        shape: engine_scene::AcousticShapeComponent {
-                            group: format!("group-{index}"),
-                            ..engine_scene::AcousticShapeComponent::default()
-                        },
-                        transform,
+            .map(|index| AcousticBakeShape {
+                geometry: AcousticShapeInstance {
+                    object: ObjectHandle::from_abi(index + 1).unwrap(),
+                    instance: None,
+                    shape: engine_scene::AcousticShapeComponent {
+                        group: format!("group-{index}"),
+                        ..engine_scene::AcousticShapeComponent::default()
                     },
-                    material: AcousticMaterialAsset::default(),
-                }
+                    placement: placed(index as f32 * 100.0),
+                },
+                material: AcousticMaterialAsset::default(),
             })
             .collect();
         let inputs =
@@ -1300,6 +1531,7 @@ mod tests {
         };
         let grouped = group_generated_probe_volumes_by_auto_state(
             &inputs,
+            [0; 3],
             [(0..5).map(sphere).collect(), (5..9).map(sphere).collect()],
         )
         .unwrap();

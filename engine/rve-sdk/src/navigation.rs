@@ -91,4 +91,42 @@ impl Navigation<'_> {
                 .collect(),
         })
     }
+    /// Queries a tiled navigation map with precise world points in metres.
+    pub fn find_path64(&self, from: [f64; 3], to: [f64; 3]) -> Result<NavPath64, NavError> {
+        let callback = self.host.nav_find_path64.ok_or(NavError::Unavailable)?;
+        let mut points = vec![[0.0_f64; 3]; RVE_NAV_MAX_POINTS as usize];
+        let mut count = 0_u32;
+        // SAFETY: the context, inputs and output buffers live for this synchronous call.
+        let code = unsafe {
+            callback(
+                self.host.call_ctx(),
+                &from,
+                &to,
+                points.as_mut_ptr(),
+                RVE_NAV_MAX_POINTS,
+                &mut count,
+            )
+        };
+        let status = match code {
+            RVE_NAV_COMPLETE => NavPathStatus::Complete,
+            RVE_NAV_PARTIAL => NavPathStatus::Partial,
+            RVE_NAV_START_OFF_MESH => return Err(NavError::StartOffMesh),
+            RVE_NAV_SEARCH_LIMIT => return Err(NavError::SearchLimit),
+            RVE_NAV_PATH_TOO_LONG => return Err(NavError::PathTooLong),
+            RVE_NAV_INVALID_POINT => return Err(NavError::InvalidPoint),
+            _ => return Err(NavError::Unavailable),
+        };
+        if count > RVE_NAV_MAX_POINTS {
+            return Err(NavError::PathTooLong);
+        }
+        points.truncate(count as usize);
+        Ok(NavPath64 { status, points })
+    }
+}
+
+/// World-space path in metres from the tiled map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavPath64 {
+    pub status: NavPathStatus,
+    pub points: Vec<[f64; 3]>,
 }

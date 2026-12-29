@@ -558,7 +558,7 @@ mod foliage_history_tests {
                     layer: 0,
                     compressed_preview: false,
                     id: TerrainId(*id),
-                    origin: [*id as f32; 3],
+                    origin: WorldPoint::from_meters([*id as f32; 3]),
                     casts_shadow: true,
                 })
                 .collect();

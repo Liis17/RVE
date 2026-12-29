@@ -1,6 +1,6 @@
 # Player, NPC and sensors
 
-Control native characters and read movement, navigation and sensor snapshots with `rve-sdk` 0.42.0 or later.
+Control native characters and read movement, navigation and sensor snapshots with `rve-sdk` 0.43.0 or later.
 
 ## Concepts
 
@@ -10,7 +10,7 @@ A successful command queues work for the next native step. The callback must fin
 
 Use finite numbers, world positions in metres and game seconds. Y points up. At yaw zero, forward is −Z and right is +X. Navigation destinations are ground points at the feet. Supply another object as a target, never the caller itself.
 
-These methods require [script ABI 42](abi.md). Import the types from `rve_sdk` and `NavError` from `rve_sdk::navigation`. Commands return `Ok(())` on acceptance. Queries return owned data.
+These methods require [script ABI 43](abi.md). Import the types from `rve_sdk` and `NavError` from `rve_sdk::navigation`. Commands return `Ok(())` on acceptance. Queries return owned data.
 
 ## Reference
 
@@ -137,7 +137,7 @@ The sound category. Scripted noise is `Custom`.
 pub enum NpcStatus { Idle, Moving, Waiting, InReach, Finished(NpcResult) }
 ```
 
-`Waiting` is a patrol pause. `InReach` means the chase target is close enough. `Finished` stores the terminal outcome.
+`Waiting` means the NPC has paused at a patrol stop or is waiting for a path request to finish. `InReach` means the chase target is close enough. `Finished` stores the terminal outcome.
 
 ### NpcResult
 

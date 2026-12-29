@@ -88,8 +88,8 @@ fn fractional_world_edges_keep_their_owner_and_distinguish_adjacent_floats() {
     let far = full(&t);
     for offset in [100., -100.] {
         let size = far.cell_size();
-        let edge = f64::from(offset) + CHUNK_CELLS as f64 * size;
-        let inside = f64::from(offset) + 1.;
+        let edge = offset + CHUNK_CELLS as f64 * size;
+        let inside = offset + 1.;
         for along_x in [true, false] {
             let point = |axis| {
                 let (x, z) = if along_x {
@@ -97,9 +97,14 @@ fn fractional_world_edges_keep_their_owner_and_distinguish_adjacent_floats() {
                 } else {
                     (inside, axis)
                 };
-                SurfacePoint::locate([offset, 0., offset], x, z, size, far.height_step(), |k| {
-                    k == c
-                })
+                SurfacePoint::locate_exact(
+                    [offset, 0., offset],
+                    x,
+                    z,
+                    size,
+                    far.height_step(),
+                    |k| k == c,
+                )
             };
             let p = point(edge).expect("the last vertex belongs to the outer edge");
             assert!(!p.exact(t.chunk(c).unwrap()).unwrap().approximate);

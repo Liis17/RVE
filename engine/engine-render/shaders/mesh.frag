@@ -56,9 +56,13 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cluster_params;
     mat4 previous_view_projection;
     vec4 render_params;
-#ifdef RVE_LIT_WATER_FILM
     vec4 water_time; // x: wrapped phase in radians; other frame layouts keep the same prefix
-#endif
+    vec4 wind;
+    vec4 wind_time;
+    vec4 previous_wind;
+    vec4 previous_wind_time;
+    vec4 view_origin; // xyz: world metres of the view origin; w: first ripple phase
+    vec4 ripple_phases; // the other four ripple phases of the view origin
 } frame;
 
 layout(set = 0, binding = 1) uniform texture2DArray shadow_map;
@@ -204,6 +208,13 @@ layout(set = 1, binding = 13) uniform texture2DArray terrain_far_normals;
 layout(set = 1, binding = 14) uniform texture2DArray terrain_far_weights_0;
 layout(set = 1, binding = 15) uniform texture2DArray terrain_far_weights_1;
 #endif
+
+// Positions inside the engine are relative to a view origin near the camera, so they stay exact far
+// from the world origin. The eye in the same coordinates is local_light_params.yzw.
+vec3 rve_view_eye() { return frame.local_light_params.yzw; }
+
+// Vector from the camera to the fragment in world axes, exact at any distance from the origin.
+vec3 rve_camera_relative_position() { return in_world_position - rve_view_eye(); }
 
 struct Surface {
     vec2 uv;
@@ -376,12 +387,13 @@ vec3 ripple_wave(vec3 direction, float wave_number, float phase, float slope,
 vec3 water_ripple_normal(vec3 calm_normal, float amount, vec3 position_dx, vec3 position_dy) {
     // Mix different spatial wavelengths/directions, independent of UV or object seams.
     // Integral cycle counts keep every wave continuous when the shared time phase wraps.
+    // The phases of the view origin keep the waves in place when the origin changes.
     float t = frame.water_time.x;
-    vec3 slope = ripple_wave(vec3(0.94, 0.26, 0.22), 22.0, 67.0*t, 0.21, position_dx, position_dy)
-        + ripple_wave(vec3(-0.27, 0.81, 0.52), 34.0, -103.0*t + 1.9, 0.16, position_dx, position_dy)
-        + ripple_wave(vec3(0.58, -0.76, 0.29), 52.0, 157.0*t + 3.2, 0.115, position_dx, position_dy)
-        + ripple_wave(vec3(-0.81, -0.16, 0.56), 78.0, 191.0*t + 5.1, 0.09, position_dx, position_dy)
-        + ripple_wave(vec3(0.10, 0.58, -0.81), 114.0, -263.0*t + 0.8, 0.073, position_dx, position_dy);
+    vec3 slope = ripple_wave(vec3(0.94, 0.26, 0.22), 22.0, 67.0*t + frame.view_origin.w, 0.21, position_dx, position_dy)
+        + ripple_wave(vec3(-0.27, 0.81, 0.52), 34.0, -103.0*t + 1.9 + frame.ripple_phases.x, 0.16, position_dx, position_dy)
+        + ripple_wave(vec3(0.58, -0.76, 0.29), 52.0, 157.0*t + 3.2 + frame.ripple_phases.y, 0.115, position_dx, position_dy)
+        + ripple_wave(vec3(-0.81, -0.16, 0.56), 78.0, 191.0*t + 5.1 + frame.ripple_phases.z, 0.09, position_dx, position_dy)
+        + ripple_wave(vec3(0.10, 0.58, -0.81), 114.0, -263.0*t + 0.8 + frame.ripple_phases.w, 0.073, position_dx, position_dy);
     slope -= calm_normal * dot(slope, calm_normal);
     vec3 perturbation = amount * slope;
     // No surviving ripple (e.g. at a distance): leave the original normal bit-for-bit alone.
@@ -530,7 +542,7 @@ float crown_exit(Crown crown, vec3 position, vec3 direction, float size) {
 vec2 crown_shadow(vec3 to_light) {
     if (card_push.list_offset < FAR_RANGE) return vec2(0.0, 1.0);
     Crown crown = billboard_crown();
-    vec3 view = normalize(frame.camera_position.xyz - in_world_position);
+    vec3 view = normalize(-rve_camera_relative_position());
     vec3 surface = in_world_position + view * crown_exit(crown, in_world_position, view, 1.0);
     vec3 outward = normalize((surface - crown.center) / (crown.extent * crown.extent));
     float leaves = 1.0 - LEAF_SHADE * smoothstep(0.0, 0.25, 1.0 - dot(outward, to_light));
@@ -614,7 +626,7 @@ bool rve_front_facing() {
         frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
     vec3 view = orthographic
         ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
-        : frame.camera_position.xyz - in_world_position;
+        : -rve_camera_relative_position();
     return dot(view, in_normal) >= 0.0;
 }
 #define RVE_FRONT_FACING rve_front_facing()
@@ -982,12 +994,74 @@ TerrainLayerSurface terrain_layer_projection(
     return result;
 }
 
+// Channel 0 is geometric XZ, 1 is weights 0..3 or baked sRGB/roughness,
+// 2 is weights 4..7. Every fetch stays in this source's own image layer.
+vec4 terrain_node(bool far_grid, int channel, ivec3 p) {
+    if (far_grid) {
+        if (channel == 0) return texelFetch(sampler2DArray(terrain_far_normals, terrain_chunk_sampler), p, 0);
+        if (channel == 1) return texelFetch(sampler2DArray(terrain_far_weights_0, terrain_chunk_sampler), p, 0);
+        return texelFetch(sampler2DArray(terrain_far_weights_1, terrain_chunk_sampler), p, 0);
+    }
+    if (channel == 0) return texelFetch(sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler), p, 0);
+    if (channel == 1) return texelFetch(sampler2DArray(terrain_chunk_weights_0, terrain_chunk_sampler), p, 0);
+    return texelFetch(sampler2DArray(terrain_chunk_weights_1, terrain_chunk_sampler), p, 0);
+}
+
+vec4 terrain_bilinear(bool far_grid, int channel, vec2 pos, int layer, int stride) {
+    vec2 grid = pos / float(stride);
+    ivec2 lo = ivec2(floor(grid)) * stride;
+    // At an exact edge ceil == floor, so no lookup crosses into a hole.
+    ivec2 hi = ivec2(ceil(grid)) * stride;
+    vec2 f = fract(grid);
+    return mix(
+        mix(terrain_node(far_grid, channel, ivec3(lo, layer)),
+            terrain_node(far_grid, channel, ivec3(hi.x, lo.y, layer)), f.x),
+        mix(terrain_node(far_grid, channel, ivec3(lo.x, hi.y, layer)),
+            terrain_node(far_grid, channel, ivec3(hi, layer)), f.x), f.y);
+}
+
+vec4 terrain_input(bool far_grid, int channel, vec2 pos, int layer, float b) {
+    if (b >= 1.0) return terrain_bilinear(far_grid, channel, pos, layer, far_grid ? 2 : 4);
+    vec4 fine = terrain_bilinear(far_grid, channel, pos, layer, 1);
+    if (b <= 0.0) return fine;
+    vec4 coarse = terrain_bilinear(far_grid, channel, pos, layer, far_grid ? 2 : 4);
+    return mix(fine, coarse, b);
+}
+
+// The edge bit can come from just one occupied chunk. At an untouched
+// endpoint its influence must vanish on the seam with an equal-level tile.
+float terrain_edge_contact(uint mask, uint first, uint last, float across, vec2 along, float width) {
+    float margin = width;
+    if ((mask & first) == 0u) margin = min(margin, along.x);
+    if ((mask & last) == 0u) margin = min(margin, along.y);
+    return (1.0 - smoothstep(0.0, width, across)) * smoothstep(0.0, width, margin);
+}
+
+float terrain_contact(uint mask, vec2 pos, float side, float width) {
+    if ((mask & 255u) == 0u) return 0.0;
+    vec2 end = vec2(side) - pos;
+    float edge = 0.0;
+    if ((mask & 1u) != 0u) edge = max(edge, terrain_edge_contact(mask, 16u, 64u, pos.x, vec2(pos.y, end.y), width));
+    if ((mask & 2u) != 0u) edge = max(edge, terrain_edge_contact(mask, 32u, 128u, end.x, vec2(pos.y, end.y), width));
+    if ((mask & 4u) != 0u) edge = max(edge, terrain_edge_contact(mask, 16u, 32u, pos.y, vec2(pos.x, end.x), width));
+    if ((mask & 8u) != 0u) edge = max(edge, terrain_edge_contact(mask, 64u, 128u, end.y, vec2(pos.x, end.x), width));
+    // A real corner contact is radial, even on the tile touching only diagonally.
+    float d = width;
+    if ((mask & 16u) != 0u) d = min(d, length(pos));
+    if ((mask & 32u) != 0u) d = min(d, length(vec2(end.x, pos.y)));
+    if ((mask & 64u) != 0u) d = min(d, length(vec2(pos.x, end.y)));
+    if ((mask & 128u) != 0u) d = min(d, length(end));
+    return max(edge, 1.0 - smoothstep(0.0, width, d));
+}
+
 Surface terrain_surface() {
     // Keep derivatives uniform: every terrain texture is sampled with textureGrad below.
     vec3 local_dx = dFdx(in_terrain_local_position);
     vec3 local_dy = dFdy(in_terrain_local_position);
     uint chunk_slot = in_terrain_chunk_slot;
-    bool far_chunk = terrain_chunk_table.chunks[chunk_slot].far != 0;
+    int source = terrain_chunk_table.chunks[chunk_slot].far;
+    bool hierarchy = (in_terrain_lod & 0x80000000u) != 0u;
+    bool far_chunk = source != 0;
     // Texels are chunk vertices: 257 with a step of one cell or 65 with a step of four.
     float vertex_spacing = terrain_push.origin_cell_size.w * (far_chunk ? 4.0 : 1.0);
     float vertex_count = far_chunk ? 65.0 : 257.0;
@@ -998,7 +1072,20 @@ Surface terrain_surface() {
     vec2 encoded_normal;
     vec4 first_weights;
     vec4 second_weights;
-    if (far_chunk) {
+    float contact = 0.0;
+    if (hierarchy) {
+        float chunks = float(1 << max(source - 1, 0));
+        float side = vertex_count - 1.0;
+        vec2 pos = clamp(weight_position / chunks, vec2(0.0), vec2(side));
+        // A missing corner chunk must isolate the next live interval, also at L3.
+        float width = far_chunk ? min(16.0, side / chunks) : 32.0;
+        contact = terrain_contact(in_terrain_lod >> 9u, pos, side, width);
+        int layer = int(terrain_chunk_table.chunks[chunk_slot].layer);
+        encoded_normal = terrain_input(far_chunk, 0, pos, layer, contact).rg;
+        first_weights = terrain_input(far_chunk, 1, pos, layer, contact);
+        second_weights = vec4(0.0);
+        if (source <= 1) second_weights = terrain_input(far_chunk, 2, pos, layer, contact);
+    } else if (far_chunk) {
         encoded_normal = textureLod(
             sampler2DArray(terrain_far_normals, terrain_chunk_sampler), chunk_uv, 0.0
         ).rg;
@@ -1028,6 +1115,20 @@ Surface terrain_surface() {
         vec3(encoded_normal.x, normal_y, encoded_normal.y),
         vec3(0.0, 1.0, 0.0)
     );
+    Surface result;
+    result.uv = in_uv;
+    result.position = in_world_position + frame.view_origin.xyz;
+    result.opacity = 1.0;
+    result.geometric_normal = geometric_normal;
+    result.normal = geometric_normal;
+    result.metallic = 0.0;
+    result.occlusion = 1.0;
+    result.emissive = vec3(0.0);
+    if (source > 1) {
+        result.albedo = first_weights.rgb;
+        result.roughness = first_weights.a;
+        return result;
+    }
     float weights[8] = float[8](
         first_weights.r, first_weights.g, first_weights.b, first_weights.a,
         second_weights.r, second_weights.g, second_weights.b, second_weights.a
@@ -1054,6 +1155,22 @@ Surface terrain_surface() {
         palette_slots[insertion] = uint(slot);
         ordered_weights[insertion] = weights[slot];
         count += 1;
+    }
+    vec4 mean = vec4(0.0);
+    float simplified = 0.0;
+    if (hierarchy) {
+        for (int i = 0; i < count; ++i) {
+            TerrainLayerGpu material = terrain_layer_params.terrain_layers[layers[i]];
+            mean += vec4(material.mean_albedo.rgb, material.roughness) * ordered_weights[i];
+        }
+        float d = length(vec3(in_world_position.xz - frame.local_light_params.yw, terrain_push.height_lod_camera_shadow.z));
+        float base = terrain_push.height_lod_camera_shadow.y;
+        simplified = max(smoothstep(4.0 * base, 8.0 * base, d), far_chunk ? contact : 0.0);
+        if (simplified >= 1.0) {
+            result.albedo = mean.rgb;
+            result.roughness = mean.a;
+            return result;
+        }
     }
     uint selected_layers[4];
     uint selected_palette_slots[4];
@@ -1124,17 +1241,10 @@ Surface terrain_surface() {
         normal += layer_normal[index] * final_weights[index];
         roughness += layer_roughness[index] * final_weights[index];
     }
-    Surface result;
-    result.uv = in_uv;
-    result.position = in_world_position;
-    result.albedo = albedo;
-    result.opacity = 1.0;
-    result.geometric_normal = geometric_normal;
+    result.albedo = mix(albedo, mean.rgb, simplified);
     result.normal = terrain_normalize3(normal);
-    result.metallic = 0.0;
-    result.roughness = roughness;
-    result.occlusion = 1.0;
-    result.emissive = vec3(0.0);
+    if (simplified > 0.0) result.normal = terrain_normalize3(mix(result.normal, geometric_normal, simplified));
+    result.roughness = mix(roughness, mean.a, simplified);
     return result;
 }
 #endif
@@ -1156,7 +1266,7 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
         frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
     vec3 view = orthographic
         ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
-        : safe_normalize(frame.camera_position.xyz - in_world_position, n);
+        : safe_normalize(-rve_camera_relative_position(), n);
     float facing = min(abs(dot(view, n)), 1.0);
     vec2 travel = vec2(dot(view, t), -dot(view, b))
         * (RVE_MATERIAL.emissive.w * smoothstep(0.0, 0.12, facing) / max(facing, 0.20));
@@ -1299,7 +1409,7 @@ Surface rve_default_surface() {
         result.albedo *= mix(1.0, 0.84, result.water_coverage);
     }
 #endif
-    result.position = in_world_position;
+    result.position = in_world_position + frame.view_origin.xyz;
     result.opacity = base_sample.a * RVE_MATERIAL.alpha_parameters.x;
     result.geometric_normal = geometric_normal;
     result.normal = normal;
@@ -1440,7 +1550,7 @@ void main() {
 #ifndef UNLIT
     vec3 f0 = mix(vec3(0.04), base_color, metallic);
 
-    vec3 view = safe_normalize(frame.camera_position.xyz - in_world_position, geometric_normal);
+    vec3 view = safe_normalize(-rve_camera_relative_position(), geometric_normal);
     float normal_dot_view = max(dot(normal, view), 1e-4);
 #ifdef TREE
     if (RVE_MATERIAL.tree_parameters.x > 0.5) {
@@ -1468,7 +1578,7 @@ void main() {
     float geometric_light_dot = dot(geometric_normal, directional_light);
     if (debug_view == 4) {
 #ifdef TERRAIN
-        vec3 color = lod_color(in_terrain_lod)
+        vec3 color = lod_color(in_terrain_lod & 255u)
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
 #elif defined(BILLBOARD_TRANSITION)
         vec3 color = lod_color(uint(card_push.list_offset >= FAR_RANGE))

@@ -170,7 +170,7 @@ fn fractional_seam_uses_only_the_canonical_chunks_residency_and_hash() {
         let mut desc = TerrainDesc::new(vec![TerrainLayer::new(7, "grass", "grass.png")]);
         desc.chunks = vec![left, right];
         desc.cell_size = 0.3;
-        let origin = [100., 0., 0.];
+        let origin = [100_f32, 0., 0.];
         let x = f64::from(origin[0]) + f64::from(index * 256) * desc.cell_size;
         let t = Terrain::new(desc).unwrap();
         let far = far_grid(&t);
@@ -203,7 +203,7 @@ fn fractional_seam_uses_only_the_canonical_chunks_residency_and_hash() {
 #[test]
 fn lua_and_rust_agree_on_exact_far_missing_and_invalid_queries() {
     let module = rve_sdk::script_module! {"Probe"=>probe};
-    assert_eq!(module.header.abi_version, 42);
+    assert_eq!(module.header.abi_version, 43);
     // SAFETY: the SDK macro returns a process-lifetime descriptor.
     let library = unsafe { crate::ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
     let t = ground();
@@ -264,4 +264,56 @@ fn replacement_keeps_old_data_until_destroy_and_failure_does_not_clear_it() {
     host.set_terrains(Default::default());
     host.update(&mut w, 1. / 60., ScriptTime::default());
     assert!(messages(&mut host).contains(&"lua missing".into()));
+}
+
+#[test]
+fn regional_snapshot_uses_manifest_owner_before_residency_in_distant_worlds() {
+    use crate::TerrainMiss;
+    let left = ChunkCoord::new(-1, 0);
+    let right = ChunkCoord::new(0, 0);
+    let mut desc = ground().desc().clone();
+    desc.chunks = vec![right, left];
+    let coverage = engine_terrain::TerrainCoverage::owned(desc.clone()).unwrap();
+    let terrain = Terrain::new(desc).unwrap();
+    let far = far_grid(&terrain);
+    let view = |stale: bool, available: bool| TerrainSnapshot::Regional {
+        coverage: coverage.clone(),
+        chunks: Arc::new([(right, Arc::new(terrain.chunk(right).unwrap().clone()))].into()),
+        leaves: Arc::new(if available {
+            [(left, Arc::new(far.chunk(left).unwrap().clone()))].into()
+        } else {
+            Default::default()
+        }),
+        stale: Arc::new(if stale {
+            [left].into()
+        } else {
+            Default::default()
+        }),
+    };
+    for x in [-10_000_000., 10_000_000.] {
+        let origin = [x, 3., 0.];
+        assert_eq!(
+            view(false, true).sample_exact(origin, x, 1., false),
+            Err(TerrainMiss::NotLoaded)
+        );
+        assert!(
+            view(false, true)
+                .sample_exact(origin, x, 1., true)
+                .unwrap()
+                .approximate
+        );
+        assert!(view(false, true).is_loaded_exact(origin, x + 0.01, 1.));
+        assert_eq!(
+            view(false, false).sample_exact(origin, x, 1., true),
+            Err(TerrainMiss::NotLoaded)
+        );
+        assert_eq!(
+            view(true, true).sample_exact(origin, x, 1., true),
+            Err(TerrainMiss::NotLoaded)
+        );
+        assert_eq!(
+            view(false, true).sample_exact(origin, x, 300., true),
+            Err(TerrainMiss::Outside)
+        );
+    }
 }

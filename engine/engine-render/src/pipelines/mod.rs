@@ -10,7 +10,7 @@ pub(crate) fn scene_push_range(terrain: bool) -> vk::PushConstantRange {
     vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .size(if terrain {
-            32
+            size_of::<terrain_gpu::TerrainPushConstants>() as u32
         } else {
             PUSH_CONSTANTS_SIZE as u32
         })

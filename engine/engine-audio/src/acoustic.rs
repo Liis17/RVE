@@ -1,5 +1,7 @@
 //! Block-based spatial audio processing for the output mixer.
 
+use crate::mixer::ListenerEpoch;
+
 /// Output mode used for spatial voices when an acoustic backend is available.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Spatializer {
@@ -46,6 +48,8 @@ pub struct ReverbIr {
     pub ir_size: i32,
     pub serial: u64,
     pub device_generation: u64,
+    /// World and listener state the IR was simulated for.
+    pub epoch: ListenerEpoch,
 }
 
 /// DSP slot capacity for real voices and their fade-out tails.

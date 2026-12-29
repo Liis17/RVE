@@ -46,6 +46,23 @@ struct Step {
 }
 
 impl Contacts {
+    pub(super) fn rebase(&mut self, delta: Vec3) {
+        for foot in &mut self.feet {
+            if let Some(anchor) = &mut foot.anchor {
+                anchor.point += delta;
+            }
+            if let Some(swing) = &mut foot.swing {
+                swing.from.point += delta;
+                if let Some(landing) = &mut swing.landing {
+                    landing.point += delta;
+                }
+            }
+        }
+        if let Some(hand) = &mut self.hand {
+            hand.point += delta;
+        }
+    }
+
     pub(super) fn update(
         &mut self,
         input: PoseInput<'_>,

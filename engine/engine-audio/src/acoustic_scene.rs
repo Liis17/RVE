@@ -3,11 +3,12 @@
 
 use engine_scene::{
     AcousticMaterialAsset, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
-    ObjectHandle,
+    ObjectHandle, World, WorldPosition,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::acoustic_bake::{AcousticBakeInputs, AcousticBakeStateKey};
+use crate::mixer::{offset_from, world_origin};
 
 /// Default `[audio] acoustic_group_margin`: distance around a group's shapes, in meters, inside
 /// which an `auto` group switches to its detail shapes.
@@ -19,6 +20,67 @@ pub const ACOUSTIC_GROUP_HYSTERESIS: f32 = 0.5;
 /// Sphere tessellation: latitude rings and longitude segments.
 const SPHERE_RINGS: usize = 8;
 const SPHERE_SEGMENTS: usize = 12;
+
+/// A local origin serves positions this close to it on every axis, in meters. `f32` keeps such
+/// coordinates within a tenth of a millimeter.
+pub(crate) const ORIGIN_REACH: f64 = 1024.0;
+
+/// Local origin of Steam Audio coordinates: the centre of a world sector.
+pub(crate) type AcousticOrigin = [i32; 3];
+
+pub(crate) fn origin_position(origin: AcousticOrigin) -> WorldPosition {
+    WorldPosition::from_parts(origin, [0.0; 3]).expect("a sector centre is a valid position")
+}
+
+pub(crate) fn origin_reaches(origin: AcousticOrigin, position: WorldPosition) -> bool {
+    position
+        .relative_to(origin_position(origin))
+        .iter()
+        .all(|distance| distance.abs() <= ORIGIN_REACH)
+}
+
+/// Exact object-to-world placement of an acoustic component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AcousticPlacement {
+    pub position: WorldPosition,
+    /// World directions of the local axes, with scale.
+    pub basis: [[f32; 3]; 3],
+}
+
+impl AcousticPlacement {
+    /// Reads a column-major matrix; `None` when it is not finite or lies outside the world.
+    pub fn from_matrix(matrix: [f32; 16]) -> Option<Self> {
+        let column = |index: usize| std::array::from_fn(|row| matrix[index * 4 + row]);
+        let position: [f32; 3] = column(3);
+        matrix.iter().all(|value| value.is_finite()).then_some(())?;
+        Some(Self {
+            position: WorldPosition::from_meters(position.map(f64::from))?,
+            basis: [column(0), column(1), column(2)],
+        })
+    }
+
+    /// Placement of a scene object by its last recalculated transform.
+    pub(crate) fn of(world: &World, object: ObjectHandle) -> Option<Self> {
+        let placement = Self::from_matrix(world.world_matrix(object)?.to_cols_array())?;
+        Some(Self {
+            position: world
+                .exact_world_position(object)
+                .unwrap_or(placement.position),
+            ..placement
+        })
+    }
+
+    /// Column-major object matrix in coordinates relative to `origin`.
+    pub(crate) fn matrix(&self, origin: WorldPosition) -> [f32; 16] {
+        let translation = offset_from(self.position, origin);
+        std::array::from_fn(|index| match (index / 4, index % 4) {
+            (3, 3) => 1.0,
+            (_, 3) => 0.0,
+            (3, row) => translation[row],
+            (column, row) => self.basis[column][row],
+        })
+    }
+}
 
 /// Which shapes of an acoustic group take part in the simulation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -40,8 +102,7 @@ pub struct AcousticShapeInstance {
     /// scene scope.
     pub instance: Option<String>,
     pub shape: AcousticShapeComponent,
-    /// Column-major object-to-world matrix.
-    pub transform: [f32; 16],
+    pub placement: AcousticPlacement,
 }
 
 /// Acoustic group identity: the group name inside a prefab instance or the scene.
@@ -101,13 +162,16 @@ pub(crate) struct AcousticModel {
     shapes: HashMap<ObjectHandle, (AcousticShapeInstance, AcousticMaterialAsset)>,
     groups: HashMap<AcousticGroupKey, GroupState>,
     group_mode_order: VecDeque<AcousticGroupKey>,
-    /// World-space bounds of each group's shapes, computed when the shapes change.
+    /// Origin of mesh and bounds coordinates.
+    origin: AcousticOrigin,
+    /// Bounds of each group's shapes relative to the origin, computed when the shapes or the
+    /// origin change.
     bounds: HashMap<AcousticGroupKey, ([f32; 3], [f32; 3])>,
     /// Built meshes and the shapes they were built from.
     built: HashMap<MeshKey, Vec<ObjectHandle>>,
     /// Meshes whose shapes changed since they were built.
     dirty: HashSet<MeshKey>,
-    listener: [f32; 3],
+    listener: WorldPosition,
 }
 
 impl AcousticModel {
@@ -121,10 +185,11 @@ impl AcousticModel {
             shapes: HashMap::new(),
             groups: HashMap::new(),
             group_mode_order: VecDeque::new(),
+            origin: [0; 3],
             bounds: HashMap::new(),
             built: HashMap::new(),
             dirty: HashSet::new(),
-            listener: [0.0; 3],
+            listener: world_origin(),
         }
     }
 
@@ -156,10 +221,33 @@ impl AcousticModel {
             }
         }
         self.shapes = next;
+        self.update_bounds();
+        let bounds = &self.bounds;
+        self.groups
+            .retain(|key, state| bounds.contains_key(key) || state.mode != AcousticGroupMode::Auto);
+    }
+
+    pub fn origin(&self) -> AcousticOrigin {
+        self.origin
+    }
+
+    /// Moves the coordinate origin: the next plan builds every active mesh again.
+    pub fn set_origin(&mut self, origin: AcousticOrigin) {
+        if self.origin == origin {
+            return;
+        }
+        self.origin = origin;
+        self.update_bounds();
+        self.dirty
+            .extend(self.shapes.values().map(|(shape, _)| mesh_key(shape)));
+    }
+
+    fn update_bounds(&mut self) {
+        let origin = origin_position(self.origin);
         self.bounds.clear();
         for (shape, _) in self.shapes.values() {
             if let Some(key) = group_key(shape) {
-                let (min, max) = shape_bounds(shape);
+                let (min, max) = shape_bounds(shape, origin);
                 let entry = self.bounds.entry(key).or_insert((min, max));
                 for axis in 0..3 {
                     entry.0[axis] = entry.0[axis].min(min[axis]);
@@ -167,9 +255,6 @@ impl AcousticModel {
                 }
             }
         }
-        let bounds = &self.bounds;
-        self.groups
-            .retain(|key, state| bounds.contains_key(key) || state.mode != AcousticGroupMode::Auto);
     }
 
     /// Sets a group's mode; unknown groups keep the mode until their shapes appear.
@@ -227,10 +312,8 @@ impl AcousticModel {
         self.dirty.clear();
     }
 
-    pub fn set_listener(&mut self, position: [f32; 3]) {
-        if position.iter().all(|value| value.is_finite()) {
-            self.listener = position;
-        }
+    pub fn set_listener(&mut self, position: WorldPosition) {
+        self.listener = position;
     }
 
     pub(crate) fn margin(&self) -> f32 {
@@ -240,6 +323,8 @@ impl AcousticModel {
     /// Computes which meshes must be removed and (re)created to match the current state.
     pub fn plan(&mut self) -> MeshPlan {
         let mut members: HashMap<MeshKey, Vec<ObjectHandle>> = HashMap::new();
+        let origin = origin_position(self.origin);
+        let listener = offset_from(self.listener, origin);
         for (key, (min, max)) in &self.bounds {
             let state = self.groups.entry(key.clone()).or_insert(GroupState {
                 mode: AcousticGroupMode::Auto,
@@ -251,8 +336,7 @@ impl AcousticModel {
                 self.margin
             };
             state.auto_detail = (0..3).all(|axis| {
-                self.listener[axis] >= min[axis] - margin
-                    && self.listener[axis] <= max[axis] + margin
+                listener[axis] >= min[axis] - margin && listener[axis] <= max[axis] + margin
             });
         }
         for (object, (shape, _)) in &self.shapes {
@@ -294,7 +378,7 @@ impl AcousticModel {
             let mut mesh = MeshData::default();
             for object in &objects {
                 let (shape, material) = &self.shapes[object];
-                append_shape(&mut mesh, shape, *material);
+                append_shape(&mut mesh, shape, *material, origin);
             }
             self.built.insert(key.clone(), objects);
             plan.create.push((key, mesh));
@@ -359,10 +443,10 @@ fn mesh_key(shape: &AcousticShapeInstance) -> MeshKey {
     }
 }
 
-fn shape_bounds(shape: &AcousticShapeInstance) -> ([f32; 3], [f32; 3]) {
+fn shape_bounds(shape: &AcousticShapeInstance, origin: WorldPosition) -> ([f32; 3], [f32; 3]) {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
-    for vertex in triangulate(&shape.shape, &shape.transform).0 {
+    for vertex in triangulate(&shape.shape, &shape.placement.matrix(origin)).0 {
         for axis in 0..3 {
             min[axis] = min[axis].min(vertex[axis]);
             max[axis] = max[axis].max(vertex[axis]);
@@ -375,8 +459,9 @@ fn append_shape(
     mesh: &mut MeshData,
     shape: &AcousticShapeInstance,
     material: AcousticMaterialAsset,
+    origin: WorldPosition,
 ) {
-    let (vertices, triangles) = triangulate(&shape.shape, &shape.transform);
+    let (vertices, triangles) = triangulate(&shape.shape, &shape.placement.matrix(origin));
     let base = mesh.vertices.len() as i32;
     let material_index = match mesh.materials.iter().position(|known| *known == material) {
         Some(index) => index,
@@ -394,13 +479,15 @@ fn append_shape(
 
 pub(crate) fn bake_group_bounds(
     shapes: &[crate::acoustic_bake::AcousticBakeShape],
+    origin: AcousticOrigin,
 ) -> HashMap<AcousticGroupKey, ([f32; 3], [f32; 3])> {
+    let origin = origin_position(origin);
     let mut bounds = HashMap::new();
     for shape in shapes {
         let Some(key) = group_key(&shape.geometry) else {
             continue;
         };
-        let (min, max) = shape_bounds(&shape.geometry);
+        let (min, max) = shape_bounds(&shape.geometry, origin);
         let entry = bounds.entry(key).or_insert((min, max));
         for axis in 0..3 {
             entry.0[axis] = entry.0[axis].min(min[axis]);
@@ -414,7 +501,9 @@ pub(crate) fn bake_group_bounds(
 pub(crate) fn bake_meshes(
     inputs: &AcousticBakeInputs,
     roles: &HashMap<AcousticGroupKey, AcousticShapeRole>,
+    origin: AcousticOrigin,
 ) -> Vec<MeshData> {
+    let origin = origin_position(origin);
     let mut meshes: HashMap<MeshKey, Vec<&crate::acoustic_bake::AcousticBakeShape>> =
         HashMap::new();
     for shape in &inputs.shapes {
@@ -437,7 +526,7 @@ pub(crate) fn bake_meshes(
             shapes.sort_by_key(|shape| shape.geometry.object.to_abi());
             let mut mesh = MeshData::default();
             for shape in shapes {
-                append_shape(&mut mesh, &shape.geometry, shape.material);
+                append_shape(&mut mesh, &shape.geometry, shape.material, origin);
             }
             mesh
         })
@@ -464,7 +553,7 @@ fn mesh_sort_key(key: &MeshKey) -> (u8, Option<String>, String, u8) {
     }
 }
 
-/// Triangulates a shape in world space. Box: 12 triangles; sphere and capsule (Y axis, like the
+/// Triangulates a shape in the space of `transform`. Box: 12 triangles; sphere and capsule (Y axis, like the
 /// collider): fixed latitude/longitude tessellation. Triangles wind outward.
 pub(crate) fn triangulate(
     shape: &AcousticShapeComponent,

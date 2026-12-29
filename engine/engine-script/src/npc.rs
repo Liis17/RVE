@@ -1,10 +1,12 @@
 //! Команды навигации одного NPC. Движение, прыжок и реакции принадлежат вызывающему коду.
 
-use engine_nav::{MAX_PATH_POINTS, NavGraph, PathError, PathResult, PathStatus};
-use engine_scene::{ObjectHandle, World};
-use glam::Vec3;
+use std::task::Poll;
 
-use crate::navigation::NavFailure;
+use engine_nav::{MAX_PATH_POINTS, NavPath, NavQueryError, PathError, PathStatus};
+use engine_scene::{ObjectHandle, World};
+use glam::{DVec3, Vec3};
+
+use crate::navigation::{NavFailure, Navigation};
 use crate::physics::PhysicsScriptState;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,15 +76,20 @@ pub(crate) struct NpcState {
     status: NpcStatus,
     stop: usize,
     wait: f32,
-    path: Option<PathResult>,
+    path: Option<NavPath>,
     next: usize,
-    planned: Vec3,
+    planned: DVec3,
+    pending: Option<(DVec3, DVec3)>,
     cooldown: f32,
 }
 
 impl NpcState {
     pub(crate) fn status(&self) -> NpcStatus {
-        self.status
+        if self.pending.is_some() {
+            NpcStatus::Waiting
+        } else {
+            self.status
+        }
     }
 
     pub(crate) fn command(&self) -> Option<&NpcCommand> {
@@ -127,7 +134,7 @@ impl NpcState {
         &mut self,
         world: &World,
         physics: &PhysicsScriptState,
-        graph: Option<&NavGraph>,
+        navigation: Option<&Navigation>,
         npc: ObjectHandle,
         dt: f32,
     ) -> NpcStep {
@@ -140,7 +147,7 @@ impl NpcState {
         if world.active_in_hierarchy(npc) != Some(true) {
             return NpcStep::default();
         }
-        let Some(graph) = graph else {
+        let Some(navigation) = navigation else {
             return self.finish(NpcResult::Failed(NavFailure::Unavailable));
         };
         self.cooldown = (self.cooldown - dt).max(0.0);
@@ -152,17 +159,17 @@ impl NpcState {
             self.status = NpcStatus::Moving;
         }
 
-        let (start, radius) = feet(world, physics, npc);
+        let (start, radius) = feet(world, physics, navigation, npc);
         let mut arrival = settings.arrival_radius;
         let goal = match command {
             NpcCommand::Stop => unreachable!(),
-            NpcCommand::GoTo(point) => *point,
-            NpcCommand::Patrol(route) => route[self.stop].point,
+            NpcCommand::GoTo(point) => point.as_dvec3(),
+            NpcCommand::Patrol(route) => route[self.stop].point.as_dvec3(),
             NpcCommand::Chase(target) => {
                 if world.active_in_hierarchy(*target) != Some(true) {
                     return self.finish(NpcResult::TargetLost);
                 }
-                let (point, other_radius) = feet(world, physics, *target);
+                let (point, other_radius) = feet(world, physics, navigation, *target);
                 // Две физические капсулы не могут совместить центры.
                 if other_radius > 0.0 {
                     arrival += radius + other_radius;
@@ -170,29 +177,60 @@ impl NpcState {
                 point
             }
         };
-        let config = graph.mesh().config;
+        let config = match navigation {
+            Navigation::Graph(graph) => graph.mesh().config,
+            Navigation::Map(map) => map.config(),
+        };
         let vertical = config.max_climb + config.cell_height;
-        let moved = goal.distance(self.planned) > settings.arrival_radius.min(vertical) * 0.5;
-        let replan = self.path.is_none() || (moved && self.cooldown == 0.0);
-        if replan {
-            let mut path = match graph.find_path(start, goal) {
+        let moved = |planned| {
+            goal.distance(planned) > f64::from(settings.arrival_radius.min(vertical)) * 0.5
+        };
+        if self.pending.is_some()
+            || (self.cooldown == 0.0 && (self.path.is_none() || moved(self.planned)))
+        {
+            // Ключ фонового поиска включает обе точки, даже если за это время цель ушла.
+            let (from, to) = self.pending.take().unwrap_or((start, goal));
+            let result = match navigation {
+                Navigation::Graph(graph) => graph
+                    .find_path(from.as_vec3(), to.as_vec3())
+                    .map(|path| NavPath {
+                        status: path.status,
+                        points: path.points.iter().map(|point| point.as_dvec3()).collect(),
+                    })
+                    .map_err(NavQueryError::Path),
+                Navigation::Map(map) => match map.poll_path(from, to) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => {
+                        self.pending = Some((from, to));
+                        return NpcStep::default();
+                    }
+                },
+            };
+            let mut path = match result {
                 Ok(path) => path,
-                Err(e) => return self.finish(NpcResult::Failed(NavFailure::Path(e))),
+                Err(NavQueryError::Path(e)) => {
+                    return self.finish(NpcResult::Failed(NavFailure::Path(e)));
+                }
+                Err(NavQueryError::Unavailable) => {
+                    return self.finish(NpcResult::Failed(NavFailure::Unavailable));
+                }
             };
             // locate допускает по Y целый рост агента. Не переносим персонажа на соседний этаж.
-            if (path.points[0].y - start.y).abs() > vertical {
+            if (path.points[0].y - from.y).abs() > f64::from(vertical) {
                 return self.finish(NpcResult::Failed(NavFailure::Path(PathError::StartOffMesh)));
             }
-            if (path.points.last().unwrap().y - goal.y).abs() > vertical {
+            if (path.points.last().unwrap().y - to.y).abs() > f64::from(vertical) {
                 path.status = PathStatus::Partial;
             }
-            self.planned = goal;
+            self.planned = to;
             self.cooldown = settings.repath_interval;
             self.next = 1.min(path.points.len() - 1);
             self.path = Some(path);
         }
 
-        let path = self.path.as_ref().unwrap();
+        let Some(path) = &self.path else {
+            return NpcStep::default();
+        };
         let partial = path.status == PathStatus::Partial;
         loop {
             let delta = path.points[self.next] - start;
@@ -203,10 +241,10 @@ impl NpcState {
             } else {
                 settings.arrival_radius.min(config.cell_size)
             };
-            if planar.length() > tolerance || delta.y.abs() > vertical {
+            if planar.length() > f64::from(tolerance) || delta.y.abs() > f64::from(vertical) {
                 self.status = NpcStatus::Moving;
                 return NpcStep {
-                    direction: planar.normalize_or_zero(),
+                    direction: planar.normalize_or_zero().as_vec3(),
                     event: None,
                 };
             }
@@ -215,8 +253,19 @@ impl NpcState {
             }
             self.next += 1;
         }
+        // Даже малый сдвиг цели за время поиска может вывести её за радиус захвата.
+        let delta = goal - start;
+        if !partial
+            && matches!(command, NpcCommand::Chase(_))
+            && (delta.with_y(0.0).length() > f64::from(arrival)
+                || delta.y.abs() > f64::from(vertical))
+        {
+            self.status = NpcStatus::Moving;
+            self.path = None;
+            return NpcStep::default();
+        }
         // Дошли до устаревшего конца раньше следующего разрешённого поиска.
-        if moved && !replan {
+        if moved(self.planned) {
             return NpcStep::default();
         }
         if partial {
@@ -236,6 +285,7 @@ impl NpcState {
                 self.stop = (current + 1) % route.len();
                 self.status = NpcStatus::Waiting;
                 self.path = None;
+                self.cooldown = 0.0;
                 Some(NpcResult::PatrolStop(current))
             }
         };
@@ -248,8 +298,12 @@ impl NpcState {
 
 /// Позиции точек маршрута уже на земле. Для объектов с капсулой используем
 /// актуальную высоту физической привязки (в том числе в приседе).
-fn feet(world: &World, physics: &PhysicsScriptState, object: ObjectHandle) -> (Vec3, f32) {
-    let center = world.world_matrix(object).unwrap().w_axis.truncate();
+fn feet(
+    world: &World,
+    physics: &PhysicsScriptState,
+    navigation: &Navigation,
+    object: ObjectHandle,
+) -> (DVec3, f32) {
     let controller = physics
         .optional_binding(object)
         .and_then(|b| b.character_controller)
@@ -261,10 +315,17 @@ fn feet(world: &World, physics: &PhysicsScriptState, object: ObjectHandle) -> (V
             )
             .ok()
         });
-    match controller {
-        Some(c) => (center - Vec3::Y * (c.radius + c.height * 0.5), c.radius),
-        None => (center, 0.0),
-    }
+    let (offset, radius) = controller.map_or((0.0, 0.0), |c| (c.radius + c.height * 0.5, c.radius));
+    let position = match navigation {
+        Navigation::Graph(_) => {
+            (world.world_matrix(object).unwrap().w_axis.truncate() - Vec3::Y * offset).as_dvec3()
+        }
+        Navigation::Map(_) => {
+            DVec3::from_array(world.world_point(object).unwrap().to_meters())
+                - DVec3::Y * f64::from(offset)
+        }
+    };
+    (position, radius)
 }
 
 #[cfg(test)]

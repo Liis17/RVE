@@ -147,7 +147,7 @@ pub(crate) fn render_loop(
     let mut debug_view_dirty = false;
     let mut latest_snapshot: Option<Arc<FrameSnapshot>> = None;
     // Номер последнего снимка, принятого из канала кадров.
-    let mut taken_seq = 0_u64;
+    let mut taken_seq: Option<u64> = None;
     let mut releases: Vec<PendingRelease> = Vec::new();
     // Команды частиц принятых снимков, которые ещё не отрисованы. Снимок копирует их при приёме,
     // поэтому перерисовка того же снимка и пауза не применяют и не теряют их.
@@ -209,7 +209,12 @@ pub(crate) fn render_loop(
                 }
             }
         }
-        finish_releases(backend, &mut releases, taken_seq, &mut latest_snapshot);
+        finish_releases(
+            backend,
+            &mut releases,
+            taken_seq.unwrap_or(0),
+            &mut latest_snapshot,
+        );
         if backend.has_pending_prefab_uploads() {
             for reply in backend.advance_prefab_uploads(PREFAB_UPLOAD_BUDGET) {
                 send_prefab_reply(script_tx, reply);
@@ -326,7 +331,12 @@ pub(crate) fn render_loop(
             | RenderSelection::Control(Err(_))
             | RenderSelection::Frame(Err(_)) => return Ok(()),
             RenderSelection::Frame(Ok(snapshot)) => {
-                taken_seq = snapshot.sequence;
+                snapshot.taken.store(true, Ordering::Release);
+                // `send_snapshot` может прислать уже принятый снимок ещё раз.
+                if taken_seq == Some(snapshot.sequence) {
+                    continue;
+                }
+                taken_seq = Some(snapshot.sequence);
                 particle_queue.append(&snapshot.particle_commands);
                 latest_snapshot = Some(snapshot);
                 let Some(snapshot) = latest_snapshot.as_mut() else {

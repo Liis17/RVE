@@ -68,9 +68,9 @@ void main() {
     // The same model matrix and wind as a Mesh Renderer; the wind bend of the type is not used.
     mat3 linear=mat3(right,up,forward)*mat3(c,0.0,-s,0.0,1.0,0.0,s,0.0,c)*inst.scale;
     mat4 model=mat4(vec4(linear[0],0.0),vec4(linear[1],0.0),vec4(linear[2],0.0),vec4(inst.position,1.0));
-    vec4 world=model*vec4(in_position+tree_wind(frame.wind,frame.wind_time,model,in_position,in_tree),1.0);
+    vec4 world=model*vec4(in_position+tree_wind(frame.wind,frame.wind_time,frame.water_time.y,model,in_position,in_tree),1.0);
     vec4 previous_world=model*vec4(in_position
-        +tree_wind(frame.previous_wind,frame.previous_wind_time,model,in_position,in_tree),1.0);
+        +tree_wind(frame.previous_wind,frame.previous_wind_time,frame.water_time.y,model,in_position,in_tree),1.0);
 #else
     vec3 rotated=vec3(c*local.x+s*local.z,local.y,-s*local.x+c*local.z);
     vec4 world=vec4(inst.position + right*rotated.x + up*rotated.y + forward*rotated.z,1.0);
@@ -97,7 +97,7 @@ void main() {
 #endif
 #ifdef SHADOW_PART
     // Drawn without a fragment stage: an instance removed by the fade leaves the clip volume.
-    if (!foliage_coverage(1.0,length(inst.position-frame.camera_position.xyz),inst.stable_id,card_push.type_id))
+    if (!foliage_coverage(1.0,length(inst.position-frame.local_light_params.yzw),inst.stable_id,card_push.type_id))
         gl_Position=vec4(2.0,2.0,2.0,1.0);
 #endif
     mat3 yaw=mat3(c,0.0,-s,0.0,1.0,0.0,s,0.0,c);
@@ -113,7 +113,7 @@ void main() {
 #endif
     out_world_position=world.xyz;
     for (int i=0;i<4;i++) out_shadow_clip[i]=frame.shadow_view_projections[i]*world;
-    out_distance=length(inst.position-frame.camera_position.xyz);
+    out_distance=length(inst.position-frame.local_light_params.yzw);
     out_stable_id=inst.stable_id;
     out_type=card_push.type_id;
 #ifdef BILLBOARD_CROWN

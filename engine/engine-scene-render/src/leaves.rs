@@ -4,11 +4,13 @@ use engine_render::{
     DrawCommand, MaterialId, MeshId, Renderer, TerrainFrame,
     terrain_foliage::{Wind, wind},
 };
-use engine_scene::World;
+use engine_scene::{ViewOrigin, World, WorldPoint};
 use glam::{Mat4, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Obstacle {
+    /// Exact place of the collider object; the volume below is relative to it.
+    position: WorldPoint,
     inverse: Mat4,
     half: Vec3,
     radius: f32,
@@ -17,12 +19,13 @@ pub struct Obstacle {
 impl Obstacle {
     pub fn ground() -> Self {
         Self {
+            position: WorldPoint::default(),
             inverse: Mat4::from_translation(Vec3::Y),
             radius: 0.,
             half: Vec3::new(400., 1., 400.),
         }
     }
-    // Segment vs oriented box, including thin obstacles crossed in one frame.
+    // Both points are relative to `position`. Segment vs oriented box, including thin obstacles crossed in one frame.
     fn hit(self, start: Vec3, end: Vec3) -> bool {
         let a = self.inverse.transform_point3(start);
         let b = self.inverse.transform_point3(end);
@@ -87,9 +90,9 @@ pub fn obstacles(world: &World) -> Vec<Obstacle> {
                 _ => return None,
             };
             let pose = transform.pose;
-            let center =
-                pose.position + pose.rotation * (Vec3::from_array(c.offset) * transform.scale);
+            let center = pose.rotation * (Vec3::from_array(c.offset) * transform.scale);
             Some(Obstacle {
+                position: world.world_point(object.handle)?,
                 inverse: Mat4::from_rotation_translation(pose.rotation, center).inverse(),
                 half,
                 radius,
@@ -102,7 +105,8 @@ pub fn obstacles(world: &World) -> Vec<Obstacle> {
 struct Leaf {
     mesh: MeshId,
     material: Option<MaterialId>,
-    position: Vec3,
+    /// World place: leaves outlive the view origin of the frame that gave birth to them.
+    position: WorldPoint,
     born: f64,
     phase: f32,
     size: f32,
@@ -113,16 +117,21 @@ pub struct LeafFall {
     time: Option<f64>,
     leaves: Vec<Leaf>,
 }
-fn travel(position: Vec3, wind: Wind, time: f64, phase: f32, dt: f32) -> Vec3 {
-    let air = Vec3::from_array(wind::velocity(wind, time, position.to_array()));
-    position
-        + (air * 0.32
-            + Vec3::new(
-                phase.sin() * 0.45,
-                -1.15 + phase.cos() * 0.22,
-                phase.cos() * 0.45,
-            ))
-            * dt
+/// Path of a leaf over `dt`; `position` is relative to `origin`.
+fn travel(origin: ViewOrigin, position: Vec3, wind: Wind, time: f64, phase: f32, dt: f32) -> Vec3 {
+    let air = Vec3::from_array(wind::velocity(wind, time, origin, position.to_array()));
+    (air * 0.32
+        + Vec3::new(
+            phase.sin() * 0.45,
+            -1.15 + phase.cos() * 0.22,
+            phase.cos() * 0.45,
+        ))
+        * dt
+}
+/// Birth offset of an instance: a hash of its exact place, equal in every view.
+fn birth_offset(base: WorldPoint) -> f32 {
+    let [x, y, z] = base.to_meters();
+    (x * 7.31 + y * 2.71 + z * 3.17).rem_euclid(1.) as f32
 }
 fn age_at(born: f64, time: f64, lifetime: f32) -> Option<f32> {
     let age = (time - born) as f32;
@@ -154,6 +163,7 @@ impl LeafFall {
         renderer: &Renderer,
         draws: &[DrawCommand],
         terrains: &[TerrainFrame],
+        origin: ViewOrigin,
         eye: Vec3,
         time: f64,
         wind: Wind,
@@ -165,11 +175,11 @@ impl LeafFall {
         }
 
         let mut sources = Vec::new();
-        let mut add = |mesh, material, model: Mat4| {
+        let mut add = |mesh, material, model: Mat4, base: WorldPoint| {
             if let Some(source) = renderer.leaf_source(mesh) {
                 let distance = eye.distance_squared(model.w_axis.truncate());
                 if in_range(eye, model.w_axis.truncate()) {
-                    sources.push((distance, mesh, material, model, source));
+                    sources.push((distance, mesh, material, model, source, base));
                     if sources.len() == 128 {
                         sources.select_nth_unstable_by(64, |a, b| a.0.total_cmp(&b.0));
                         sources.truncate(64);
@@ -182,25 +192,40 @@ impl LeafFall {
                 draw.mesh,
                 draw.material,
                 Mat4::from_cols_array_2d(&draw.model),
+                draw.position.unwrap_or_else(|| {
+                    let [x, y, z, _] = draw.model[3];
+                    WorldPoint::from_view(origin, [x, y, z])
+                }),
             )
         }
         for terrain in terrains {
-            renderer.terrain_leaf_sources(*terrain, eye.to_array(), |mesh, material, i, align| {
-                let x = i.normal as i16 as f32 / 32767.;
-                let z = (i.normal >> 16) as i16 as f32 / 32767.;
-                let normal = Vec3::new(x, (1. - x * x - z * z).max(0.).sqrt(), z);
-                let up = Vec3::Y.lerp(normal, align).normalize_or(Vec3::Y);
-                let rotation = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(i.yaw);
-                add(
-                    mesh,
-                    material,
-                    Mat4::from_scale_rotation_translation(
-                        Vec3::splat(i.scale),
-                        rotation,
-                        i.position.into(),
-                    ),
-                );
-            });
+            renderer.terrain_leaf_sources(
+                *terrain,
+                origin,
+                eye.to_array(),
+                |mesh, material, i, align| {
+                    let x = i.normal as i16 as f32 / 32767.;
+                    let z = (i.normal >> 16) as i16 as f32 / 32767.;
+                    let normal = Vec3::new(x, (1. - x * x - z * z).max(0.).sqrt(), z);
+                    let up = Vec3::Y.lerp(normal, align).normalize_or(Vec3::Y);
+                    let rotation =
+                        Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(i.yaw);
+                    let base = terrain.origin.translated(i.position.map(f64::from));
+                    let Some(position) = base.in_view(origin) else {
+                        return;
+                    };
+                    add(
+                        mesh,
+                        material,
+                        Mat4::from_scale_rotation_translation(
+                            Vec3::splat(i.scale),
+                            rotation,
+                            position.into(),
+                        ),
+                        base,
+                    );
+                },
+            );
         }
         self.active = !sources.is_empty();
         sources.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -210,6 +235,10 @@ impl LeafFall {
         } else {
             &[]
         };
+        let obstacles: Vec<_> = obstacles
+            .iter()
+            .filter_map(|c| Some((*c, Vec3::from_array(c.position.in_view(origin)?))))
+            .collect();
         self.leaves.retain(|leaf| {
             sources.iter().any(|s| {
                 s.1 == leaf.mesh
@@ -217,9 +246,8 @@ impl LeafFall {
                     && age_at(leaf.born, time, s.4.settings.lifetime).is_some()
             })
         });
-        for &(_, mesh, material, model, source) in &sources {
-            let base = model.w_axis.truncate();
-            let offset = (base.dot(Vec3::new(7.31, 2.71, 3.17))).rem_euclid(1.);
+        for &(_, mesh, material, model, source, base) in &sources {
+            let offset = birth_offset(base);
             for (tick, born) in births(
                 last,
                 time,
@@ -235,7 +263,12 @@ impl LeafFall {
                 self.leaves.push(Leaf {
                     mesh,
                     material,
-                    position: model.transform_point3(point.into()),
+                    position: base.translated(
+                        model
+                            .transform_vector3(point.into())
+                            .to_array()
+                            .map(f64::from),
+                    ),
                     born,
                     phase: seed as f32 * 1.46e-9,
                     size: source.settings.size * model.y_axis.length(),
@@ -243,7 +276,7 @@ impl LeafFall {
             }
         }
         self.leaves.retain_mut(|leaf| {
-            let Some((_, _, _, _, source)) = sources
+            let Some((_, _, _, _, source, _)) = sources
                 .iter()
                 .find(|s| s.1 == leaf.mesh && s.2 == leaf.material)
             else {
@@ -253,28 +286,36 @@ impl LeafFall {
                 return false;
             };
             let dt = (time - last.max(leaf.born)).max(0.) as f32;
-            let next = travel(leaf.position, wind, time, leaf.phase + age * 3., dt);
-            if source.settings.collisions && obstacles.iter().any(|c| c.hit(leaf.position, next)) {
+            let Some(start) = leaf.position.in_view(origin).map(Vec3::from_array) else {
+                return false;
+            };
+            let path = travel(origin, start, wind, time, leaf.phase + age * 3., dt);
+            let hit = |(obstacle, place): &(Obstacle, Vec3)| {
+                obstacle.hit(start - *place, start + path - *place)
+            };
+            if source.settings.collisions && obstacles.iter().any(hit) {
                 return false;
             }
-            leaf.position = next;
+            leaf.position = leaf.position.translated(path.to_array().map(f64::from));
             true
         });
         self.leaves
             .iter()
-            .map(|leaf| {
+            .filter_map(|leaf| {
+                let position = leaf.position.in_view(origin)?;
                 let angle = leaf.phase + (time - leaf.born) as f32 * 2.;
                 let rotation = Quat::from_rotation_y(angle)
                     * Quat::from_rotation_x(0.85 + 0.65 * (angle * 1.7).sin());
-                DrawCommand {
+                Some(DrawCommand {
                     layer: 0,
+                    position: Some(leaf.position),
                     is_static: false,
                     mesh: renderer.leaf_source(leaf.mesh).unwrap().card,
                     material: leaf.material,
                     model: Mat4::from_scale_rotation_translation(
                         Vec3::splat(leaf.size),
                         rotation,
-                        leaf.position,
+                        position.into(),
                     )
                     .to_cols_array_2d(),
                     previous_model: None,
@@ -284,7 +325,7 @@ impl LeafFall {
                     mesh_lod: 0,
                     lod_level: 0,
                     skin: None,
-                }
+                })
             })
             .collect()
     }
@@ -323,11 +364,38 @@ mod tests {
         }
     }
     #[test]
+    fn birth_phase_and_obstacles_use_exact_places() {
+        let far = WorldPoint::from_meters([1e7, 0., -1e7]);
+        let next = far.translated([0.01, 0., 0.]);
+        assert!((birth_offset(next) - birth_offset(far) - 0.0731).rem_euclid(1.) < 1e-3);
+        let source = "[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='wall'\n[objects.collider]\nshape='box'\noffset=[1,0,0]\nhalf_extents=[0.5,1,1]";
+        let doc = engine_scene::SceneDocument::parse("test.rvescene", source).unwrap();
+        let mut world = World::from_document(&doc).unwrap();
+        let wall = world.handle("wall").unwrap();
+        world
+            .set_exact_world_position(wall, next.exact().unwrap())
+            .unwrap();
+        world.recalculate_world_matrices();
+        let obstacle = obstacles(&world)[0];
+        assert_eq!(obstacle.position, next);
+        // The wall starts half a metre from its object, to the centimetre.
+        assert!(!obstacle.hit(Vec3::X * 0.4, Vec3::X * 0.49));
+        assert!(obstacle.hit(Vec3::X * 0.4, Vec3::X * 0.51));
+    }
+    #[test]
     fn rate_pause_and_wind() {
         assert_eq!(births(0., 1., 4., 0.3, 8.).count(), 4);
         assert_eq!(births(1., 1., 4., 0.3, 8.).count(), 0);
-        let calm = travel(Vec3::ZERO, Wind::default(), 0., 0., 1.);
+        let calm = travel(
+            ViewOrigin::Absolute,
+            Vec3::ZERO,
+            Wind::default(),
+            0.,
+            0.,
+            1.,
+        );
         let gust = travel(
+            ViewOrigin::Absolute,
             Vec3::ZERO,
             Wind {
                 direction: 90.,
@@ -343,6 +411,7 @@ mod tests {
     #[test]
     fn round_contacts_exclude_box_corners() {
         let sphere = Obstacle {
+            position: WorldPoint::default(),
             inverse: Mat4::IDENTITY,
             half: Vec3::ONE,
             radius: 1.,
@@ -359,6 +428,7 @@ mod tests {
     #[test]
     fn swept_contact_respects_transform() {
         let obstacle = Obstacle {
+            position: WorldPoint::default(),
             radius: 0.,
             inverse: Mat4::from_translation(-Vec3::X * 3.),
             half: Vec3::new(1., 0.01, 1.),

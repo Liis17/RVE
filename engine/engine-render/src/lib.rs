@@ -3,6 +3,7 @@
 #[cfg(windows)]
 use ash::vk::Handle as _;
 use ash::{Entry, vk};
+use engine_core::position::{ViewOrigin, WorldPoint};
 
 /// Версия крейта (SemVer).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -101,13 +102,18 @@ pub use post::{
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
 pub use ribbon::{MAX_RIBBON_VERTICES, RibbonDraw, RibbonFrame, RibbonGroup, RibbonVertex};
 use ribbon::{RibbonPass, record_ribbons, validate_ribbons};
+pub use terrain::hierarchy::{TerrainCutStats, TerrainPageKey};
 pub use terrain::{
     CookedLayer, MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS,
     TERRAIN_FAR_STEP, TERRAIN_FAR_VERTICES, TERRAIN_PALETTE_SLOTS, TerrainArrayRole,
     TerrainChunkData, TerrainDesc, TerrainFarChunkData, TerrainFrame, TerrainId, TerrainLayerDesc,
     TerrainPreviewStep, TerrainTileVariation, TerrainVariationProjections, average_srgb_rgba8,
 };
-pub use terrain_gpu::{PreparedTerrainChunk, TerrainChunkFormat};
+pub use terrain_gpu::{
+    PreparedTerrainChunk, PreparedTerrainPage, TerrainChunkFormat, TerrainDemand,
+    TerrainHierarchyBudget, TerrainHierarchyConfig, TerrainHierarchyUsage, TerrainPageData,
+    TerrainPublication,
+};
 use terrain_gpu::{
     TerrainDrawBatch, TerrainFrameSource, TerrainResource, TerrainSystem, TerrainViewDraws,
 };
@@ -301,7 +307,7 @@ const SHADOW_INSTANCE_BINDING: u32 = 1;
 /// Привязка данных ветра в shadow-пайплайнах дерева.
 const SHADOW_TREE_BINDING: u32 = 2;
 const FRAME_UNIFORMS_SIZE: usize =
-    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 14 * size_of::<[f32; 4]>();
+    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 16 * size_of::<[f32; 4]>();
 const MATERIAL_UNIFORMS_SIZE: usize = 6 * size_of::<[f32; 4]>();
 const USER_MATERIAL_UNIFORMS_SIZE: usize = 16 * size_of::<[f32; 4]>();
 const LOCAL_LIGHT_GPU_SIZE: usize = 7 * size_of::<[f32; 4]>();
@@ -679,6 +685,9 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod view_origin_tests;
 
 #[cfg(test)]
 mod fxaa_reference_tests;

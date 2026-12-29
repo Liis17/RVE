@@ -34,7 +34,9 @@ impl ProbeView {
 }
 
 pub(crate) struct BakedProbes {
-    bindings: EnvironmentBindings,
+    /// Набор и таблица центров каждого кадрового слота: центры зависят от точки отсчёта вида, а
+    /// кубы общие.
+    slots: Vec<EnvironmentBindings>,
     _faces: DeviceImage,
 }
 
@@ -45,12 +47,14 @@ fn selected(probes: &[ReflectionProbe]) -> Vec<ReflectionProbe> {
     list
 }
 
-pub(crate) fn probe_table(probes: &[ReflectionProbe]) -> Vec<u8> {
+/// Центры пишутся в координатах вида `origin`. Зонд без точной позиции в точный вид не попадает:
+/// его центр уводится далеко, и вес любой точки равен нулю.
+pub(crate) fn probe_table(probes: &[ReflectionProbe], origin: ViewOrigin) -> Vec<u8> {
     // std140: count followed by center/transition and three axes/half sizes.
     let mut data = [0f32; 4 + LIMIT * 16];
     data[0] = probes.len() as f32;
     for (p, out) in probes.iter().zip(data[4..].as_chunks_mut::<16>().0) {
-        out[..3].copy_from_slice(&p.center);
+        out[..3].copy_from_slice(&p.center.in_view(origin).unwrap_or([1e9; 3]));
         out[3] = p.blend_distance;
         for axis in 0..3 {
             let start = 4 + axis * 4;
@@ -72,6 +76,15 @@ impl Renderer {
     /// None denotes the main window. The next populated frame supplies the capture inputs.
     pub fn request_probe_bake(&mut self, view: Option<ViewportId>) {
         self.probes.views.entry(view_id(view)).or_default().request = true;
+    }
+    /// Следующий кадр вида запечёт зонды `probes`: пора собирать [`Frame::probe_draws`].
+    pub fn probe_bake_pending(&self, view: Option<ViewportId>, probes: &[ReflectionProbe]) -> bool {
+        let Some(first) = probes.first() else {
+            return false;
+        };
+        self.probes.views.get(&view_id(view)).is_none_or(|state| {
+            state.request || state.probes.first().is_none_or(|p| p.scene != first.scene)
+        })
     }
     pub fn probe_status(&self, view: Option<ViewportId>) -> ProbeStatus {
         self.probes
@@ -147,7 +160,17 @@ impl Renderer {
                 }
             }
         }
-        let set = state.baked.as_ref().map_or(global, |b| b.bindings.set);
+        // GPU закончил кадр этого слота, поэтому его таблицу можно переписать под текущий вид.
+        let set = match &state.baked {
+            Some(baked) => {
+                let bindings = &baked.slots[slot];
+                bindings
+                    .table
+                    .write(&probe_table(&state.probes, frame.origin))?;
+                bindings.set
+            }
+            None => global,
+        };
         self.probes.views.insert(id, state);
         Ok(if frame.debug_view == DebugView::Lit {
             set
@@ -280,47 +303,57 @@ impl Renderer {
                 .image
                 .view,
         );
-        let draws: Vec<_> = frame
-            .draws
-            .iter()
-            .copied()
-            .filter(|draw| {
+        for (index, probe) in probes.iter().enumerate() {
+            // Своя точка отсчёта у каждого зонда: далёкий зонд видит ту же геометрию, что и зонд
+            // рядом с камерой.
+            let origin = probe
+                .center
+                .exact()
+                .map_or(ViewOrigin::Absolute, ViewOrigin::around);
+            let center = probe.center.in_view(origin).unwrap_or_default();
+            let mut draws = capture_draws(frame, probe.key, origin);
+            draws.retain(|draw| {
                 material_for_draw(&self.materials, draw).is_some_and(|m| {
                     capture_draw(draw.is_static, draw.skin.is_some(), m.tree, m.alpha_mode)
                 })
-            })
-            .collect();
-        let (buffer, _) = self.frames[slot].write_instances(
-            &instance,
-            &device,
-            physical,
-            &self.materials,
-            [draws.as_slice()],
-        )?;
-        let instances = InstanceRange { buffer, first: 0 };
-        let decals = capture_decals(frame.decals);
-        let mut capture = Frame {
-            decals: &decals,
-            draws: &draws,
-            view: ViewSettings {
-                anti_aliasing: AntiAliasing::None,
-                ..Default::default()
-            },
-            debug_view: DebugView::Lit,
-            shadow_cascades: &[],
-            local_light_shadows: &[],
-            particles: &[],
-            reflection_probes: &[],
-            overlay: &[],
-            ui: &[],
-            joint_palettes: &[],
-            particle_step: 0.,
-            reset_history: true,
-            ..*frame
-        };
-        for (index, probe) in probes.iter().enumerate() {
+            });
+            let (buffer, _) = self.frames[slot].write_instances(
+                &instance,
+                &device,
+                physical,
+                &self.materials,
+                [draws.as_slice()],
+            )?;
+            let instances = InstanceRange { buffer, first: 0 };
+            let decals = capture_decals(frame.decals, origin);
+            let lights = capture_lights(frame.lights, frame.light_positions, frame.origin, origin);
+            let mut capture = Frame {
+                origin,
+                decals: &decals,
+                draws: &draws,
+                lights: &lights,
+                light_positions: &[],
+                fog_volumes: &[],
+                probe_draws: None,
+                ribbons: RibbonFrame::default(),
+                view: ViewSettings {
+                    anti_aliasing: AntiAliasing::None,
+                    ..Default::default()
+                },
+                debug_view: DebugView::Lit,
+                shadow_cascades: &[],
+                local_light_shadows: &[],
+                particles: &[],
+                reflection_probes: &[],
+                overlay: &[],
+                ui: &[],
+                joint_palettes: &[],
+                particle_step: 0.,
+                reset_history: true,
+                ..*frame
+            };
             for face in 0..6 {
-                capture.camera = face_camera(probe.center, face);
+                capture.camera = face_camera(center, face);
                 self.capture_face(
                     &capture,
                     slot,
@@ -337,14 +370,13 @@ impl Renderer {
         let env = self.environments[frame.environment.map_or(0, |e| e.id.0)]
             .as_ref()
             .ok_or_else(missing)?;
-        let bindings = self.environment_bindings(
-            &env._irradiance_map,
-            &env._prefiltered_map,
-            faces.view,
-            probes,
-        )?;
+        let slots = (0..self.frames.len())
+            .map(|_| {
+                self.environment_bindings(&env._irradiance_map, &env._prefiltered_map, faces.view)
+            })
+            .collect::<Result<_, _>>()?;
         Ok(BakedProbes {
-            bindings,
+            slots,
             _faces: faces,
         })
     }
@@ -389,6 +421,7 @@ impl Renderer {
         let view_projection = multiply_4x4(frame.camera.projection, frame.camera.view);
         let temporal_plan = TemporalState::default().plan(
             temporal_key(EXTENT, EXTENT, AntiAliasing::None, 0),
+            frame.origin,
             view_projection,
             true,
         );
@@ -498,8 +531,75 @@ impl Renderer {
     }
 }
 
-fn capture_decals(decals: &[Decal]) -> Vec<Decal> {
-    decals.iter().copied().filter(|d| d.is_static).collect()
+/// Статические декали в координатах запекания.
+fn capture_decals(decals: &[Decal], origin: ViewOrigin) -> Vec<Decal> {
+    let place = |decal: &Decal| {
+        Some(Decal {
+            model: moved(decal.model, decal.position.in_view(origin)?),
+            ..*decal
+        })
+    };
+    decals
+        .iter()
+        .filter(|decal| decal.is_static)
+        .filter_map(place)
+        .collect()
+}
+
+/// Меши зонда `key` в координатах запекания: собранные для него или меши самого вида.
+fn capture_draws(frame: &Frame<'_>, key: u64, origin: ViewOrigin) -> Vec<DrawCommand> {
+    let place = |draw: &DrawCommand| {
+        Some(DrawCommand {
+            model: placement(draw.position, frame.origin, draw.model, origin)?,
+            previous_model: None,
+            ..*draw
+        })
+    };
+    let Some(probe_draws) = frame.probe_draws else {
+        return frame.draws.iter().filter_map(place).collect();
+    };
+    probe_draws
+        .iter()
+        .filter(|entry| entry.probe == key)
+        .filter_map(|entry| place(&entry.draw))
+        .collect()
+}
+
+/// Матрица меша в координатах запекания; без точной позиции она берётся из вида `from`.
+fn placement(
+    position: Option<WorldPoint>,
+    from: ViewOrigin,
+    model: [[f32; 4]; 4],
+    origin: ViewOrigin,
+) -> Option<[[f32; 4]; 4]> {
+    let [x, y, z, _] = model[3];
+    let position = position.unwrap_or_else(|| WorldPoint::from_view(from, [x, y, z]));
+    Some(moved(model, position.in_view(origin)?))
+}
+
+/// Локальный свет в координатах запекания; `positions` — точные позиции по индексам `lights`.
+fn capture_lights(
+    lights: &[LocalLight],
+    positions: &[WorldPoint],
+    from: ViewOrigin,
+    origin: ViewOrigin,
+) -> Vec<LocalLight> {
+    let place = |(index, light): (usize, &LocalLight)| {
+        let mut light = *light;
+        let (LocalLight::Point { position, .. } | LocalLight::Spot { position, .. }) = &mut light;
+        let exact = positions
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| WorldPoint::from_view(from, *position));
+        *position = exact.in_view(origin)?;
+        Some(light)
+    };
+    lights.iter().enumerate().filter_map(place).collect()
+}
+
+fn moved(mut model: [[f32; 4]; 4], position: [f32; 3]) -> [[f32; 4]; 4] {
+    model[3][..3].copy_from_slice(&position);
+    model
 }
 
 fn capture_draw(is_static: bool, skin: bool, tree: bool, alpha: AlphaMode) -> bool {
@@ -720,11 +820,41 @@ fn copy_filtered(
 mod tests {
     use super::*;
 
+    /// Зонд за 10 000 км собирает меши и свет вокруг себя, а не вокруг камеры.
+    #[test]
+    fn capture_places_inputs_around_the_probe_and_drops_unplaceable_ones() {
+        let far = WorldPoint::from_meters([1e7, 0.0, 0.0]);
+        let origin = ViewOrigin::around(far.exact().unwrap());
+        let center = far.in_view(origin).unwrap();
+        let near = far.translated([0.01, 0.0, 0.0]);
+        let lost = WorldPoint::from_meters([1e20, 0.0, 0.0]);
+        let lights = [LocalLight::Point {
+            position: [0.0; 3],
+            color_intensity: [1.0; 3],
+            range: 5.0,
+        }; 2];
+        let lights = capture_lights(&lights, &[far, lost], ViewOrigin::Absolute, origin);
+        let [LocalLight::Point { position, .. }] = lights[..] else {
+            panic!("в запекании должен остаться один источник");
+        };
+        assert_eq!(position, center);
+
+        let view = ViewOrigin::around(far.translated([4096.0, 0.0, 0.0]).exact().unwrap());
+        let placed = |position: WorldPoint| {
+            placement(Some(position), view, IDENTITY_MATRIX, origin).map(|model| model[3][0])
+        };
+        assert!((placed(near).unwrap() - center[0] - 0.01).abs() < 1e-4);
+        assert_eq!(placed(lost), None);
+        // Без точной позиции берутся координаты вида камеры.
+        let seen = placement(None, view, IDENTITY_MATRIX, origin).unwrap();
+        assert_eq!(seen[3][0], 4096.0);
+    }
+
     fn probe(key: u64) -> ReflectionProbe {
         ReflectionProbe {
             scene: 1,
             key,
-            center: [2., 3., 4.],
+            center: WorldPoint::from_meters([2., 3., 4.]),
             axes: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             half_extents: [2.; 3],
             sphere: key == 1,
@@ -761,6 +891,7 @@ mod tests {
     fn static_decals_keep_input_order_across_capture_faces() {
         let d = Decal {
             model: IDENTITY_MATRIX,
+            position: WorldPoint::default(),
             size: [1.; 3],
             base_color: [1.; 3],
             texture: None,
@@ -770,11 +901,15 @@ mod tests {
         };
         let mut offscreen = d;
         offscreen.model[3][0] = 500.;
+        offscreen.position = WorldPoint::from_meters([500., 0., 0.]);
         let moving = Decal {
             is_static: false,
             ..d
         };
-        assert_eq!(capture_decals(&[offscreen, moving, d]), [offscreen, d]);
+        assert_eq!(
+            capture_decals(&[offscreen, moving, d], ViewOrigin::Absolute),
+            [offscreen, d]
+        );
     }
 
     #[test]
@@ -797,7 +932,7 @@ mod tests {
         let probes: Vec<_> = (1..=11).rev().map(probe).collect();
         let slots = selected(&probes);
         assert_eq!(slots, (1..=8).map(probe).collect::<Vec<_>>());
-        let packed = probe_table(&slots);
+        let packed = probe_table(&slots, ViewOrigin::Absolute);
         let words: Vec<_> = packed
             .as_chunks::<4>()
             .0
@@ -810,7 +945,11 @@ mod tests {
         assert_eq!(&words[4..8], &[2., 3., 4., 0.5]);
         assert_eq!(words[11], -2.);
         assert_eq!(words[27], 2.);
-        assert!(probe_table(&[]).iter().all(|byte| *byte == 0));
+        assert!(
+            probe_table(&[], ViewOrigin::Absolute)
+                .iter()
+                .all(|byte| *byte == 0)
+        );
     }
 
     #[test]
@@ -824,7 +963,8 @@ mod tests {
         other.scene = 2;
         assert!(!state.compatible(&[other], None));
         let mut moved = probe(1);
-        moved.center[0] += 1.;
+        // Сдвиг на 1 см на 10 000 км от нуля меняет зонд, хотя f32 его не различает.
+        moved.center = moved.center.translated([0.01, 0., 0.]);
         assert!(!state.compatible(&[moved], None));
         assert!(!state.compatible(&[], None));
         let mut cache = ProbeCache::default();

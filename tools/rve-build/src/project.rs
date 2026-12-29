@@ -28,7 +28,7 @@ use engine_scene::{
 };
 use engine_scene::{
     ParamSchema, ParamValue, PrefabTemplate, SceneAsset, SceneDocument, SceneError, SceneObject,
-    ShaderAsset, ShaderPropertyDefault, expand,
+    SceneWarning, ShaderAsset, ShaderPropertyDefault, expand,
 };
 use engine_script::{ScriptInterruptHandle, ScriptLibrary, lite_properties};
 use engine_terrain::{Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainFarSource};
@@ -63,6 +63,8 @@ pub(crate) struct ProjectBuild {
     /// Keeps generated terrain far data alive until `build_project_archives` has consumed it.
     pub(crate) _terrain_far_temp: Option<Arc<TempDir>>,
     pub(crate) model_preparation_mode: ModelPreparationMode,
+    /// Предупреждения о точности позиций сцен и префабов, по одному на файл.
+    pub(crate) precision_warnings: Vec<String>,
 }
 
 /// Heavy-скрипт объекта сцены или префаба.
@@ -342,14 +344,21 @@ fn prepare_project_with_trace(
     model_mode: ModelPreparationMode,
     acoustic_mode: AcousticPreparationMode,
 ) -> Result<ProjectBuild, BuildError> {
-    prepare_project_with_backend(
+    let project = prepare_project_with_backend(
         project_dir,
         trace,
         model_mode,
         acoustic_mode,
         Arc::new(SteamAudioBakeBackend),
         None,
-    )
+    )?;
+    // Direct готовит только скрипты или запуск player, который предупредит при загрузке сцены.
+    if model_mode != ModelPreparationMode::Direct {
+        for warning in &project.precision_warnings {
+            eprintln!("предупреждение: {warning}");
+        }
+    }
+    Ok(project)
 }
 
 #[cfg(test)]
@@ -502,6 +511,7 @@ fn prepare_with_resources(
     let mut base_paths = BTreeSet::<VirtualPath>::new();
     let mut lite_schemas = BTreeMap::new();
     let mut skipped_character_assets = BTreeSet::new();
+    let mut precision_warnings = Vec::new();
 
     for scene in settings.scenes.iter().filter(|scene| scene.enabled) {
         let path = VirtualPath::parse(&scene.path)
@@ -542,6 +552,10 @@ fn prepare_with_resources(
         let document = expansion.document;
         let mut models = CharacterModels::default();
         let has_auto = document.assets.iter().any(|asset| asset.auto_character);
+        add_precision_warning(
+            &mut precision_warnings,
+            document.precision_warning().as_ref(),
+        );
         preparers
             .lit
             .objects(&path, &document.objects, &document.assets);
@@ -655,6 +669,7 @@ fn prepare_with_resources(
             &handle,
             &mut lite_schemas,
             &mut heavy_scripts,
+            &mut precision_warnings,
             &owner,
             trace.as_deref_mut(),
         )?);
@@ -729,6 +744,7 @@ fn prepare_with_resources(
             &owner,
             trace.as_deref_mut(),
         )?;
+        add_precision_warning(&mut precision_warnings, template.precision_warning());
         preparers
             .lit
             .objects(&path, template.objects(), template.assets());
@@ -906,7 +922,17 @@ fn prepare_with_resources(
         _prepared_audio_temp: prepared_audio_temp,
         _terrain_far_temp: preparers.terrain_far.temp_dir.map(Arc::new),
         model_preparation_mode: model_mode,
+        precision_warnings,
     })
+}
+
+/// Один префаб могут объявить несколько сцен, поэтому повторы отбрасываются.
+fn add_precision_warning(warnings: &mut Vec<String>, warning: Option<&SceneWarning>) {
+    if let Some(warning) = warning.map(ToString::to_string)
+        && !warnings.contains(&warning)
+    {
+        warnings.push(warning);
+    }
 }
 
 /// `.rveprefab` из `[[assets]]` сцены, которого нет среди её экземпляров. Раскрытый документ
@@ -922,6 +948,7 @@ fn unused_prefab_assets(
     handle: &ResourceHandle,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
+    precision_warnings: &mut Vec<String>,
     owner: &Owner,
     mut trace: Option<&mut BuildTrace>,
 ) -> Result<Vec<SceneAsset>, BuildError> {
@@ -937,6 +964,7 @@ fn unused_prefab_assets(
             trace.as_deref_mut(),
         )?;
         if template.check_spawnable().is_ok() {
+            add_precision_warning(precision_warnings, template.precision_warning());
             lit.objects(scene, template.objects(), template.assets());
             if template.assets().iter().any(|asset| asset.auto_character) {
                 models.collect(template.objects(), schemas, library);

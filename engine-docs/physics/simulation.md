@@ -246,6 +246,12 @@ Nonuniform scaling uses the largest absolute axis for a sphere and the larger ab
 
 A prefab collider override replaces the whole component. Include the material again if it should survive the override. For a hollow or concave environment use a static triangle mesh. A convex hull fills recesses.
 
+## Large worlds
+
+Bodies, joints, characters, contacts and queries keep centimetres up to 10,000 km from the origin. Place objects there with [precise positions](../scenes/scene-files.md#precise-positions). Several distant areas can be simulated at once, independently of the camera. Script functions still take and return 32-bit coordinates, about 1 metre apart at that distance: use relative calls such as character movement, velocities and impulses there.
+
+A dynamic body that leaves the supported coordinate range, about 2.2 × 10¹² metres from the origin, is switched off together with its joints and a warning is written once. Its object stays at the last valid position. Moving the object back creates the body again at rest. Joints broken earlier stay broken.
+
 ## See also
 
 [Movement, queries and contacts](scripting.md)

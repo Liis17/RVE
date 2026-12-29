@@ -364,6 +364,61 @@ half_extents=[2.0,0.1,2.0]
 }
 
 #[test]
+fn far_player_crosses_a_sector_with_the_same_motion_height_and_camera_clearance() {
+    let simulate = |base: engine_scene::WorldPosition| {
+        let mut world = scene(&format!(
+            r#"{PLAYER}
+[[objects]]
+id="wall"
+[objects.transform]
+position=[0.0,1.0,1.5]
+[objects.collider]
+half_extents=[2.0,1.0,0.1]
+"#
+        ));
+        let player = world.handle("player").unwrap();
+        let eye = world.active_camera();
+        for id in ["player", "floor", "wall"] {
+            let h = world.handle(id).unwrap();
+            let delta = world.local_transform(h).unwrap().position.as_dvec3();
+            world
+                .set_exact_local_position(h, base.translated(delta.to_array()).unwrap())
+                .unwrap();
+        }
+        world.recalculate_world_matrices();
+        let mut host = ScriptHost::load(&world, "level", &BTreeMap::new(), None).unwrap();
+        attach(&mut host, &world);
+        let mut samples = Vec::new();
+        for keys in [&[][..], &[Key::V], &[Key::C, Key::W], &[Key::W]] {
+            host.set_input(input(keys));
+            for _ in 0..12 {
+                step(&mut host, &mut world, 1.0 / 60.0);
+                let p = world.exact_world_position(player).unwrap();
+                samples.push((
+                    DVec3::from_array(p.relative_to(base)),
+                    DVec3::from_array(world.exact_world_position(eye).unwrap().relative_to(p)),
+                ));
+            }
+        }
+        assert!(host.drain_events().is_empty());
+        samples
+    };
+    let near = simulate(engine_scene::WorldPosition::from_meters([0.; 3]).unwrap());
+    let far =
+        simulate(engine_scene::WorldPosition::from_parts([100_000; 3], [0., 0., -511.95]).unwrap());
+    assert!((0.9..1.2).contains(&far[12].1.z));
+    let (end, _) = far.last().unwrap();
+    assert!(end.z < -0.1 && (end.y - 0.69).abs() < 0.01, "{end:?}");
+    for ((p, camera), (far_p, far_camera)) in near.into_iter().zip(far) {
+        assert!(p.distance(far_p) < 0.001, "{p:?} vs {far_p:?}");
+        assert!(
+            camera.distance(far_camera) < 0.001,
+            "{camera:?} vs {far_camera:?}"
+        );
+    }
+}
+
+#[test]
 fn native_sweep_pushes_each_dynamic_body_once() {
     let (mut host, mut world, _) = setup(
         r#"

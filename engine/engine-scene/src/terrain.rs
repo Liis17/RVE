@@ -2,6 +2,7 @@
 
 use crate::document::{option_virtual_path_serde, virtual_path_serde};
 use crate::{ObjectHandle, PhysicsMaterialSettings};
+use engine_core::position::WorldPoint;
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +44,10 @@ pub struct TerrainInstance {
     pub object: ObjectHandle,
     pub layer: u8,
     pub path: VirtualPath,
+    /// Origin in the coordinates of the frame.
     pub origin: [f32; 3],
+    /// Exact world origin.
+    pub position: WorldPoint,
     pub casts_shadow: bool,
 }
 

@@ -21,15 +21,16 @@ use crate::types::{
 };
 use crate::ui::{UiJournal, UiScriptState};
 use engine_physics::{
-    BodyDesc, BodyHandle, BodyKind, CharacterHit, CharacterMoveResult, ColliderDesc,
-    PhysicsCommand, Pose, PrimitiveShape, QueryFilter, QueryHit, QueryOverrides, Ray, Shape,
-    character_controller_scaled, object_world_transform, primitive_collider_shape,
+    BodyDesc, BodyHandle, BodyKind, CharacterHit, CharacterMoveResult, ColliderDesc, ExactPose,
+    ExactPosition, ExactRay, GeometryError, PhysicsCommand, PrimitiveShape, QueryFilter, QueryHit,
+    QueryOverrides, Ray, Shape, character_controller_scaled, object_world_transform,
+    primitive_collider_shape,
 };
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
     AnimationMatch, AnimationRequest, AudioRequest, AudioSourceComponent, CameraSettings,
     CharacterControllerComponent, ColliderComponent, ColliderShape, ComponentKind,
-    DirectionalLightComponent, JointComponent, LAYER_COUNT, LocalTransform, LodMode,
+    DirectionalLightComponent, JointComponent, LAYER_COUNT, LocalPose, LocalTransform, LodMode,
     MAX_MESSAGE_DEPTH, MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS,
     MAX_SPLINE_POINTS, NetMode, NetRequest, NetTarget, ObjectEdit, ObjectHandle, ParamValue,
     PeerId, PointLightComponent, PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent,
@@ -351,6 +352,19 @@ pub(crate) enum SplineParameter {
     Distance(f32),
 }
 
+pub(crate) fn query_ray(
+    origin: ExactPosition,
+    direction: Vec3,
+    max_distance: f32,
+) -> Result<ExactRay, GeometryError> {
+    let ray = Ray::new(Vec3::ZERO, direction, max_distance)?;
+    Ok(ExactRay {
+        origin,
+        direction: ray.direction,
+        max_distance,
+    })
+}
+
 /// Scratch state reused for each Lua or ABI lifecycle call.
 ///
 /// `world` is read during a callback and only borrowed mutably again after it returns. Lua keeps
@@ -358,10 +372,12 @@ pub(crate) enum SplineParameter {
 /// this transaction is committed or discarded.
 pub(crate) struct ScriptTransaction {
     world: *const World,
+    pub(crate) contact_point64: Option<[f64; 3]>,
     pub(crate) self_object: Option<ObjectHandle>,
     writable: bool,
     source: String,
-    pending_transforms: HashMap<ObjectHandle, LocalTransform>,
+    /// Отложенные позы. Неизменённая ось сохраняет точную позицию предыдущей записи этого вызова.
+    pending_transforms: HashMap<ObjectHandle, LocalPose>,
     pending_camera_settings: HashMap<ObjectHandle, CameraSettings>,
     pending_post_process: HashMap<ObjectHandle, PostProcessSettings>,
     /// Состояние экранных шейдеров камер по (объект, слот); применяется на commit.
@@ -380,6 +396,7 @@ pub(crate) struct ScriptTransaction {
     physics: Rc<RefCell<PhysicsScriptState>>,
     physics_phase_dt: Option<f32>,
     physics_fixed_dt: Option<f32>,
+    pending_terrain: std::collections::HashMap<BodyHandle, (engine_physics::WorldBounds, u32)>,
     pending_physics_commands: Vec<PhysicsCommand>,
     pending_grounded: HashMap<ObjectHandle, bool>,
     pending_collider_enabled: HashMap<BodyHandle, bool>,
@@ -848,6 +865,7 @@ impl Default for ScriptTransaction {
     fn default() -> Self {
         Self {
             world: std::ptr::null(),
+            contact_point64: None,
             self_object: None,
             writable: false,
             source: String::new(),
@@ -869,6 +887,7 @@ impl Default for ScriptTransaction {
             physics: Rc::new(RefCell::new(PhysicsScriptState::default())),
             physics_phase_dt: None,
             physics_fixed_dt: None,
+            pending_terrain: Default::default(),
             pending_physics_commands: Vec::new(),
             pending_grounded: HashMap::new(),
             pending_collider_enabled: HashMap::new(),
@@ -1161,6 +1180,7 @@ impl ScriptTransaction {
 
     pub(crate) fn begin(&mut self, init: ScriptTransactionInit<'_>) {
         self.world = init.world;
+        self.contact_point64 = None;
         self.self_object = init.self_object;
         self.writable = init.writable;
         self.action_frame = Some(init.actions);
@@ -1176,6 +1196,7 @@ impl ScriptTransaction {
         self.pending_active_camera = None;
         self.pending_messages.clear();
         self.pending_warnings.clear();
+        self.pending_terrain.clear();
         self.pending_physics_commands.clear();
         self.pending_grounded.clear();
         self.pending_collider_enabled.clear();
@@ -1306,7 +1327,7 @@ impl ScriptTransaction {
             }
             if params
                 .position
-                .is_some_and(|position| !position.iter().all(|axis| axis.is_finite()))
+                .is_some_and(|position| !position.is_finite())
             {
                 return Err("clip position must be finite".to_owned());
             }
@@ -1659,7 +1680,7 @@ impl ScriptTransaction {
 
     pub(crate) fn physics_raycast(
         &self,
-        ray: Ray,
+        ray: ExactRay,
         include_triggers: bool,
         ignore: Option<ObjectHandle>,
     ) -> Result<Option<QueryHit>, String> {
@@ -1689,7 +1710,7 @@ impl ScriptTransaction {
         overrides = merge_enabled_overrides(overrides);
         snapshot
             .raycast_with_enabled_overrides(
-                &ray,
+                ray,
                 QueryFilter {
                     ignore: self_controller,
                     include_triggers,
@@ -1818,13 +1839,16 @@ impl ScriptTransaction {
         controller: engine_physics::CharacterController,
         displacement: Vec3,
     ) -> Result<CharacterMoveResult, String> {
-        let mut transform = self
-            .local_transform(object)
+        let local = self
+            .pending_pose(object)
             .ok_or_else(|| "character object no longer exists".to_owned())?;
-        let rotation = Vec3::from_array(transform.rotation) * (std::f32::consts::PI / 180.0);
+        let rotation = local.transform().rotation_deg * (std::f32::consts::PI / 180.0);
         let rotation = Quat::from_euler(EulerRot::YXZ, rotation.y, rotation.x, rotation.z);
-        let pose = Pose::new(Vec3::from_array(transform.position), rotation)
-            .map_err(|error| error.to_string())?;
+        let position = local
+            .position()
+            .exact()
+            .ok_or_else(|| GeometryError::OutsideWorld.to_string())?;
+        let pose = ExactPose::new(position, rotation).map_err(|error| error.to_string())?;
         let (snapshot, mut overrides) = {
             let physics = self.physics.borrow();
             let snapshot = physics.shared_snapshot()?;
@@ -1847,9 +1871,22 @@ impl ScriptTransaction {
                 &overrides,
             )
             .map_err(|error| error.to_string())?;
-        transform.position = (Vec3::from_array(transform.position) + result.translation).to_array();
-        if !self.set_local_transform(object, transform) {
+        // Точная позиция меняется только на пройденный путь: привычные `f32` далеко округляются.
+        let position = position
+            .translated(result.translation.as_dvec3().to_array())
+            .ok_or_else(|| GeometryError::OutsideWorld.to_string())?;
+        if !self.stage_pose(object, local.with_position(position.into())) {
             return Err("could not stage character transform".to_owned());
+        }
+        let reach = controller
+            .terrain_reach(pose.position, displacement)
+            .map_err(|e| e.to_string())?;
+        let mask = snapshot.collision_layer_mask(body);
+        if snapshot.pending_regions().overlaps_layers(reach, mask) {
+            self.pending_terrain
+                .entry(body)
+                .and_modify(|v| v.0 = v.0.union(reach))
+                .or_insert((reach, mask));
         }
         self.pending_grounded.insert(object, result.grounded);
         if result.degraded && self.physics.borrow_mut().first_degraded_move(object) {
@@ -2439,7 +2476,7 @@ impl ScriptTransaction {
     pub(crate) fn overlap_shape(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: ExactPose,
         filter: &ScriptQueryFilter,
     ) -> Result<Vec<ObjectHandle>, String> {
         let (snapshot, query, excluded, overrides) = self.query_parts(filter)?;
@@ -2463,13 +2500,13 @@ impl ScriptTransaction {
     /// Все первые попадания луча по коллайдерам, по возрастанию расстояния.
     pub(crate) fn raycast_all(
         &self,
-        ray: Ray,
+        ray: ExactRay,
         filter: &ScriptQueryFilter,
     ) -> Result<Vec<QueryHit>, String> {
         let (snapshot, query, excluded, overrides) = self.query_parts(filter)?;
         snapshot
             .raycast_all(
-                &ray,
+                ray,
                 query,
                 QueryOverrides {
                     excluded: &excluded,
@@ -2482,7 +2519,7 @@ impl ScriptTransaction {
     pub(crate) fn shape_cast(
         &self,
         shape: &Shape,
-        pose: Pose,
+        pose: ExactPose,
         displacement: Vec3,
         skin: f32,
         filter: &ScriptQueryFilter,
@@ -2694,6 +2731,25 @@ impl ScriptTransaction {
 
     /// Ставит изменение мира в очередь. Цель должна быть живым объектом; состав правок
     /// проверяет коммит на копии мира, поэтому отказ отбрасывает весь вызов.
+    pub(crate) fn stage_world_position(&mut self, object: ObjectHandle, position: Vec3) -> bool {
+        let Some(world) = self.world() else {
+            return false;
+        };
+        let edit = match (
+            world.world_position(object),
+            world.current_exact_world_position(object),
+        ) {
+            (Some(shown), Some(exact)) => ObjectEdit::SetScriptWorldPosition {
+                object,
+                position,
+                shown,
+                exact,
+            },
+            _ => ObjectEdit::SetWorldPosition { object, position },
+        };
+        self.stage_edit(edit)
+    }
+
     pub(crate) fn stage_edit(&mut self, edit: ObjectEdit) -> bool {
         let target = match &edit {
             ObjectEdit::SetActive { object, .. }
@@ -2701,12 +2757,16 @@ impl ScriptTransaction {
             | ObjectEdit::SetTag { object, .. }
             | ObjectEdit::SetLayer { object, .. }
             | ObjectEdit::SetParent { object, .. }
+            | ObjectEdit::SetExactWorldPosition { object, .. }
+            | ObjectEdit::SetScriptWorldPosition { object, .. }
             | ObjectEdit::SetWorldPosition { object, .. }
             | ObjectEdit::SetWorldRotation { object, .. } => *object,
         };
         let moves = matches!(
             &edit,
             ObjectEdit::SetParent { .. }
+                | ObjectEdit::SetExactWorldPosition { .. }
+                | ObjectEdit::SetScriptWorldPosition { .. }
                 | ObjectEdit::SetWorldPosition { .. }
                 | ObjectEdit::SetWorldRotation { .. }
         );
@@ -2811,7 +2871,13 @@ impl ScriptTransaction {
                         return Err("script edited an unknown object".to_owned());
                     }
                 }
-                ObjectEdit::SetWorldPosition { object, position } => world
+                ObjectEdit::SetExactWorldPosition { object, position } => world
+                    .check_exact_world_position(*object, *position)
+                    .map_err(|error| error.to_string())?,
+                ObjectEdit::SetScriptWorldPosition {
+                    object, position, ..
+                }
+                | ObjectEdit::SetWorldPosition { object, position } => world
                     .check_world_position(*object, *position)
                     .map_err(|error| error.to_string())?,
                 ObjectEdit::SetWorldRotation {
@@ -2838,7 +2904,9 @@ impl ScriptTransaction {
             .pending_edits
             .iter()
             .filter_map(|edit| match edit {
-                ObjectEdit::SetWorldPosition { object, .. }
+                ObjectEdit::SetExactWorldPosition { object, .. }
+                | ObjectEdit::SetScriptWorldPosition { object, .. }
+                | ObjectEdit::SetWorldPosition { object, .. }
                 | ObjectEdit::SetWorldRotation { object, .. } => Some(*object),
                 _ => None,
             })
@@ -2858,9 +2926,9 @@ impl ScriptTransaction {
     /// Записывает заявки вызова в мир в порядке коммита: трансформы, камеры, активная камера,
     /// правки мира. Заявки не очищаются; очистку делает коммит после успешной записи.
     fn apply_world_writes(&self, world: &mut World) -> Result<(), String> {
-        for (handle, transform) in &self.pending_transforms {
+        for (handle, pose) in &self.pending_transforms {
             world
-                .set_local_transform(*handle, *transform)
+                .set_local_pose(*handle, *pose)
                 .map_err(|error| error.to_string())?;
         }
         for (handle, settings) in &self.pending_camera_settings {
@@ -3421,13 +3489,13 @@ impl ScriptTransaction {
             .flatten();
         Ok(crate::terrain::TerrainQuery {
             snapshot,
-            origin: object.transform.position.to_array(),
+            origin: object.exact_position.to_meters(),
             x,
             z,
         })
     }
 
-    pub(crate) fn navigation(&self) -> Option<Arc<engine_nav::NavGraph>> {
+    pub(crate) fn navigation(&self) -> Option<crate::navigation::Navigation> {
         self.scene_state.borrow().navigation.clone()
     }
 
@@ -3551,11 +3619,39 @@ impl ScriptTransaction {
     }
 
     pub(crate) fn local_transform(&self, handle: ObjectHandle) -> Option<ScriptTransform> {
+        self.pending_pose(handle)
+            .map(|pose| script_transform(pose.transform()))
+    }
+
+    /// Поза с учётом уже отложенных записей этого вызова.
+    pub(crate) fn position64(&self, handle: ObjectHandle, world: bool) -> Option<[f64; 3]> {
+        let point = if world {
+            self.world()?.current_exact_world_position(handle)?
+        } else {
+            self.pending_pose(handle)?.position().exact()?
+        };
+        Some(point.to_meters())
+    }
+
+    pub(crate) fn set_position64(
+        &mut self,
+        object: ObjectHandle,
+        position: engine_scene::WorldPosition,
+        world: bool,
+    ) -> bool {
+        if world {
+            self.stage_edit(ObjectEdit::SetExactWorldPosition { object, position })
+        } else {
+            self.pending_pose(object)
+                .is_some_and(|pose| self.stage_pose(object, pose.with_position(position.into())))
+        }
+    }
+
+    fn pending_pose(&self, handle: ObjectHandle) -> Option<LocalPose> {
         self.pending_transforms
             .get(&handle)
             .copied()
-            .or_else(|| self.world()?.local_transform(handle).copied())
-            .map(script_transform)
+            .or_else(|| self.world()?.local_pose(handle))
     }
 
     pub(crate) fn set_local_transform(
@@ -3563,12 +3659,18 @@ impl ScriptTransaction {
         handle: ObjectHandle,
         transform: ScriptTransform,
     ) -> bool {
+        let Some(pose) = self.pending_pose(handle) else {
+            return false;
+        };
+        self.stage_pose(handle, pose.with_transform(local_transform(transform)))
+    }
+
+    fn stage_pose(&mut self, handle: ObjectHandle, pose: LocalPose) -> bool {
         // Статический объект не двигается: отказ здесь не срывает остальные заявки вызова.
         if !self.writable || self.world().and_then(|world| world.is_static(handle)) != Some(false) {
             return false;
         }
-        self.pending_transforms
-            .insert(handle, local_transform(transform));
+        self.pending_transforms.insert(handle, pose);
         true
     }
 
@@ -3867,7 +3969,8 @@ impl ScriptTransaction {
         rumble: &mut Vec<GamepadRequest>,
         particle_commands: &mut Vec<ParticleCommand>,
     ) -> Result<Vec<ActionMutation>, String> {
-        let transforms_are_finite = self.pending_transforms.values().all(|transform| {
+        let transforms_are_finite = self.pending_transforms.values().all(|pose| {
+            let transform = pose.transform();
             transform
                 .position
                 .to_array()
@@ -4048,6 +4151,14 @@ impl ScriptTransaction {
         self.physics
             .borrow_mut()
             .apply_binding_updates(std::mem::take(&mut self.pending_bindings));
+        for (body, (reach, mask)) in self.pending_terrain.drain() {
+            self.physics
+                .borrow_mut()
+                .terrain_requests
+                .entry(body)
+                .and_modify(|v| v.0 = v.0.union(reach))
+                .or_insert((reach, mask));
+        }
         self.physics.borrow_mut().commit(
             physics_commands,
             std::mem::take(&mut self.pending_grounded),
@@ -4142,6 +4253,7 @@ impl ScriptTransaction {
         self.characters.queue.append(&mut self.pending_characters);
         net.append(&mut self.pending_net);
         rumble.append(&mut self.pending_rumble);
+        self.contact_point64 = None;
         self.world = std::ptr::null();
         self.action_frame = None;
         Ok(std::mem::take(&mut self.pending_action_mutations))
@@ -4268,6 +4380,7 @@ impl ScriptTransaction {
         self.pending_active_camera = None;
         self.pending_messages.clear();
         self.pending_warnings.clear();
+        self.pending_terrain.clear();
         self.pending_physics_commands.clear();
         self.pending_grounded.clear();
         self.pending_collider_enabled.clear();
@@ -4289,6 +4402,7 @@ impl ScriptTransaction {
         self.pending_animation.clear();
         self.pending_characters.clear();
         self.pending_net.clear();
+        self.contact_point64 = None;
         self.world = std::ptr::null();
         self.action_frame = None;
     }
@@ -4334,10 +4448,10 @@ fn physics_command_is_finite(command: PhysicsCommand) -> bool {
     match command {
         PhysicsCommand::SetVelocity { velocity, .. } => velocity.is_finite(),
         PhysicsCommand::AddImpulse { impulse, point, .. } => {
-            impulse.is_finite() && point.is_none_or(Vec3::is_finite)
+            impulse.is_finite() && point.is_none_or(ExactPosition::is_finite)
         }
         PhysicsCommand::AddForce { force, point, .. } => {
-            force.is_finite() && point.is_none_or(Vec3::is_finite)
+            force.is_finite() && point.is_none_or(ExactPosition::is_finite)
         }
         PhysicsCommand::Teleport { pose, .. } | PhysicsCommand::KinematicTarget { pose, .. } => {
             pose.position.is_finite() && pose.rotation.is_finite()
@@ -4930,6 +5044,36 @@ impl ScriptTransaction {
             SplineParameter::T(t) => spline.sample(matrix, t),
             SplineParameter::Distance(distance) => spline.sample_distance(matrix, distance),
         })
+    }
+
+    pub(crate) fn sample_spline64(
+        &self,
+        handle: ObjectHandle,
+        parameter: SplineParameter,
+    ) -> Result<Option<engine_scene::SplineSample64>, String> {
+        let Some(spline) = self.spline(handle) else {
+            return Ok(None);
+        };
+        let Some((origin, basis)) = self
+            .world()
+            .and_then(|world| world.current_exact_frame(handle))
+        else {
+            return Ok(None);
+        };
+        let matrix = glam::DMat4::from_mat3(basis);
+        let sample = match parameter {
+            SplineParameter::T(t) => spline.sample64(matrix, t),
+            SplineParameter::Distance(distance) => spline.sample_distance64(matrix, distance),
+        }
+        .map_err(|error| error.to_string())?;
+        sample
+            .map(|mut sample| {
+                sample.position += glam::DVec3::from_array(origin.to_meters());
+                engine_scene::WorldPosition::from_meters(sample.position.to_array())
+                    .ok_or_else(|| SplineError::NonFiniteResult.to_string())?;
+                Ok(sample)
+            })
+            .transpose()
     }
 
     fn query_spline<T>(

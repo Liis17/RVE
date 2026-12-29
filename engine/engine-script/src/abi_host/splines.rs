@@ -214,6 +214,43 @@ pub(super) unsafe extern "C" fn host_spline_sample(
     })
 }
 
+pub(super) unsafe extern "C" fn host_spline_sample64(
+    ctx: *mut c_void,
+    object: u64,
+    mode: u32,
+    value: f32,
+    out: *mut rve_sdk::abi::RveSplineSample64,
+) -> u32 {
+    guarded(ctx, RVE_SPLINE_REJECTED, |context| {
+        if out.is_null() {
+            return reject(context, "spline_sample received a null output pointer");
+        }
+        let Some(object) = live_object(context, object, "spline_sample") else {
+            return RVE_SPLINE_REJECTED;
+        };
+        let parameter = match mode {
+            RVE_SPLINE_BY_T => SplineParameter::T(value),
+            RVE_SPLINE_BY_DISTANCE => SplineParameter::Distance(value),
+            _ => return reject(context, "spline sample mode is unknown"),
+        };
+        match context.transaction.sample_spline64(object, parameter) {
+            Ok(Some(sample)) => {
+                let sample = rve_sdk::abi::RveSplineSample64 {
+                    position: sample.position.to_array(),
+                    tangent: sample.tangent.to_array(),
+                    t: sample.t,
+                    distance: sample.distance,
+                };
+                // SAFETY: out was checked non-null and is writable for this synchronous callback.
+                unsafe { *out = sample };
+                RVE_SPLINE_OK
+            }
+            Ok(None) => RVE_SPLINE_EMPTY,
+            Err(message) => reject(context, &message),
+        }
+    })
+}
+
 fn point_from_abi(point: RveSplinePoint) -> SplinePoint {
     SplinePoint {
         position: point.position,

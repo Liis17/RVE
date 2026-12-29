@@ -2,63 +2,138 @@
 
 use std::sync::Arc;
 
-use crate::Aabb;
+use crate::WorldBounds;
 
 /// Неизменяемый набор областей «чанк есть в мире, но его тела ещё нет». Область — прямоугольник XZ
 /// чанка с наименьшей и наибольшей высотой его поверхности.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingRegions(Arc<PendingRegionIndex>);
+use engine_terrain::ChunkCoord;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct PendingRegionIndex {
-    /// По возрастанию `min.x`.
-    regions: Vec<Aabb>,
-    max_width: f32,
+    fixed: Vec<WorldBounds>,
+    streams: Vec<PendingGrid>,
+    all: OnceLock<Vec<WorldBounds>>,
+}
+impl PartialEq for PendingRegionIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.fixed == other.fixed && self.streams == other.streams
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct PendingGrid {
+    pub coverage: Arc<[(ChunkCoord, WorldBounds)]>,
+    pub origin: crate::ExactPosition,
+    pub layer: u32,
+    pub installed: BTreeSet<ChunkCoord>,
+    pub ranges: Arc<BTreeMap<ChunkCoord, [f64; 2]>>,
+}
+impl PendingGrid {
+    fn bounds(&self, c: ChunkCoord, mut rect: WorldBounds) -> Option<WorldBounds> {
+        if self.installed.contains(&c) {
+            return None;
+        }
+        if let Some([low, high]) = self.ranges.get(&c) {
+            rect.min.y = *low;
+            rect.max.y = *high;
+        }
+        Some(rect.translated(self.origin))
+    }
+    fn overlaps(&self, b: WorldBounds) -> bool {
+        // Compare in world space, with exactly the same outward rounding as regions().
+        let cells = &self.coverage;
+        let mut i = cells.partition_point(|(_, r)| r.translated(self.origin).max.x < b.min.x);
+        while let Some(&(c, r)) = cells.get(i) {
+            if r.translated(self.origin).min.x > b.max.x {
+                break;
+            }
+            let column = &cells[i..];
+            let column = &column[..column.partition_point(|(p, _)| p.x == c.x)];
+            let start = column.partition_point(|(_, r)| r.translated(self.origin).max.z < b.min.z);
+            if column[start..]
+                .iter()
+                .take_while(|(_, r)| r.translated(self.origin).min.z <= b.max.z)
+                .any(|&(p, r)| self.bounds(p, r).is_some_and(|r| r.overlaps(b)))
+            {
+                return true;
+            }
+            i += column.len();
+        }
+        false
+    }
 }
 
 impl PendingRegions {
-    pub fn new(mut regions: Vec<Aabb>) -> Self {
-        regions.sort_unstable_by(|a, b| {
-            (a.min.x.total_cmp(&b.min.x)).then_with(|| a.min.z.total_cmp(&b.min.z))
-        });
-        let max_width = regions
-            .iter()
-            .map(|region| region.max.x - region.min.x)
-            .fold(0.0, f32::max);
-        Self(Arc::new(PendingRegionIndex { regions, max_width }))
+    pub fn new(mut regions: Vec<WorldBounds>) -> Self {
+        sort(&mut regions);
+        Self(Arc::new(PendingRegionIndex {
+            fixed: regions,
+            ..Default::default()
+        }))
     }
-
-    pub fn regions(&self) -> &[Aabb] {
-        &self.0.regions
+    pub(crate) fn streamed(streams: Vec<PendingGrid>) -> Self {
+        Self(Arc::new(PendingRegionIndex {
+            streams,
+            ..Default::default()
+        }))
     }
-
+    pub fn regions(&self) -> &[WorldBounds] {
+        if self.0.streams.is_empty() {
+            return &self.0.fixed;
+        }
+        self.0.all.get_or_init(|| {
+            let mut all: Vec<_> = self
+                .0
+                .streams
+                .iter()
+                .flat_map(|g| g.coverage.iter().filter_map(|&(c, r)| g.bounds(c, r)))
+                .collect();
+            sort(&mut all);
+            all
+        })
+    }
     pub fn is_empty(&self) -> bool {
-        self.0.regions.is_empty()
+        self.0.fixed.is_empty()
+            && self
+                .0
+                .streams
+                .iter()
+                .all(|g| g.installed.len() == g.coverage.len())
     }
-
-    /// Пересекает ли `bounds` хотя бы одну область по XZ и по диапазону высот.
-    pub fn overlaps(&self, bounds: Aabb) -> bool {
-        let regions = &self.0.regions;
-        // Одно ulp ширины закрывает округление min.x + ширина.
-        let first = bounds.min.x - self.0.max_width.next_up();
-        let start = regions.partition_point(|region| region.min.x < first);
-        regions[start..]
+    pub fn overlaps(&self, bounds: WorldBounds) -> bool {
+        self.overlaps_layers(bounds, u32::MAX)
+    }
+    pub fn overlaps_layers(&self, b: WorldBounds, mask: u32) -> bool {
+        self.0
+            .fixed
             .iter()
-            .take_while(|region| region.min.x <= bounds.max.x)
-            .any(|region| region.overlaps(bounds))
+            .take_while(|r| r.min.x <= b.max.x)
+            .any(|r| r.overlaps(b))
+            || self
+                .0
+                .streams
+                .iter()
+                .any(|g| mask & (1 << g.layer) != 0 && g.overlaps(b))
     }
 }
-
-/// AABB, растянутый вдоль перемещения.
-pub(crate) fn swept(bounds: Aabb, displacement: glam::Vec3) -> Aabb {
-    bounds.union(Aabb {
-        min: bounds.min + displacement,
-        max: bounds.max + displacement,
+fn sort(regions: &mut [WorldBounds]) {
+    regions.sort_unstable_by(|a, b| {
+        a.min
+            .x
+            .total_cmp(&b.min.x)
+            .then_with(|| a.min.z.total_cmp(&b.min.z))
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::Aabb;
     use glam::{Quat, Vec3};
 
     use super::*;
@@ -74,15 +149,18 @@ mod tests {
     #[test]
     fn overlap_checks_the_rectangle_and_the_height_range() {
         let pending = PendingRegions::new(vec![
-            region(256.0, 0.0),
-            region(-256.0, -256.0),
-            region(0.0, 0.0),
+            region(256.0, 0.0).into(),
+            region(-256.0, -256.0).into(),
+            region(0.0, 0.0).into(),
         ]);
         let probe = |x: f32, y: f32, z: f32| {
-            pending.overlaps(Aabb {
-                min: Vec3::new(x, y, z) - 0.5,
-                max: Vec3::new(x, y, z) + 0.5,
-            })
+            pending.overlaps(
+                Aabb {
+                    min: Vec3::new(x, y, z) - 0.5,
+                    max: Vec3::new(x, y, z) + 0.5,
+                }
+                .into(),
+            )
         };
         assert!(probe(10.0, 0.0, 10.0));
         assert!(probe(511.0, 5.4, 10.0));
@@ -91,7 +169,7 @@ mod tests {
         assert!(!probe(10.0, -2.0, 10.0));
         assert!(!probe(-100.0, 0.0, 100.0));
         assert!(!probe(600.0, 0.0, 10.0));
-        assert!(!PendingRegions::default().overlaps(region(0.0, 0.0)));
+        assert!(!PendingRegions::default().overlaps(region(0.0, 0.0).into()));
     }
 
     const DT: f32 = 1.0 / 60.0;
@@ -103,7 +181,7 @@ mod tests {
             .into_iter()
             .map(|desc| world.insert_body(desc).unwrap())
             .collect();
-        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0)]));
+        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0).into()]));
         (StepDriver::new(world, 60, 8).unwrap(), handles)
     }
 
@@ -161,6 +239,14 @@ mod tests {
         assert_eq!(driver.world().body_is_held(body), Some(false));
         steps(&mut driver, 110);
         assert_eq!(driver.world().body_is_held(body), Some(true));
+        let snapshot = driver.world().query_snapshot().unwrap();
+        let demand = snapshot.terrain_demand().next().unwrap();
+        assert!(demand.held && demand.dynamic);
+        assert!(
+            snapshot
+                .pending_regions()
+                .overlaps_layers(demand.bounds, demand.mask)
+        );
         let stopped = position(&driver, body);
         let kept = velocity(&driver, body);
         assert!(stopped.y - 0.5 >= 5.0, "{stopped}");
@@ -212,7 +298,7 @@ mod tests {
                     BodyChange::Remove {
                         handle: BodyHandle(1000),
                     },
-                    BodyChange::PendingRegions(PendingRegions::new(vec![region(0.0, 0.0)])),
+                    BodyChange::PendingRegions(PendingRegions::new(vec![region(0.0, 0.0).into()])),
                 ],
                 [],
             )
@@ -349,11 +435,11 @@ mod tests {
                 [
                     PhysicsCommand::KinematicTarget {
                         body: bodies[0],
-                        pose: at(101.0, 0.0, 100.0),
+                        pose: at(101.0, 0.0, 100.0).into(),
                     },
                     PhysicsCommand::Teleport {
                         body: bodies[1],
-                        pose: at(60.0, 1.0, 50.0),
+                        pose: at(60.0, 1.0, 50.0).into(),
                     },
                 ],
             )
@@ -366,7 +452,7 @@ mod tests {
                 DT,
                 [PhysicsCommand::Teleport {
                     body: bodies[1],
-                    pose: at(-60.0, 1.0, 50.0),
+                    pose: at(-60.0, 1.0, 50.0).into(),
                 }],
             )
             .unwrap();
@@ -385,19 +471,19 @@ mod tests {
         let joint = JointDesc::from_poses(
             JointKind::Fixed,
             (held, anchor),
-            Some((free, mobile)),
+            Some((free, mobile.into())),
             Vec3::ZERO,
             Vec3::Y,
         );
         world.insert_joint(JointHandle(1), joint).unwrap();
-        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0)]));
+        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0).into()]));
         let mut driver = StepDriver::new(world, 60, 8).unwrap();
         driver
             .advance_step(
                 DT,
                 [PhysicsCommand::Teleport {
                     body: free,
-                    pose: at(-2.0, 3.0, 4.0),
+                    pose: at(-2.0, 3.0, 4.0).into(),
                 }],
             )
             .unwrap();
@@ -420,7 +506,7 @@ mod tests {
                     },
                     PhysicsCommand::Teleport {
                         body,
-                        pose: at(40.0, 3.0, 40.0),
+                        pose: at(40.0, 3.0, 40.0).into(),
                     },
                 ],
             )

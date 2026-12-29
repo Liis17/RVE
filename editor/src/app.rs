@@ -5,6 +5,7 @@ mod asset_viewer;
 use crate::acoustic_bake::{AcousticBakeManager, AcousticBakeStatus};
 use crate::asset_watch::{AssetChanges, AssetWatcher, ChangeBatch};
 use crate::autosave::{AUTOSAVE_INTERVAL, AutosaveStore, autosave_due};
+use crate::clipboard::SystemClipboard;
 use crate::console::LogLevel;
 use crate::layout::Tab;
 use crate::mcp::{McpHost, capture};
@@ -19,10 +20,10 @@ use crate::state::{Action, EditorState, RecoveryCopy, RecoveryPrompt, UnsavedPro
 use crate::ui;
 use crate::ui::game_view;
 use crate::ui::preferences::Preferences;
-use crate::ui::scene_view::bounding_sphere;
+use crate::ui::scene_view::object_sphere;
 use crate::viewport::camera::View;
 use crate::viewport::render::thumbnail::ThumbnailRenderer;
-use crate::viewport::render::{SceneRenderer, render_local_lights};
+use crate::viewport::render::{Panel, SceneRenderer, ViewScene};
 use egui_dock::DockState;
 use engine_console::{
     CommandCatalog, ConsoleBuffer, ConsoleLevel, ConsoleLine, install_logger, parse_command_line,
@@ -179,7 +180,7 @@ fn prepare_play_scene(
         |label| project.read_text(label),
         &project.assets,
     )?;
-    if let Err(warning) = scene.load_navigation(project.assets_dir.root(), editor_scene.terrains())
+    if let Err(warning) = scene.load_navigation(&project.resource_handle(), editor_scene.terrains())
     {
         warnings.push(warning);
     }
@@ -1013,7 +1014,7 @@ impl EditorApp {
         self.state.previews.clear();
         self.state.clear_lite_schemas();
         self.state.models.clear();
-        self.state.scene_pick_lod.clear();
+        self.state.shown_scene = None;
         self.state.pick_cache.clear();
         self.state.screen_shader_errors.clear();
         if let Some(texture) = self.state.material_preview_texture.take() {
@@ -2208,6 +2209,10 @@ impl EditorApp {
             self.state.log.error(error);
             return;
         }
+        if let Err(error) = project.apply_physics_materials(&mut world) {
+            self.state.log.error(error);
+            return;
+        }
         let needs_library = prefabs.has_heavy_scripts()
             || play_document
                 .objects
@@ -2231,17 +2236,19 @@ impl EditorApp {
             return;
         };
         let protocol = engine_network::protocol_id(&project.settings.id, &project.settings.version);
-        let network = match self.state.play_network.plan(
-            &project.settings.network,
-            protocol,
-            engine_network::replication::scene_hash(&play_document),
-        ) {
-            Ok(network) => network,
-            Err(error) => {
-                self.state.log.error(error);
-                return;
-            }
-        };
+        let network =
+            match self
+                .state
+                .play_network
+                .plan(&project.settings.network, protocol, || {
+                    prefabs.network_scene_hash(&play_document, &world)
+                }) {
+                Ok(network) => network,
+                Err(error) => {
+                    self.state.log.error(error);
+                    return;
+                }
+            };
         let network_summary = network.as_ref().map(|plan| plan.summary.clone());
         let tuning = gamepad_tuning(&project.settings.input.gamepad);
         let pads = editor_gamepads(&mut self.state.gamepads, tuning);
@@ -2261,7 +2268,6 @@ impl EditorApp {
         });
         let result: Result<PlaySession, String> = (|| {
             project.apply_camera_settings(&mut world)?;
-            project.apply_physics_materials(&mut world)?;
             prefabs.prepare_ui(&world, &project.assets)?;
             prefabs
                 .prepare_localization(project.settings.localization.as_ref(), &project.assets)?;
@@ -2269,7 +2275,7 @@ impl EditorApp {
             let model_geometry =
                 PlaySession::load_model_geometry(&world, &prefabs, &project.assets)?;
             let navigation = crate::nav_bake::load_for_play(
-                project.assets_dir.root(),
+                &project.resource_handle(),
                 scene_path.as_ref().map(VirtualPath::as_str),
                 &world,
                 &model_geometry,
@@ -2319,7 +2325,8 @@ impl EditorApp {
             }
             Ok(session)
         })();
-        if let Some(warning) = navigation_warning {
+        let acoustic_warning = crate::acoustic_bake::outdated_warning(&self.state);
+        for warning in navigation_warning.into_iter().chain(acoustic_warning) {
             self.state.log.warn(warning);
         }
         if let Some(error) = save_warning {
@@ -2359,6 +2366,9 @@ impl EditorApp {
     /// библиотеку на этом пути не загружает: её грузит только Inspector.
     fn start_player_process(&mut self) {
         self.state.stop_pad_preset_test();
+        if let Some(warning) = crate::acoustic_bake::outdated_warning(&self.state) {
+            self.state.log.warn(warning);
+        }
         let Some(project) = &self.state.project else {
             return;
         };
@@ -2632,6 +2642,9 @@ impl EditorApp {
                 }
                 Action::ImportFiles(files) => self.import(&files),
                 Action::RefreshTree => self.refresh_tree_only(),
+                Action::Clipboard(command) => {
+                    crate::clipboard::run(&mut self.state, command, &mut SystemClipboard);
+                }
                 Action::AssetsRelocated => {
                     self.state.project_previews.changed(&AssetChanges {
                         rescan: true,
@@ -2937,7 +2950,13 @@ impl EditorApp {
             state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
         });
         if let Some(pick) = self.state.pending_pick.take() {
-            pick.apply(&mut self.state, Some((&gpu.scene, &gpu.renderer)));
+            // GPU ещё хранит глубину последнего отправленного кадра Scene, к которому относится щелчок.
+            let mut depth = |uv| {
+                gpu.renderer
+                    .viewport_depth(gpu.scene.viewport, uv)
+                    .map_err(|error| error.to_string())
+            };
+            pick.apply(&mut self.state, Some(&mut depth));
         }
         // После интерфейса: правка этого кадра сразу уходит в сборку, а скрытое окно не собирает.
         if self.state.tree_preview.view.visible
@@ -3347,7 +3366,7 @@ fn spawn_play_process(
         .map(|scene| {
             let (path, virtual_path) = write_play_scene_snapshot(root, scene)?;
             temp_files.push(path.clone());
-            temp_files.extend(copy_play_navigation(root, scene, &path)?);
+            copy_play_sidecars(root, scene, &path, &mut temp_files)?;
             Ok::<_, String>(virtual_path)
         })
         .transpose()
@@ -3401,28 +3420,44 @@ fn write_play_scene_snapshot(
     Ok((path, virtual_path.as_str().to_owned()))
 }
 
-/// Копирует запечённую навигационную сетку сцены к её снимку: player ищет `.rvenav` рядом со
-/// сценой, которую открыл. Без файла player сам предупредит об отсутствии сетки.
-fn copy_play_navigation(
+/// Копирует к снимку сцены её навигационную сетку и запечённую акустику: player ищет их рядом со
+/// сценой, которую открыл, и сверяет с ней. Непригодные из-за несохранённых правок или
+/// отсутствующие файлы он заменяет предупреждением и акустикой реального времени. Созданные файлы
+/// попадают в `copies` сразу, чтобы ошибка следующего не оставила их в проекте.
+fn copy_play_sidecars(
     root: &Path,
     scene: &EditorScene,
     snapshot: &Path,
-) -> Result<Option<PathBuf>, String> {
-    let assets = root.join("Assets");
-    let (Some(_), Some(path)) = (scene.document().navigation, scene.path()) else {
-        return Ok(None);
+    copies: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let Some(path) = scene.path() else {
+        return Ok(());
     };
-    let (Some(source), Some(target)) = (
-        engine_nav_scene::sidecar_path(&assets.join(path.as_str())),
-        engine_nav_scene::sidecar_path(snapshot),
-    ) else {
-        return Ok(None);
-    };
-    if !source.is_file() {
-        return Ok(None);
+    let scene_file = root.join("Assets").join(path.as_str());
+    let has_probes = scene
+        .view()
+        .objects
+        .iter()
+        .any(|object| object.acoustic_probes.is_some());
+    type Sidecar = fn(&Path) -> Option<PathBuf>;
+    let sidecars: [(bool, Sidecar); 2] = [
+        (
+            scene.document().navigation.is_some(),
+            engine_nav_scene::sidecar_path,
+        ),
+        (has_probes, engine_audio::acoustic_bake_sidecar_path),
+    ];
+    for (_, sidecar) in sidecars.iter().filter(|(used, _)| *used) {
+        let (Some(source), Some(target)) = (sidecar(&scene_file), sidecar(snapshot)) else {
+            continue;
+        };
+        if source.is_file() {
+            copies.push(target.clone());
+            std::fs::copy(&source, &target)
+                .map_err(|error| format!("{}: {error}", source.display()))?;
+        }
     }
-    std::fs::copy(&source, &target).map_err(|error| format!("{}: {error}", source.display()))?;
-    Ok(Some(target))
+    Ok(())
 }
 
 /// Снимок несохранённого списка тяжёлых префабов для `--prefab-catalog`. Файл живёт в каталоге
@@ -3539,6 +3574,7 @@ fn render_scene_frame(
         && preview_size.is_none()
         && tree_preview.is_none()
     {
+        scene.finish_motion_frame([false; 3], false);
         return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
     }
     let scene_material_drag = if state.is_playing() || scene_size.is_none() {
@@ -3566,9 +3602,9 @@ fn render_scene_frame(
         .cloned();
     let game_camera_id = state.game_camera.clone();
     // Сетка нужна только панели Scene вне Play-режима.
-    let grid_camera_distance = scene_size
+    let grid = scene_size
         .filter(|_| !playing && state.scene_view.show_grid)
-        .map(|_| state.camera.distance);
+        .map(|_| (state.camera.eye_point(), state.camera.distance));
     let pending_frame = state.pending_frame.take();
     // Модель ещё разбирается в фоне: наведение камеры ждёт её готовности.
     let mut still_loading = None;
@@ -3587,6 +3623,7 @@ fn render_scene_frame(
         placement_bounds,
     ) = {
         let Some(mut parts) = state.frame_parts() else {
+            scene.finish_motion_frame([false; 3], false);
             return render_ui_only(renderer, ui, thumbnail, window_clear)
                 .map(|status| (status, false));
         };
@@ -3638,8 +3675,8 @@ fn render_scene_frame(
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
-            .camera_of(game_camera_handle)
-            .unwrap_or(scene_frame.camera);
+            .world_camera_of(game_camera_handle)
+            .unwrap_or(scene_frame.world_camera);
         let game_settings = parts
             .world
             .camera_settings(game_camera_handle)
@@ -3664,10 +3701,7 @@ fn render_scene_frame(
                 }
                 return None;
             };
-            Some(bounding_sphere(
-                parts.world.world_matrix(object.handle)?,
-                model.bounds()?,
-            ))
+            object_sphere(parts.world, object.handle, model.bounds()?)
         });
         // Экранные шейдеры берёт камера, которую показывает Game-вид, а не активная камера сцены.
         let game_screen_shaders = parts
@@ -3732,17 +3766,14 @@ fn render_scene_frame(
             if Some(instance.path.as_str()) != path {
                 continue;
             }
-            let origin = glam::Vec3::from_array(instance.origin);
-            state.terrain_preview_segments.extend(
-                preview
-                    .outline(desc)
-                    .into_iter()
-                    .map(|segment| segment.map(|p| p + origin)),
-            );
+            state.terrain_preview_segments.push((
+                instance.position,
+                preview.outline(desc).into_iter().collect(),
+            ));
         }
     }
     // Scene и в Play смотрит камерой редактора: игровую камеру показывает только Game.
-    let scene_camera = state.camera.camera();
+    let scene_camera = state.camera.world_camera();
     let scene_settings = CameraSettings::default();
     let scene_post = state.scene_post.clone();
 
@@ -3773,11 +3804,6 @@ fn render_scene_frame(
         .iter()
         .map(engine_scene_render::reflection_probe)
         .collect();
-    let fog_volumes = scene_frame
-        .fog_volumes
-        .iter()
-        .filter_map(|instance| engine_scene_render::fog_volume(instance, fog_quality))
-        .collect::<Vec<_>>();
     let Some(parts) = state.frame_parts() else {
         // Retain particle commands when this frame has no world to consume them.
         if let Some(play) = state.play.as_mut() {
@@ -3786,6 +3812,7 @@ fn render_scene_frame(
                 play.restore_particle_dt(particle_dt);
             }
         }
+        scene.finish_motion_frame([false; 3], false);
         return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
     };
     let capture_camera = capture_frame
@@ -3808,7 +3835,22 @@ fn render_scene_frame(
     if let Some(camera) = &capture_camera {
         scene.sync_color_lut(renderer, parts.project, &camera.post, parts.log);
     }
-    let (local_lights, local_light_shadows) = render_local_lights(&scene_frame.local_lights);
+    // Каждый вид получает сцену в координатах около собственного глаза.
+    let scene_world = ViewScene::new(&scene_frame, scene_camera, fog_quality);
+    let game_world = ViewScene::new(&scene_frame, game_camera, fog_quality);
+    let capture_world = capture_camera
+        .as_ref()
+        .map(|camera| ViewScene::new(&scene_frame, camera.camera, fog_quality));
+    let bake_probes = [
+        (scene_size, scene.viewport),
+        (game_size, scene.game_viewport),
+    ]
+    .into_iter()
+    .zip(parts.probes.requested)
+    .any(|((size, viewport), requested)| {
+        size.is_some()
+            && (requested || renderer.probe_bake_pending(Some(viewport), &reflection_probes))
+    }) || capture_world.is_some() && !reflection_probes.is_empty();
     scene.begin_motion_frame(game_camera_handle, playing);
     scene.build_draws(
         renderer,
@@ -3824,19 +3866,34 @@ fn render_scene_frame(
         &terrain_frames,
         scene_time,
         particle_dt,
-        scene_camera,
-        game_camera,
-        grid_camera_distance,
+        &scene_world,
+        &game_world,
+        capture_world.as_ref(),
+        grid,
         parts.animation,
-        capture_camera.as_ref().map(|camera| camera.camera),
+        bake_probes,
     )?;
-    let scene_pick_lod = scene.scene_pick_lods(parts.world);
+    let shown_scene = scene_size.map(|size| scene.shown_scene(parts.world, &scene_world, size));
     scene.sync_environment(renderer, scene_frame.environment.as_ref(), parts.log)?;
     let scene_shadow_cascades = scene_size.map_or_else(Vec::new, |[width, height]| {
-        SceneRenderer::shadow_cascades(scene_camera, width, height, &scene_frame.light, has_light)
+        SceneRenderer::shadow_cascades(
+            scene_world.camera,
+            scene_world.origin(),
+            width,
+            height,
+            &scene_frame.light,
+            has_light,
+        )
     });
     let game_shadow_cascades = game_size.map_or_else(Vec::new, |[width, height]| {
-        SceneRenderer::shadow_cascades(game_camera, width, height, &scene_frame.light, has_light)
+        SceneRenderer::shadow_cascades(
+            game_world.camera,
+            game_world.origin(),
+            width,
+            height,
+            &scene_frame.light,
+            has_light,
+        )
     });
     // Viewport захвата создаётся лениво; тикет запрашивается до отрисовки, чтобы копия попала в этот кадр.
     let capture_setup = match (&capture_frame, &capture_camera) {
@@ -3851,9 +3908,10 @@ fn render_scene_frame(
         }
         _ => None,
     };
-    let capture_shadow_cascades = match (&capture_frame, &capture_camera) {
-        (Some(frame), Some(camera)) => SceneRenderer::shadow_cascades(
-            camera.camera,
+    let capture_shadow_cascades = match (&capture_frame, &capture_world) {
+        (Some(frame), Some(view)) => SceneRenderer::shadow_cascades(
+            view.camera,
+            view.origin(),
             frame.size[0],
             frame.size[1],
             &scene_frame.light,
@@ -3891,23 +3949,19 @@ fn render_scene_frame(
     let joint_palettes = scene.joint_palette_refs(parts.animation);
     let mut scene_view = scene_size.map(|[width, height]| {
         scene.frame(
-            scene_camera,
+            Panel::Scene,
+            &scene_world,
             width,
             height,
             scene_settings,
             &scene_post,
             &[],
-            &scene_frame.light,
-            &local_lights,
-            &local_light_shadows,
             has_light,
-            scene_frame.environment.as_ref(),
             &scene_shadow_cascades,
             &joint_palettes,
             true,
             scene_debug_view,
             &scene_terrain_frames,
-            &fog_volumes,
             &reflection_probes,
             scene_time,
             parts.world.wind(),
@@ -3922,23 +3976,19 @@ fn render_scene_frame(
     }
     let mut game_view = game_size.map(|[width, height]| {
         scene.frame(
-            game_camera,
+            Panel::Game,
+            &game_world,
             width,
             height,
             game_settings,
             &game_post,
             &game_screen_shaders,
-            &scene_frame.light,
-            &local_lights,
-            &local_light_shadows,
             has_light,
-            scene_frame.environment.as_ref(),
             &game_shadow_cascades,
             &joint_palettes,
             false,
             game_debug_view,
             &terrain_frames,
-            &fog_volumes,
             &reflection_probes,
             scene_time,
             parts.world.wind(),
@@ -3948,8 +3998,13 @@ fn render_scene_frame(
         frame.ui = game_ui;
     }
     // Кадр захвата: отдельный список без сетки, частицы не симулируются повторно.
-    let capture_view = match (&capture_frame, &capture_camera, capture_setup) {
-        (Some(frame), Some(camera), Some((viewport, requested))) => {
+    let capture_view = match (
+        &capture_frame,
+        &capture_camera,
+        &capture_world,
+        capture_setup,
+    ) {
+        (Some(frame), Some(camera), Some(world), Some((viewport, requested))) => {
             let [width, height] = frame.size;
             let debug_view = if camera.scene_like {
                 scene_debug_view
@@ -3957,28 +4012,23 @@ fn render_scene_frame(
                 game_debug_view
             };
             let mut view = scene.frame(
-                camera.camera,
+                Panel::Capture,
+                world,
                 width,
                 height,
                 camera.settings,
                 &camera.post,
                 &capture_screen_shaders,
-                &scene_frame.light,
-                &local_lights,
-                &local_light_shadows,
                 has_light,
-                scene_frame.environment.as_ref(),
                 &capture_shadow_cascades,
                 &joint_palettes,
                 camera.scene_like,
                 debug_view,
                 &terrain_frames,
-                &fog_volumes,
                 &reflection_probes,
                 scene_time,
                 parts.world.wind(),
             );
-            view.draws = scene.capture_draws();
             view.particle_step = 0.0;
             view.reset_history |= frame.reset_history;
             Some((viewport, requested, view))
@@ -3986,6 +4036,7 @@ fn render_scene_frame(
         _ => None,
     };
     let preview_view = preview_draw.as_ref().map(|preview| Frame {
+        origin: engine_scene::ViewOrigin::Absolute,
         scene_time: preview_time,
         wind: Default::default(),
         clear_color: [0.035, 0.04, 0.05, 1.0],
@@ -4001,6 +4052,7 @@ fn render_scene_frame(
         shadow_cascades: &[],
         light: DirectionalLight::default(),
         lights: &[],
+        light_positions: &[],
         local_light_shadows: &[],
         draws: std::slice::from_ref(&preview.draw),
         joint_palettes: &[],
@@ -4014,6 +4066,7 @@ fn render_scene_frame(
         fog_volumes: &[],
         decals: &[],
         reflection_probes: &[],
+        probe_draws: None,
         particle_step: 0.0,
         ribbons: Default::default(),
     });
@@ -4103,7 +4156,9 @@ fn render_scene_frame(
                         || (frame.wind.strength > 0.0 && renderer.draws_have_trees(frame.draws))
                         || frame.fog_volumes.iter().any(FogVolume::is_animated))
             });
-    let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);
+    let result = renderer.render_frame_with_ui_outcome(&scenes, &primitives, window_clear);
+    let submitted = matches!(result, Ok(outcome) if outcome.submitted);
+    let result = result.map(|outcome| outcome.status);
     if !reflection_probes.is_empty() {
         for (i, view) in probe_views.into_iter().enumerate() {
             if drawn.contains(&view) || state.probes.status[i].generation > 0 {
@@ -4111,10 +4166,14 @@ fn render_scene_frame(
             }
         }
     }
-    state.scene_pick_lod = scene_pick_lod;
-    if result.is_ok() {
-        scene.commit_motion_history();
+    // Щелчок относится к последней отправленной картинке Scene, пока её не сменит следующая.
+    if submitted && let Some(shown) = shown_scene {
+        state.shown_scene = Some(shown);
     }
+    scene.finish_motion_frame(
+        [scene_size.is_some(), game_size.is_some(), capture_drawn],
+        submitted,
+    );
     let presented = matches!(result, Ok(FrameStatus::Presented));
     capture::offscreen_rendered(
         state.mcp_capture.as_mut(),
@@ -4177,6 +4236,8 @@ fn render_ui_only(
 
 impl WindowHandler for EditorApp {
     fn attach_proxy(&mut self, proxy: WindowProxy) {
+        let waker = proxy.clone();
+        self.state.recent_checks.set_waker(move || waker.wake());
         self.proxy = Some(proxy);
     }
 
@@ -4466,6 +4527,9 @@ impl WindowHandler for EditorApp {
         for error in self.state.external_editor.drain_errors() {
             self.state.log.error(error);
         }
+        if self.state.recent_checks.poll() {
+            window.request_redraw();
+        }
         if self.state.build.is_none()
             && let Some(changes) = self.asset_changes.take_ready(now)
         {
@@ -4491,6 +4555,7 @@ impl WindowHandler for EditorApp {
             return false;
         }
         self.autosave_tick();
+        self.state.warn_scene_precision();
         let previews_pending = self.state.previews.has_pending();
         let build_output = self.poll_build();
         let scripts_output = self.poll_scripts_build();
@@ -4518,15 +4583,15 @@ impl WindowHandler for EditorApp {
                 .is_open(entry.slot())
                 .then(|| (object.id.clone(), entry.terrain().desc().cell_size))
         });
-        let camera = self.state.camera.eye();
+        let (origin, camera) = self.state.camera.view();
         if let Some((id, cell)) = selected
             && let Some(world) = self.state.world_mut()
             && let Some(object) = world.object_by_id(&id)
-            && let Some(matrix) = world.world_matrix(object.handle)
+            && let Some(matrix) = world.view_matrix(object.handle, origin)
         {
             self.state
                 .terrain_generate
-                .default_tile(camera, matrix, cell);
+                .default_tile(camera.position, matrix, cell);
         }
         let assets_root = self.assets_root().unwrap_or_default();
         let playing = self.state.is_playing();
@@ -5415,7 +5480,10 @@ mod tests {
                 crate::terrain_edit::grey_albedo_png()?,
                 [0.0; 3],
             )?;
-            Ok(())
+            let id = scene.create_object(&crate::scene_edit::NewObject::Empty, None)?;
+            let mut transform = scene.object(&id).unwrap().transform;
+            transform.position = transform.position.with_axis_meters(0, 600.1).unwrap();
+            scene.set_transform(&id, transform, None)
         });
 
         app.start_play_now();
@@ -5431,6 +5499,7 @@ mod tests {
             .next()
             .expect("scene autosave written before process launch");
         assert!(autosave.contents.contains("PlayTest.rveterrain"));
+        assert!(autosave.contents.contains("position_parts"));
         assert!(root.join("Assets/Terrains/PlayTest.rveterrain").is_file());
         assert!(root.join("Assets/Terrains/PlayTest.png").is_file());
         let chunk_path = engine_terrain::TerrainDesc::chunk_path(
@@ -6394,29 +6463,35 @@ return S
     }
 
     #[test]
-    fn process_play_copies_the_navigation_mesh_next_to_the_scene_snapshot() {
+    fn process_play_copies_the_baked_files_next_to_the_scene_snapshot() {
         let root = std::env::temp_dir().join(format!("rve-play-nav-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Assets/scenes")).unwrap();
         let mut scene = EditorScene::parse(
             VirtualPath::parse("scenes/open.rvescene").unwrap(),
-            "[navigation]\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+            "[navigation]\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"room\"\n[objects.acoustic_probes]\nhalf_extents = [1.0, 1.0, 1.0]\nspacing = 1.0\nheight = 1.0\n",
             crate::scene_edit::no_prefabs(),
         )
         .unwrap();
         let snapshot = root.join("Assets/rve-play-1-2.rvescene");
-        assert_eq!(copy_play_navigation(&root, &scene, &snapshot), Ok(None));
+        let copy = |scene: &EditorScene| {
+            let mut copies = Vec::new();
+            copy_play_sidecars(&root, scene, &snapshot, &mut copies).unwrap();
+            copies
+        };
+        assert!(copy(&scene).is_empty());
 
         std::fs::write(root.join("Assets/scenes/open.rvenav"), b"mesh").unwrap();
-        let copy = root.join("Assets/rve-play-1-2.rvenav");
-        assert_eq!(
-            copy_play_navigation(&root, &scene, &snapshot),
-            Ok(Some(copy.clone()))
-        );
-        assert_eq!(std::fs::read(&copy).unwrap(), b"mesh");
+        std::fs::write(root.join("Assets/scenes/open.rveacoustics"), b"reverb").unwrap();
+        let mesh = root.join("Assets/rve-play-1-2.rvenav");
+        let reverb = root.join("Assets/rve-play-1-2.rveacoustics");
+        assert_eq!(copy(&scene), [mesh.clone(), reverb.clone()]);
+        assert_eq!(std::fs::read(&mesh).unwrap(), b"mesh");
+        assert_eq!(std::fs::read(&reverb).unwrap(), b"reverb");
 
-        // Копия удаляется вместе со снимком, даже если процесс не запустился.
-        std::fs::remove_file(&copy).unwrap();
+        // Копии удаляются вместе со снимком, даже если процесс не запустился.
+        std::fs::remove_file(&mesh).unwrap();
+        std::fs::remove_file(&reverb).unwrap();
         let failed = spawn_play_process(
             &root,
             None,
@@ -6436,7 +6511,7 @@ return S
         assert_eq!(left, 0);
 
         scene.set_navigation(None, None).unwrap();
-        assert_eq!(copy_play_navigation(&root, &scene, &snapshot), Ok(None));
+        assert_eq!(copy(&scene), [reverb]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

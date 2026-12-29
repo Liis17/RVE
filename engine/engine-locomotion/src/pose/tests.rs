@@ -146,6 +146,30 @@ fn support_is_in_world_space_across_frame_rates_and_releases_at_edge() {
 }
 
 #[test]
+fn moving_the_query_origin_keeps_stance_and_swing_in_world_space() {
+    let profile = CharacterProfile::default();
+    let mut fixed = Pose::default();
+    let mut moving = Pose::default();
+    let mut f = frame(Vec3::NEG_Z * 2.1);
+    let mut requests = vec![];
+    for tick in 0..90 {
+        f.phase = (tick as f32 / 60.0).fract();
+        if tick != 0 {
+            moving.rebase(-f.local_displacement);
+        }
+        let i = input(&profile, &f);
+        let origin = f.local_displacement * tick as f32;
+        fixed.update(PoseInput { origin, ..i }, floor, &mut requests);
+        moving.update(i, floor, &mut requests);
+        for (a, b) in fixed.corrections.feet.iter().zip(&moving.corrections.feet) {
+            assert!((a.weight - b.weight).abs() < 1e-5);
+            assert!(a.target.distance(b.target) < 1e-5, "tick {tick}");
+        }
+        requests.clear();
+    }
+}
+
+#[test]
 fn starting_and_running_from_idle_does_not_teleport_either_foot() {
     let p = CharacterProfile::default();
     for fps in [30, 60, 144] {

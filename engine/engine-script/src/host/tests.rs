@@ -687,6 +687,86 @@ return Script
 }
 
 #[test]
+fn regional_character_request_commits_once_and_rolls_back_with_callback() {
+    for rollback in [false, true] {
+        let mut world = world(
+            "[[assets]]\npath='/move.lua'\n[[objects]]\nid='player'\n[[objects.lite_scripts]]\npath='/move.lua'\n",
+        );
+        let player = world.handle("player").unwrap();
+        let controller = CharacterController::new(0.25, 0.5, 0., 45., 0., 0.01, 1.).unwrap();
+        let mut physics = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let body = physics
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::IDENTITY,
+                ColliderDesc::new(controller.capsule().unwrap()),
+            ))
+            .unwrap();
+        physics.set_pending_regions(engine_physics::PendingRegions::new(vec![
+            engine_physics::WorldBounds {
+                min: glam::DVec3::new(2., -1., -1.),
+                max: glam::DVec3::new(5., 1., 1.),
+            },
+        ]));
+        let bindings = [PhysicsSceneBinding {
+            object: player,
+            body,
+            kind: BodyKind::Kinematic,
+            character_controller: Some(controller),
+        }];
+        let fail = if rollback { "error('rollback')" } else { "" };
+        let lua = format!(
+            "local s={{}}; function s:on_update() rve.find('player'):move({{x=3,y=0,z=0}}) {fail} end; return s"
+        );
+        let mut host =
+            ScriptHost::load(&world, "scene", &sources(&[("move.lua", &lua)]), None).unwrap();
+        host.set_physics_snapshot(physics.query_snapshot().unwrap(), &bindings);
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        let requests = host.drain_terrain_controllers(&bindings);
+        assert_eq!(requests[&body].is_some(), !rollback);
+        assert!(host.drain_terrain_requests().is_empty());
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        assert!(host.drain_terrain_controllers(&[]).is_empty());
+        assert!(host.drain_terrain_requests().is_empty());
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        host.physics
+            .borrow_mut()
+            .commit([], [], [(body, false)], []);
+        assert!(host.drain_terrain_controllers(&bindings).is_empty());
+        host.physics.borrow_mut().commit([], [], [(body, true)], []);
+        assert!(host.drain_terrain_controllers(&bindings)[&body].is_none());
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        let rejected = super::tests::world(
+            "[[assets]]\npath='/unknown.lua'\n[[objects]]\nid='fail'\n[[objects.lite_scripts]]\npath='/unknown.lua'\n",
+        );
+        assert!(
+            host.replace_scene(
+                &mut world,
+                rejected,
+                &Default::default(),
+                "bad",
+                ScriptTime::default()
+            )
+            .is_err()
+        );
+        assert_eq!(host.drain_terrain_requests().len(), usize::from(!rollback));
+        host.update(&mut world, 1. / 60., ScriptTime::default());
+        let replacement = super::tests::world("[[objects]]\nid='new'\n");
+        assert_eq!(world.local_transform(player).unwrap().position.x, 0.);
+        host.replace_scene(
+            &mut world,
+            replacement,
+            &Default::default(),
+            "next",
+            ScriptTime::default(),
+        )
+        .unwrap();
+        assert!(host.drain_terrain_requests().is_empty());
+        assert!(host.drain_physics_commands().is_empty());
+    }
+}
+
+#[test]
 fn character_move_and_set_transform_follow_callback_order() {
     let mut world = world(
         r#"
@@ -1500,7 +1580,7 @@ return Script
     host.queue_physics_events([engine_physics::PhysicsEvent::CollisionEnter {
         first: player_body,
         second: other_body,
-        point: Vec3::X,
+        point: Vec3::X.into(),
         normal: Vec3::X,
     }]);
     host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
@@ -1665,7 +1745,8 @@ return Script
                     world.local_transform(player).unwrap().position,
                     Quat::IDENTITY,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
             });
             substep_count += driver.advance_step(delta, commands).unwrap().substeps;
         }
@@ -1815,7 +1896,8 @@ return Script
                     world.local_transform(player).unwrap().position,
                     Quat::IDENTITY,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
             });
             total_substeps += driver.advance_step(dt, commands).unwrap().substeps;
         }
@@ -2012,7 +2094,7 @@ return Script
         engine_physics::PhysicsEvent::CollisionEnter {
             first: BodyHandle(11),
             second: BodyHandle(12),
-            point: Vec3::X,
+            point: Vec3::X.into(),
             normal: Vec3::X,
         },
         engine_physics::PhysicsEvent::CollisionExit {

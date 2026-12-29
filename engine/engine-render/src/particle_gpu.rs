@@ -7,9 +7,10 @@ use crate::culling::Frustum;
 use crate::particle_mesh_gpu::MeshParticlePipelines;
 use crate::particles::{
     EmitterParamsGpu, MAX_PARTICLE_STEP, MeshExtents, ParticleAabb, ParticleBlend,
-    ParticleEmitterDesc, ParticleEmitterState, ParticleRenderMode, ParticleSimOwners,
-    ParticleStepPlan, SimPushGpu, SortPushGpu, SpawnBatch, SpawnPlace, SpawnPushGpu, StepInput,
-    VertexPushGpu, emitter_params, sleep_speed, sort_count, sort_passes, validate_desc,
+    ParticleEmitterDesc, ParticleEmitterState, ParticleRebase, ParticleRenderMode,
+    ParticleSimOwners, ParticleStepPlan, SimPushGpu, SortPushGpu, SpawnBatch, SpawnPlace,
+    SpawnPushGpu, StepInput, VertexPushGpu, base_offset, emitter_params, sleep_speed, sort_count,
+    sort_passes, validate_desc,
 };
 use crate::{
     DEPTH_FORMAT, DebugView, DeviceBuffer, GpuPass, HostBuffer, MeshBuffers, OFFSCREEN_FORMAT,
@@ -19,6 +20,7 @@ use crate::{
     depth_subresource_range, image_layout_barrier, mark_pass, pipeline_barrier, scene_viewport,
 };
 use ash::vk;
+use engine_core::position::{ViewOrigin, WorldPoint};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -36,10 +38,10 @@ const PARTICLE_SORT_SHADER: &[u8] =
 
 /// Размер одной частицы в SSBO: три vec4.
 const PARTICLE_GPU_SIZE: u64 = 48;
-/// Push constants compute-стадий: максимум из spawn (112 Б) и sim (64 Б).
+/// Push constants compute-стадий: максимум из spawn (112 Б) и sim (80 Б).
 const PARTICLE_COMPUTE_PUSH_SIZE: u32 = 112;
 /// Push constants вершинного шейдера: диапазон слотов и флаг порядка.
-const PARTICLE_VERTEX_PUSH_SIZE: u32 = 32;
+const PARTICLE_VERTEX_PUSH_SIZE: u32 = 48;
 /// Стадии push constants графического прохода: вершинный шейдер читает диапазон слотов,
 /// фрагментный — размер кадра. Одна константа для layout и для `cmd_push_constants`.
 const PARTICLE_GRAPHICS_PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
@@ -105,6 +107,11 @@ pub(crate) struct ParticleWork {
     clear: bool,
     seed: u32,
     pub(crate) capacity: u32,
+    /// База частиц после шага и сдвиг из неё в координаты вида.
+    base: ViewOrigin,
+    pub(crate) view_offset: [f32; 3],
+    /// Перенос живых частиц на `base`, только у владельца.
+    rebase: Option<ParticleRebase>,
     spawns: Vec<SpawnBatch>,
     sim_step: f32,
     sim_first: u32,
@@ -135,6 +142,8 @@ pub(crate) struct MeshWork {
     /// Живые слоты до шага этого вида; 0, если тени выключены или буфер ещё не очищен.
     pub(crate) shadow_first: u32,
     pub(crate) shadow_count: u32,
+    /// Сдвиг в координаты вида у базы до шага: буфер ещё не перенесён.
+    pub(crate) shadow_offset: [f32; 3],
 }
 
 /// Работы вида: частицы-меши записываются сразу после непрозрачной геометрии, billboards — в конце.
@@ -213,10 +222,12 @@ impl ParticleSystem {
     /// Планирует шаги эмиттеров для вида. Владелец симуляции — первый записанный вид с `step > 0`.
     ///
     /// Вызывается до записи вида; состояние меняет только `ParticleFrame`, коммит — при отправке.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_view(
         &mut self,
         emitters: &[ParticleEmitterFrame],
         particle_step: f32,
+        origin: ViewOrigin,
         view_projection: [[f32; 4]; 4],
         debug_view: DebugView,
         camera_position: [f32; 3],
@@ -235,6 +246,10 @@ impl ParticleSystem {
             let emitter = self.emitters.get(index).and_then(Option::as_ref).ok_or(
                 RenderError::InvalidState("ParticleEmitterId не принадлежит renderer"),
             )?;
+            // В точном виде у эмиттера без точной позиции нет места: шаг сделает другой вид.
+            let Some(position) = frame_emitter.position.in_view(origin) else {
+                continue;
+            };
             let owner = self.frame.owners.claim(index, particle_step);
             let working = self.frame.working.get(&index);
             let earlier_step = working.map_or(0.0, |(_, step)| *step);
@@ -242,7 +257,7 @@ impl ParticleSystem {
             let readable = working.is_some() || !emitter.needs_clear;
             let base = working.map_or_else(|| emitter.state.clone(), |(state, _)| state.clone());
             let desc = &emitter.desc;
-            let place = SpawnPlace::new(desc, frame_emitter.transform);
+            let place = SpawnPlace::new(desc, frame_emitter.transform, frame_emitter.position);
             let input = StepInput {
                 capacity: desc.capacity,
                 emitting: frame_emitter.emitting,
@@ -268,7 +283,12 @@ impl ParticleSystem {
                     )
                 })
                 .unwrap_or_default();
-            let bounds = plan.bounds.map(|bounds| {
+            // База без точной позиции в точном виде бывает только у частиц, которые ещё не сделали
+            // шаг с новой позицией эмиттера: до него они не рисуются.
+            let view_offset = base_offset(plan.next.base(), origin);
+            let shadow_offset = base_offset(base.base(), origin);
+            let bounds = plan.bounds.zip(view_offset).map(|(bounds, offset)| {
+                let bounds = bounds.translated(offset);
                 if is_mesh {
                     bounds.expanded(extents.margin(desc))
                 } else {
@@ -286,12 +306,13 @@ impl ParticleSystem {
                 debug_view == DebugView::Lit
             };
             let visible = shown
+                && view_offset.is_some()
                 && plan.draw_count > 0
                 && bounds.is_none_or(|bounds| {
                     let (center, radius) = bounds.bounding_sphere();
                     frustum.intersects_sphere(center, radius)
                 });
-            let center = bounds.unwrap_or(place.origin).bounding_sphere().0;
+            let center = bounds.map_or(position, |bounds| bounds.bounding_sphere().0);
             let distance_sq = (0..3)
                 .map(|axis| (center[axis] - camera_position[axis]).powi(2))
                 .sum::<f32>();
@@ -312,11 +333,16 @@ impl ParticleSystem {
                     motion_step: if owner { plan.sim_step } else { earlier_step },
                     bounds,
                     shadow_first: (base.oldest_serial() % u64::from(desc.capacity)) as u32,
-                    shadow_count: if desc.casts_shadow && mesh.visible && readable {
+                    shadow_count: if desc.casts_shadow
+                        && mesh.visible
+                        && readable
+                        && shadow_offset.is_some()
+                    {
                         base.occupied()
                     } else {
                         0
                     },
+                    shadow_offset: shadow_offset.unwrap_or_default(),
                 });
             let list = if is_mesh {
                 &mut works.meshes
@@ -330,6 +356,9 @@ impl ParticleSystem {
                 clear: owner && needs_clear,
                 seed,
                 capacity: desc.capacity,
+                base: plan.next.base(),
+                view_offset: view_offset.unwrap_or_default(),
+                rebase: plan.rebase,
                 spawns: if owner {
                     plan.spawns.clone()
                 } else {
@@ -440,12 +469,13 @@ impl Renderer {
     /// Ставит одноразовый выброс `count` частиц: он рождается на следующем шаге симуляции, даже если
     /// эмиссия выключена. Выброс сверх свободного места капасити отбрасывается.
     ///
-    /// `transform` — мировая матрица эмиттера в момент выброса: частицы родятся по ней, даже если
-    /// к шагу симуляции эмиттер сдвинулся.
+    /// `position` и `transform` — позиция и матрица эмиттера в момент выброса: частицы родятся по
+    /// ним, даже если к шагу симуляции эмиттер сдвинулся. Перенос `transform` не читается.
     pub fn emit_particle_burst(
         &mut self,
         emitter: ParticleEmitterId,
         count: u32,
+        position: WorldPoint,
         transform: [[f32; 4]; 4],
     ) -> Result<(), RenderError> {
         let entry = self
@@ -458,7 +488,7 @@ impl Renderer {
             ))?;
         entry
             .state
-            .queue_burst(count, SpawnPlace::new(&entry.desc, transform));
+            .queue_burst(count, SpawnPlace::new(&entry.desc, transform, position));
         Ok(())
     }
 
@@ -965,6 +995,33 @@ pub(crate) fn record_simulation(
         unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
     }
 
+    let mut rebased = false;
+    for work in pass.works.iter().filter(|work| work.owner) {
+        let Some(rebase) = work.rebase else {
+            continue;
+        };
+        let [x, y, z] = rebase.shift;
+        let push = SimPushGpu {
+            draw_first: rebase.first,
+            draw_count: rebase.count,
+            capacity: work.capacity,
+            view_offset: [x, y, z, 1.0],
+            ..SimPushGpu::default()
+        };
+        record_compute(
+            device,
+            command_buffer,
+            pass,
+            [work.set, depth_set],
+            pod_bytes(&push),
+            rebase.count.div_ceil(crate::PARTICLE_COMPUTE_LOCAL_SIZE),
+            pass.pipelines.sim,
+        );
+        rebased = true;
+    }
+    if rebased {
+        compute_barrier(device, command_buffer);
+    }
     for work in pass.works.iter().filter(|work| work.owner) {
         for spawn in work.spawns.iter().filter(|spawn| spawn.count > 0) {
             let push = SpawnPushGpu {
@@ -1000,7 +1057,7 @@ pub(crate) fn record_simulation(
     compute_barrier(device, command_buffer);
     for work in pass.works.iter().filter(|work| simulates(work)) {
         let angle = pass.wind.direction.to_radians();
-        let phase = crate::terrain_foliage::wind::phase(pass.wind, pass.scene_time);
+        let phase = crate::terrain_foliage::wind::phase(pass.wind, pass.scene_time, work.base);
         let push = SimPushGpu {
             wind: [
                 angle.sin(),
@@ -1017,6 +1074,7 @@ pub(crate) fn record_simulation(
             render_height: render_extent.height as f32,
             contact_extent: work.mesh.as_ref().map_or(0.0, |mesh| mesh.extents.contact),
             sleep_speed: work.mesh.as_ref().map_or(0.0, |mesh| mesh.sleep_speed),
+            view_offset: offset_row(work.view_offset),
         };
         record_compute(
             device,
@@ -1075,9 +1133,9 @@ fn clears(work: &ParticleWork) -> bool {
     work.owner && work.clear
 }
 
-/// Владелец записывает хотя бы один spawn (пустые батчи не диспатчатся).
+/// Владелец переносит частицы на новую базу или записывает хотя бы один spawn (пустые батчи не диспатчатся).
 fn spawns(work: &ParticleWork) -> bool {
-    work.owner && work.spawns.iter().any(|spawn| spawn.count > 0)
+    work.owner && (work.rebase.is_some() || work.spawns.iter().any(|spawn| spawn.count > 0))
 }
 
 /// Владелец записывает шаг симуляции.
@@ -1128,6 +1186,7 @@ fn record_sort(
             draw_count: work.draw_count,
             capacity: work.capacity,
             padding: 0,
+            view_offset: offset_row(work.view_offset),
         };
         record_compute(
             device,
@@ -1222,6 +1281,7 @@ fn record_draws(
             render_width: render_extent.width as f32,
             render_height: render_extent.height as f32,
             padding: [0; 2],
+            view_offset: offset_row(work.view_offset),
         };
         // SAFETY: frame and emitter sets match the graphics layout; the push range covers `push`.
         unsafe {
@@ -1287,6 +1347,10 @@ fn record_compute(
         );
         device.cmd_dispatch(command_buffer, groups, 1, 1);
     }
+}
+
+pub(crate) fn offset_row([x, y, z]: [f32; 3]) -> [f32; 4] {
+    [x, y, z, 0.0]
 }
 
 /// Байты POD-значения без padding: все типы `particles.rs` — `repr(C)` из `f32`/`u32`.
@@ -1388,6 +1452,9 @@ mod tests {
             clear: false,
             seed: 0,
             capacity: 64,
+            base: ViewOrigin::Absolute,
+            view_offset: [0.0; 3],
+            rebase: None,
             spawns: Vec::new(),
             sim_step: 0.0,
             sim_first: 0,

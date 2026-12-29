@@ -387,7 +387,7 @@ fn spawn_applies_transform_overrides_and_composes_children_and_lod() {
         &mut world,
         &lod,
         SpawnOptions {
-            position: Some(Vec3::new(20.0, 0.0, 0.0)),
+            position: Some(Vec3::new(20.0, 0.0, 0.0).into()),
             ..SpawnOptions::default()
         },
     )
@@ -930,7 +930,7 @@ fn static_prefab_spawns_only_under_a_static_parent_or_as_a_root() {
     let rock = template("[[objects]]\nid = \"rock\"\nstatic = true\n");
     let under = |parent| SpawnOptions {
         parent: Some(parent),
-        position: Some(Vec3::new(4.0, 0.0, 0.0)),
+        position: Some(Vec3::new(4.0, 0.0, 0.0).into()),
         ..SpawnOptions::default()
     };
 

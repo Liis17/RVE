@@ -141,6 +141,19 @@ impl Object {
         accepted(unsafe { callback(ctx.host.call_ctx(), self.handle, &position, &normal) })
     }
 
+    pub fn add_trail_point64(
+        &self,
+        ctx: &mut Context<'_>,
+        position: [f64; 3],
+        normal: Vec3,
+    ) -> Result<(), RibbonError> {
+        let callback = ctx.host.trail_add_point64.ok_or(RibbonError::Unavailable)?;
+
+        let normal = [normal.x, normal.y, normal.z];
+        // SAFETY: both vectors live for this synchronous call.
+        accepted(unsafe { callback(ctx.host.call_ctx(), self.handle, &position, &normal) })
+    }
+
     /// Stages the end of the current section: the next point starts a new one without a bridge.
     pub fn break_trail(&self, ctx: &mut Context<'_>) -> Result<(), RibbonError> {
         self.trail_command(ctx, RVE_TRAIL_BREAK)

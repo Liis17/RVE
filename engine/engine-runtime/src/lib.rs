@@ -71,7 +71,7 @@ use pipeline::{
 use prefabs::{RenderResourceRequest, start_prefab_loader};
 use profiling::StartupProfile;
 use rve_play_ipc::PlayerStatus;
-use scene::{PreparedScene, load_scene};
+use scene::{PreparedScene, load_scene_with_physics};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -525,7 +525,13 @@ fn run_from_args(
                     ));
                 }
             };
-            let mut prepared = match load_scene(&resource_handle, &assets, &scene_path, !headless) {
+            let mut prepared = match load_scene_with_physics(
+                &resource_handle,
+                &assets,
+                &scene_path,
+                !headless,
+                &project.physics,
+            ) {
                 Ok(prepared) => prepared,
                 Err(error) => return Err(game_error(2, format!("ошибка загрузки сцены: {error}"))),
             };
@@ -569,7 +575,13 @@ fn run_from_args(
             startup.record("physics build", phase_started.elapsed());
             phase_started = Instant::now();
             let network = if args.network.is_requested() {
-                let plan = match prepare(&args.network, &project, prepared.scene_hash, headless) {
+                let scene_hash = match prepared.network_scene_hash() {
+                    Ok(scene_hash) => scene_hash,
+                    Err(error) => {
+                        return Err(game_error(2, format!("ошибка рельефа сцены: {error}")));
+                    }
+                };
+                let plan = match prepare(&args.network, &project, scene_hash, headless) {
                     Ok(plan) => plan,
                     Err(error) => {
                         return Err((2, format!("ошибка сетевых настроек: {error}")));

@@ -9,7 +9,7 @@ use engine_files::VirtualPath;
 use engine_scene::{
     HeavyParamsOverride, LiteParamsOverride, MaterialAlphaMode, MaterialOverride,
     MeshRendererOverride, PrefabInstance, PrefabOverride, SceneDocument, SceneObject,
-    SceneTransform, TransformOverride,
+    ScenePosition, SceneTransform, TransformOverride,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -19,7 +19,7 @@ impl EditorScene {
         &mut self,
         prefab: &VirtualPath,
         parent: Option<&str>,
-        position: [f32; 3],
+        position: ScenePosition,
     ) -> Result<String, String> {
         let id = unique_id(&self.document, file_stem(prefab), &HashSet::new());
         let instance = PrefabInstance {
@@ -1431,7 +1431,7 @@ mod tests {
         AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
         AudioZoneComponent, AudioZoneRule, ColliderComponent, MaterialAlphaMode, MaterialOverride,
         ParamValue, PrefabOverride, RigidBodyComponent, RigidBodyKind, SceneDocument, SceneError,
-        SceneTransform, World,
+        ScenePosition, SceneTransform, World, WorldPosition,
     };
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -1492,7 +1492,7 @@ mod tests {
         let mut scene = scene_with(&files);
         let id = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [2.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [2.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -1549,7 +1549,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1560,7 +1560,7 @@ mod tests {
         scene
             .edit_object("door.lock", None, |object| {
                 object.name = Some("Applied".to_owned());
-                object.transform.position = [7.0, 3.0, 1.0];
+                object.transform.position = [7.0, 3.0, 1.0].into();
                 Ok(())
             })
             .unwrap();
@@ -1603,13 +1603,13 @@ mod tests {
         scene.set_camera_active("camera", true).unwrap();
         let first = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
         let second = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [1.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/camera.rveprefab"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -1725,12 +1725,12 @@ mod tests {
     fn editing_an_instance_object_writes_a_sparse_override() {
         let (_, mut scene, _) = door_scene();
         let mut transform = scene.object("door.handle").unwrap().transform;
-        transform.position[1] = 3.0;
+        transform.position = [0.5, 3.0, 0.0].into();
         scene.set_transform("door.handle", transform, None).unwrap();
         let change = scene.object_override("door.handle").unwrap();
         assert_eq!(change.target, "handle");
         let moved = change.transform.unwrap();
-        assert_eq!(moved.position, Some([0.5, 3.0, 0.0]));
+        assert_eq!(moved.position, Some([0.5, 3.0, 0.0].into()));
         assert_eq!((moved.rotation, moved.scale), (None, None));
         assert!(change.mesh_renderer.is_none());
         assert_eq!(
@@ -1740,7 +1740,7 @@ mod tests {
         assert!(scene.is_overridden("door.handle", &OverrideField::Transform));
 
         // Повторная правка пересчитывает override, а не накапливает его.
-        transform.position[1] = 1.0;
+        transform.position = [0.5, 1.0, 0.0].into();
         scene.set_transform("door.handle", transform, None).unwrap();
         assert!(scene.object_override("door.handle").is_none());
     }
@@ -1753,7 +1753,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/hinged.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/hinged.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1834,7 +1834,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/sky.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/sky.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1886,7 +1886,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/speaker.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/speaker.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1935,7 +1935,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1988,7 +1988,7 @@ mod tests {
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -1999,7 +1999,7 @@ mod tests {
             .set_component("zone", Component::AudioZone(zone.clone()))
             .unwrap();
         let mut transform = scene.object("zone").unwrap().transform;
-        transform.position = [3.0, 2.0, 1.0];
+        transform.position = [3.0, 2.0, 1.0].into();
         scene.set_transform("zone", transform, None).unwrap();
 
         let change = scene.object_override("zone").unwrap();
@@ -2084,7 +2084,7 @@ mod tests {
         assert!(scene.is_overridden("building", &OverrideField::AcousticProbes));
 
         let mut transform = scene.object("building").unwrap().transform;
-        transform.position = [3.0, 2.0, 1.0];
+        transform.position = [3.0, 2.0, 1.0].into();
         scene.set_transform("building", transform, None).unwrap();
         let override_ = scene.object_override("building").unwrap();
         assert_eq!(override_.acoustic_shape, Some(original_shape.clone()));
@@ -2258,7 +2258,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/hero.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/hero.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2303,7 +2303,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         let id = scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/stamp.rveprefab"), [0.; 3]),
+                &NewObject::Prefab(path("/prefabs/stamp.rveprefab"), [0.; 3].into()),
                 None,
             )
             .unwrap();
@@ -2343,7 +2343,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/probe.rveprefab"), [0.; 3]),
+                &NewObject::Prefab(path("/prefabs/probe.rveprefab"), [0.; 3].into()),
                 None,
             )
             .unwrap();
@@ -2372,7 +2372,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/lamp.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/lamp.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2434,7 +2434,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2485,7 +2485,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2542,7 +2542,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         scene
             .edit_object("door", None, |object| {
                 object.name = Some("Front door".to_owned());
-                object.transform.position = [4.0, 0.0, 0.0];
+                object.transform.position = [4.0, 0.0, 0.0].into();
                 Ok(())
             })
             .unwrap();
@@ -2574,7 +2574,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2626,7 +2626,7 @@ rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height 
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/params.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/params.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2668,7 +2668,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/models.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/models.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -2744,7 +2744,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         assert_eq!(
             nested.transform.unwrap(),
             SceneTransform {
-                position: [7.0, 3.0, 1.0],
+                position: [7.0, 3.0, 1.0].into(),
                 rotation: [0.0, 30.0, 0.0],
                 scale: [2.0, 2.0, 2.0],
             }
@@ -2775,7 +2775,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         assert_eq!(
             nested.transform.unwrap(),
             SceneTransform {
-                position: [7.0, 3.0, 1.0],
+                position: [7.0, 3.0, 1.0].into(),
                 rotation: [0.0, 30.0, 0.0],
                 scale: [2.0, 2.0, 2.0],
             }
@@ -2843,10 +2843,13 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         let model = path("/models/box.fbx");
         let root = scene
-            .create_object(&NewObject::Mesh(model.clone(), [3.0, 0.0, 1.0]), None)
+            .create_object(
+                &NewObject::Mesh(model.clone(), [3.0, 0.0, 1.0].into()),
+                None,
+            )
             .unwrap();
         let child = scene
-            .create_object(&NewObject::Mesh(model, [0.0, 2.0, 0.0]), Some(&root))
+            .create_object(&NewObject::Mesh(model, [0.0, 2.0, 0.0].into()), Some(&root))
             .unwrap();
         let leaf = scene
             .create_object(&NewObject::Empty, Some(&child))
@@ -2930,7 +2933,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [1.0, 0.0, 0.0]),
+                &NewObject::Prefab(path("/prefabs/door.rveprefab"), [1.0, 0.0, 0.0].into()),
                 None,
             )
             .unwrap();
@@ -3010,6 +3013,76 @@ params = { model = { asset = "/models/base-b.fbx" } }
     }
 
     #[test]
+    fn precise_positions_survive_prefab_create_apply_revert_and_unpack() {
+        let meters = |value: [f64; 3]| -> ScenePosition {
+            WorldPosition::from_meters(value).unwrap().into()
+        };
+        let position = |scene: &EditorScene, id: &str| scene.object(id).unwrap().transform.position;
+        let place = |scene: &mut EditorScene, id: &str, position: ScenePosition| {
+            let mut transform = scene.object(id).unwrap().transform;
+            transform.position = position;
+            scene.set_transform(id, transform, None).unwrap();
+        };
+        let far = meters([10_000_000.01, 0.0, 0.0]);
+        let inner = meters([600.1, 10_000_000.01, -1234.56]);
+
+        // Create: корень переходит в экземпляр, ребёнок — в файл префаба.
+        let files = Files::default();
+        let mut scene = scene_with(&files);
+        let root = scene.create_object(&NewObject::Empty, None).unwrap();
+        let child = scene.create_object(&NewObject::Empty, Some(&root)).unwrap();
+        place(&mut scene, &root, far);
+        place(&mut scene, &child, inner);
+        let prefab_path = path("/prefabs/far.rveprefab");
+        let prefab = scene.prefab_from_subtree(&root, "far").unwrap();
+        files.write(prefab_path.as_str(), &prefab.to_toml().unwrap());
+        scene.replace_with_instance(&root, &prefab_path).unwrap();
+        let part = format!("{root}.{child}");
+        assert_eq!(position(&scene, &root), far);
+        assert_eq!(position(&scene, &part), inner);
+        assert!(scene.object_override(&part).is_none());
+
+        // Override различает части с одинаковой проекцией f32 и возвращается через Revert.
+        let same_f32 = meters([600.1, 10_000_000.02, -1234.56]);
+        assert_eq!(same_f32.to_array(), inner.to_array());
+        assert_ne!(same_f32, inner);
+        place(&mut scene, &part, same_f32);
+        let change = scene.object_override(&part).unwrap();
+        assert_eq!(change.transform.unwrap().position, Some(same_f32));
+        scene.revert_override(&part).unwrap();
+        assert_eq!(position(&scene, &part), inner);
+
+        // Apply переносит части в файл префаба.
+        let applied = meters([1000.01, 0.0, 0.0]);
+        place(&mut scene, &part, applied);
+        let (file, prefab) = scene.prefab_with_override(&part).unwrap();
+        files.write(file.as_str(), &prefab.to_toml().unwrap());
+        scene.drop_override(&part).unwrap();
+        assert!(scene.object_override(&part).is_none());
+        assert_eq!(position(&scene, &part), applied);
+
+        // Unpack переносит в объекты сцены и файл, и overrides, и позицию экземпляра.
+        place(&mut scene, &part, inner);
+        scene.unpack(&root).unwrap();
+        let child = scene
+            .document()
+            .objects
+            .iter()
+            .find(|object| object.parent.as_deref() == Some(root.as_str()))
+            .unwrap();
+        assert_eq!(child.transform.position, inner);
+        assert_eq!(position(&scene, &root), far);
+        assert!(scene.undo());
+        assert_eq!(position(&scene, &part), inner);
+        let copy = scene.duplicate_object(&root).unwrap();
+        assert_eq!(position(&scene, &copy), far);
+        let overridden = scene.view().objects.iter().any(|object| {
+            object.id.starts_with(&format!("{copy}.")) && object.transform.position == inner
+        });
+        assert!(overridden, "копия экземпляра сохраняет точный override");
+    }
+
+    #[test]
     fn a_prefab_opens_saves_and_rejects_including_itself() {
         let files = Files::with(&[("prefabs/door.rveprefab", DOOR)]);
         let label = path("/prefabs/door.rveprefab");
@@ -3024,7 +3097,10 @@ params = { model = { asset = "/models/base-b.fbx" } }
                 .all(|object| object.camera.is_none())
         );
         let error = prefab
-            .create_object(&NewObject::Prefab(label.clone(), [0.0; 3]), Some("frame"))
+            .create_object(
+                &NewObject::Prefab(label.clone(), [0.0; 3].into()),
+                Some("frame"),
+            )
             .unwrap_err();
         assert!(error.contains("цикл"), "{error}");
 
@@ -3057,7 +3133,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/fx.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/fx.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3106,7 +3182,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/mist.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/mist.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3143,7 +3219,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/path.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/path.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3175,7 +3251,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/road.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/road.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3237,7 +3313,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();
@@ -3298,7 +3374,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let mut scene = scene_with(&files);
         scene
             .create_object(
-                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3]),
+                &NewObject::Prefab(path("/prefabs/crate.rveprefab"), [0.0; 3].into()),
                 None,
             )
             .unwrap();

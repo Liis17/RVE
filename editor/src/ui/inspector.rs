@@ -22,8 +22,8 @@ use engine_scene::{
     MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
     ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
-    SceneObject, SceneTransform, SplineComponent, SplineKind, SplineMeshComponent, SplinePoint,
-    SpotLightComponent, TrailRendererComponent, TrailSource, acoustic_probes_problem,
+    SceneObject, ScenePosition, SceneTransform, SplineComponent, SplineKind, SplineMeshComponent,
+    SplinePoint, SpotLightComponent, TrailRendererComponent, TrailSource, acoustic_probes_problem,
     acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
@@ -816,6 +816,76 @@ fn vec3_row(
     response
 }
 
+/// Строка локальной позиции в метрах. Каждое поле меняет только свою ось и только на новое
+/// значение, поэтому точные части остальных осей не проходят через округление.
+fn position_row(ui: &mut egui::Ui, position: &mut ScenePosition) -> egui::Response {
+    ui.label("Position");
+    let response = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let mut combined = None;
+            for (axis, color) in super::scene_view::AXIS_COLORS.into_iter().enumerate() {
+                ui.label(egui::RichText::new(AXES[axis]).strong().color(color));
+                let current = *position;
+                let shown = std::cell::RefCell::new(String::new());
+                let formatter = ui.style().number_formatter.clone();
+                let field = egui::DragValue::from_get_set(|value| {
+                    if let Some(value) = value.filter(|value| *value != position.to_meters()[axis])
+                    {
+                        *position = position.with_axis_meters(axis, value).unwrap_or(*position);
+                    }
+                    position.to_meters()[axis]
+                })
+                .speed(0.05)
+                .range(f32::MIN..=f32::MAX)
+                .custom_formatter(|value, decimals| {
+                    let text = if current.needs_parts() {
+                        precise_text(current, axis, value, *decimals.start())
+                    } else {
+                        formatter.format(value, decimals)
+                    };
+                    shown.borrow_mut().clone_from(&text);
+                    text
+                })
+                // Поле разбирает текст и при потере фокуса: нетронутый текст не меняет значение,
+                // хотя показывает его округлённо.
+                .custom_parser(|text| {
+                    if text == shown.borrow().as_str() {
+                        return Some(current.to_meters()[axis]);
+                    }
+                    parse_meters(text)
+                });
+                merge_response(&mut combined, ui.add(field));
+            }
+            combined.expect("вектор содержит три компонента")
+        })
+        .inner;
+    ui.end_row();
+    response
+}
+
+/// Кратчайшая запись метров, из которой восстанавливаются части оси.
+fn precise_text(position: ScenePosition, axis: usize, value: f64, decimals: usize) -> String {
+    let target = position.with_axis_meters(axis, value);
+    (decimals..=15)
+        .map(|decimals| format!("{value:.decimals$}"))
+        .find(|text| {
+            text.parse()
+                .is_ok_and(|meters| position.with_axis_meters(axis, meters) == target)
+        })
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Разбор числа по правилам egui: пробелы игнорируются, минус может быть типографским.
+fn parse_meters(text: &str) -> Option<f64> {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .map(|character| if character == '−' { '-' } else { character })
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
 /// Числовые поля каналов цвета с подписями R, G, B (и A).
 fn channel_fields(
     ui: &mut egui::Ui,
@@ -936,7 +1006,7 @@ fn show_transform(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
         |ui| {
             egui::Grid::new("transform").num_columns(2).show(ui, |ui| {
                 let mut transform: SceneTransform = object.transform;
-                let position = vec3_row(ui, "Position", &mut transform.position, 0.05, "");
+                let position = position_row(ui, &mut transform.position);
                 let rotation = vec3_row(ui, "Rotation", &mut transform.rotation, 0.5, "°");
                 let scale = vec3_row(ui, "Scale", &mut transform.scale, 0.02, "");
                 let response = position | rotation | scale;
@@ -8572,7 +8642,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();
@@ -8612,7 +8685,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();
@@ -8678,7 +8754,10 @@ mod animation_marker_tests {
             .as_mut()
             .unwrap()
             .create_object(
-                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                &NewObject::Mesh(
+                    VirtualPath::parse("models/hero.fbx").unwrap(),
+                    [0.0; 3].into(),
+                ),
                 None,
             )
             .unwrap();

@@ -4,7 +4,7 @@ use crate::project::{OpenProject, read_resource_text};
 use engine_files::VirtualPath;
 use engine_scene::{
     MeshRenderer, PrefabInstance, SceneAsset, SceneDocument, SceneError, SceneFrame, SceneObject,
-    SceneTransform, World,
+    ScenePosition, SceneTransform, World, WorldPoint,
 };
 use glam::Vec3;
 use std::path::PathBuf;
@@ -14,7 +14,15 @@ use std::sync::mpsc;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlacementPreview {
     pub path: String,
-    pub position: [f32; 3],
+    pub position: WorldPoint,
+}
+
+/// Позиция нового объекта: части сохраняются, если `f32` не передаёт точку без потерь.
+pub(crate) fn scene_position(point: WorldPoint) -> ScenePosition {
+    match point {
+        WorldPoint::Exact(position) => position.into(),
+        WorldPoint::Meters(meters) => meters.into(),
+    }
 }
 
 pub(super) struct PlacementGeometry {
@@ -194,7 +202,7 @@ pub(crate) fn draw_bounds(
     painter: &egui::Painter,
     rect: egui::Rect,
     view_projection: glam::Mat4,
-    position: [f32; 3],
+    position: Vec3,
     [min, max]: [Vec3; 2],
 ) {
     let corners = std::array::from_fn::<_, 8, _>(|i| {
@@ -202,7 +210,7 @@ pub(crate) fn draw_bounds(
             if i & 1 == 0 { min.x } else { max.x },
             if i & 2 == 0 { min.y } else { max.y },
             if i & 4 == 0 { min.z } else { max.z },
-        ) + Vec3::from_array(position);
+        ) + position;
         let [u, v] = super::camera::project_point(view_projection, corner)?;
         Some(rect.min + egui::vec2(u * rect.width(), v * rect.height()))
     });

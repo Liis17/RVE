@@ -163,6 +163,7 @@ mod tests {
                     PairKey::new(*first, *second),
                     ActivePair {
                         kind: *kind,
+                        origin: crate::ExactPosition::ZERO,
                         additional: vec![],
                         manifold: None,
                     },
@@ -318,6 +319,7 @@ mod tests {
                 kind: JointKind::BallSocket,
                 anchor: Vec3::ZERO,
                 connected_anchor: Vec3::ZERO,
+                world_origin: crate::ExactPosition::ZERO,
                 axis: Vec3::Y,
                 relative_rotation: Quat::IDENTITY,
                 collide_connected: false,

@@ -1,4 +1,4 @@
-//! ABI v42. All buffers are borrowed for one synchronous call. Discriminants and flags
+//! ABI v43. All buffers are borrowed for one synchronous call. Discriminants and flags
 //! cross the boundary as integers so an unknown code can be rejected before conversion.
 use std::ffi::c_void;
 
@@ -144,11 +144,11 @@ mod tests {
     use std::mem::{offset_of, size_of};
 
     #[test]
-    fn abi42_keeps_the_abi41_prefix_and_appends_only_character_callbacks() {
+    fn abi43_keeps_the_abi42_prefix_and_appends_only_character_callbacks() {
         assert_eq!(RVE_SCRIPT_ABI_MIN_VERSION, 3);
         let pointer = size_of::<usize>();
         let offsets = [
-            offset_of!(RveHost, trail_command),
+            offset_of!(RveHost, audio_set_voice_position64),
             offset_of!(RveHost, character_command),
             offset_of!(RveHost, emit_noise),
             offset_of!(RveHost, character_frame),
@@ -158,7 +158,7 @@ mod tests {
             size_of::<RveHost>(),
         ];
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(offsets[1], 1800);
+        assert_eq!(offsets[1], 1920);
         for pair in offsets.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }

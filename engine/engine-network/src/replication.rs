@@ -3,16 +3,18 @@
 //! Формат: версия (1 байт), тип (1 байт), тело. Числа — big-endian, как в кодеке значений.
 //! Разбор проверяет длины до выделения памяти, отклоняет нечисловые значения и не паникует.
 //!
-//! Поза кодируется так: маска полей (1 байт), затем отмеченные поля. Позиция — знаковое fixed-point
-//! по 24 бита на ось с шагом [`PoseCodec`]; если координата не укладывается, позиция уходит сырым
-//! `Vec3` f32, а в маске ставится [`MASK_RAW_POSITION`]. Поворот — smallest-three, 6 байт. Масштаб —
+//! В маске позы биты 3–4 выбирают позицию: i24, i32, секторы со смещениями или
+//! прежние f32 за пределами секторов. Поворот — smallest-three, 6 байт. Масштаб —
 //! три f32. Шаг квантования согласован в рукопожатии, поэтому кодек передаётся в каждый вызов.
 
 use std::ops::Range;
 
 use engine_scene::document::SceneDocument;
 use engine_scene::network::{NetAuthority, NetId, NetworkTransformComponent, PeerId};
-use engine_scene::{LocalTransform, ParamValue, quat_from_yxz_degrees, yxz_degrees_from_quat};
+use engine_scene::{
+    LocalPose, ParamValue, ScenePosition, WorldPosition, quat_from_yxz_degrees,
+    yxz_degrees_from_quat,
+};
 use glam::{Quat, Vec3};
 
 use crate::NetError;
@@ -23,7 +25,8 @@ use crate::packet::FRAGMENT_PAYLOAD;
 /// Версия 2: состояния передаются пакетами [`Message::States`].
 /// Версия 3: поза квантуется, у объектов появляется номер появления `epoch`, есть `Leave` и дети
 /// spawn-корня в `Spawn`.
-pub const VERSION: u8 = 3;
+/// Версия 4: адаптивная ширина координат без потери дальних позиций.
+pub const VERSION: u8 = 4;
 /// Наибольшая длина пути префаба в сообщении.
 pub const MAX_PREFAB_BYTES: usize = 512;
 /// Наибольшая длина id объекта: совпадает с лимитом авторского id в `World`.
@@ -44,8 +47,9 @@ pub const MASK_POSITION: u8 = 1;
 pub const MASK_ROTATION: u8 = 2;
 pub const MASK_SCALE: u8 = 4;
 pub const MASK_ALL: u8 = MASK_POSITION | MASK_ROTATION | MASK_SCALE;
-/// Бит в байте маски на проводе: позиция передана сырым `Vec3` f32. Не входит в поля позы.
-const MASK_RAW_POSITION: u8 = 8;
+const POSITION_I32: u8 = 8;
+const POSITION_PARTS: u8 = 16;
+const MASK_RAW_POSITION: u8 = POSITION_I32 | POSITION_PARTS;
 
 const TAG_SPAWN: u8 = 1;
 const TAG_DESPAWN: u8 = 2;
@@ -100,45 +104,90 @@ impl PoseCodec {
         self.step
     }
 
-    /// Квантованное значение позиции. Координата вне диапазона fixed-point или нечисловая
-    /// переводит всю позицию в сырой формат.
-    fn position_key(self, value: Vec3) -> PositionKey {
-        let mut fixed = [0i32; 3];
-        for (out, component) in fixed.iter_mut().zip(value.to_array()) {
-            let steps = (f64::from(component) / f64::from(self.step)).round();
-            // NaN не проходит сравнение и тоже уходит в сырой формат, где отклоняется при кодировании.
-            if steps.is_nan() || steps.abs() > COORD_LIMIT {
-                return PositionKey::Raw(value.to_array().map(f32::to_bits));
-            }
-            *out = steps as i32;
+    fn position_key(self, value: ScenePosition) -> PositionKey {
+        let Some(point) = value.exact() else {
+            return PositionKey::Raw(value.to_array());
+        };
+        let steps = point
+            .to_meters()
+            .map(|m| (m / f64::from(self.step)).round());
+        let fits = |limit| steps.iter().all(|v| v.abs() <= limit);
+        if fits(COORD_LIMIT) {
+            PositionKey::Fixed24(steps.map(|v| v as i32))
+        } else if self.step > 1.0 / 32768.0 && fits(f64::from(i32::MAX)) {
+            // У смещения около 512 м шаг f32 равен 2^-15. Меньшая сетка
+            // при декодировании i32 может потерять квант и изменить ключ.
+            PositionKey::Fixed32(steps.map(|v| v as i32))
+        } else {
+            PositionKey::Parts(point)
         }
-        PositionKey::Fixed(fixed)
+    }
+
+    fn moved(self, a: ScenePosition, b: ScenePosition) -> bool {
+        match (self.position_key(a), self.position_key(b)) {
+            (PositionKey::Parts(a), PositionKey::Parts(b)) => a
+                .relative_to(b)
+                .iter()
+                .any(|v| v.abs() > f64::from(self.step) * 0.5),
+            (a, b) => a != b,
+        }
     }
 }
 
-/// Сравнимое квантованное представление позиции.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PositionKey {
-    Fixed([i32; 3]),
-    Raw([u32; 3]),
+    Fixed24([i32; 3]),
+    Fixed32([i32; 3]),
+    Parts(WorldPosition),
+    Raw([f32; 3]),
+}
+
+pub(crate) fn separation(a: ScenePosition, b: ScenePosition) -> glam::DVec3 {
+    match (a.exact(), b.exact()) {
+        (Some(a), Some(b)) => glam::DVec3::from_array(a.relative_to(b)),
+        _ => (Vec3::from_array(a.to_array()) - Vec3::from_array(b.to_array())).as_dvec3(),
+    }
+}
+
+fn lerp_position(a: ScenePosition, b: ScenePosition, t: f32) -> ScenePosition {
+    if t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    if let (Some(start), Some(end)) = (a.exact(), b.exact())
+        && let Some(point) = start.translated(end.relative_to(start).map(|v| v * f64::from(t)))
+    {
+        return point.into();
+    }
+    Vec3::from_array(a.to_array())
+        .lerp(Vec3::from_array(b.to_array()), t)
+        .into()
 }
 
 /// Локальная поза объекта: позиция, ориентация и масштаб. Ориентация хранится кватернионом;
 /// углы Эйлера в градусах появляются только на границе с `World`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
-    pub position: Vec3,
+    pub position: ScenePosition,
     pub rotation: Quat,
     pub scale: Vec3,
 }
 
 impl Pose {
-    pub fn from_local(local: &LocalTransform) -> Self {
+    pub fn from_local(local: LocalPose) -> Self {
         Self {
-            position: local.position,
-            rotation: quat_from_yxz_degrees(local.rotation_deg),
-            scale: local.scale,
+            position: local.position(),
+            rotation: quat_from_yxz_degrees(local.transform().rotation_deg),
+            scale: local.transform().scale,
         }
+    }
+
+    pub(crate) fn valid(&self, mask: u8) -> bool {
+        (mask & MASK_POSITION == 0 || self.position.is_finite())
+            && (mask & MASK_ROTATION == 0 || rotation_bits(self.rotation).is_some())
+            && (mask & MASK_SCALE == 0 || self.scale.is_finite())
     }
 
     /// Углы Эйлера YXZ в градусах для `World`. Исходные углы не восстанавливаются.
@@ -163,8 +212,7 @@ impl Pose {
 
     /// Отличаются ли поля, отмеченные в `mask`, после квантования: то, что увидит получатель.
     pub fn differs(&self, other: &Pose, mask: u8, codec: PoseCodec) -> bool {
-        (mask & MASK_POSITION != 0
-            && codec.position_key(self.position) != codec.position_key(other.position))
+        (mask & MASK_POSITION != 0 && codec.moved(self.position, other.position))
             || (mask & MASK_ROTATION != 0
                 && rotation_bits(self.rotation) != rotation_bits(other.rotation))
             || (mask & MASK_SCALE != 0 && self.scale != other.scale)
@@ -178,7 +226,7 @@ impl Pose {
             self.rotation
         };
         Self {
-            position: self.position.lerp(to.position, t),
+            position: lerp_position(self.position, to.position, t),
             rotation,
             scale: self.scale.lerp(to.scale, t),
         }
@@ -188,7 +236,7 @@ impl Pose {
 impl Default for Pose {
     fn default() -> Self {
         Self {
-            position: Vec3::ZERO,
+            position: ScenePosition::ZERO,
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
         }
@@ -283,6 +331,8 @@ pub enum Message {
     /// Состояния поз одним пакетом; `tick` — серверная метка времени общая для всех элементов.
     States {
         tick: u32,
+        /// Последнее поколение снимка к моменту отправки. Тик нужен только для интерполяции.
+        generation: u64,
         items: Vec<StateItem>,
     },
     /// RPC. `object` задаёт адресата-объект, `None` — сообщение без объекта. `epoch` нужен только
@@ -293,8 +343,10 @@ pub enum Message {
         name: String,
         value: ParamValue,
     },
-    Snapshot(Vec<SnapItem>),
-    SnapshotEnd,
+    /// Поколение снимка, номер части с нуля, элементы.
+    Snapshot(u64, u32, Vec<SnapItem>),
+    /// Поколение и число частей, включая одну часть для пустого снимка.
+    SnapshotEnd(u64, u32),
     ResyncRequest,
 }
 
@@ -358,9 +410,14 @@ pub fn encode(message: &Message, codec: PoseCodec) -> Result<Vec<u8>, NetError> 
             put_u32(&mut out, root.get());
             put_u32(&mut out, *epoch);
         }
-        Message::States { tick, items } => {
+        Message::States {
+            tick,
+            generation,
+            items,
+        } => {
             out.push(TAG_STATES);
             put_u32(&mut out, *tick);
+            out.extend(generation.to_be_bytes());
             for item in items {
                 write_state_item(&mut out, item, codec)?;
             }
@@ -379,13 +436,18 @@ pub fn encode(message: &Message, codec: PoseCodec) -> Result<Vec<u8>, NetError> 
             put_str(&mut out, name, MAX_NAME_BYTES)?;
             put_value(&mut out, value)?;
         }
-        Message::Snapshot(items) => {
-            out.push(TAG_SNAPSHOT);
+        Message::Snapshot(generation, index, items) => {
+            let mut payload = Vec::new();
             for item in items {
-                out.extend(encode_item(item, codec)?);
+                payload.extend(encode_item(item, codec)?);
             }
+            return snapshot_chunk(*generation, *index, &payload);
         }
-        Message::SnapshotEnd => out.push(TAG_SNAPSHOT_END),
+        Message::SnapshotEnd(generation, count) => {
+            out.push(TAG_SNAPSHOT_END);
+            out.extend(generation.to_be_bytes());
+            put_u32(&mut out, *count);
+        }
         Message::ResyncRequest => out.push(TAG_RESYNC),
     }
     Ok(out)
@@ -394,7 +456,7 @@ pub fn encode(message: &Message, codec: PoseCodec) -> Result<Vec<u8>, NetError> 
 /// Делит состояния на непрерывные группы, каждая из которых кодируется в одно сообщение
 /// не больше [`STATE_BATCH_BYTES`]. Одно состояние больше сообщения не бывает.
 pub fn state_batches(items: &[StateItem], codec: PoseCodec) -> Vec<Range<usize>> {
-    const HEADER: usize = 2 + 4;
+    const HEADER: usize = 2 + 4 + 8;
     let mut batches = Vec::new();
     let mut start = 0;
     let mut size = HEADER;
@@ -413,21 +475,38 @@ pub fn state_batches(items: &[StateItem], codec: PoseCodec) -> Vec<Range<usize>>
     batches
 }
 
+const SNAPSHOT_HEADER: usize = 2 + 8 + 4 + 4;
+
+fn snapshot_chunk(generation: u64, index: u32, payload: &[u8]) -> Result<Vec<u8>, NetError> {
+    if SNAPSHOT_HEADER + payload.len() > SNAPSHOT_CHUNK_BYTES {
+        return Err(invalid("слишком большая часть снимка"));
+    }
+    let mut out = vec![VERSION, TAG_SNAPSHOT];
+    out.extend(generation.to_be_bytes());
+    put_u32(&mut out, index);
+    put_u32(&mut out, payload.len() as u32);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
 /// Делит снимок на сообщения не больше [`SNAPSHOT_CHUNK_BYTES`]. Элементы не рвутся.
-pub fn snapshot_chunks(items: &[SnapItem], codec: PoseCodec) -> Result<Vec<Vec<u8>>, NetError> {
-    let header = [VERSION, TAG_SNAPSHOT];
+pub fn snapshot_chunks(
+    generation: u64,
+    items: &[SnapItem],
+    codec: PoseCodec,
+) -> Result<Vec<Vec<u8>>, NetError> {
     let mut chunks = Vec::new();
-    let mut current = header.to_vec();
+    let mut payload = Vec::new();
     for item in items {
         let bytes = encode_item(item, codec)?;
-        if current.len() > header.len() && current.len() + bytes.len() > SNAPSHOT_CHUNK_BYTES {
-            chunks.push(std::mem::replace(&mut current, header.to_vec()));
+        if SNAPSHOT_HEADER + payload.len() + bytes.len() > SNAPSHOT_CHUNK_BYTES {
+            chunks.push(snapshot_chunk(generation, chunks.len() as u32, &payload)?);
+            payload.clear();
         }
-        current.extend(bytes);
+        payload.extend(bytes);
     }
-    if current.len() > header.len() {
-        chunks.push(current);
-    }
+    // Пустой снимок также требует начала: один запоздавший конец не удалит мир.
+    chunks.push(snapshot_chunk(generation, chunks.len() as u32, &payload)?);
     Ok(chunks)
 }
 
@@ -462,6 +541,7 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
         },
         TAG_STATES => {
             let tick = take_u32(&mut reader)?;
+            let generation = reader.u64().ok_or_else(truncated)?;
             let mut items = Vec::new();
             while reader.remaining() > 0 {
                 items.push(read_state_item(&mut reader, codec)?);
@@ -470,7 +550,11 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
             if items.is_empty() {
                 return Err(invalid("пустой пакет состояний"));
             }
-            Message::States { tick, items }
+            Message::States {
+                tick,
+                generation,
+                items,
+            }
         }
         TAG_RPC => {
             let object = read_opt_peer(&mut reader)?.map(NetId::from_raw);
@@ -487,13 +571,22 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
             }
         }
         TAG_SNAPSHOT => {
+            let generation = reader.u64().ok_or_else(truncated)?;
+            let index = take_u32(&mut reader)?;
+            if bytes.len() > SNAPSHOT_CHUNK_BYTES
+                || take_u32(&mut reader)? as usize != reader.remaining()
+            {
+                return Err(invalid("неверная длина части снимка"));
+            }
             let mut items = Vec::new();
             while reader.remaining() > 0 {
                 items.push(read_item(&mut reader, codec)?);
             }
-            Message::Snapshot(items)
+            Message::Snapshot(generation, index, items)
         }
-        TAG_SNAPSHOT_END => Message::SnapshotEnd,
+        TAG_SNAPSHOT_END => {
+            Message::SnapshotEnd(reader.u64().ok_or_else(truncated)?, take_u32(&mut reader)?)
+        }
         TAG_RESYNC => Message::ResyncRequest,
         _ => return Err(invalid("неизвестный тип сообщения репликации")),
     };
@@ -508,6 +601,7 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
 /// Учитываются сетевые объекты документа (id, authority, `network_transform`). Документ — результат
 /// раскрытия префабов: экземпляры `[[instances]]` в нём уже развёрнуты, поэтому путь префаба входит
 /// в хэш только через раскрытые объекты. Порядок в тексте и форматирование TOML на хэш не влияют.
+/// Рельеф документ не содержит: его добавляет [`scene_hash_with_terrain`].
 pub fn scene_hash(document: &SceneDocument) -> [u8; 32] {
     let mut objects: Vec<Vec<u8>> = document
         .objects
@@ -572,6 +666,19 @@ pub fn scene_hash(document: &SceneDocument) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Дополняет [`scene_hash`] дайджестом рельефа, который физика посчитала по загруженным чанкам.
+///
+/// Без тирейна в физике (`None`) хэш не меняется.
+pub fn scene_hash_with_terrain(scene_hash: [u8; 32], terrain: Option<[u8; 32]>) -> [u8; 32] {
+    let Some(terrain) = terrain else {
+        return scene_hash;
+    };
+    let mut hasher = blake3::Hasher::new_derive_key("RVE network scene and terrain hash v1");
+    hasher.update(&scene_hash);
+    hasher.update(&terrain);
+    *hasher.finalize().as_bytes()
+}
+
 /// Размер элемента состояния в пакете: id, номер появления и поза с маской.
 fn state_item_len(item: &StateItem, codec: PoseCodec) -> usize {
     4 + 4 + pose_len(&item.pose, item.mask, codec)
@@ -583,8 +690,9 @@ fn pose_len(pose: &Pose, mask: u8, codec: PoseCodec) -> usize {
     let mut len = 1;
     if mask & MASK_POSITION != 0 {
         len += match codec.position_key(pose.position) {
-            PositionKey::Fixed(_) => COORD_BYTES * 3,
-            PositionKey::Raw(_) => 12,
+            PositionKey::Fixed24(_) => COORD_BYTES * 3,
+            PositionKey::Parts(_) => 24,
+            PositionKey::Fixed32(_) | PositionKey::Raw(_) => 12,
         };
     }
     if mask & MASK_ROTATION != 0 {
@@ -644,7 +752,10 @@ fn read_spawn(reader: &mut Reader<'_>, codec: PoseCodec) -> Result<SpawnBody, Ne
     let id = read_str(reader, MAX_ID_BYTES)?;
     let owner = read_opt_peer(reader)?;
     let parent = read_opt_peer(reader)?.map(NetId::from_raw);
-    let (_, pose) = read_pose(reader, codec)?;
+    let (mask, pose) = read_pose(reader, codec)?;
+    if mask != MASK_ALL {
+        return Err(invalid("неполная поза корня spawn"));
+    }
     let children_complete = match take_u8(reader)? {
         0 => false,
         1 => true,
@@ -741,19 +852,37 @@ fn put_pose(out: &mut Vec<u8>, pose: &Pose, mask: u8, codec: PoseCodec) -> Resul
     } else {
         None
     };
-    let raw = matches!(position, Some(PositionKey::Raw(_)));
-    out.push(if raw { mask | MASK_RAW_POSITION } else { mask });
+    out.push(
+        mask | match position {
+            Some(PositionKey::Fixed32(_)) => POSITION_I32,
+            Some(PositionKey::Parts(_)) => POSITION_PARTS,
+            Some(PositionKey::Raw(_)) => MASK_RAW_POSITION,
+            _ => 0,
+        },
+    );
     match position {
-        Some(PositionKey::Fixed(steps)) => {
+        Some(PositionKey::Fixed24(steps)) => {
             for value in steps {
                 out.extend_from_slice(&value.to_be_bytes()[1..]);
             }
         }
-        Some(PositionKey::Raw(_)) => {
+        Some(PositionKey::Fixed32(steps)) => {
+            for value in steps {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        Some(PositionKey::Parts(point)) => {
+            let (sectors, offset) = point.parts();
+            for value in sectors {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            put_vec3(out, Vec3::from_array(offset));
+        }
+        Some(PositionKey::Raw(value)) => {
             if !pose.position.is_finite() {
                 return Err(invalid("нечисловое значение позы"));
             }
-            put_vec3(out, pose.position);
+            put_vec3(out, Vec3::from_array(value));
         }
         None => {}
     }
@@ -777,29 +906,56 @@ fn read_pose(reader: &mut Reader<'_>, codec: PoseCodec) -> Result<(u8, Pose), Ne
         return Err(invalid("неизвестная маска полей позы"));
     }
     let mask = wire & MASK_ALL;
-    let raw = wire & MASK_RAW_POSITION != 0;
-    if raw && mask & MASK_POSITION == 0 {
-        return Err(invalid("сырой флаг без позиции"));
+    let tag = wire & MASK_RAW_POSITION;
+    if tag != 0 && mask & MASK_POSITION == 0 {
+        return Err(invalid("формат без позиции"));
     }
     let mut pose = Pose {
-        position: Vec3::ZERO,
+        position: ScenePosition::ZERO,
         rotation: Quat::IDENTITY,
         scale: Vec3::ZERO,
     };
     if mask & MASK_POSITION != 0 {
-        pose.position = if raw {
-            read_vec3(reader)?
-        } else {
-            let mut position = [0.0f32; 3];
-            for value in &mut position {
-                let bytes = reader.take(COORD_BYTES).ok_or_else(truncated)?;
-                let packed =
-                    (i32::from(bytes[0]) << 16) | (i32::from(bytes[1]) << 8) | i32::from(bytes[2]);
-                // Знаковое расширение 24-битного значения.
-                let steps = (packed << 8) >> 8;
-                *value = (f64::from(steps) * f64::from(codec.step)) as f32;
+        pose.position = match tag {
+            MASK_RAW_POSITION => {
+                let value = ScenePosition::from(read_vec3(reader)?);
+                if value.exact().is_some() {
+                    return Err(invalid("лишний сырой формат позиции"));
+                }
+                value
             }
-            Vec3::from_array(position)
+            POSITION_PARTS => {
+                let mut sectors = [0; 3];
+                for sector in &mut sectors {
+                    *sector = take_u32(reader)? as i32;
+                }
+                WorldPosition::from_parts(sectors, read_vec3(reader)?.to_array())
+                    .ok_or_else(|| invalid("неверное смещение позиции"))?
+                    .into()
+            }
+            _ => {
+                let mut meters = [0.0; 3];
+                for value in &mut meters {
+                    let steps = if tag == POSITION_I32 {
+                        let v = take_u32(reader)? as i32;
+                        if v == i32::MIN {
+                            return Err(invalid("неверная координата i32"));
+                        }
+                        v
+                    } else {
+                        let bytes = reader.take(COORD_BYTES).ok_or_else(truncated)?;
+                        let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], 0]) >> 8;
+                        if v == -(1 << 23) {
+                            return Err(invalid("неверная координата i24"));
+                        }
+                        v
+                    };
+                    *value = f64::from(steps) * f64::from(codec.step);
+                }
+                WorldPosition::from_meters(meters)
+                    .ok_or_else(|| invalid("неверная позиция"))?
+                    .into()
+            }
         };
     }
     if mask & MASK_ROTATION != 0 {

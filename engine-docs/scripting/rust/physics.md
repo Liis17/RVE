@@ -8,6 +8,14 @@ A ray uses a world origin, a nonzero direction and a distance. A successful miss
 
 Query the physics world from a callback. Use a ray for a line of sight and a shape query for an area.
 
+## Precise world queries
+
+`ctx.physics()` exposes `raycast64`, `raycast_with_options64`, `raycast_all64`, `overlap64` and `shape_cast64`. Use `[f64; 3]` for the origin or center. `PhysicsRaycastHit64::point` is also `[f64; 3]`.
+
+The shape helpers are `overlap_sphere64`, `overlap_box64`, `overlap_capsule64`, `sphere_cast64`, `box_cast64` and `capsule_cast64`. They use the same options, trigger and layer filters, pending collider enable and disable overrides, hit ordering and limits as the original queries. Directions, normals, dimensions, displacement, velocity, force and joint parameters retain single precision.
+
+`ctx.physics().contact_point64()` returns `Option<[f64; 3]>`. The precise contact is available only during the current `on_collision_enter`, on either side of the collision. The existing contact argument keeps its single-precision fields.
+
 ## Reference
 
 ### Physics

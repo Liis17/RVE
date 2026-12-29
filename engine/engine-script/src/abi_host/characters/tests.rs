@@ -193,7 +193,7 @@ fn lua_and_rust_read_the_same_character_snapshot_and_stage_the_same_commands() {
                 listener: guard,
                 noise: Noise {
                     source: Some(camera),
-                    position: Vec3::X,
+                    position: glam::DVec3::X,
                     radius: 3.,
                     kind: NoiseKind::Custom,
                 },
@@ -303,7 +303,7 @@ fn lua_and_rust_read_the_same_character_snapshot_and_stage_the_same_commands() {
         );
         assert_eq!(
             (noise.position, noise.radius, noise.source),
-            (Vec3::X, 4., None)
+            (glam::DVec3::X, 4., None)
         );
     }
 }

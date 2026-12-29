@@ -348,11 +348,12 @@ impl CardSet {
         wind: super::Wind,
         time: f64,
         previous: crate::temporal_views::FoliageSnapshot,
+        origin: ViewOrigin,
     ) -> Result<(), RenderError> {
         let angle = wind.direction.to_radians();
         let old_angle = previous.wind.direction.to_radians();
-        let phase = super::wind::phase(wind, time);
-        let old_phase = super::wind::phase(previous.wind, previous.time);
+        let phase = super::wind::phase(wind, time, origin);
+        let old_phase = super::wind::phase(previous.wind, previous.time, origin);
         for ty in types {
             let data = [
                 angle.sin(),

@@ -27,6 +27,7 @@ use crate::lite::{
 use crate::physics::ColliderValues;
 #[cfg(test)]
 use crate::transaction::ScriptTransactionInit;
+use crate::transaction::query_ray;
 use crate::transaction::{
     AbiObject, MAX_MESSAGE_NAME_BYTES, MAX_MESSAGE_TARGET_ID_BYTES, MessageValueBudget,
     QueueMessageError, ScriptObjectRef, ScriptQueryFilter, ScriptTransaction,
@@ -41,7 +42,7 @@ use engine_gui::document::RectSpec;
 use engine_gui::events::{UiEventKind, UiValue};
 use engine_gui::system::{UiCanvasHandle, UiElementHandle};
 use engine_nav::PathStatus;
-use engine_physics::Ray;
+use engine_physics::{ExactPose, ExactPosition, QueryHit};
 use engine_project::InputActionKind;
 use engine_scene::{
     AmbientOcclusionQuality, AnimationRequest, AntiAliasing, AudioGroup, AudioRequest,
@@ -228,7 +229,7 @@ impl<'a> AbiCallContext<'a> {
             raycast: self
                 .transaction
                 .physics_attached()
-                .then_some(host_physics_raycast),
+                .then_some(host_physics_raycast::<f32>),
             get_velocity: self
                 .transaction
                 .physics_attached()
@@ -380,11 +381,11 @@ impl<'a> AbiCallContext<'a> {
             physics_overlap: self
                 .transaction
                 .physics_attached()
-                .then_some(host_physics_overlap),
+                .then_some(host_physics_overlap::<f32>),
             physics_raycast_all: self
                 .transaction
                 .physics_attached()
-                .then_some(host_physics_raycast_all),
+                .then_some(host_physics_raycast_all::<f32>),
             light_get: Some(components::host_light_get),
             light_set: Some(components::host_light_set),
             mesh_get_visible: Some(components::host_mesh_get_visible),
@@ -405,7 +406,7 @@ impl<'a> AbiCallContext<'a> {
             physics_shape_cast: self
                 .transaction
                 .physics_attached()
-                .then_some(host_physics_shape_cast),
+                .then_some(host_physics_shape_cast::<f32>),
             script_time: RveScriptTime {
                 dt: frame_time.dt,
                 unscaled_dt: frame_time.unscaled_dt,
@@ -452,7 +453,9 @@ impl<'a> AbiCallContext<'a> {
             audio_set_param: Some(components::host_audio_set_param),
             audio_push_mix: Some(components::host_audio_push_mix),
             audio_pop_mix: Some(components::host_audio_pop_mix),
-            audio_play_clip_params: Some(components::host_audio_play_clip_params),
+            audio_play_clip_params: Some(
+                components::host_audio_play_clip_params::<rve_sdk::abi::RveAudioPlayExParams>,
+            ),
             audio_get_source_params: Some(components::host_audio_get_source_params),
             audio_set_source_params: Some(components::host_audio_set_source_params),
             audio_set_source_param: Some(components::host_audio_set_source_param),
@@ -504,6 +507,35 @@ impl<'a> AbiCallContext<'a> {
             trail_set: Some(ribbons::host_trail_set),
             trail_add_point: Some(ribbons::host_trail_add_point),
             trail_command: Some(ribbons::host_trail_command),
+            audio_set_voice_position64: Some(components::host_audio_set_voice_position64),
+            audio_play_clip64: Some(
+                components::host_audio_play_clip_params::<rve_sdk::abi::RveAudioPlayExParams64>,
+            ),
+            trail_add_point64: Some(ribbons::host_trail_add_point64),
+            spline_sample64: Some(splines::host_spline_sample64),
+            physics_shape_cast64: self
+                .transaction
+                .physics_attached()
+                .then_some(host_physics_shape_cast::<f64>),
+            physics_raycast_all64: self
+                .transaction
+                .physics_attached()
+                .then_some(host_physics_raycast_all::<f64>),
+            physics_overlap64: self
+                .transaction
+                .physics_attached()
+                .then_some(host_physics_overlap::<f64>),
+            raycast64: self
+                .transaction
+                .physics_attached()
+                .then_some(host_physics_raycast::<f64>),
+            nav_find_path64: Some(host_nav_find_path64),
+            contact_point64: Some(host_contact_point64),
+            spawn64: Some(host_spawn64),
+            object_set_world_position64: Some(host_set_position64::<true>),
+            object_world_position64: Some(host_position64::<true>),
+            object_set_local_position64: Some(host_set_position64::<false>),
+            object_local_position64: Some(host_position64::<false>),
             character_command: Some(characters::character_command),
             emit_noise: Some(characters::emit_noise),
             character_frame: Some(characters::character_frame),
@@ -1644,14 +1676,14 @@ unsafe extern "C" fn host_cancel_timer(
     })
 }
 
-unsafe extern "C" fn host_physics_raycast(
+unsafe extern "C" fn host_physics_raycast<T: QueryCoordinate>(
     ctx: *mut c_void,
-    origin: *const [f32; 3],
+    origin: *const [T; 3],
     direction: *const [f32; 3],
     max_distance: f32,
     include_triggers: bool,
     ignore: u64,
-    out: *mut RveRaycastHit,
+    out: *mut T::Hit,
 ) -> bool {
     guarded(ctx, false, |context| {
         if origin.is_null() || direction.is_null() || out.is_null() {
@@ -1659,10 +1691,12 @@ unsafe extern "C" fn host_physics_raycast(
             return false;
         }
         // SAFETY: non-null input pointers must be readable for this synchronous callback.
-        let origin = Vec3::from_array(unsafe { *origin });
+        let origin = T::position(unsafe { *origin });
         // SAFETY: non-null input pointers must be readable for this synchronous callback.
         let direction = Vec3::from_array(unsafe { *direction });
-        let ray = match Ray::new(origin, direction, max_distance) {
+        let ray = match origin
+            .and_then(|p| query_ray(p, direction, max_distance).map_err(|e| e.to_string()))
+        {
             Ok(ray) => ray,
             Err(error) => {
                 context.error = Some(error.to_string());
@@ -1692,7 +1726,7 @@ unsafe extern "C" fn host_physics_raycast(
                 return false;
             }
         };
-        let mut result = RveRaycastHit::default();
+        let mut result = T::Hit::default();
         if let Some(hit) = hit {
             let Some(object) = context.transaction.physics_object(hit.body) else {
                 context.error = Some("raycast hit has no scene object".to_owned());
@@ -1703,12 +1737,7 @@ unsafe extern "C" fn host_physics_raycast(
                     Some("raycast object handle cannot be represented by the ABI".to_owned());
                 return false;
             };
-            result = RveRaycastHit {
-                object,
-                point: hit.point.to_array(),
-                normal: hit.normal.to_array(),
-                distance: hit.distance,
-            };
+            result = T::hit(object, hit);
         }
         // SAFETY: out was checked non-null and is writable for this synchronous callback.
         unsafe { *out = result };
@@ -2028,7 +2057,7 @@ fn clip_params(params: &RveAudioParams) -> Result<ClipParams, String> {
         if !params.position.iter().all(|axis| axis.is_finite()) {
             return Err("clip position must be finite".to_owned());
         }
-        Some(params.position)
+        Some(params.position.into())
     } else {
         None
     };
@@ -2325,7 +2354,7 @@ unsafe fn spawn_args(options: *const RveSpawnOptions) -> Result<SpawnArgs, Strin
     }
     let has = |bit: u32| options.flags & bit != 0;
     if has(RVE_SPAWN_HAS_POSITION) {
-        args.options.position = Some(Vec3::from_array(options.position));
+        args.options.position = Some(options.position.into());
     }
     if has(RVE_SPAWN_HAS_ROTATION) {
         args.options.rotation_deg = Some(Vec3::from_array(options.rotation_deg));
@@ -2362,13 +2391,44 @@ unsafe extern "C" fn host_spawn(
     prefab: RveStr,
     options: *const RveSpawnOptions,
 ) -> u64 {
+    stage_spawn(ctx, prefab, options, None)
+}
+
+unsafe extern "C" fn host_spawn64(
+    ctx: *mut c_void,
+    prefab: RveStr,
+    options: *const rve_sdk::abi::RveSpawnOptions64,
+) -> u64 {
+    // SAFETY: the guest keeps the options readable for this call.
+    let Some(options) = (unsafe { options.as_ref() }) else {
+        return 0;
+    };
+    stage_spawn(ctx, prefab, &options.options, Some(options.position))
+}
+
+fn stage_spawn(
+    ctx: *mut c_void,
+    prefab: RveStr,
+    options: *const RveSpawnOptions,
+    position: Option<[f64; 3]>,
+) -> u64 {
     guarded(ctx, 0, |context| {
         // SAFETY: the guest passes a valid prefab string and options pointer for this call.
         let result = unsafe { read_abi_str(prefab) }
             .map_err(|_| "spawn received an invalid prefab path".to_owned())
             .and_then(|prefab| {
                 // SAFETY: the options pointer is valid for this call, as checked above.
-                let args = unsafe { spawn_args(options) }?;
+                let mut args = unsafe { spawn_args(options) }?;
+                if let Some(point) = position {
+                    if args.options.position.is_some() {
+                        return Err("position and position64 are mutually exclusive".to_owned());
+                    }
+                    args.options.position = Some(
+                        engine_scene::WorldPosition::from_meters(point)
+                            .ok_or("invalid spawn position64")?
+                            .into(),
+                    );
+                }
                 context.transaction.spawn(prefab, args)
             });
         match result {
@@ -2836,10 +2896,10 @@ unsafe extern "C" fn host_physics_overlaps(
     })
 }
 
-unsafe extern "C" fn host_physics_overlap(
+unsafe extern "C" fn host_physics_overlap<T: QueryCoordinate>(
     ctx: *mut c_void,
     shape: *const RveQueryShape,
-    center: *const [f32; 3],
+    center: *const [T; 3],
     options: *const RveQueryOptions,
     out: *mut u64,
     capacity: usize,
@@ -2855,7 +2915,8 @@ unsafe extern "C" fn host_physics_overlap(
         let (shape, center, options) = unsafe { (*shape, *center, *options) };
         let result = (|| {
             let shape = query_shape(shape)?;
-            let pose = query_pose(center)?;
+            let pose = ExactPose::new(T::position(center)?, glam::Quat::IDENTITY)
+                .map_err(|e| e.to_string())?;
             let filter = query_filter(context, options)?;
             let objects = context.transaction.overlap_shape(&shape, pose, &filter)?;
             Ok(objects
@@ -2873,13 +2934,13 @@ unsafe extern "C" fn host_physics_overlap(
     })
 }
 
-unsafe extern "C" fn host_physics_raycast_all(
+unsafe extern "C" fn host_physics_raycast_all<T: QueryCoordinate>(
     ctx: *mut c_void,
-    origin: *const [f32; 3],
+    origin: *const [T; 3],
     direction: *const [f32; 3],
     max_distance: f32,
     options: *const RveQueryOptions,
-    out: *mut RveRaycastHit,
+    out: *mut T::Hit,
     capacity: usize,
     count: *mut usize,
 ) -> bool {
@@ -2891,8 +2952,8 @@ unsafe extern "C" fn host_physics_raycast_all(
         // SAFETY: the pointers were checked non-null and are readable during this call.
         let (origin, direction, options) = unsafe { (*origin, *direction, *options) };
         let result = (|| {
-            let ray = Ray::new(
-                Vec3::from_array(origin),
+            let ray = query_ray(
+                T::position(origin)?,
                 Vec3::from_array(direction),
                 max_distance,
             )
@@ -2901,7 +2962,7 @@ unsafe extern "C" fn host_physics_raycast_all(
             let hits = context.transaction.raycast_all(ray, &filter)?;
             Ok(hits
                 .into_iter()
-                .filter_map(|hit| query_hit_abi(context, hit))
+                .filter_map(|hit| query_hit_abi::<T>(context, hit))
                 .collect::<Vec<_>>())
         })();
         match result {
@@ -2914,14 +2975,14 @@ unsafe extern "C" fn host_physics_raycast_all(
     })
 }
 
-unsafe extern "C" fn host_physics_shape_cast(
+unsafe extern "C" fn host_physics_shape_cast<T: QueryCoordinate>(
     ctx: *mut c_void,
     shape: *const RveQueryShape,
-    center: *const [f32; 3],
+    center: *const [T; 3],
     displacement: *const [f32; 3],
     skin: f32,
     options: *const RveQueryOptions,
-    out: *mut RveRaycastHit,
+    out: *mut T::Hit,
 ) -> bool {
     guarded(ctx, false, |context| {
         if shape.is_null()
@@ -2938,7 +2999,8 @@ unsafe extern "C" fn host_physics_shape_cast(
             unsafe { (*shape, *center, *displacement, *options) };
         let result = (|| {
             let shape = query_shape(shape)?;
-            let pose = query_pose(center)?;
+            let pose = ExactPose::new(T::position(center)?, glam::Quat::IDENTITY)
+                .map_err(|e| e.to_string())?;
             let filter = query_filter(context, options)?;
             let hit = context.transaction.shape_cast(
                 &shape,
@@ -2947,7 +3009,7 @@ unsafe extern "C" fn host_physics_shape_cast(
                 skin,
                 &filter,
             )?;
-            Ok(hit.and_then(|hit| query_hit_abi(context, hit)))
+            Ok(hit.and_then(|hit| query_hit_abi::<T>(context, hit)))
         })();
         match result {
             Ok(hit) => {
@@ -3095,9 +3157,41 @@ fn query_shape(shape: RveQueryShape) -> Result<engine_physics::Shape, String> {
     shape.map_err(|error| error.to_string())
 }
 
-fn query_pose(center: [f32; 3]) -> Result<engine_physics::Pose, String> {
-    engine_physics::Pose::new(Vec3::from_array(center), glam::Quat::IDENTITY)
-        .map_err(|error| error.to_string())
+trait QueryCoordinate: Copy {
+    type Hit: Default + Copy;
+    fn position(value: [Self; 3]) -> Result<ExactPosition, String>;
+    fn hit(object: u64, hit: QueryHit) -> Self::Hit;
+}
+
+impl QueryCoordinate for f32 {
+    type Hit = RveRaycastHit;
+    fn position(value: [Self; 3]) -> Result<ExactPosition, String> {
+        Ok(Vec3::from_array(value).into())
+    }
+    fn hit(object: u64, hit: QueryHit) -> Self::Hit {
+        RveRaycastHit {
+            object,
+            point: hit.point.to_vec3().to_array(),
+            normal: hit.normal.to_array(),
+            distance: hit.distance,
+        }
+    }
+}
+
+impl QueryCoordinate for f64 {
+    type Hit = rve_sdk::abi::RveRaycastHit64;
+    fn position(value: [Self; 3]) -> Result<ExactPosition, String> {
+        engine_scene::WorldPosition::from_meters(value).ok_or("invalid query point")?;
+        Ok(ExactPosition::from_meters(glam::DVec3::from_array(value)))
+    }
+    fn hit(object: u64, hit: QueryHit) -> Self::Hit {
+        rve_sdk::abi::RveRaycastHit64 {
+            object,
+            point: hit.point.to_meters().to_array(),
+            normal: hit.normal.to_array(),
+            distance: hit.distance,
+        }
+    }
 }
 
 /// Фильтр запроса из ABI. Неизвестный объект в `ignore` — ошибка; мёртвый объект пропускается.
@@ -3128,25 +3222,20 @@ fn query_filter(
 }
 
 /// Hit в ABI; `None`, если тело не принадлежит объекту, который можно передать скрипту.
-fn query_hit_abi(
+fn query_hit_abi<T: QueryCoordinate>(
     context: &AbiCallContext<'_>,
-    hit: engine_physics::QueryHit,
-) -> Option<RveRaycastHit> {
+    hit: QueryHit,
+) -> Option<T::Hit> {
     let object = context.transaction.physics_object(hit.body)?;
-    Some(RveRaycastHit {
-        object: context.transaction.abi_handle(object)?,
-        point: hit.point.to_array(),
-        normal: hit.normal.to_array(),
-        distance: hit.distance,
-    })
+    Some(T::hit(context.transaction.abi_handle(object)?, hit))
 }
 
 /// Записывает попадания с тем же протоколом размера, что и списки дескрипторов.
-fn write_raycast_hits(
-    out: *mut RveRaycastHit,
+fn write_raycast_hits<T: Copy>(
+    out: *mut T,
     capacity: usize,
     count: *mut usize,
-    hits: &[RveRaycastHit],
+    hits: &[T],
 ) -> bool {
     if count.is_null() || (capacity > 0 && out.is_null()) {
         return false;
@@ -3218,6 +3307,55 @@ fn object_vec3(
     })
 }
 
+unsafe extern "C" fn host_position64<const WORLD: bool>(
+    ctx: *mut c_void,
+    object: u64,
+    out: *mut [f64; 3],
+) -> bool {
+    guarded(ctx, false, |context| {
+        let Some(handle) = context.transaction.object_from_abi_handle(object) else {
+            return false;
+        };
+        write_point64(out, context.transaction.position64(handle, WORLD))
+    })
+}
+
+unsafe extern "C" fn host_contact_point64(ctx: *mut c_void, out: *mut [f64; 3]) -> bool {
+    guarded(ctx, false, |context| {
+        write_point64(out, context.transaction.contact_point64)
+    })
+}
+
+fn write_point64(out: *mut [f64; 3], point: Option<[f64; 3]>) -> bool {
+    let Some(point) = point else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: the guest supplies one writable point for this call.
+    unsafe { *out = point };
+    true
+}
+
+unsafe extern "C" fn host_set_position64<const WORLD: bool>(
+    ctx: *mut c_void,
+    object: u64,
+    value: *const [f64; 3],
+) -> bool {
+    guarded(ctx, false, |context| {
+        let Some(handle) = context.transaction.object_from_abi_handle(object) else {
+            return false;
+        };
+        if value.is_null() {
+            return false;
+        }
+        // SAFETY: the guest supplies one readable point for this call.
+        engine_scene::WorldPosition::from_meters(unsafe { *value })
+            .is_some_and(|p| context.transaction.set_position64(handle, p, WORLD))
+    })
+}
+
 unsafe extern "C" fn host_object_world_position(
     ctx: *mut c_void,
     object: u64,
@@ -3252,12 +3390,7 @@ unsafe extern "C" fn host_object_set_world_position(
         ) else {
             return false;
         };
-        context
-            .transaction
-            .stage_edit(ObjectEdit::SetWorldPosition {
-                object: handle,
-                position,
-            })
+        context.transaction.stage_world_position(handle, position)
     })
 }
 
@@ -5513,12 +5646,112 @@ unsafe extern "C" fn host_nav_find_path(
     })
 }
 
+unsafe extern "C" fn host_nav_find_path64(
+    ctx: *mut c_void,
+    from: *const [f64; 3],
+    to: *const [f64; 3],
+    points: *mut [f64; 3],
+    capacity: u32,
+    count: *mut u32,
+) -> u32 {
+    guarded(ctx, RVE_NAV_UNAVAILABLE, |context| {
+        if from.is_null() || to.is_null() || points.is_null() || count.is_null() {
+            return RVE_NAV_INVALID_POINT;
+        }
+        // SAFETY: the guest provides readable points for this synchronous call.
+        let (from, to) = unsafe { (*from, *to) };
+        let path = match context.transaction.find_path64(from, to) {
+            Ok(path) => path,
+            Err(failure) => return failure.code(),
+        };
+        if path.points.len() > capacity as usize {
+            return RVE_NAV_PATH_TOO_LONG;
+        }
+        for (index, point) in path.points.iter().enumerate() {
+            // SAFETY: the guest buffer holds `capacity` points, checked above.
+            unsafe { points.add(index).write(point.to_array()) };
+        }
+        // SAFETY: the guest provides a writable output for this synchronous call.
+        unsafe { *count = path.points.len() as u32 };
+        match path.status {
+            PathStatus::Found => RVE_NAV_COMPLETE,
+            PathStatus::Partial => RVE_NAV_PARTIAL,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{ScriptCursor, ScriptEventLevel, ScriptInput};
     use engine_scene::{SceneDocument, World};
     use rve_sdk::abi::RveCameraSettings;
+
+    #[test]
+    fn abi42_rejects_nulls_and_preserves_buffer_bounds() {
+        let events = EventQueue::default();
+        let mut tx = ScriptTransaction::default();
+        let mut call = AbiCallContext::new(1, &mut tx, &events, "scene");
+        let host = call.host(ScriptTime::default());
+        let point = [1.; 3];
+        let mut count = 77;
+        let mut buffer = [[9.; 3]; 2];
+        let mut hits = [rve_sdk::abi::RveRaycastHit64::default(); 2];
+        let mut written = 0;
+        let hit = rve_sdk::abi::RveRaycastHit64 {
+            object: 9,
+            ..Default::default()
+        };
+        // SAFETY: all non-null pointers below are live and writable for the requested capacity.
+        unsafe {
+            assert!(!host.object_world_position64.unwrap()(
+                host.ctx,
+                0,
+                std::ptr::null_mut()
+            ));
+            assert!(!host.object_set_local_position64.unwrap()(
+                host.ctx,
+                0,
+                std::ptr::null()
+            ));
+            assert!(!host.contact_point64.unwrap()(
+                host.ctx,
+                std::ptr::null_mut()
+            ));
+            assert_eq!(
+                host.spawn64.unwrap()(host.ctx, RveStr::empty(), std::ptr::null()),
+                0
+            );
+            assert_eq!(
+                host.nav_find_path64.unwrap()(
+                    host.ctx,
+                    &point,
+                    std::ptr::null(),
+                    buffer.as_mut_ptr(),
+                    1,
+                    &mut count
+                ),
+                RVE_NAV_INVALID_POINT
+            );
+        }
+        assert_eq!(count, 77);
+        assert_eq!(buffer, [[9.; 3]; 2]);
+        assert!(!write_raycast_hits(
+            std::ptr::null_mut(),
+            1,
+            &mut written,
+            &[hit]
+        ));
+        assert!(write_raycast_hits(
+            hits.as_mut_ptr(),
+            1,
+            &mut written,
+            &[hit, hit]
+        ));
+        assert_eq!(written, 2);
+        assert_eq!(hits[0], hit);
+        assert_eq!(hits[1].object, 0);
+    }
 
     #[test]
     fn terrain_abi_rejects_unknown_flags_and_null_output_without_writing() {

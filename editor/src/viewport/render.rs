@@ -24,10 +24,10 @@ use engine_render::{
     EnvironmentSource, Exposure, FogVolume, Frame, FrameCamera, FrameEnvironment, LocalLight,
     LocalLightShadow, LocalLightShadowMatrices, Material, MaterialId, MeshId, NormalMipChain,
     ParticleEmitterFrame, ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess,
-    ProceduralSky, RenderError, Renderer, SHADOW_MAP_RESOLUTION, ShaderId, SkinBinding, SkinId,
-    SurfaceLighting, SurfaceShaderSource, TerrainChunkData, TerrainFrame, TerrainId,
-    TextureColorSpace, TextureId, TextureRole, Tonemapper as RenderTonemapper, TreeSurface, Vertex,
-    ViewSettings, ViewportId,
+    ProbeDraw, ProceduralSky, ReflectionProbe, RenderError, Renderer, SHADOW_MAP_RESOLUTION,
+    ShaderId, SkinBinding, SkinId, SurfaceLighting, SurfaceShaderSource, TerrainChunkData,
+    TerrainFrame, TerrainId, TextureColorSpace, TextureId, TextureRole,
+    Tonemapper as RenderTonemapper, TreeSurface, Vertex, ViewSettings, ViewportId,
 };
 use engine_render::{
     ColorLutId, SCREEN_SHADER_PARAM_COUNT, ScreenShaderId, ScreenShaderPass, ScreenShaderStage,
@@ -45,15 +45,15 @@ use engine_scene::{
     AntiAliasing, CameraSettings, EnvironmentState, LightState, LocalLightState, LodSelector,
     LodSphere, MaterialAlphaMode, MaterialAsset, MeshInstance, ParticleEmitterComponent,
     ResolvedMaterialAsset, SceneFrame, ShaderAsset, ShaderColorSpace, ShaderPropertyKind,
-    TerrainInstance, Tonemapper, World, WorldObject,
+    TerrainInstance, Tonemapper, ViewEye, ViewOrigin, World, WorldCamera, WorldObject, WorldPoint,
 };
 use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
 use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
 use engine_scene_render::{
-    ParticleCommandQueue, TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps,
-    create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
+    ParticleCommandQueue, PlacedModel, TerrainChunkBuffers, TerrainImage, TerrainLayerImages,
+    TerrainLayerMaps, create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
     particle_emitter_desc, terrain_chunk_data, terrain_layer_maps, terrain_publish_group,
     terrain_publish_regions, terrain_render_desc,
 };
@@ -284,7 +284,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         let mut layer_descs = Vec::with_capacity(desc.layers.len());
         let mut render_desc = terrain_render_desc(desc, &maps, capacity, &mut layer_descs)
             .map_err(RenderError::InvalidTerrain)?;
-        render_desc.cell_size *= self.cell_multiplier as f32;
+        render_desc.cell_size *= f64::from(self.cell_multiplier);
         render_desc.lod_base_distance *= self.cell_multiplier as f32;
         let mut resources = FoliageGpuResources::default();
         // A layer PNG reload also replaces the GPU terrain backing the compression preview.
@@ -1024,7 +1024,7 @@ fn scene_terrain_draws<Id: Copy>(
     terrains: &EditorTerrains,
     instances: &[TerrainInstance],
     origin: [f32; 3],
-) -> Vec<(Id, [f32; 3], bool, u8)> {
+) -> Vec<(Id, WorldPoint, bool, u8)> {
     instances
         .iter()
         .filter_map(|instance| {
@@ -1039,7 +1039,7 @@ fn scene_terrain_draws<Id: Copy>(
             };
             Some((
                 gpu.id,
-                std::array::from_fn(|a| instance.origin[a] + offset[a]),
+                instance.position.translated(offset.map(f64::from)),
                 instance.casts_shadow,
                 instance.layer,
             ))
@@ -1138,16 +1138,19 @@ pub struct SceneRenderer {
     grid: Option<MeshId>,
     grid_material: Option<MaterialId>,
     grid_shader: Option<ShaderId>,
-    decals: Vec<engine_render::Decal>,
+    /// Декали видов в порядке [`Panel`]: матрицы принадлежат своему виду.
+    decals: [Vec<engine_render::Decal>; 3],
+    probe_draws: Option<Vec<ProbeDraw>>,
     scene_draws: Vec<DrawCommand>,
-    pub(crate) scene_masks: HashSet<(ObjectHandle, usize)>,
+    scene_masks: HashSet<(ObjectHandle, usize)>,
     pub(crate) leaves: [engine_scene_render::leaves::LeafFall; 3],
     game_draws: Vec<DrawCommand>,
     /// Viewport захвата с отдельной камерой; создаётся только на время `capture_view`.
     capture_viewport: Option<ViewportId>,
     /// Список захвата: тот же мир, что и панели, но отсечение и LOD по камере захвата.
     capture_draws: Vec<DrawCommand>,
-    motion_history: MotionHistory,
+    /// Истории видов в порядке [`Panel`].
+    motion: [MotionHistory; 3],
     /// Скиннинг аниматоров сцены по объектам.
     skins: HashMap<ObjectHandle, SkinnedObject>,
     /// Палитры уровней LOD кадра; в `joint_palette_refs` идут после палитр моста.
@@ -1177,41 +1180,123 @@ pub struct SceneRenderer {
     playing: bool,
 }
 
+/// Вид редактора, который рисует сцену. Списки отрисовки и история движения у каждого свои.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Panel {
+    Scene,
+    Game,
+    Capture,
+}
+
+/// Сцена кадра в координатах одного вида: точка отсчёта лежит рядом с его глазом.
+pub(crate) struct ViewScene {
+    pub camera: Camera,
+    pub frame: SceneFrame,
+    local_lights: Vec<LocalLight>,
+    local_light_shadows: Vec<LocalLightShadow>,
+    pub fog_volumes: Vec<FogVolume>,
+}
+
+impl ViewScene {
+    /// `frame` — кадр [`World::build_frame`] в мировых координатах.
+    pub fn new(
+        frame: &SceneFrame,
+        camera: WorldCamera,
+        fog_quality: engine_scene::FogQuality,
+    ) -> Self {
+        let (origin, camera) = camera.view();
+        let frame = frame.clone().into_view(origin);
+        let (local_lights, local_light_shadows) = render_local_lights(&frame.local_lights);
+        let fog_volumes = frame
+            .fog_volumes
+            .iter()
+            .filter_map(|instance| engine_scene_render::fog_volume(instance, fog_quality))
+            .collect();
+        Self {
+            camera,
+            frame,
+            local_lights,
+            local_light_shadows,
+            fog_volumes,
+        }
+    }
+
+    pub fn origin(&self) -> ViewOrigin {
+        self.frame.origin
+    }
+
+    fn eye(&self) -> ViewEye {
+        ViewEye {
+            origin: self.origin(),
+            position: self.camera.position,
+        }
+    }
+}
+
+/// История матриц одного вида. Продвигается только вместе с его отправленным кадром, поэтому
+/// скрытая панель не влияет на остальные и сама начинает историю заново.
 #[derive(Default)]
 struct MotionHistory {
-    previous_models: HashMap<ObjectHandle, [[f32; 4]; 4]>,
-    current_models: HashMap<ObjectHandle, [[f32; 4]; 4]>,
-    game_camera: Option<ObjectHandle>,
-    playing: Option<bool>,
+    origin: Option<ViewOrigin>,
+    previous_models: HashMap<ObjectHandle, PlacedModel>,
+    current_models: HashMap<ObjectHandle, PlacedModel>,
+    /// Камера вида, если её выбирает пользователь, и режим Play.
+    source: Option<(Option<ObjectHandle>, bool)>,
     reset_pending: bool,
 }
 
 impl MotionHistory {
-    fn begin_frame(&mut self, game_camera: ObjectHandle, playing: bool) {
-        let reset = self
-            .game_camera
-            .is_some_and(|previous| previous != game_camera)
-            || self.playing.is_some_and(|previous| previous != playing);
-        if reset {
-            self.previous_models.clear();
-            self.reset_pending = true;
+    fn begin_frame(&mut self, camera: Option<ObjectHandle>, playing: bool) {
+        let source = (camera, playing);
+        if self.source.is_some_and(|previous| previous != source) {
+            self.reset();
         }
-        self.game_camera = Some(game_camera);
-        self.playing = Some(playing);
+        self.source = Some(source);
         self.current_models.clear();
     }
 
-    fn previous_model(&self, object: ObjectHandle) -> Option<[[f32; 4]; 4]> {
-        self.previous_models.get(&object).copied()
+    /// Задаёт точку отсчёта кадра. Переход в другой сектор историю сохраняет, смена точного и
+    /// абсолютного режима сбрасывает. Возвращает `true`, если вид только что стал абсолютным.
+    fn enter_view(&mut self, origin: ViewOrigin) -> bool {
+        let absolute = origin == ViewOrigin::Absolute;
+        let was_absolute = self
+            .origin
+            .replace(origin)
+            .map(|previous| previous == ViewOrigin::Absolute);
+        if was_absolute.is_some_and(|previous| previous != absolute) {
+            self.reset();
+        }
+        absolute && was_absolute != Some(true)
     }
 
-    fn record_current(&mut self, object: ObjectHandle, model: [[f32; 4]; 4]) {
+    fn reset(&mut self) {
+        self.previous_models.clear();
+        self.reset_pending = true;
+    }
+
+    fn previous_model(&self, object: ObjectHandle) -> Option<[[f32; 4]; 4]> {
+        self.previous_models
+            .get(&object)?
+            .in_view(self.origin.unwrap_or_default())
+    }
+
+    fn record_current(&mut self, object: ObjectHandle, model: PlacedModel) {
         self.current_models.insert(object, model);
     }
 
     fn commit_frame(&mut self) {
         self.previous_models = std::mem::take(&mut self.current_models);
         self.reset_pending = false;
+    }
+
+    /// Итог кадра: `drawn` — вид был в кадре, `submitted` — кадр ушёл на GPU.
+    fn finish_frame(&mut self, drawn: bool, submitted: bool) {
+        if !drawn {
+            self.current_models.clear();
+            self.reset();
+        } else if submitted {
+            self.commit_frame();
+        }
     }
 }
 
@@ -1346,14 +1431,15 @@ impl SceneRenderer {
             grid: None,
             grid_material: None,
             grid_shader: None,
-            decals: Vec::new(),
+            decals: Default::default(),
             scene_draws: Vec::new(),
             scene_masks: HashSet::new(),
             leaves: Default::default(),
             game_draws: Vec::new(),
             capture_viewport: None,
             capture_draws: Vec::new(),
-            motion_history: MotionHistory::default(),
+            motion: Default::default(),
+            probe_draws: None,
             skins: HashMap::new(),
             lod_palettes: Vec::new(),
             scene_lod: LodSelector::default(),
@@ -1926,7 +2012,7 @@ impl SceneRenderer {
                 layer: instance.layer,
                 compressed_preview: false,
                 id,
-                origin: instance.origin,
+                origin: instance.position,
                 casts_shadow: instance.casts_shadow,
             })
             .collect())
@@ -2388,7 +2474,7 @@ impl SceneRenderer {
     }
 
     pub fn decals(&self) -> &[engine_render::Decal] {
-        &self.decals
+        &self.decals[Panel::Scene as usize]
     }
 
     pub fn probe_asset_revisions(&self) -> [u64; 2] {
@@ -2906,21 +2992,22 @@ impl SceneRenderer {
     /// Освобождает offscreen-viewport после завершения или отмены захвата.
     pub fn release_capture_viewport(&mut self, renderer: &mut Renderer) -> Result<(), RenderError> {
         self.capture_draws.clear();
+        self.motion[Panel::Capture as usize] = MotionHistory::default();
         if let Some(viewport) = self.capture_viewport.take() {
             renderer.free_viewport(viewport)?;
         }
         Ok(())
     }
 
-    /// Список захвата текущего кадра; пуст, если захвата нет.
-    pub fn capture_draws(&self) -> &[DrawCommand] {
-        &self.capture_draws
-    }
-
-    /// Данные выбора LOD панели Scene для объектов с `lod_group`: по ним клик попадает в тот же
-    /// уровень, что нарисован.
-    pub(crate) fn scene_pick_lods(&self, world: &World) -> HashMap<String, ScenePickLod> {
-        world
+    /// Снимок построенного кадра Scene: по нему щелчок попадает в те же уровни LOD и части, что
+    /// нарисованы. Действует после отправки кадра.
+    pub(crate) fn shown_scene(
+        &self,
+        world: &World,
+        view: &ViewScene,
+        size: [u32; 2],
+    ) -> ShownScene {
+        let lods = world
             .objects()
             .iter()
             .filter(|object| {
@@ -2933,11 +3020,19 @@ impl SceneRenderer {
                 };
                 (object.id.clone(), pick)
             })
-            .collect()
+            .collect();
+        ShownScene {
+            origin: view.origin(),
+            camera: view.camera,
+            size,
+            lods,
+            masks: self.scene_masks.clone(),
+        }
     }
 
     /// Строит отдельные draw lists для Scene и Game; сетка добавляется только в Scene.
-    /// Список захвата строится только при `capture_camera`, без захвата работы нет.
+    /// Список захвата строится только при `capture_view`, без захвата работы нет. `frame` содержит
+    /// мировые данные; меши для зондов собираются, когда `bake_probes` предупреждает о запекании.
     #[allow(clippy::too_many_arguments)]
     pub fn build_draws(
         &mut self,
@@ -2954,11 +3049,12 @@ impl SceneRenderer {
         terrain_frames: &[TerrainFrame],
         scene_time: f64,
         particle_dt: Option<f32>,
-        scene_camera: Camera,
-        game_camera: Camera,
-        grid_camera_distance: Option<f32>,
+        scene_view: &ViewScene,
+        game_view: &ViewScene,
+        capture_view: Option<&ViewScene>,
+        grid: Option<(WorldPoint, f32)>,
         play_bridge: Option<&AnimationBridge>,
-        capture_camera: Option<Camera>,
+        bake_probes: bool,
     ) -> Result<(), RenderError> {
         let scene_drag_active = scene_material_drag.is_some() || self.placement.active.is_some();
         // Never blend transient objects/materials into Scene's next frame. Game/capture are
@@ -2992,7 +3088,22 @@ impl SceneRenderer {
             preview_shader_path,
             log,
         )?;
-        self.decals.clear();
+        let views = [Some(scene_view), Some(game_view), capture_view];
+        for ((history, view), name) in self
+            .motion
+            .iter_mut()
+            .zip(views)
+            .zip(["Scene", "Game", "capture"])
+        {
+            if let Some(view) = view
+                && history.enter_view(view.origin())
+            {
+                log.warn(format!(
+                    "{name}: камера за пределами точных координат, вид рисуется в f32"
+                ));
+            }
+        }
+        self.decals.iter_mut().for_each(Vec::clear);
         let mut resolved = HashMap::new();
         for instance in &frame.decals {
             let path = instance.decal.material.as_str();
@@ -3002,15 +3113,21 @@ impl SceneRenderer {
                     .and_then(|asset| decal_material(&asset, &self.textures))
             });
             match result {
-                Ok(Some(material)) => self
-                    .decals
-                    .push(engine_scene_render::decal(instance, *material)),
+                Ok(Some(_)) => {}
                 Ok(None) => {} // Texture is still loading.
                 Err(error) => {
                     let id = &world.object(instance.object).expect("live decal").id;
                     self.report_material_error(log, format!("{id}: decal {path}: {error}"));
                 }
             }
+        }
+        for (decals, view) in self.decals.iter_mut().zip(views) {
+            let Some(view) = view else { continue };
+            decals.extend(view.frame.decals.iter().filter_map(|instance| {
+                let material = resolved.get(instance.decal.material.as_str())?;
+                let material = material.as_ref().ok()?.as_ref()?;
+                Some(engine_scene_render::decal(instance, *material))
+            }));
         }
         self.preview_asset_material = preview_asset
             .filter(|path| path.to_ascii_lowercase().ends_with(".rvemat"))
@@ -3042,20 +3159,21 @@ impl SceneRenderer {
                 lod_palette_index: HashMap::new(),
                 first_person_head: None,
             };
+            let [scene_motion, game_motion, capture_motion] = &mut self.motion;
             append_world_draws(
                 renderer,
                 world,
-                frame,
-                scene_camera,
+                &scene_view.frame,
+                (scene_view.eye(), scene_view.camera.fov_narrow),
                 &mut self.scene_lod,
                 &mut resources,
-                &mut self.motion_history,
+                scene_motion,
                 &mut self.scene_draws,
                 Some(&mut self.scene_masks),
                 scene_material_drag,
             )?;
             if play_bridge.is_some()
-                && self.motion_history.game_camera == Some(world.active_camera())
+                && game_motion.source == Some((Some(world.active_camera()), true))
             {
                 resources.first_person_head =
                     engine_scene_render::character::first_person_head(world)
@@ -3064,30 +3182,35 @@ impl SceneRenderer {
             append_world_draws(
                 renderer,
                 world,
-                frame,
-                game_camera,
+                &game_view.frame,
+                (game_view.eye(), game_view.camera.fov_narrow),
                 &mut self.game_lod,
                 &mut resources,
-                &mut self.motion_history,
+                game_motion,
                 &mut self.game_draws,
                 None,
                 None,
             )?;
             resources.first_person_head = None;
-            if let Some(camera) = capture_camera {
+            if let Some(view) = capture_view {
                 append_world_draws(
                     renderer,
                     world,
-                    frame,
-                    camera,
+                    &view.frame,
+                    (view.eye(), view.camera.fov_narrow),
                     &mut self.capture_lod,
                     &mut resources,
-                    &mut self.motion_history,
+                    capture_motion,
                     &mut self.capture_draws,
                     None,
                     None,
                 )?;
             }
+            self.probe_draws = if bake_probes {
+                Some(probe_draws(renderer, world, frame, &mut resources)?)
+            } else {
+                None
+            };
             append_particle_parts(
                 renderer,
                 world,
@@ -3114,27 +3237,22 @@ impl SceneRenderer {
         });
         let obstacles = std::cell::OnceCell::new();
         let [scene, game, capture] = &mut self.leaves;
-        for (simulation, draws, camera, terrains) in [
+        for (simulation, draws, view, terrains) in [
             (
                 scene,
                 &mut self.scene_draws,
-                Some(scene_camera),
+                Some(scene_view),
                 scene_terrain_frames,
             ),
-            (
-                game,
-                &mut self.game_draws,
-                Some(game_camera),
-                terrain_frames,
-            ),
+            (game, &mut self.game_draws, Some(game_view), terrain_frames),
             (
                 capture,
                 &mut self.capture_draws,
-                capture_camera,
+                capture_view,
                 terrain_frames,
             ),
         ] {
-            let Some(camera) = camera else {
+            let Some(view) = view else {
                 *simulation = Default::default();
                 continue;
             };
@@ -3142,7 +3260,8 @@ impl SceneRenderer {
                 renderer,
                 draws,
                 terrains,
-                camera.position,
+                view.origin(),
+                view.camera.position,
                 scene_time,
                 engine_scene_render::scene_wind(world.wind()),
                 || obstacles.get_or_init(|| engine_scene_render::leaves::obstacles(world)),
@@ -3150,7 +3269,9 @@ impl SceneRenderer {
             draws.extend(cards);
         }
         let mut used_placement_materials = HashSet::new();
-        if let Some((preview, ghost)) = &self.placement.active {
+        if let Some((preview, ghost)) = &self.placement.active
+            && let Some(offset) = preview.position.in_view(scene_view.origin())
+        {
             let mut placement_resources = DrawResources {
                 models: &self.models,
                 textures: &self.textures,
@@ -3166,16 +3287,13 @@ impl SceneRenderer {
                 first_person_head: None,
             };
             let start = self.scene_draws.len();
-            let offset = Vec3::from_array(preview.position);
-            let mut relative_camera = scene_camera;
             // The origin-relative cached prefab gives the same LOD as placing it at offset.
-            relative_camera.position -= offset;
-            relative_camera.target -= offset;
+            let eye = scene_view.camera.position - Vec3::from_array(offset);
             append_world_draws(
                 renderer,
                 &ghost.world,
                 &ghost.frame,
-                relative_camera,
+                (eye.into(), scene_view.camera.fov_narrow),
                 &mut LodSelector::default(),
                 &mut placement_resources,
                 &mut MotionHistory::default(),
@@ -3185,7 +3303,9 @@ impl SceneRenderer {
             )?;
             used_placement_materials = placement_resources.used_object_materials;
             for draw in &mut self.scene_draws[start..] {
-                for (component, offset) in draw.model[3].iter_mut().zip(preview.position) {
+                let [x, y, z, _] = draw.model[3];
+                draw.position = Some(preview.position.translated([x, y, z].map(f64::from)));
+                for (component, offset) in draw.model[3].iter_mut().zip(offset) {
                     *component += offset;
                 }
                 draw.previous_model = None;
@@ -3226,7 +3346,8 @@ impl SceneRenderer {
             }
         }
         self.retire_unused_surface_shaders(renderer, preview_shader_path)?;
-        if let Some(model) = grid_camera_distance.and_then(|d| grid_model(scene_camera.position, d))
+        if let Some(model) =
+            grid.and_then(|(eye, distance)| grid_model(eye, scene_view.origin(), distance))
         {
             let grid = match self.grid {
                 Some(grid) => grid,
@@ -3253,6 +3374,10 @@ impl SceneRenderer {
                 }
             };
             self.scene_draws.push(DrawCommand {
+                position: Some(WorldPoint::from_view(
+                    scene_view.origin(),
+                    model.w_axis.truncate().to_array(),
+                )),
                 layer: 0,
                 is_static: false,
                 wetness: None,
@@ -3428,11 +3553,17 @@ impl SceneRenderer {
             self.leaves = Default::default();
         }
         self.playing = playing;
-        self.motion_history.begin_frame(game_camera, playing);
+        let [scene, game, capture] = &mut self.motion;
+        scene.begin_frame(None, playing);
+        game.begin_frame(Some(game_camera), playing);
+        capture.begin_frame(None, playing);
     }
 
-    pub fn commit_motion_history(&mut self) {
-        self.motion_history.commit_frame();
+    /// Итог кадра для историй движения; `drawn` — виды в порядке [`Panel`], вошедшие в кадр.
+    pub fn finish_motion_frame(&mut self, drawn: [bool; 3], submitted: bool) {
+        for (history, drawn) in self.motion.iter_mut().zip(drawn) {
+            history.finish_frame(drawn, submitted);
+        }
     }
 
     /// Шаг частиц текущего кадра для вида, который симулирует их вместо скрытого Game.
@@ -3444,34 +3575,33 @@ impl SceneRenderer {
         self.screen_shader_started.elapsed().as_secs_f64()
     }
 
-    /// Собирает `Frame` для заданной матрицы камеры; `with_grid` выбирает Scene draw list.
+    /// Собирает `Frame` вида `panel`; `with_grid` включает настройки картинки Scene.
     #[allow(clippy::too_many_arguments)]
     pub fn frame<'a>(
         &'a self,
-        camera: Camera,
+        panel: Panel,
+        scene: &'a ViewScene,
         width: u32,
         height: u32,
         settings: CameraSettings,
         post: &PostProcessSettings,
         screens: &[ScreenShaderRef],
-        light: &LightState,
-        local_lights: &'a [LocalLight],
-        local_light_shadows: &'a [LocalLightShadow],
         scene_has_light: bool,
-        environment_state: Option<&EnvironmentState>,
         shadow_cascades: &'a [[[f32; 4]; 4]],
         joint_palettes: &'a [&'a [[[f32; 4]; 4]]],
         with_grid: bool,
         debug_view: DebugView,
         terrains: &'a [TerrainFrame],
-        fog_volumes: &'a [FogVolume],
-        reflection_probes: &'a [engine_render::ReflectionProbe],
+        reflection_probes: &'a [ReflectionProbe],
         scene_time: f64,
         wind: engine_scene::SceneWind,
     ) -> Frame<'a> {
-        let light = frame_light(light, scene_has_light);
-        let environment = self.frame_environment(environment_state);
+        let light = frame_light(&scene.frame.light, scene_has_light);
+        let environment = self.frame_environment(scene.frame.environment.as_ref());
+        let camera = scene.camera;
+        let motion = &self.motion[panel as usize];
         Frame {
+            origin: scene.origin(),
             scene_time,
             wind: engine_scene_render::scene_wind(wind),
             joint_palettes,
@@ -3489,25 +3619,26 @@ impl SceneRenderer {
             environment,
             shadow_cascades,
             light,
-            lights: local_lights,
-            local_light_shadows,
-            draws: if with_grid {
-                &self.scene_draws
-            } else {
-                &self.game_draws
+            lights: &scene.local_lights,
+            light_positions: &scene.frame.local_light_positions,
+            local_light_shadows: &scene.local_light_shadows,
+            draws: match panel {
+                Panel::Scene => &self.scene_draws,
+                Panel::Game => &self.game_draws,
+                Panel::Capture => &self.capture_draws,
             },
             overlay: &[],
             ui: &[],
             debug_view,
-            reset_history: self.motion_history.reset_pending
-                || (with_grid && self.scene_drag_resets_history),
+            reset_history: motion.reset_pending || (with_grid && self.scene_drag_resets_history),
             // Симулирует вид, который показывает игру: Scene в редактировании, Game во время Play.
             particles: &self.particle_frames,
             ribbons: self.ribbons.frame(),
             terrains,
-            fog_volumes,
+            fog_volumes: &scene.fog_volumes,
             reflection_probes,
-            decals: &self.decals,
+            probe_draws: self.probe_draws.as_deref(),
+            decals: &self.decals[panel as usize],
             particle_step: if with_grid != self.playing {
                 self.particle_step
             } else {
@@ -3570,6 +3701,7 @@ impl SceneRenderer {
             material
         };
         let draw = DrawCommand {
+            position: None,
             layer: 0,
             is_static: false,
             wetness: None,
@@ -3811,6 +3943,7 @@ impl SceneRenderer {
             if let Some(entry) = self.particle_emitters.get(&instance.object) {
                 frames.push(ParticleEmitterFrame {
                     emitter: entry.id,
+                    position: instance.position,
                     transform: instance.model.to_cols_array_2d(),
                     emitting: instance.emitting,
                     // Части модели добавляет `build_draws`, когда готовы материалы объекта.
@@ -3845,7 +3978,12 @@ impl SceneRenderer {
             match burst {
                 None => renderer.restart_particle_emitter(entry.id)?,
                 Some(count) => {
-                    renderer.emit_particle_burst(entry.id, count, placed.transform)?;
+                    renderer.emit_particle_burst(
+                        entry.id,
+                        count,
+                        placed.position,
+                        placed.transform,
+                    )?;
                 }
             }
         }
@@ -3978,6 +4116,7 @@ impl SceneRenderer {
 
     pub fn shadow_cascades(
         camera: Camera,
+        origin: ViewOrigin,
         width: u32,
         height: u32,
         light: &LightState,
@@ -3991,6 +4130,7 @@ impl SceneRenderer {
         };
         cascade_view_projections(
             camera,
+            origin,
             width.max(1) as f32 / height.max(1) as f32,
             Vec3::from_array(light.direction),
             settings,
@@ -4000,6 +4140,19 @@ impl SceneRenderer {
         .map(|matrix| matrix.to_cols_array_2d())
         .collect()
     }
+}
+
+/// Последний отправленный кадр панели Scene: камера, точка отсчёта и всё, что нужно, чтобы щелчок
+/// относился к показанной картинке, даже если камера с тех пор сменила сектор.
+#[derive(Clone, Debug)]
+pub(crate) struct ShownScene {
+    pub origin: ViewOrigin,
+    pub camera: Camera,
+    pub size: [u32; 2],
+    /// Выбор LOD по id объектов.
+    pub lods: HashMap<String, ScenePickLod>,
+    /// Части с альфа-маской: видимость пикселя в них решает глубина кадра.
+    pub masks: HashSet<(ObjectHandle, usize)>,
 }
 
 /// Сфера модели уровня 0 и уровень, нарисованный в панели Scene прошлым кадром.
@@ -4143,7 +4296,7 @@ fn append_world_draws(
     renderer: &mut Renderer,
     world: &World,
     frame: &SceneFrame,
-    camera: Camera,
+    view: (ViewEye, f32),
     lod: &mut LodSelector,
     resources: &mut DrawResources<'_>,
     motion_history: &mut MotionHistory,
@@ -4161,7 +4314,7 @@ fn append_world_draws(
             .map_or(&[][..], |m| m.lod_thresholds.as_slice());
         (lod_sphere(models, object), thresholds)
     };
-    for (instance, level) in visible_mesh_levels(world, frame, camera, lod, sphere) {
+    for (instance, level) in visible_mesh_levels(world, frame, view, lod, sphere) {
         append_object_draws(
             renderer,
             world,
@@ -4176,6 +4329,54 @@ fn append_world_draws(
     }
     lod.finish_frame();
     Ok(())
+}
+
+/// Угол грани куба зонда.
+const PROBE_FACE_FOV: f32 = std::f32::consts::FRAC_PI_2;
+
+/// Статические меши для запекания каждого зонда. Уровень детализации выбирается от центра зонда,
+/// поэтому отражение не зависит от камер панелей.
+fn probe_draws(
+    renderer: &mut Renderer,
+    world: &World,
+    frame: &SceneFrame,
+    resources: &mut DrawResources<'_>,
+) -> Result<Vec<ProbeDraw>, RenderError> {
+    let mut result = Vec::new();
+    for probe in &frame.reflection_probes {
+        let origin = probe
+            .position
+            .exact()
+            .map_or(ViewOrigin::Absolute, ViewOrigin::around);
+        let Some(center) = probe.position.in_view(origin) else {
+            continue;
+        };
+        let eye = ViewEye {
+            origin,
+            position: Vec3::from_array(center),
+        };
+        let mut draws = Vec::new();
+        append_world_draws(
+            renderer,
+            world,
+            frame,
+            (eye, PROBE_FACE_FOV),
+            &mut LodSelector::default(),
+            resources,
+            &mut MotionHistory::default(),
+            &mut draws,
+            None,
+            None,
+        )?;
+        let key = engine_scene_render::reflection_probe(probe).key;
+        result.extend(
+            draws
+                .into_iter()
+                .filter(|draw| draw.is_static)
+                .map(|draw| ProbeDraw { probe: key, draw }),
+        );
+    }
+    Ok(result)
 }
 
 /// Части модели одного экземпляра на уровне `level` с материалами объекта.
@@ -4326,6 +4527,7 @@ fn append_object_draws(
         };
         let skin = resources.skin_binding(instance.object, level, mesh_index);
         draws.push(DrawCommand {
+            position: Some(instance.position),
             layer: instance.layer,
             is_static: world.is_static(instance.object).unwrap_or(false),
             wetness: instance.wetness,
@@ -4339,7 +4541,11 @@ fn append_object_draws(
             casts_shadow: true,
             skin,
         });
-        motion_history.record_current(instance.object, instance.model.to_cols_array_2d());
+        let placed = PlacedModel {
+            position: instance.position,
+            model: instance.model.to_cols_array_2d(),
+        };
+        motion_history.record_current(instance.object, placed);
     }
     Ok(())
 }
@@ -4368,6 +4574,7 @@ fn append_particle_parts(
         let model = MeshInstance {
             layer: 0,
             object: instance.object,
+            position: instance.position,
             wetness: None,
             ripple_strength: None,
             model: instance.model,
@@ -4409,33 +4616,21 @@ fn append_particle_parts(
     Ok(())
 }
 
-/// Мешевые экземпляры кадра с уровнем LOD для камеры одного вида. Объект, отсечённый
+/// Мешевые экземпляры кадра с уровнем LOD для глаза и угла обзора одного вида. Объект, отсечённый
 /// `cull_distance` этого вида, пропускается; список кадра при этом не фильтруется по камерам.
 fn visible_mesh_levels<'a>(
     world: &'a World,
     frame: &'a SceneFrame,
-    camera: Camera,
+    (eye, fov_narrow): (ViewEye, f32),
     lod: &'a mut LodSelector,
     sphere: impl Fn(&WorldObject) -> (Option<LodSphere>, &'a [f32]) + 'a,
 ) -> impl Iterator<Item = (&'a MeshInstance, (usize, u8))> + 'a {
     frame.meshes.iter().filter_map(move |instance| {
         let object = world.object(instance.object)?;
         let (bounds, thresholds) = sphere(object);
-        let level = lod.select(
-            world,
-            instance.object,
-            bounds,
-            camera.position,
-            camera.fov_narrow,
-        )?;
-        let stream = lod.select_embedded(
-            world,
-            instance.object,
-            bounds,
-            camera.position,
-            camera.fov_narrow,
-            thresholds,
-        );
+        let level = lod.select(world, instance.object, bounds, eye, fov_narrow)?;
+        let stream =
+            lod.select_embedded(world, instance.object, bounds, eye, fov_narrow, thresholds);
         Some((instance, (level, stream)))
     })
 }
@@ -5348,16 +5543,25 @@ fn grid_scale(camera_distance: f32) -> f32 {
     10_f32.powf(camera_distance.max(1e-3).log10().floor())
 }
 
-// Перенос на целое число крупных ячеек сохраняет привязку линий к мировым координатам.
-fn grid_model(position: Vec3, distance: f32) -> Option<Mat4> {
+// Перенос на целое число крупных ячеек сохраняет привязку линий к мировым координатам. Место
+// центра считается в f64 от мирового нуля и только затем переводится в координаты вида.
+fn grid_model(eye: WorldPoint, origin: ViewOrigin, distance: f32) -> Option<Mat4> {
+    let (eye, origin) = (eye.to_meters(), origin.to_meters());
     // Даже ближайшая точка плоскости XZ уже за пределом видимости.
-    if position.y.abs() >= GRID_FADE_END {
+    if eye[1].abs() >= f64::from(GRID_FADE_END) {
         return None;
     }
     let step = grid_scale(distance);
-    let period = 5.0 * step;
-    let center = (Vec3::new(position.x, 0.0, position.z) / period).round() * period;
-    Some(Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(step)))
+    let period = 5.0 * 10_f64.powf(f64::from(step).log10().round());
+    let center = std::array::from_fn(|axis| {
+        let world = if axis == 1 {
+            0.0
+        } else {
+            (eye[axis] / period).round() * period
+        };
+        (world - origin[axis]) as f32
+    });
+    Some(Mat4::from_translation(Vec3::from_array(center)) * Mat4::from_scale(Vec3::splat(step)))
 }
 
 fn grid_surface_source() -> SurfaceShaderSource {
@@ -5387,9 +5591,12 @@ void surface(inout Surface s) {
     vec2 minor = grid_coverage(p - round(p), pixel) * (1.0 - smoothstep(0.08, 0.20, pixel));
     vec2 major = grid_coverage(p - 5.0 * round(p / 5.0), pixel)
                * (1.0 - smoothstep(0.40, 1.0, pixel));
-    vec2 axes = grid_coverage(s.position.xz, grid_pixel(s.position.xz))
+    // The eye is subtracted before interpolation: the derivatives do not lose precision far
+    // from the world zero, and near an axis its own coordinate is small.
+    vec3 relative = rve_camera_relative_position();
+    vec2 axes = grid_coverage(relative.xz + frame.camera_position.xz, grid_pixel(relative.xz))
               * (1.0 - smoothstep(0.70, 1.60, pixel));
-    float range = distance(frame.camera_position.xyz, s.position);
+    float range = length(relative);
     float minor_alpha = max(minor.x, minor.y) * (1.0 - smoothstep(12.0, 42.0, range));
     float major_alpha = max(major.x, major.y) * (1.0 - smoothstep(28.0, 76.0, range));
     float axis = max(axes.x, axes.y) * (1.0 - smoothstep(42.0, GRID_FADE_END, range));
@@ -6512,26 +6719,22 @@ distance=10.0
         let (frame, _) = world.build_frame();
         let prop = world.handle("prop").unwrap();
         // Обе панельные камеры отсекают объект, а capture-камера рядом с ним видит его уровень 0.
-        let camera = |position: Vec3| Camera {
-            position,
-            target: Vec3::ZERO,
-            up: Vec3::Y,
-            fov_narrow: engine_scene::LOD_REFERENCE_FOV,
-            near: 0.1,
-            far: 100.0,
-        };
+        let fov = engine_scene::LOD_REFERENCE_FOV;
         for panel_eye in [Vec3::new(40.0, 0.0, 0.0), Vec3::new(-40.0, 0.0, 0.0)] {
             let mut lod = LodSelector::default();
             assert!(
-                visible_mesh_levels(&world, &frame, camera(panel_eye), &mut lod, |_| (None, &[]))
-                    .all(|(instance, _)| instance.object != prop)
+                visible_mesh_levels(&world, &frame, (panel_eye.into(), fov), &mut lod, |_| (
+                    None,
+                    &[]
+                ))
+                .all(|(instance, _)| instance.object != prop)
             );
         }
         let mut lod = LodSelector::default();
         let captured = visible_mesh_levels(
             &world,
             &frame,
-            camera(Vec3::new(5.0, 0.0, 0.0)),
+            (Vec3::new(5.0, 0.0, 0.0).into(), fov),
             &mut lod,
             |_| (None, &[]),
         )
@@ -6571,7 +6774,8 @@ distance=10.0
     fn grid_follows_the_camera_without_shifting_the_major_lines() {
         for distance in [0.2, 8.0, 25.0] {
             let eye = Vec3::new(12345.0, 20.0, -6789.0);
-            let model = grid_model(eye, distance).unwrap();
+            let place = WorldPoint::from_meters(eye.to_array());
+            let model = grid_model(place, ViewOrigin::Absolute, distance).unwrap();
             let center = model.transform_point3(Vec3::ZERO);
             let step = grid_scale(distance);
             assert_eq!(center.y, 0.0);
@@ -6584,10 +6788,14 @@ distance=10.0
 
     #[test]
     fn grid_visibility_depends_on_height_above_or_below_the_plane_not_orbit_radius() {
+        let visible = |eye: Vec3, distance| {
+            let eye = WorldPoint::from_meters(eye.to_array());
+            grid_model(eye, ViewOrigin::Absolute, distance)
+        };
         for sign in [-1.0, 1.0] {
-            assert!(grid_model(Vec3::Y * (99.0 * sign), 500.0).is_some());
-            assert!(grid_model(Vec3::Y * (100.0 * sign), 1.0).is_none());
-            assert!(grid_model(Vec3::Y * (120.0 * sign), 1.0).is_none());
+            assert!(visible(Vec3::Y * (99.0 * sign), 500.0).is_some());
+            assert!(visible(Vec3::Y * (100.0 * sign), 1.0).is_none());
+            assert!(visible(Vec3::Y * (120.0 * sign), 1.0).is_none());
         }
     }
 
@@ -6666,7 +6874,17 @@ distance=10.0
         let state = LightState::default();
         let light = frame_light(&state, false);
         assert_eq!(light.direction, DirectionalLight::default().direction);
-        assert!(SceneRenderer::shadow_cascades(camera(), 1280, 720, &state, false).is_empty());
+        assert!(
+            SceneRenderer::shadow_cascades(
+                camera(),
+                ViewOrigin::Absolute,
+                1280,
+                720,
+                &state,
+                false
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -6683,7 +6901,8 @@ distance=10.0
         let light = frame_light(&state, true);
         assert_eq!(light.color, [0.5; 3]);
         assert_eq!(
-            SceneRenderer::shadow_cascades(camera(), 1280, 720, &state, true).len(),
+            SceneRenderer::shadow_cascades(camera(), ViewOrigin::Absolute, 1280, 720, &state, true)
+                .len(),
             2
         );
         let without_shadow = LightState {
@@ -6691,7 +6910,15 @@ distance=10.0
             ..state
         };
         assert!(
-            SceneRenderer::shadow_cascades(camera(), 1280, 720, &without_shadow, true).is_empty()
+            SceneRenderer::shadow_cascades(
+                camera(),
+                ViewOrigin::Absolute,
+                1280,
+                720,
+                &without_shadow,
+                true
+            )
+            .is_empty()
         );
     }
 
@@ -6821,8 +7048,10 @@ range = 10
         let mut second = first;
         second.position += Vec3::X * 12.0;
         second.target += Vec3::X * 12.0;
-        let first_cascades = SceneRenderer::shadow_cascades(first, 1280, 720, &light, true);
-        let second_cascades = SceneRenderer::shadow_cascades(second, 1280, 720, &light, true);
+        let first_cascades =
+            SceneRenderer::shadow_cascades(first, ViewOrigin::Absolute, 1280, 720, &light, true);
+        let second_cascades =
+            SceneRenderer::shadow_cascades(second, ViewOrigin::Absolute, 1280, 720, &light, true);
         assert_eq!(first_cascades.len(), 3);
         assert_eq!(second_cascades.len(), 3);
         assert_ne!(first_cascades[0], second_cascades[0]);
@@ -6872,42 +7101,167 @@ range = 10
         assert_eq!(resolved.normal_texture, None);
     }
 
-    #[test]
-    fn editor_motion_history_is_shared_until_frame_commit_and_resets_on_camera_or_play_change() {
+    fn placed(x: f64, origin: ViewOrigin) -> PlacedModel {
+        let position = WorldPoint::default().translated([x, 0.5, 0.0]);
+        let local = Vec3::from_array(position.in_view(origin).unwrap());
+        PlacedModel {
+            position,
+            model: Mat4::from_translation(local).to_cols_array_2d(),
+        }
+    }
+
+    fn sector_of(x: f64) -> ViewOrigin {
+        let point = WorldPoint::default().translated([x, 0.0, 0.0]);
+        ViewOrigin::around(point.exact().unwrap())
+    }
+
+    fn motion_handles() -> [ObjectHandle; 3] {
         let document = engine_scene::SceneDocument::parse(
             "motion.rvescene",
             "[[objects]]\nid = \"main\"\n[objects.camera]\nactive = true\n[[objects]]\nid = \"game\"\n[objects.camera]\n[[objects]]\nid = \"mesh\"\n[objects.transform]\n",
         )
         .unwrap();
         let world = World::from_document(&document).unwrap();
-        let main_camera = world.handle("main").unwrap();
-        let game_camera = world.handle("game").unwrap();
-        let mesh = world.handle("mesh").unwrap();
-        let first_model = Mat4::from_translation(Vec3::X).to_cols_array_2d();
-        let next_model = Mat4::from_translation(Vec3::Y).to_cols_array_2d();
+        ["main", "game", "mesh"].map(|id| world.handle(id).unwrap())
+    }
+
+    #[test]
+    fn motion_history_advances_with_submitted_frames_and_resets_on_camera_or_play_change() {
+        let [main_camera, game_camera, mesh] = motion_handles();
+        let origin = sector_of(0.0);
+        let (first, next) = (placed(1.0, origin), placed(2.0, origin));
         let mut history = MotionHistory::default();
+        history.enter_view(origin);
 
-        history.begin_frame(game_camera, false);
-        history.record_current(mesh, first_model);
+        history.begin_frame(Some(game_camera), false);
+        history.record_current(mesh, first);
         assert_eq!(history.previous_model(mesh), None);
-        history.record_current(mesh, first_model);
+        // Кадр не ушёл на GPU: история остаётся прежней.
+        history.finish_frame(true, false);
         assert_eq!(history.previous_model(mesh), None);
-        history.commit_frame();
+        history.begin_frame(Some(game_camera), false);
+        history.record_current(mesh, first);
+        history.finish_frame(true, true);
 
-        history.begin_frame(game_camera, false);
-        history.record_current(mesh, next_model);
-        assert_eq!(history.previous_model(mesh), Some(first_model));
-        assert_eq!(history.previous_model(mesh), Some(first_model));
-        history.commit_frame();
-        assert_eq!(history.previous_model(mesh), Some(next_model));
+        history.begin_frame(Some(game_camera), false);
+        history.record_current(mesh, next);
+        assert_eq!(history.previous_model(mesh), Some(first.model));
+        history.finish_frame(true, true);
+        assert_eq!(history.previous_model(mesh), Some(next.model));
 
-        history.begin_frame(main_camera, false);
+        history.begin_frame(Some(main_camera), false);
         assert!(history.reset_pending);
         assert_eq!(history.previous_model(mesh), None);
-        history.commit_frame();
-        history.begin_frame(main_camera, true);
+        history.finish_frame(true, true);
+        history.begin_frame(Some(main_camera), true);
         assert!(history.reset_pending);
         assert_eq!(history.previous_model(mesh), None);
+    }
+
+    #[test]
+    fn hidden_game_panel_resets_only_its_own_history() {
+        let [_, camera, mesh] = motion_handles();
+        let origin = sector_of(10_000_000.0);
+        let mut scene = MotionHistory::default();
+        let mut game = MotionHistory::default();
+        // Объект движется каждый кадр, Game скрыта на кадрах 2–4.
+        for frame in 0..7 {
+            let x = 10_000_000.0 + f64::from(frame);
+            let game_drawn = !(2..5).contains(&frame);
+            for (history, camera) in [(&mut scene, None), (&mut game, Some(camera))] {
+                history.enter_view(origin);
+                history.begin_frame(camera, true);
+                history.record_current(mesh, placed(x, origin));
+            }
+            let previous = (frame > 0).then(|| placed(x - 1.0, origin).model);
+            assert_eq!(scene.previous_model(mesh), previous);
+            assert!(!scene.reset_pending);
+            match frame {
+                // Первый кадр после паузы: ни старой позы, ни скорости за время паузы.
+                3..=5 => {
+                    assert!(game.reset_pending);
+                    assert_eq!(game.previous_model(mesh), None);
+                }
+                _ => assert_eq!(game.previous_model(mesh), previous),
+            }
+            scene.finish_frame(true, true);
+            game.finish_frame(game_drawn, true);
+        }
+        assert!(!game.reset_pending);
+    }
+
+    #[test]
+    fn sector_change_keeps_motion_history_and_mode_change_resets_it() {
+        let [_, _, mesh] = motion_handles();
+        for base in [0.0, 9_999_360.0, -10_000_384.0] {
+            let (left, right) = (sector_of(base + 511.0), sector_of(base + 513.0));
+            let mut history = MotionHistory::default();
+            assert!(!history.enter_view(left));
+            history.begin_frame(None, false);
+            history.record_current(mesh, placed(base + 500.37, left));
+            history.finish_frame(true, true);
+            assert!(!history.enter_view(right));
+            history.begin_frame(None, false);
+            assert!(!history.reset_pending);
+            let expected = placed(base + 500.37, right).model;
+            assert_eq!(history.previous_model(mesh), Some(expected));
+            history.record_current(mesh, placed(base + 500.37, right));
+            history.finish_frame(true, true);
+
+            assert!(history.enter_view(ViewOrigin::Absolute));
+            assert!(history.reset_pending);
+            assert!(!history.enter_view(ViewOrigin::Absolute));
+        }
+    }
+
+    #[test]
+    fn views_in_different_sectors_show_the_same_exact_world() {
+        let document = engine_scene::SceneDocument::parse(
+            "views.rvescene",
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n[[objects]]\nid = \"lamp\"\n[objects.transform]\nposition_parts = { sector = [9765, 0, 0], offset = [500.01, 0.0, 0.0] }\n[objects.point_light]\n",
+        )
+        .unwrap();
+        let mut world = World::from_document(&document).unwrap();
+        let (frame, _) = world.build_frame();
+        let lamp =
+            engine_scene::WorldPosition::from_parts([9765, 0, 0], [500.01, 0.0, 0.0]).unwrap();
+        // Scene, Game и захват стоят по разные стороны границы сектора.
+        for shift in [-3.0, 11.0, 13.0] {
+            let position = lamp.translated([shift, 0.0, 5.0]).unwrap();
+            let camera = WorldCamera::new(WorldPoint::Exact(position), Vec3::NEG_Z, frame.camera);
+            let view = ViewScene::new(&frame, camera, engine_scene::FogQuality::default());
+            let light = view.frame.local_light_positions[0]
+                .in_view(view.origin())
+                .unwrap();
+            let relative = Vec3::from_array(light) - view.camera.position;
+            assert!(
+                relative.distance(Vec3::new(-shift as f32, 0.0, -5.0)) < 1e-4,
+                "{relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_lines_stay_on_world_multiples_in_every_sector() {
+        for x in [600.0, 511.9, 512.1, 10_000_000.0, -10_000_000.0] {
+            for distance in [0.2, 8.0, 25.0] {
+                let eye = WorldPoint::default().translated([x, 50.0, 3.0]);
+                let origin = ViewOrigin::around(eye.exact().unwrap());
+                let model = grid_model(eye, origin, distance).unwrap();
+                let center = model.w_axis.truncate();
+                let world: [f64; 3] =
+                    std::array::from_fn(|axis| f64::from(center[axis]) + origin.to_meters()[axis]);
+                let step = f64::from(grid_scale(distance));
+                assert!(world[1].abs() < 1e-6);
+                let cells = world[0] / (5.0 * 10_f64.powf(step.log10().round()));
+                assert!((cells - cells.round()).abs() * step < 1e-4, "{x}: {cells}");
+                assert!((world[0] - x).abs() <= 2.5 * step + 1e-4);
+            }
+        }
+        // Высота считается от мировой плоскости, а не от центра сектора.
+        let high = WorldPoint::default().translated([0.0, 1024.0, 0.0]);
+        let origin = ViewOrigin::around(high.exact().unwrap());
+        assert!(grid_model(high, origin, 8.0).is_none());
     }
 
     /// Два объекта с аниматором, использующие одну модель, и один без аниматора.
@@ -7419,6 +7773,7 @@ range = 10
             layer: 31,
             object: ObjectHandle::from_abi(1).unwrap(),
             path: VirtualPath::parse("a.rveterrain").unwrap(),
+            position: WorldPoint::from_meters(origin),
             origin,
             casts_shadow: true,
         });
@@ -7437,8 +7792,8 @@ range = 10
         assert_eq!(
             scene,
             vec![
-                (99, [276.0, 2.0, -482.0], true, 31),
-                (99, [226.0, 5.0, -412.0], true, 31)
+                (99, WorldPoint::from_meters([276.0, 2.0, -482.0]), true, 31),
+                (99, WorldPoint::from_meters([226.0, 5.0, -412.0]), true, 31)
             ]
         );
     }
@@ -7972,6 +8327,7 @@ active = true
             layer: 31,
             object: ObjectHandle::from_abi(1).unwrap(),
             path: VirtualPath::parse("b.rveterrain").unwrap(),
+            position: WorldPoint::default(),
             origin: [0.; 3],
             casts_shadow: true,
         };
@@ -7999,6 +8355,7 @@ active = true
             layer: 31,
             object: ObjectHandle::from_abi(object).unwrap(),
             path: VirtualPath::parse("a.rveterrain").unwrap(),
+            position: WorldPoint::from_meters([object as f32, 0., 0.]),
             origin: [object as f32, 0., 0.],
             casts_shadow: true,
         });

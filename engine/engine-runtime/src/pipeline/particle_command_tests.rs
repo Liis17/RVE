@@ -1,6 +1,6 @@
 use super::resolve_particle_commands;
 use engine_scene::world::ParticleCommand;
-use engine_scene::{ObjectHandle, SceneDocument, World};
+use engine_scene::{ObjectHandle, SceneDocument, World, WorldPoint};
 use engine_scene_render::ParticleCommandQueue;
 use std::collections::HashMap;
 
@@ -34,6 +34,6 @@ fn commands_resolve_to_their_emitter_and_skip_objects_without_one() {
     );
     assert_eq!(
         resolve_particle_commands(&emitters, &commands),
-        vec![(7, None), (7, Some((4, transform)))]
+        vec![(7, None), (7, Some((4, WorldPoint::default(), transform)))]
     );
 }

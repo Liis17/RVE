@@ -1,6 +1,6 @@
 [package]
 name = "rve-build"
-version = "0.41.1"
+version = "0.43.0"
 edition.workspace = true
 license.workspace = true
 
@@ -12,6 +12,7 @@ blake3.workspace = true
 engine-render = { path = "../../engine/engine-render" }
 engine-files = { path = "../../engine/engine-files" }
 engine-gui = { path = "../../engine/engine-gui" }
+engine-nav = { path = "../../engine/engine-nav" }
 engine-nav-scene = { path = "../../engine/engine-nav-scene" }
 engine-pak = { path = "../../engine/engine-pak" }
 engine-physics = { path = "../../engine/engine-physics" }

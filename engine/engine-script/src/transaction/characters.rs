@@ -170,7 +170,7 @@ impl ScriptTransaction {
         }
         self.enqueue_character(Request::Noise(Noise {
             source,
-            position,
+            position: position.as_dvec3(),
             radius,
             kind: NoiseKind::Custom,
         }))
@@ -220,10 +220,11 @@ impl Motor for CharacterMotor<'_> {
         let physics = self.tx.physics.borrow();
         let center = self
             .tx
-            .local_transform(self.object)
+            .pending_pose(self.object)
             .ok_or("missing character")?
-            .position
-            .into();
+            .position()
+            .exact()
+            .ok_or("character outside world")?;
         controller
             .can_stand(
                 physics.snapshot()?,
@@ -241,12 +242,20 @@ impl Motor for CharacterMotor<'_> {
     fn move_character(&mut self, plan: MovePlan) -> Result<MotionResult, Self::Error> {
         if plan.center_delta != 0.0 {
             self.tx.stage_controller(self.object, plan.capsule)?;
-            let mut transform = self
+            let pose = self
                 .tx
-                .local_transform(self.object)
+                .pending_pose(self.object)
                 .ok_or("missing character")?;
-            transform.position[1] += plan.center_delta * self.scale.y.abs();
-            if !self.tx.set_local_transform(self.object, transform) {
+            let delta = f64::from(plan.center_delta * self.scale.y.abs());
+            let center = pose
+                .position()
+                .exact()
+                .and_then(|p| p.translated([0.0, delta, 0.0]))
+                .ok_or("character outside world")?;
+            if !self
+                .tx
+                .stage_pose(self.object, pose.with_position(center.into()))
+            {
                 return Err("cannot change character height".into());
             }
         }

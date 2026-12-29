@@ -15,8 +15,10 @@ pub use coord::{
 };
 pub use error::TerrainError;
 pub use far::{
-    FAR_CHUNK_VERTICES, FAR_VERTEX_STEP, MAX_FAR_CHUNKS, TerrainFar, TerrainFarBuilder,
-    TerrainFarChunk, TerrainFarSource,
+    FAR_CHUNK_VERTICES, FAR_REGION_SIDE, FAR_VERTEX_STEP, FarHierarchy, FarPage, FarRegionCoord,
+    FarRegionEntry, FarRegionHeader, FarRegionIndex, FarTile, FarTileKey, MAX_FAR_CHUNKS,
+    TerrainCoverage, TerrainFar, TerrainFarBuilder, TerrainFarChunk, TerrainFarSource,
+    TerrainSeams,
 };
 pub use format::{CHUNK_HEADER_LEN, CHUNK_UNCOMPRESSED_LEN};
 pub use manifest::{

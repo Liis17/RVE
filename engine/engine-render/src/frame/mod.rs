@@ -348,7 +348,9 @@ impl Renderer {
                 .resources
                 .get_mut(terrain_id.0)
                 .and_then(Option::as_mut)
+                && terrain.last_read_frame_serial != self.submission_generation
             {
+                terrain.commit_terrain_cut();
                 terrain.last_read_frame_serial = self.submission_generation;
             }
         }
@@ -657,6 +659,24 @@ pub(crate) fn frame_uniform_bytes(
     .map(|prepared| prepared.uniforms)
 }
 
+/// Фазы пяти волн ряби `water_ripple_normal` в точке отсчёта вида: рябь неподвижна в мире.
+pub(crate) fn ripple_origin_phases(origin: ViewOrigin) -> [f32; 5] {
+    const WAVES: [([f32; 3], f32); 5] = [
+        ([0.94, 0.26, 0.22], 22.0),
+        ([-0.27, 0.81, 0.52], 34.0),
+        ([0.58, -0.76, 0.29], 52.0),
+        ([-0.81, -0.16, 0.56], 78.0),
+        ([0.10, 0.58, -0.81], 114.0),
+    ];
+    let origin = origin.to_meters();
+    WAVES.map(|(direction, wave_number)| {
+        let phase: f64 = (0..3)
+            .map(|axis| f64::from(direction[axis] * wave_number) * origin[axis])
+            .sum();
+        phase.rem_euclid(std::f64::consts::TAU) as f32
+    })
+}
+
 pub(crate) fn frame_uniform_bytes_with_count(
     frame: &Frame<'_>,
     local_light_count: usize,
@@ -738,12 +758,12 @@ pub(crate) fn frame_uniform_bytes_with_count(
         frame.shadow_cascades.len() as f32,
         0.0,
     ]);
-    values[112..116].copy_from_slice(&[
-        frame.camera.position[0],
-        frame.camera.position[1],
-        frame.camera.position[2],
-        0.0,
-    ]);
+    // Пользовательские шейдеры читают камеру в мировых координатах, встроенные — глаз вида
+    // в local_light_params.yzw.
+    let origin = frame.origin.to_meters();
+    let eye = frame.camera.position;
+    let camera: [f32; 3] = std::array::from_fn(|axis| (origin[axis] + f64::from(eye[axis])) as f32);
+    values[112..115].copy_from_slice(&camera);
     let (rotation, intensity, skybox, present) =
         frame
             .environment
@@ -763,7 +783,7 @@ pub(crate) fn frame_uniform_bytes_with_count(
             });
     values[116..132].copy_from_slice(rotation.as_flattened());
     values[132..136].copy_from_slice(&[intensity, skybox, present, 0.0]);
-    values[136..140].copy_from_slice(&[local_light_count as f32, 0.0, 0.0, 0.0]);
+    values[136..140].copy_from_slice(&[local_light_count as f32, eye[0], eye[1], eye[2]]);
     values[140..156].copy_from_slice(frame.camera.view.as_flattened());
     values[156..160].copy_from_slice(&[
         depth_range.near,
@@ -791,12 +811,15 @@ pub(crate) fn frame_uniform_bytes_with_count(
         values[180] = (frame.scene_time.rem_euclid(RIPPLE_PERIOD_SECONDS)
             * (std::f64::consts::TAU / RIPPLE_PERIOD_SECONDS)) as f32;
     }
+    values[181] = tree::origin_phase(frame.origin);
     // Ветер деревьев. Без прошлого кадра вида он равен текущему, и скорость от ветра нулевая.
-    let wind = tree::wind_uniform(frame.wind, frame.scene_time);
+    let wind = tree::wind_uniform(frame.wind, frame.scene_time, frame.origin);
     values[184..192].copy_from_slice(&wind);
-    values[192..200].copy_from_slice(
-        &previous_wind.map_or(wind, |(wind, time)| tree::wind_uniform(wind, time)),
-    );
+    values[192..200].copy_from_slice(&previous_wind.map_or(wind, |(wind, time)| {
+        tree::wind_uniform(wind, time, frame.origin)
+    }));
+    values[200..203].copy_from_slice(&origin.map(|meters| meters as f32));
+    values[203..208].copy_from_slice(&ripple_origin_phases(frame.origin));
     Ok(float_bytes(&values))
 }
 
@@ -823,6 +846,7 @@ mod tests {
             mesh: MeshId(index),
             material: None,
             model: IDENTITY_MATRIX,
+            position: None,
             previous_model: None,
             mesh_lod: 0,
             lod_level: 0,

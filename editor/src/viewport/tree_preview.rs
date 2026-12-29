@@ -136,9 +136,16 @@ impl TreePreviewRenderer {
             gust_frequency: 0.2,
         };
         let ground = [engine_scene_render::leaves::Obstacle::ground()];
-        let leaves = self
-            .leaves
-            .update(renderer, &draws, &[], Vec3::ZERO, time, wind, || &ground);
+        let leaves = self.leaves.update(
+            renderer,
+            &draws,
+            &[],
+            engine_scene::ViewOrigin::Absolute,
+            Vec3::ZERO,
+            time,
+            wind,
+            || &ground,
+        );
         draws.extend(leaves);
         Ok(Some(TreePreviewFrame {
             camera,
@@ -146,6 +153,7 @@ impl TreePreviewRenderer {
             draws,
             cascades: cascade_view_projections(
                 camera,
+                engine_scene::ViewOrigin::Absolute,
                 size[0] as f32 / size[1] as f32,
                 SUN_DIRECTION,
                 ShadowSettings {
@@ -256,6 +264,7 @@ impl TreePreviewFrame {
     pub fn frame(&self, time: f64) -> Frame<'_> {
         let [width, height] = self.size;
         Frame {
+            origin: engine_scene::ViewOrigin::Absolute,
             scene_time: time,
             wind: self.wind,
             clear_color: [0.4, 0.5, 0.6, 1.0],
@@ -277,6 +286,7 @@ impl TreePreviewFrame {
                 ambient: [0.0; 3],
             },
             lights: &[],
+            light_positions: &[],
             local_light_shadows: &[],
             draws: &self.draws,
             joint_palettes: &[],
@@ -292,12 +302,14 @@ impl TreePreviewFrame {
             decals: &[],
             ribbons: Default::default(),
             reflection_probes: &[],
+            probe_draws: None,
         }
     }
 }
 
 fn draw(mesh: MeshId, material: MaterialId, casts_shadow: bool) -> DrawCommand {
     DrawCommand {
+        position: None,
         layer: 0,
         is_static: false,
         wetness: None,

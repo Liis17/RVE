@@ -1,7 +1,10 @@
 use super::*;
 use crate::actions::PlayerInput;
+use crate::transaction::query_ray;
 use engine_locomotion::pose::PoseInput;
-use engine_physics::{BodyHandle, QueryFilter, QueryOverrides, QuerySnapshot, Ray, Shape};
+use engine_physics::{
+    BodyHandle, ExactPose, ExactPosition, QueryFilter, QueryOverrides, QuerySnapshot, Shape,
+};
 use engine_scene::{PlayerCameraMode, PlayerControllerComponent};
 use glam::Quat;
 
@@ -98,6 +101,7 @@ impl View {
 }
 
 struct Queries<'a> {
+    origin: ExactPosition,
     snapshot: &'a QuerySnapshot,
     ignore: BodyHandle,
     enabled: &'a [(BodyHandle, bool)],
@@ -112,17 +116,17 @@ impl Queries<'_> {
     }
 
     fn ray(&self, origin: Vec3, displacement: Vec3) -> Option<(Vec3, Vec3)> {
-        let ray = Ray::new(origin, displacement, displacement.length()).ok()?;
+        let ray = query_ray(self.origin + origin, displacement, displacement.length()).ok()?;
         let hit = self
             .snapshot
-            .raycast_with_enabled_overrides(&ray, self.filter(), &[], self.enabled)
+            .raycast_with_enabled_overrides(ray, self.filter(), &[], self.enabled)
             .ok()??;
-        Some((hit.point, hit.normal))
+        Some((hit.point.local(self.origin), hit.normal))
     }
 
     fn sphere_cast(&self, origin: Vec3, radius: f32, displacement: Vec3) -> Option<f32> {
         let shape = Shape::sphere(radius).ok()?;
-        let start = engine_physics::Pose::new(origin, Quat::IDENTITY).ok()?;
+        let start = ExactPose::new(self.origin + origin, Quat::IDENTITY).ok()?;
         let hit = self
             .snapshot
             .shape_cast_with_overrides(
@@ -164,7 +168,13 @@ impl Characters {
             let Some(capsule) = binding.character_controller else {
                 continue;
             };
+            // Лучи и IK считаем от центра персонажа, сохраняя точное начало в мире.
+            let Some(center) = world.exact_world_position(h) else {
+                continue;
+            };
+            let origin = ExactPosition::from(center);
             let queries = Queries {
+                origin,
                 snapshot,
                 ignore: binding.body,
                 enabled: &enabled,
@@ -177,7 +187,7 @@ impl Characters {
                 .unwrap_or_else(|| &object.npc_controller.as_ref().unwrap().profile);
             let root = object.transform;
             let mut placement = Placement {
-                feet: root.position - Vec3::Y * (capsule.height * 0.5 + capsule.radius),
+                feet: -Vec3::Y * (capsule.height * 0.5 + capsule.radius),
                 lowering: (body.standing.height - body.motor.capsule().height) * root.scale.y.abs(),
                 lift: 0.0,
             };
@@ -206,16 +216,19 @@ impl Characters {
                 let eyes = placement.feet
                     + Vec3::Y * (eye_height - placement.lowering - 0.18 * frame.compression);
                 let look = match body.control.look {
-                    Some(Look::Point(p)) => Some(p),
-                    Some(Look::Object(t)) => world.world_position(t),
+                    Some(Look::Point(p)) => Some(ExactPosition::from(p)),
+                    Some(Look::Object(t)) => world.exact_world_position(t).map(ExactPosition::from),
                     None => None,
                 }
-                .map(|p| p - eyes)
+                .map(|p| p.local(origin) - eyes)
                 .unwrap_or_else(|| {
                     view.as_ref()
                         .filter(|_| player.is_some_and(|p| p.mode == PlayerCameraMode::FirstPerson))
                         .map_or(Vec3::ZERO, |v| v.forward())
                 });
+                if let Some(previous) = body.pose_origin.replace(origin) {
+                    body.pose.rebase(previous.local(origin));
+                }
                 placement.lift = body.pose.update(
                     PoseInput {
                         profile,
@@ -231,8 +244,7 @@ impl Characters {
                     &mut self.animation,
                 );
                 let mut transform = *world.local_transform(model).unwrap();
-                transform.position.y =
-                    (placement.feet.y + placement.lift - root.position.y) / root.scale.y;
+                transform.position.y = (placement.feet.y + placement.lift) / root.scale.y;
                 transform.rotation_deg.y = profile.yaw_offset_deg;
                 Some((model, transform))
             } else {
@@ -247,7 +259,7 @@ impl Characters {
             {
                 let (eye, angles) = view.camera(player, frame, &placement, &queries, dt);
                 let mut transform = *world.local_transform(camera).unwrap();
-                transform.position = root.matrix().inverse().transform_point3(eye);
+                transform.position = root.matrix().inverse().transform_vector3(eye);
                 transform.rotation_deg = angles;
                 let _ = world.set_local_transform(camera, transform);
             }

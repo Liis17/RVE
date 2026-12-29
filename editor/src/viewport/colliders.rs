@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use engine_assets::Model;
 use engine_physics::{
-    Hull, ObjectWorldTransform, Pose, Shape, TriMesh, character_capsule_shape,
-    object_world_transform, primitive_collider_shape,
+    Hull, Pose, Shape, TriMesh, character_capsule_shape, object_world_transform,
+    primitive_collider_shape,
 };
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
     AudioZoneShape, CharacterControllerComponent, ColliderComponent, ColliderShape, JointType,
-    ObjectHandle, World,
+    ObjectHandle, ViewOrigin, World, WorldPoint,
 };
 use glam::{Mat4, Vec3};
 
@@ -49,7 +49,7 @@ pub struct ColliderWire {
 /// Физические компоненты объекта мира, из которых строятся рёбра.
 #[derive(Clone)]
 pub struct WireSource {
-    pub transform: ObjectWorldTransform,
+    pub transform: ViewTransform,
     pub collider: Option<ColliderComponent>,
     pub character: Option<CharacterControllerComponent>,
     /// Модель `mesh_renderer`: из неё строятся выпуклая оболочка и trimesh.
@@ -138,21 +138,44 @@ pub fn acoustic_probes_wire(transform: Mat4, probes: AcousticProbesComponent) ->
     }
 }
 
+/// Поза объекта, как её строит физика, в координатах вида.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewTransform {
+    pub pose: Pose,
+    pub scale: Vec3,
+}
+
+/// Поза объекта в координатах вида `origin`.
+pub fn view_transform(
+    world: &World,
+    object: ObjectHandle,
+    origin: ViewOrigin,
+) -> Option<ViewTransform> {
+    let transform = object_world_transform(world, object).ok()?;
+    Some(ViewTransform {
+        pose: Pose {
+            position: world.view_matrix(object, origin)?.w_axis.truncate(),
+            rotation: transform.pose.rotation,
+        },
+        scale: transform.scale,
+    })
+}
+
 /// Соединение объекта: метки обоих якорей, линии от центров тел через якоря и ось шарнира.
 /// Якоря вычисляются так же, как при создании соединения в физике.
-pub fn joint_wire(world: &World, object: ObjectHandle) -> Option<ColliderWire> {
+pub fn joint_wire(world: &World, object: ObjectHandle, origin: ViewOrigin) -> Option<ColliderWire> {
     const MARK: f32 = 0.08;
     const AXIS: f32 = 0.5;
     let joint = world.joint(object)?;
-    let owner = object_world_transform(world, object).ok()?;
+    let owner = view_transform(world, object, origin)?;
     let anchor = Placement::new(owner, Vec3::from_array(joint.anchor)).point(Vec3::ZERO);
     let connected = match joint.connected.as_deref() {
-        Some(id) => Some(object_world_transform(world, world.handle(id)?).ok()?),
+        Some(id) => Some(view_transform(world, world.handle(id)?, origin)?),
         None => None,
     };
     let connected_anchor = match (joint.connected_anchor, connected) {
         (None, _) => anchor,
-        (Some(point), None) => Vec3::from_array(point),
+        (Some(point), None) => Vec3::from_array(WorldPoint::from_meters(point).in_view(origin)?),
         (Some(point), Some(body)) => {
             Placement::new(body, Vec3::from_array(point)).point(Vec3::ZERO)
         }
@@ -216,7 +239,7 @@ pub struct Placement {
 }
 
 impl Placement {
-    pub fn new(transform: ObjectWorldTransform, offset: Vec3) -> Self {
+    pub fn new(transform: ViewTransform, offset: Vec3) -> Self {
         Self {
             pose: transform.pose,
             origin: offset * transform.scale,
@@ -559,7 +582,7 @@ mod tests {
 
     #[test]
     fn audio_zone_shapes_draw_transformed_box_sphere_and_line_wires() {
-        let transform = ObjectWorldTransform {
+        let transform = ViewTransform {
             pose: Pose::new(
                 Vec3::new(4.0, 5.0, 6.0),
                 Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
@@ -946,7 +969,7 @@ connected_anchor = [-1.0, 0.0, 0.0]
 "#;
         let document = engine_scene::SceneDocument::parse("joint.rvescene", source).unwrap();
         let world = World::from_document(&document).unwrap();
-        let wire = joint_wire(&world, world.handle("door").unwrap()).unwrap();
+        let wire = joint_wire(&world, world.handle("door").unwrap(), ViewOrigin::Absolute).unwrap();
         assert_eq!(wire.style, WireStyle::Joint);
         // Якорь владельца масштабируется, как и смещение коллайдера.
         let anchor = Vec3::new(2.0, 0.0, 0.0);
@@ -957,13 +980,13 @@ connected_anchor = [-1.0, 0.0, 0.0]
             wire.segments.last(),
             Some(&[anchor - Vec3::Y * 0.5, anchor + Vec3::Y * 0.5])
         );
-        assert!(joint_wire(&world, world.handle("post").unwrap()).is_none());
+        assert!(joint_wire(&world, world.handle("post").unwrap(), ViewOrigin::Absolute).is_none());
     }
 
     #[test]
     fn mesh_collider_of_a_model_that_is_not_loaded_draws_nothing() {
         let source = WireSource {
-            transform: ObjectWorldTransform {
+            transform: ViewTransform {
                 pose: Pose::IDENTITY,
                 scale: Vec3::ONE,
             },
@@ -982,7 +1005,7 @@ connected_anchor = [-1.0, 0.0, 0.0]
     #[test]
     fn source_without_model_for_mesh_shape_reports_missing_renderer() {
         let source = WireSource {
-            transform: ObjectWorldTransform {
+            transform: ViewTransform {
                 pose: Pose::IDENTITY,
                 scale: Vec3::ONE,
             },

@@ -830,6 +830,66 @@ id = 'camera'
     }
 
     #[test]
+    fn precise_scenes_are_packed_unchanged_with_one_warning_per_file() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-precise").unwrap();
+        create_demo_like_project(root.path());
+        assert_eq!(
+            prepare_project(root.path()).unwrap().precision_warnings,
+            Vec::<String>::new()
+        );
+        let assets = root.path().join("Assets");
+        let far = "position_parts = { sector = [9766, 0, 0], offset = [-383.99, 0.0, 0.0] }";
+        let lock = format!("[[objects]]\nid = \"lock\"\n[objects.transform]\n{far}\n");
+        let door = "[[assets]]\npath = \"/prefabs/lock.rveprefab\"\n[[objects]]\nid = \"door\"\n[[instances]]\nid = \"lock\"\nparent = \"door\"\nprefab = \"/prefabs/lock.rveprefab\"\n";
+        fs::write(assets.join("prefabs/lock.rveprefab"), &lock).unwrap();
+        fs::write(assets.join("prefabs/door.rveprefab"), door).unwrap();
+        // Первая сцена содержит экземпляр, вторая и третья объявляют префаб только для spawn.
+        let declared = "[[assets]]\npath = \"/prefabs/door.rveprefab\"\n";
+        let main = assets.join("scenes/main.rvescene");
+        let scene = declared.to_owned()
+            + &fs::read_to_string(&main).unwrap()
+            + "[[instances]]\nid = \"door\"\nprefab = \"/prefabs/door.rveprefab\"\n";
+        fs::write(&main, &scene).unwrap();
+        let second = assets.join("scenes/second.rvescene");
+        let second_text = declared.to_owned() + &fs::read_to_string(&second).unwrap();
+        fs::write(&second, &second_text).unwrap();
+        fs::write(assets.join("scenes/draft.rvescene"), &second_text).unwrap();
+        let settings = root.path().join("project.rveproject");
+        let text = fs::read_to_string(&settings).unwrap();
+        fs::write(&settings, text.replace("enabled = false\n", "")).unwrap();
+
+        let project = prepare_project(root.path()).unwrap();
+        let warnings = &project.precision_warnings;
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("/scenes/main.rvescene: объект door.lock: "),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("/prefabs/door.rveprefab: объект lock: "),
+            "{warnings:?}"
+        );
+
+        let archives_dir = root.path().join("out-assets");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        let assignments = file_assignments(&registry);
+        for (path, expected) in [
+            ("/scenes/main.rvescene", scene.as_str()),
+            ("/prefabs/lock.rveprefab", lock.as_str()),
+        ] {
+            let archive =
+                Archive::open_file(archives_dir.join(format!("{}.rvepak", assignments[path])))
+                    .unwrap();
+            let packed = archive
+                .read_all(&VirtualPath::parse(path).unwrap())
+                .unwrap();
+            assert_eq!(String::from_utf8(packed).unwrap(), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn builds_and_validates_a_demo_like_archive_set_without_compiling_player() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-project").unwrap();
         create_demo_like_project(project_root.path());

@@ -1,9 +1,9 @@
 use super::*;
-use engine_nav::{NavConfig, Triangle, bake_navmesh};
+use engine_nav::{NavConfig, NavGraph, Triangle, bake_navmesh};
 use engine_scene::SceneDocument;
 use glam::Quat;
 
-fn fixture() -> (World, NavGraph, ObjectHandle, ObjectHandle) {
+fn fixture() -> (World, Navigation, ObjectHandle, ObjectHandle) {
     let doc = SceneDocument::parse(
         "npc",
         r#"
@@ -47,7 +47,7 @@ position=[8.0,0.9,1.0]
         ..NavConfig::default()
     };
     let graph = NavGraph::new(bake_navmesh(&triangles, &[], config).unwrap());
-    (world, graph, npc, target)
+    (world, Navigation::Graph(graph.into()), npc, target)
 }
 
 #[test]
@@ -60,13 +60,13 @@ fn follows_corners_then_arrives_once_and_stays_idle_without_commands() {
     let destination = Vec3::new(9., 0., 9.);
     state.replace(NpcCommand::GoTo(destination)).unwrap();
     assert!(tick(&mut state, &world).direction.x > 0.9);
-    let path = graph.find_path(Vec3::new(1., 0., 1.), destination).unwrap();
+    let path = state.path.clone().unwrap();
     assert_eq!(path.status, PathStatus::Found);
     assert!(path.points.len() > 2);
     let mut events = vec![];
     for point in &path.points[1..] {
         world
-            .set_root_pose(npc, *point + Vec3::Y * 0.9, Quat::IDENTITY)
+            .set_root_pose(npc, point.as_vec3() + Vec3::Y * 0.9, Quat::IDENTITY)
             .unwrap();
         events.extend(tick(&mut state, &world).event);
     }
@@ -89,9 +89,9 @@ fn missing_graph_invalid_start_and_partial_are_distinct() {
     state.replace(go.clone()).unwrap();
     let tick = |s: &mut NpcState, w: &World| s.tick(w, &physics, Some(&graph), npc, 0.1);
     assert!(tick(&mut state, &world).direction.x > 0.99);
-    let path = graph.find_path(Vec3::new(1., 0., 1.), destination).unwrap();
+    let path = state.path.as_ref().unwrap();
     assert_eq!(path.status, PathStatus::Partial);
-    let end = *path.points.last().unwrap();
+    let end = path.points.last().unwrap().as_vec3();
     world
         .set_root_pose(npc, end + Vec3::Y * 0.9, Quat::IDENTITY)
         .unwrap();

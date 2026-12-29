@@ -149,15 +149,16 @@ impl EditorScene {
             }),
             ..Default::default()
         };
-        root.transform.position[1] = 0.86;
+        let mut spawn = [0.0, 0.86, 0.0];
         // Две команды подряд не должны поместить игрока внутри соседней капсулы.
         while self.view().objects.iter().any(|object| {
             object.parent.is_none()
                 && object.character_controller.is_some()
-                && object.transform.position == root.transform.position
+                && object.transform.position == spawn
         }) {
-            root.transform.position[0] += 1.5;
+            spawn[0] += 1.5;
         }
+        root.transform.position = spawn.into();
         let animator = animator(&profile);
         let assets = std::iter::once((path(MODEL), MIKA))
             .chain(
@@ -182,7 +183,7 @@ impl EditorScene {
             ..Default::default()
         };
         model.transform.rotation[1] = profile.yaw_offset_deg;
-        model.transform.position[1] = -0.86;
+        model.transform.position = [0.0, -spawn[1], 0.0].into();
         let mut camera = None;
         match role {
             CharacterRole::Player => {
@@ -200,7 +201,7 @@ impl EditorScene {
                     ..Default::default()
                 };
                 let mut position = player.first_person_offset;
-                position[1] -= root.transform.position[1];
+                position[1] -= spawn[1];
                 camera = Some(SceneObject {
                     id: player.camera.clone(),
                     parent: Some(id.clone()),
@@ -214,7 +215,7 @@ impl EditorScene {
                         ..Default::default()
                     }),
                     transform: SceneTransform {
-                        position,
+                        position: position.into(),
                         ..Default::default()
                     },
                     ..Default::default()
