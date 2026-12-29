@@ -15,7 +15,8 @@ pub use builder::{
     ArchiveBuildSpec, BuildArchive, BuildCompression, BuildDependency, BuildError, BuildErrorKind,
     BuildFileInput, BuildInput, BuildManifest, BuildOptions, BuildOwner, BuildPlan, BuildReport,
     BuildStats, IgnoredCompressionOverride, ProgrammaticArchive, build_archive_set,
-    build_archive_set_with_cache, execute, load_manifest, parse_manifest, preflight,
+    build_archive_set_checked, build_archive_set_with_cache, execute, load_manifest,
+    parse_manifest, preflight,
 };
 pub use catalog::{
     ArchiveCatalog, CatalogAsset, CatalogLimits, DiscoveredArchive, discover_archives,
