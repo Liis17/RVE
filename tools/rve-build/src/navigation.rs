@@ -1,6 +1,7 @@
-use crate::acoustics::{atomic_replace_file, require_sidecar_file};
+use crate::acoustics::atomic_replace_file;
 use crate::error::BuildError;
 use crate::models::ModelPreparationMode;
+use crate::project::require_asset_file;
 use crate::project::snapshot::Revision;
 use engine_files::VirtualPath;
 use engine_nav::{BakeError, NavFormatError};
@@ -53,7 +54,7 @@ impl NavigationPreparer {
         self.implicit_paths.insert(sidecar.clone());
         match fs::symlink_metadata(assets_dir.join(sidecar.as_str())) {
             Ok(_) => {
-                let file = require_sidecar_file(assets_dir, &sidecar)?;
+                let file = require_asset_file(assets_dir, &sidecar)?;
                 if let Some(revision) = current_revision(&file, hash)? {
                     self.files.insert(sidecar.clone(), file);
                     return Ok((sidecar, Some(revision)));
@@ -443,9 +444,11 @@ mod tests {
         let file = root.path().join("Assets/scenes/main.rvenav");
         fs::write(&file, &bytes).unwrap();
         crate::models::prune_navigation_cache(root.path(), budget).unwrap();
+        let (sidecar, actual) = prepare(&source, mode, hash).unwrap();
+        assert_eq!(actual, revision);
         assert_eq!(
-            prepare(&source, mode, hash).unwrap(),
-            (Some(fs::canonicalize(&file).unwrap()), revision)
+            fs::canonicalize(sidecar.unwrap()).unwrap(),
+            fs::canonicalize(&file).unwrap()
         );
         assert_eq!(source.reads.load(Ordering::Relaxed), 2);
         assert!(!cached.exists());

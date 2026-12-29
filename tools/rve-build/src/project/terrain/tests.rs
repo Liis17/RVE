@@ -487,6 +487,70 @@ fn navigation_on_signed_regions_is_byte_identical_to_the_editor_and_shared_by_bo
     assert_format(&legacy, Some(LEGACY));
     assert_eq!(legacy.files[&nav], build.files[&nav]);
     assert!(fs::read(&legacy.files[&nav]).unwrap() == *editor.get_ref());
+    let legacy_out = root.join("out-legacy");
+    build_project_archives(&legacy, &legacy_out, BuildCompression::default(), None).unwrap();
+    let expected = engine_nav_scene::input_hash(inputs).unwrap();
+    for (packed, selected, absent) in [(out, REGION, LEGACY), (legacy_out, LEGACY, REGION)] {
+        open_navigation_from_archives(&packed, selected, absent, expected);
+    }
+}
+
+fn open_navigation_from_archives(root: &Path, selected: &str, absent: &str, hash: [u8; 32]) {
+    use engine_resources::{ResourceConfig, ResourceErrorKind, ResourceSystem, SourceMode};
+    for source_mode in [SourceMode::Auto, SourceMode::Registry] {
+        let expected = (source_mode == SourceMode::Auto).then_some(hash);
+        let mut system = ResourceSystem::start(ResourceConfig {
+            root: root.to_owned(),
+            source_mode,
+            ..Default::default()
+        })
+        .unwrap();
+        let handle = system.handle();
+        assert!(handle.is_packed());
+        let stat = |name: &str| {
+            handle
+                .stat(format!("/{name}"))
+                .and_then(|request| request.wait())
+        };
+        let len = stat(selected).unwrap().size;
+        assert_eq!(
+            stat(absent).unwrap_err().kind(),
+            ResourceErrorKind::NotFound
+        );
+        let read = |range| {
+            handle
+                .read_range(format!("/{selected}"), range)
+                .unwrap()
+                .wait()
+                .unwrap()
+        };
+        let coord = ChunkCoord::new(0, 0);
+        if selected == LEGACY {
+            let far = TerrainFar::decode(&read(0..len)).unwrap();
+            assert!(far.chunks().iter().any(|chunk| chunk.coord() == coord));
+        } else {
+            let bytes = handle
+                .read_all(format!("/{MANIFEST}"))
+                .unwrap()
+                .wait()
+                .unwrap();
+            let desc = TerrainDesc::from_toml(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            let coverage = TerrainCoverage::new(&desc).unwrap();
+            let home = engine_terrain::FarRegionCoord::of(coord);
+            let prefix = read(coverage.region_prefix_range(home, len).unwrap());
+            let index = coverage.decode_region_prefix(home, len, &prefix).unwrap();
+            let frame = read(index.entry(coord).unwrap().range.clone());
+            assert_eq!(index.decode_chunk(coord, &frame).unwrap().coord(), coord);
+        }
+        let map =
+            engine_nav_scene::open_resource(&handle, "/scenes/main.rvenav", expected).unwrap();
+        let route = map
+            .find_path([10., 0., 10.].into(), [20., 0., 10.].into())
+            .unwrap();
+        assert_eq!(route.status, engine_nav::PathStatus::Found);
+        drop(map);
+        system.shutdown().unwrap();
+    }
 }
 
 fn changed(file: &Path) -> Vec<u8> {
@@ -554,7 +618,10 @@ fn same_length_replacements_of_any_navigation_input_or_artifact_prevent_publicat
     let sidecar = assets.join(nav);
     fs::copy(&build.files[&vp(nav)], &sidecar).unwrap();
     let current = prepare_project_for_build(root).unwrap();
-    assert_eq!(current.files[&vp(nav)], fs::canonicalize(&sidecar).unwrap());
+    assert_eq!(
+        fs::canonicalize(&current.files[&vp(nav)]).unwrap(),
+        fs::canonicalize(&sidecar).unwrap()
+    );
     let original = changed(&sidecar);
     rejected(&current, nav);
     fs::write(sidecar, original).unwrap();

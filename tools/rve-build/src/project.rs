@@ -1328,11 +1328,7 @@ fn record_asset_recursive(
                 dependencies
             } else {
                 let asset_path = format!("/{path}");
-                let source_bytes = sources
-                    .handle
-                    .read_all(asset_path.clone())
-                    .and_then(|request| request.wait())
-                    .map_err(|error| resource_error(&format!("модель {asset_path}"), error))?;
+                let source_bytes = read_model(sources, path)?;
                 let prepared = walk.preparers.models.prepare(
                     sources.assets,
                     path,
@@ -1394,6 +1390,14 @@ fn record_asset_recursive(
     Ok(())
 }
 
+fn read_model(sources: &AssetSources<'_>, path: &VirtualPath) -> Result<Vec<u8>, BuildError> {
+    sources
+        .handle
+        .read_all(format!("/{path}"))
+        .and_then(|request| request.wait())
+        .map_err(|error| resource_error(&format!("модель /{path}"), error))
+}
+
 fn load_tree(
     sources: &AssetSources<'_>,
     path: &VirtualPath,
@@ -1439,8 +1443,7 @@ fn prepare_navigation(
                 preparers.snapshot.check(&path, Revision::of(&bytes))?;
                 bytes
             } else {
-                let file = require_asset_file(sources.assets_dir, &path)?;
-                let bytes = fs::read(&file).map_err(|e| asset_file_error(&path, &file, e))?;
+                let bytes = read_model(sources, &path)?;
                 preparers
                     .models
                     .prepare(sources.assets, &path, bytes, &mut preparers.snapshot)?
@@ -2155,7 +2158,7 @@ fn asset_file_error(path: &VirtualPath, source: &Path, error: std::io::Error) ->
     }
 }
 
-fn require_asset_file(root: &Path, path: &VirtualPath) -> Result<PathBuf, BuildError> {
+pub(super) fn require_asset_file(root: &Path, path: &VirtualPath) -> Result<PathBuf, BuildError> {
     let source = root.join(path.as_str());
     let metadata =
         fs::symlink_metadata(&source).map_err(|error| asset_file_error(path, &source, error))?;
