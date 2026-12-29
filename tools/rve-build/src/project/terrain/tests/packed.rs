@@ -240,6 +240,31 @@ fn regional_prefix_pages_boundaries_and_checksums_use_actual_archive_blocks() {
 }
 
 #[test]
+fn explicit_chunk_without_a_manifest_keeps_uncompressed_storage_in_either_order() {
+    for (plain, chunk) in [("a.bin", "z.rvetchunk"), ("z.bin", "a.rvetchunk")] {
+        let dir = project();
+        let root = dir.path();
+        let data = template(false);
+        put(root, plain, &data);
+        put(root, chunk, &data);
+        put(
+            root,
+            MAIN,
+            format!("[[assets]]\npath='/{plain}'\n[[assets]]\npath='/{chunk}'\n{CAMERA}"),
+        );
+        let build = prepare_project_for_build(root).unwrap();
+        assert!(!build.files.contains_key(&vp(MANIFEST)));
+        let out = root.join("game");
+        build_project_archives(&build, &out, BuildCompression::default(), None).unwrap();
+        let archive = Archive::open_file(out.join("scene-main.rvepak")).unwrap();
+        let stored = archive.stat(&vp(chunk)).unwrap();
+        assert_eq!(stored.blob_id, archive.stat(&vp(plain)).unwrap().blob_id);
+        assert_eq!(stored.codec, Codec::None, "{plain} / {chunk}");
+        assert_eq!(archive.read_all(&vp(chunk)).unwrap(), data);
+    }
+}
+
+#[test]
 fn ordinary_owners_cannot_override_terrain_storage_in_either_archive_order() {
     let dir = project();
     let root = dir.path();

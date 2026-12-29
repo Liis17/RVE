@@ -321,6 +321,58 @@ fn exact_server_limits_count_unique_paths_and_only_active_colliding_placements()
 }
 
 #[test]
+fn graphical_builds_bound_streamed_chunk_files_without_restricting_server_decode() {
+    let dir = project();
+    let root = dir.path();
+    let coord = ChunkCoord::new(0, 0);
+    let chunk = TerrainChunk::new(coord, 0).unwrap();
+    let mut bytes = chunk.encode().unwrap();
+    // The encoder emits a window descriptor without a content size or dictionary.
+    // Pad this single Zstd frame with empty raw blocks (three zero bytes each).
+    // A zero dictionary ID of length 0, 1 or 2 aligns the file to exactly 2 MiB.
+    let descriptor = engine_terrain::CHUNK_HEADER_LEN + 4;
+    assert_eq!(bytes[descriptor], 0);
+    let padding = (2 << 20) - bytes.len();
+    bytes[descriptor] = (padding % 3) as u8;
+    let blocks = descriptor + 2;
+    bytes.splice(blocks..blocks, std::iter::repeat_n(0, padding));
+    assert_eq!(TerrainChunk::decode(&bytes, coord).unwrap(), chunk);
+    put(root, CHUNK, &bytes);
+    prepare_project_for_build(root).unwrap();
+
+    bytes.splice(blocks..blocks, [0; 3]);
+    assert_eq!(TerrainChunk::decode(&bytes, coord).unwrap(), chunk);
+    put(root, CHUNK, &bytes);
+    let server = prepare_project_for_server_build(root).unwrap();
+    let out = root.join("server");
+    build_project_archives(&server, &out, BuildCompression::default(), None).unwrap();
+    let archive = Archive::open_file(out.join("scene-main.rvepak")).unwrap();
+    assert!(archive.read_all(&vp(CHUNK)).unwrap() == bytes);
+    for prepare in [
+        prepare_project_for_check,
+        prepare_project_for_build,
+        prepare_project_with_server,
+    ] {
+        let Err(error) = prepare(root) else {
+            panic!("accepted an oversized streamed chunk")
+        };
+        assert_eq!(error.exit_code(), 2);
+        assert!(
+            error.to_string().contains(CHUNK) && error.to_string().contains("2097152"),
+            "{error}"
+        );
+    }
+    put(
+        root,
+        MAIN,
+        format!("{}[[assets]]\npath='/{LEGACY}'\n", scene(1)),
+    );
+    let error = prepare_project_for_build(root).unwrap_err();
+    assert_eq!(error.exit_code(), 2);
+    assert!(error.to_string().contains(CHUNK));
+}
+
+#[test]
 fn renderer_limits_use_local_coordinates_and_the_actual_legacy_halo() {
     let dir = project();
     let root = dir.path();

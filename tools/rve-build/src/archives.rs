@@ -137,17 +137,15 @@ pub(crate) fn build_project_archives(
             .get(path)
             .ok_or_else(|| BuildError::input(format!("для ресурса /{path} не назначен архив")))?;
         let mut input = BuildFileInput::new(source, path.clone());
-        if Path::new(path.as_str())
+        let extension = Path::new(path.as_str())
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("rvetchunk")
-                    || extension.eq_ignore_ascii_case("rvetfar")
-            })
-        {
+            .unwrap_or_default();
+        let chunk = extension.eq_ignore_ascii_case("rvetchunk");
+        if chunk || extension.eq_ignore_ascii_case("rvetfar") {
             input.codec = Some(Codec::None);
             // An ordinary local alias or an earlier archive can own the physical bytes.
-            if project.snapshot.contains(path) {
+            if chunk || project.snapshot.contains(path) {
                 required.insert(path.clone());
             }
         }

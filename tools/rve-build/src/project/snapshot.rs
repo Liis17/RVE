@@ -72,11 +72,15 @@ impl Snapshot {
         self.packed.contains_key(path)
     }
 
-    pub fn check(&self, path: &VirtualPath, actual: Revision) -> Result<(), BuildError> {
+    pub fn revision(&self, path: &VirtualPath) -> Result<Revision, BuildError> {
         self.packed
             .get(path)
-            .ok_or_else(|| BuildError::input(format!("ресурс /{path} отсутствует в снимке")))?
-            .check(path, actual)
+            .copied()
+            .ok_or_else(|| BuildError::input(format!("ресурс /{path} отсутствует в снимке")))
+    }
+
+    pub fn check(&self, path: &VirtualPath, actual: Revision) -> Result<(), BuildError> {
+        self.revision(path)?.check(path, actual)
     }
 
     pub fn model(&mut self, source: &ModelSource) -> Result<(), BuildError> {

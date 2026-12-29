@@ -160,6 +160,8 @@ With billboards, an instance farther from the camera than `billboard_distance` i
 
 For `Assets/terrain/hill.rveterrain`, coordinate [−1,2] resolves to `Assets/terrain/hill.chunks/c_-1_2.rvetchunk`. Multi-byte values are little-endian. The 22-byte header contains ASCII `RVTC`, unsigned 16-bit version 1, signed 32-bit X, Z and height base, then unsigned 32-bit decompressed length. One Zstandard frame follows.
 
+A graphical build, including `--with-server`, accepts a complete chunk file of at most 2 MiB (2,097,152 bytes, including the header) for both far data versions. The server-only build loads terrain eagerly and does not apply this streaming limit.
+
 ### Decompressed payload
 
 | Field | Type | Default | Limits and meaning |

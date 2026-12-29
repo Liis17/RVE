@@ -250,7 +250,7 @@ impl Regional {
     pub fn check_full(&mut self, c: ChunkCoord) -> Result<(), ReadError> {
         let i = self.get_index(c)?;
         let len = self.reader.len(&self.full_path(c))?;
-        if len != i.entry(c).unwrap().file_len || len > 2 << 20 {
+        if len != i.entry(c).unwrap().file_len || len > MAX_STREAMED_CHUNK_BYTES {
             return Err(ReadError::Stale("invalid full file length".into()));
         }
         self.full_indices.insert(c, i);

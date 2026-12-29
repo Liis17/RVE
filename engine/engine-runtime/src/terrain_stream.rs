@@ -14,7 +14,7 @@ use engine_physics::WorldBounds;
 use engine_render::{RenderError, Renderer, TerrainId};
 use engine_resources::ResourceHandle;
 use engine_scene::{ViewOrigin, WorldPoint};
-use engine_terrain::{ChunkCoord, TerrainDesc, TerrainFar};
+use engine_terrain::{ChunkCoord, MAX_STREAMED_CHUNK_BYTES, TerrainDesc, TerrainFar};
 #[cfg(test)]
 use glam::Vec3;
 use plan::{StreamArea, stream_radius};
@@ -111,7 +111,7 @@ impl Initial {
             .and_then(|r| r.wait())
             .map_err(read_error)?
             .size;
-        if size != len || len > 2 << 20 {
+        if size != len || len > MAX_STREAMED_CHUNK_BYTES {
             return Err(MissingTerrain(format!("{path}: invalid full file length")));
         }
         let bytes = self

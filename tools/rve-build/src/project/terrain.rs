@@ -10,8 +10,8 @@ use engine_nav_scene::{TerrainReadError, TerrainSource};
 use engine_physics::{MAX_TERRAIN_BODIES, PhysicsSceneError, object_world_transform};
 use engine_render::{TerrainHierarchyBudget, validate_terrain_chunk_bounds};
 use engine_terrain::{
-    ChunkCoord, MAX_FAR_CHUNKS, TerrainChunk, TerrainCoverage, TerrainDesc, TerrainError,
-    TerrainFarBuilder, TerrainFoliageKind,
+    ChunkCoord, MAX_FAR_CHUNKS, MAX_STREAMED_CHUNK_BYTES, TerrainChunk, TerrainCoverage,
+    TerrainDesc, TerrainError, TerrainFarBuilder, TerrainFoliageKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -376,7 +376,11 @@ impl ChunkReader<'_> {
         desc: &TerrainDesc,
     ) -> Result<(TerrainChunk, u64), BuildError> {
         let path = chunk_path(self.path, coord)?;
-        let bytes = read_file(self.handle, &path)?;
+        let bytes = read_file(
+            self.handle,
+            &path,
+            self.graphical.then_some(MAX_STREAMED_CHUNK_BYTES),
+        )?;
         self.snapshot.record(&path, Revision::of(&bytes))?;
         let chunk = decode(&path, coord, &bytes)?;
         if let std::collections::btree_map::Entry::Vacant(entry) = self.heights.entry(coord) {
@@ -416,11 +420,30 @@ impl ChunkReader<'_> {
     }
 }
 
-fn read_file(handle: &ResourceHandle, path: &VirtualPath) -> Result<Vec<u8>, BuildError> {
-    handle
-        .read_all(format!("/{path}"))
-        .and_then(|request| request.wait())
-        .map_err(|e| resource_error(&format!("чанк тирейна /{path}"), e))
+fn read_file(
+    handle: &ResourceHandle,
+    path: &VirtualPath,
+    limit: Option<u64>,
+) -> Result<Vec<u8>, BuildError> {
+    let name = format!("/{path}");
+    let failed = |e| resource_error(&format!("чанк тирейна {name}"), e);
+    let read = if let Some(limit) = limit {
+        let size = handle
+            .stat(&name)
+            .and_then(|r| r.wait())
+            .map_err(failed)?
+            .size;
+        if size > limit {
+            return Err(BuildError::input(format!(
+                "чанк тирейна {name}: размер {size} байт превышает предел {limit} байт"
+            )));
+        }
+        // A replacement between stat and open must not grow the allocation.
+        handle.read_range(&name, 0..size)
+    } else {
+        handle.read_all(&name)
+    };
+    read.and_then(|request| request.wait()).map_err(failed)
 }
 
 fn decode(path: &VirtualPath, coord: ChunkCoord, bytes: &[u8]) -> Result<TerrainChunk, BuildError> {
@@ -450,8 +473,9 @@ impl TerrainSource for WindowSource<'_> {
             let manifest =
                 VirtualPath::parse(path).map_err(|e| BuildError::input(e.to_string()))?;
             let file = chunk_path(&manifest, coord)?;
-            let bytes = read_file(self.handle, &file)?;
-            self.snapshot.check(&file, Revision::of(&bytes))?;
+            let expected = self.snapshot.revision(&file)?;
+            let bytes = read_file(self.handle, &file, Some(expected.len))?;
+            expected.check(&file, Revision::of(&bytes))?;
             decode(&file, coord, &bytes)
         };
         read().map_err(|e| {

@@ -7,6 +7,9 @@ const MAGIC: &[u8; 4] = b"RVTC";
 const FORMAT_VERSION: u16 = 1;
 pub const CHUNK_HEADER_LEN: usize = 22;
 pub const CHUNK_UNCOMPRESSED_LEN: usize = 8 + VERTEX_COUNT * (2 + 8) + CELL_COUNT * 2;
+/// Maximum complete RVTC file for a streamed player chunk, including the header.
+/// Eager server loading and the storage codec do not impose this streaming budget.
+pub const MAX_STREAMED_CHUNK_BYTES: u64 = 2 << 20;
 
 impl TerrainChunk {
     pub(crate) fn payload(&self) -> Vec<u8> {
