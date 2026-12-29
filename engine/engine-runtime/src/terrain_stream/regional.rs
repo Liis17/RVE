@@ -6,8 +6,8 @@ use engine_render::{
     TerrainPageKey as Key,
 };
 use engine_terrain::{
-    FarHierarchy, FarPage, FarRegionCoord as Region, FarRegionHeader, FarRegionIndex, FarTile,
-    FarTileKey, TerrainChunk, TerrainCoverage, TerrainError, TerrainFarChunk,
+    FarHierarchy, FarPage, FarRegionCoord as Region, FarRegionIndex, FarTile, FarTileKey,
+    TerrainChunk, TerrainCoverage, TerrainError, TerrainFarChunk,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
@@ -78,15 +78,9 @@ fn index(
     let name = path(manifest, r);
     let len = reader.len(&name)?;
     let err = |e: TerrainError| format!("{name}: {e}");
-    let header = coverage
-        .decode_header(
-            r,
-            len,
-            &reader.range(&name, FarRegionHeader::range(len).map_err(err)?)?,
-        )
-        .map_err(err)?;
-    header
-        .decode_index(&reader.range(&name, header.index_range())?)
+    let prefix = coverage.region_prefix_range(r, len).map_err(err)?;
+    coverage
+        .decode_region_prefix(r, len, &reader.range(&name, prefix)?)
         .map_err(|e| err(e).into())
 }
 
@@ -256,7 +250,7 @@ impl Regional {
     pub fn check_full(&mut self, c: ChunkCoord) -> Result<(), ReadError> {
         let i = self.get_index(c)?;
         let len = self.reader.len(&self.full_path(c))?;
-        if len != i.entry(c).unwrap().file_len || len > 2 << 20 {
+        if len != i.entry(c).unwrap().file_len || len > MAX_STREAMED_CHUNK_BYTES {
             return Err(ReadError::Stale("invalid full file length".into()));
         }
         self.full_indices.insert(c, i);

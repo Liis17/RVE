@@ -503,6 +503,60 @@ mod tests {
         VirtualPath::parse(path).unwrap()
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn navigation_rechecks_the_scene_and_nested_prefabs_before_baking() {
+        // Library validation runs after expansion but before the navigation pass.
+        struct ReplaceAfterExpansion(PathBuf);
+        impl AcousticBakeBackend for ReplaceAfterExpansion {
+            fn validate_library(&self, _: &Path) -> Result<(), String> {
+                let text = fs::read_to_string(&self.0).unwrap();
+                assert!(text.starts_with("# A"));
+                fs::write(&self.0, text.replacen("# A", "# B", 1)).unwrap();
+                Ok(())
+            }
+
+            fn bake(
+                &self,
+                library: &Path,
+                inputs: &AcousticBakeInputs,
+            ) -> Result<BakedAcoustics, String> {
+                TestBackend::valid().bake(library, inputs)
+            }
+        }
+
+        let scene = format!(
+            "# A\n[navigation]\n{PROBE_SCENE}[[assets]]\npath='/room.rveprefab'\n[[instances]]\nid='room'\nprefab='/room.rveprefab'\n"
+        );
+        for name in ["scenes/main.rvescene", "room.rveprefab", "floor.rveprefab"] {
+            for check in [true, false] {
+                let dir = TempDir::create(&std::env::temp_dir(), "rve-build-nav-reload").unwrap();
+                let root = dir.path();
+                create_project(root, &scene, true);
+                let assets = root.join("Assets");
+                fs::write(assets.join("room.rveprefab"),
+                    "# A\n[[assets]]\npath='/floor.rveprefab'\n[[objects]]\nid='room'\n[[instances]]\nid='floor'\nparent='room'\nprefab='/floor.rveprefab'\n").unwrap();
+                fs::write(assets.join("floor.rveprefab"),
+                    "# A\n[[objects]]\nid='floor'\n[objects.collider]\nshape='box'\nhalf_extents=[4.0,0.5,4.0]\n").unwrap();
+                let backend = Arc::new(ReplaceAfterExpansion(assets.join(name)));
+                let error = if check {
+                    prepare_project_traced_with_backend(root, backend).unwrap_err()
+                } else {
+                    prepare_project_for_build_with_backend(root, backend).unwrap_err()
+                };
+                assert_eq!(error.exit_code(), 2);
+                assert!(
+                    error.to_string().contains(name) && error.to_string().contains("изменился"),
+                    "{name}: {error}"
+                );
+                assert!(!crate::navigation::navigation_cache_dir(root).exists());
+                if check {
+                    assert!(!root.join(".rve").exists());
+                }
+            }
+        }
+    }
+
     #[test]
     fn build_packs_acoustic_material_and_generated_sidecar_and_explain_has_both_edges() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-acoustic-package").unwrap();

@@ -768,3 +768,50 @@ fn terrain_common_flush_completes_pending_once_between_transfer_and_retry() {
     queue.finish_page_upload(TerrainId(3), 17);
     assert_eq!((queue.transfer, queue.graphics, queue.installed), (1, 2, 1));
 }
+
+#[test]
+fn scene_preflight_charges_paths_instances_replacement_slots_and_foliage() {
+    let fits = |paths, instances, chunks, foliage| {
+        TerrainHierarchyBudget::for_scene(paths, instances)
+            .preflight(chunks, 60., [1, 1], 1, foliage)
+            .is_ok()
+    };
+    assert!(fits(1, 16, 1024, None));
+    assert!(!fits(1, 17, 1, None));
+    assert!(fits(21, 1, 1, None));
+    assert!(!fits(22, 1, 1, None));
+    assert!(fits(22, 17, 0, None));
+    // Room for one chain but not two after reserving replacement slots.
+    assert!(fits(16, 1, 1024, None));
+    assert!(!fits(16, 2, 1024, None));
+    assert!(!fits(16, 9, 9, None));
+    assert!(fits(1, 11, 1, None));
+    assert!(!fits(1, 11, 1, Some((0, false))));
+    assert!(fits(1, 1, 1024, Some((2, true))));
+    let budget = TerrainHierarchyBudget::for_scene(8, 1);
+    assert!(
+        budget
+            .preflight(1, f32::MAX / 32., [1; 2], 1, None)
+            .is_err()
+    );
+    assert!(budget.preflight(1, 60., [4096; 2], 1, None).is_err());
+    let tiny = TerrainHierarchyBudget {
+        scratch_bytes: 1,
+        ..budget
+    };
+    assert!(tiny.preflight(1, 60., [1; 2], 1, None).is_err());
+}
+
+#[test]
+fn upload_preflight_distinguishes_legacy_bases_and_bordered_spans() {
+    let valid =
+        |coord, step, range, base| validate_terrain_chunk_bounds(coord, step, range, base).is_ok();
+    assert!(valid([-32767, 32767], 1., [-1, 65534], Some(0)));
+    assert!(!valid([32768, 0], 1., [0, 0], None));
+    assert!(!valid([0, i32::MIN], 1., [0, 0], Some(0)));
+    assert!(!valid([0; 2], 1., [-1, 65535], Some(0)));
+    assert!(valid([0; 2], 1., [i32::MAX; 2], None));
+    assert!(!valid([0; 2], 1., [i32::MAX; 2], Some(i32::MAX)));
+    assert!(!valid([0; 2], f32::MAX, [0, 2], None));
+    assert!(!valid([0; 2], f32::MAX, [0, 0], Some(0)));
+}

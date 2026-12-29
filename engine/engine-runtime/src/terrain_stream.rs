@@ -14,7 +14,7 @@ use engine_physics::WorldBounds;
 use engine_render::{RenderError, Renderer, TerrainId};
 use engine_resources::ResourceHandle;
 use engine_scene::{ViewOrigin, WorldPoint};
-use engine_terrain::{ChunkCoord, TerrainDesc, TerrainFar};
+use engine_terrain::{ChunkCoord, MAX_STREAMED_CHUNK_BYTES, TerrainDesc, TerrainFar};
 #[cfg(test)]
 use glam::Vec3;
 use plan::{StreamArea, stream_radius};
@@ -111,7 +111,7 @@ impl Initial {
             .and_then(|r| r.wait())
             .map_err(read_error)?
             .size;
-        if size != len || len > 2 << 20 {
+        if size != len || len > MAX_STREAMED_CHUNK_BYTES {
             return Err(MissingTerrain(format!("{path}: invalid full file length")));
         }
         let bytes = self
@@ -150,19 +150,10 @@ impl Initial {
         };
         let mut regional = None;
         if missing {
-            let count = start.resources.max(1);
-            let slots = 512 / count;
-            let instances = start.distances.len().max(1);
-            let budget = engine_render::TerrainHierarchyBudget {
-                slots: slots as u32,
-                reserve: 32_u32.min((slots / 4) as u32),
-                full_reserve: 2,
-                gpu_bytes: (1536 << 20) / count,
-                staging_bytes: 128 << 20,
-                scratch_bytes: (256 << 20) / count,
-                patch_bytes: (32 << 20) / count,
-                instances,
-            };
+            let budget = engine_render::TerrainHierarchyBudget::for_scene(
+                start.resources,
+                start.distances.len(),
+            );
             let means = engine_scene_render::terrain_material_means(start.maps)
                 .map_err(LoadError::Failed)?;
             match regional::Regional::open(
@@ -175,19 +166,9 @@ impl Initial {
                 interrupted,
             ) {
                 Ok(r) => {
-                    // A root and up to four occupied siblings at each of four levels.
-                    let chains = instances.min(desc.chunks.len());
-                    let minimum = (chains * 17).min(desc.chunks.len().saturating_mul(5));
-                    if slots < 24
-                        || instances > 16
-                        || 128 / count < chains
-                        || slots - (budget.reserve as usize) < minimum
-                    {
-                        return Err(LoadError::Failed(format!(
-                            "/{}: insufficient terrain scene budget",
-                            manifest.as_str()
-                        )));
-                    }
+                    budget
+                        .check_window(desc.chunks.len())
+                        .map_err(|e| LoadError::Failed(format!("/{}: {e}", manifest.as_str())))?;
                     regional = Some(Box::new(r));
                 }
                 Err(LoadError::Failed(e)) if !resources.is_packed() => {
@@ -268,11 +249,11 @@ impl Initial {
         }
         .saturating_mul(start.distances.len())
         .min(desc.chunks.len())
-        .min(if regional.is_some() {
-            128 / start.resources.max(1)
-        } else {
-            usize::MAX
-        });
+        .min(
+            regional
+                .as_ref()
+                .map_or(usize::MAX, |r| r.budget.full_limit()),
+        );
         let source = Arc::new(TerrainSource {
             path,
             desc,
@@ -385,9 +366,19 @@ impl Initial {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshot_before_upload(&self) -> engine_script::TerrainSnapshot {
+        self.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot(self.far.as_ref())
+    }
+
     pub fn slots(&self) -> u32 {
-        if self.hierarchy.is_some() {
-            return self.source.capacity as u32 + 2;
+        if let Some((_, budget)) = &self.hierarchy {
+            return self.source.capacity as u32 + budget.full_reserve;
         }
         (self.source.capacity + 6).min(self.source.desc.chunks.len()) as u32
     }

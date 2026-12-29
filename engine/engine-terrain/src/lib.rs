@@ -20,7 +20,7 @@ pub use far::{
     TerrainCoverage, TerrainFar, TerrainFarBuilder, TerrainFarChunk, TerrainFarSource,
     TerrainSeams,
 };
-pub use format::{CHUNK_HEADER_LEN, CHUNK_UNCOMPRESSED_LEN};
+pub use format::{CHUNK_HEADER_LEN, CHUNK_UNCOMPRESSED_LEN, MAX_STREAMED_CHUNK_BYTES};
 pub use manifest::{
     DEFAULT_CELL_SIZE, DEFAULT_HEIGHT_STEP, DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH,
     DEFAULT_TERRAIN_LAYER_ROUGHNESS, DEFAULT_TERRAIN_LAYER_TILING,

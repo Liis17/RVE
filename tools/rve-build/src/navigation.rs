@@ -1,9 +1,11 @@
-use crate::acoustics::{atomic_replace_file, require_sidecar_file};
+use crate::acoustics::atomic_replace_file;
 use crate::error::BuildError;
 use crate::models::ModelPreparationMode;
+use crate::project::require_asset_file;
+use crate::project::snapshot::Revision;
 use engine_files::VirtualPath;
 use engine_nav::{BakeError, NavFormatError};
-use engine_nav_scene::{NavInputs, NavSceneError};
+use engine_nav_scene::{NavInputs, NavSceneError, TerrainReadError, TerrainSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -41,45 +43,61 @@ impl NavigationPreparer {
         &mut self,
         scene_path: &VirtualPath,
         inputs: NavInputs<'_>,
+        hash: [u8; 32],
+        source: &dyn TerrainSource,
         assets_dir: &Path,
-    ) -> Result<VirtualPath, BuildError> {
+    ) -> Result<(VirtualPath, Option<Revision>), BuildError> {
         let sidecar = engine_nav_scene::sidecar_path(Path::new(scene_path.as_str()))
             .ok_or_else(|| BuildError::input(format!("неверный путь сцены /{scene_path}")))?;
         let sidecar = VirtualPath::parse(&sidecar.to_string_lossy())
             .map_err(|error| BuildError::input(format!("неверный sidecar сцены: {error}")))?;
-        let scene_error =
-            |error| BuildError::input(format!("навигационная сетка сцены /{scene_path}: {error}"));
-        let hash = engine_nav_scene::input_hash(inputs).map_err(scene_error)?;
         self.implicit_paths.insert(sidecar.clone());
-
-        if fs::symlink_metadata(assets_dir.join(sidecar.as_str())).is_ok() {
-            let file = require_sidecar_file(assets_dir, &sidecar)?;
-            if is_current(&file, hash)? {
-                self.files.insert(sidecar.clone(), file);
-                return Ok(sidecar);
+        match fs::symlink_metadata(assets_dir.join(sidecar.as_str())) {
+            Ok(_) => {
+                let file = require_asset_file(assets_dir, &sidecar)?;
+                if let Some(revision) = current_revision(&file, hash)? {
+                    self.files.insert(sidecar.clone(), file);
+                    return Ok((sidecar, Some(revision)));
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(BuildError::operational(format!("/{sidecar}: {e}"))),
         }
         let hex = blake3::Hash::from_bytes(hash).to_hex().to_string();
         let cache_file = self
             .cache_dir
             .join(&hex[..2])
             .join(format!("{hex}.{}", engine_nav_scene::NAV_EXTENSION));
-        if !is_current(&cache_file, hash)? {
-            if self.mode != ModelPreparationMode::Build {
-                return Ok(sidecar);
-            }
-            write_cache(&cache_file, |output| {
-                engine_nav_scene::bake(inputs, output, &|| false).map_err(|error| match error {
-                    NavSceneError::Bake(BakeError::Write(kind)) => {
-                        cache_error(&cache_file, kind.into())
+        let revision = match current_revision(&cache_file, hash)? {
+            Some(revision) => revision,
+            None if self.mode != ModelPreparationMode::Build => return Ok((sidecar, None)),
+            None => write_cache(&cache_file, hash, |output| {
+                engine_nav_scene::bake_streamed(
+                    inputs.world,
+                    inputs.models,
+                    source,
+                    hash,
+                    output,
+                    &|| false,
+                )
+                .map_err(|error| {
+                    let message = format!("навигационная сетка сцены /{scene_path}: {error}");
+                    match error {
+                        NavSceneError::Bake(BakeError::Write(kind)) => {
+                            cache_error(&cache_file, kind.into())
+                        }
+                        NavSceneError::Terrain {
+                            error: TerrainReadError::Io(_),
+                            ..
+                        } => BuildError::operational(message),
+                        _ => BuildError::input(message),
                     }
-                    error => scene_error(error),
                 })?;
                 Ok(())
-            })?;
-        }
+            })?,
+        };
         self.files.insert(sidecar.clone(), cache_file);
-        Ok(sidecar)
+        Ok((sidecar, Some(revision)))
     }
 
     pub(crate) fn is_implicit_path(&self, path: &VirtualPath) -> bool {
@@ -96,7 +114,7 @@ pub(crate) fn navigation_cache_dir(project_dir: &Path) -> PathBuf {
 }
 
 /// Файл существует, цел и запечён по тем же входам. Проверка читает его частями.
-fn is_current(path: &Path, hash: [u8; 32]) -> Result<bool, BuildError> {
+fn current_revision(path: &Path, hash: [u8; 32]) -> Result<Option<Revision>, BuildError> {
     let unreadable = |error: io::Error| {
         BuildError::operational(format!(
             "не удалось прочитать навигационную сетку {}: {error}",
@@ -105,14 +123,14 @@ fn is_current(path: &Path, hash: [u8; 32]) -> Result<bool, BuildError> {
     };
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(unreadable(error)),
     };
-    match engine_nav_scene::verify(&mut BufReader::new(file), hash, &|| false) {
-        Ok(current) => Ok(current),
+    match engine_nav::verify_nav_revision(&mut BufReader::new(file), hash, &|| false) {
+        Ok(current) => Ok(current.map(|(len, hash)| Revision { len, hash })),
         Err(NavFormatError::Io(kind)) => Err(unreadable(kind.into())),
         // Прежняя версия или повреждение: файл запекается заново.
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
 }
 
@@ -126,8 +144,9 @@ fn cache_error(path: &Path, error: io::Error) -> BuildError {
 /// Публикует файл кеша только целиком: `write` пишет во временный файл рядом с ним.
 fn write_cache(
     path: &Path,
+    hash: [u8; 32],
     write: impl FnOnce(&mut BufWriter<File>) -> Result<(), BuildError>,
-) -> Result<(), BuildError> {
+) -> Result<Revision, BuildError> {
     let failed = |error| cache_error(path, error);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(failed)?;
@@ -138,13 +157,21 @@ fn write_cache(
         std::process::id(),
         NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = File::create(&temp).map_err(failed).and_then(|file| {
+    let file = File::create_new(&temp).map_err(failed)?;
+    let result = (|| {
         let mut output = BufWriter::new(file);
         write(&mut output)?;
         output.flush().map_err(failed)?;
         drop(output);
-        atomic_replace_file(&temp, path).map_err(failed)
-    });
+        let revision = current_revision(&temp, hash)?.ok_or_else(|| {
+            BuildError::operational(format!(
+                "проверка временного файла навигации {} не пройдена",
+                temp.display()
+            ))
+        })?;
+        atomic_replace_file(&temp, path).map_err(failed)?;
+        Ok(revision)
+    })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -338,5 +365,127 @@ mod tests {
             .unwrap()
         };
         assert_eq!(hash(&fbx), hash(&prepared));
+    }
+
+    #[test]
+    fn verified_sidecar_and_cache_skip_chunk_reads_but_an_oversized_pruned_entry_is_baked_again() {
+        use super::{ModelPreparationMode, NavigationPreparer, TerrainReadError, TerrainSource};
+        use engine_terrain::{ChunkCoord, TerrainChunk, TerrainDesc, TerrainLayer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Source {
+            desc: TerrainDesc,
+            reads: AtomicUsize,
+            error: Option<TerrainReadError>,
+        }
+        impl TerrainSource for Source {
+            fn description(&self, _: &str) -> Option<&TerrainDesc> {
+                Some(&self.desc)
+            }
+            fn read(&self, _: &str, c: ChunkCoord) -> Result<TerrainChunk, TerrainReadError> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                if let Some(error) = &self.error {
+                    return Err(error.clone());
+                }
+                Ok(TerrainChunk::new(c, 0).unwrap())
+            }
+        }
+        let root = TempDir::create(&std::env::temp_dir(), "rve-nav-prune").unwrap();
+        let text = "[navigation]\ncell_size=1.0\n[[assets]]\npath='/ground.rveterrain'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='g'\nstatic=true\n[objects.terrain]\nterrain='/ground.rveterrain'\n";
+        project(root.path(), text);
+        let scene = VirtualPath::parse("scenes/main.rvescene").unwrap();
+        let world = World::from_document(&SceneDocument::parse("main", text).unwrap()).unwrap();
+        let inputs = NavInputs {
+            world: &world,
+            models: &[],
+            terrain: &|_| None,
+        };
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Soil", "/ground.png")]);
+        desc.cell_size = 0.25;
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let mut source = Source {
+            desc,
+            reads: AtomicUsize::new(0),
+            error: None,
+        };
+        let prepare = |source: &Source, mode, hash| {
+            let mut nav = NavigationPreparer::new(root.path(), mode);
+            let (path, revision) =
+                nav.prepare(&scene, inputs, hash, source, &root.path().join("Assets"))?;
+            Ok::<_, crate::error::BuildError>((
+                nav.file_for(&path).map(Path::to_path_buf),
+                revision,
+            ))
+        };
+        let hash = [5; 32];
+        let mode = ModelPreparationMode::Build;
+        let (cached, revision) = prepare(&source, mode, hash).unwrap();
+        let cached = cached.unwrap();
+        let bytes = fs::read(&cached).unwrap();
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            prepare(&source, mode, hash).unwrap(),
+            (Some(cached.clone()), revision)
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+        let budget = bytes.len() as u64 - 1;
+        crate::models::prune_navigation_cache(root.path(), budget).unwrap();
+        assert!(!cached.exists());
+        assert_eq!(
+            prepare(&source, ModelPreparationMode::ReadOnly, hash).unwrap(),
+            (None, None)
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            prepare(&source, mode, hash).unwrap(),
+            (Some(cached.clone()), revision)
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::read(&cached).unwrap(), bytes);
+        let file = root.path().join("Assets/scenes/main.rvenav");
+        fs::write(&file, &bytes).unwrap();
+        crate::models::prune_navigation_cache(root.path(), budget).unwrap();
+        let (sidecar, actual) = prepare(&source, mode, hash).unwrap();
+        assert_eq!(actual, revision);
+        assert_eq!(
+            fs::canonicalize(sidecar.unwrap()).unwrap(),
+            fs::canonicalize(&file).unwrap()
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+        assert!(!cached.exists());
+        for (error, code) in [
+            (TerrainReadError::Io("reader".into()), 1),
+            (TerrainReadError::Input("changed".into()), 2),
+        ] {
+            source.error = Some(error);
+            let error = prepare(&source, mode, [8; 32]).unwrap_err();
+            assert_eq!(error.exit_code(), code);
+            assert!(
+                error.to_string().contains("ground.rveterrain")
+                    && error.to_string().contains("(0, 0)"),
+                "{error}"
+            );
+            assert!(cached_files(root.path()).is_empty());
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn publishing_invalid_navigation_never_replaces_a_good_cache_record() {
+        use std::io::Write;
+        let root = TempDir::create(&std::env::temp_dir(), "rve-nav-atomic").unwrap();
+        project(root.path(), SCENE);
+        let build = prepare_project_for_build(root.path()).unwrap();
+        let file = &build.files[&sidecar()];
+        let original = fs::read(file).unwrap();
+        let header = engine_nav::NavHeader::parse(&original).unwrap();
+        let error = super::write_cache(file, header.input_hash, |out| {
+            out.write_all(&original[..engine_nav::NavHeader::SIZE])
+                .unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(fs::read(file).unwrap(), original);
+        assert_eq!(cached_files(&build.project_dir), std::slice::from_ref(file));
     }
 }

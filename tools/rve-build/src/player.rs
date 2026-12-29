@@ -6,7 +6,7 @@ use crate::ico::png_to_ico;
 use crate::platform;
 use crate::project::{
     HeavyScriptUse, ProjectBuild, prepare_project, prepare_project_for_build,
-    prepare_project_for_server_build, validate_script_references,
+    prepare_project_for_server_build, prepare_project_with_server, validate_script_references,
 };
 use crate::sdk::{self, PlayerLocation};
 use crate::temporary::TempDir;
@@ -117,6 +117,8 @@ pub(crate) fn build_distribution(
     ensure_output_missing(&output)?;
     let mut project = if server_only {
         prepare_project_for_server_build(project_dir)?
+    } else if with_server {
+        prepare_project_with_server(project_dir)?
     } else {
         prepare_project_for_build(project_dir)?
     };
@@ -126,7 +128,7 @@ pub(crate) fn build_distribution(
     let scripts_library = if let Some((path, library)) =
         build_game_scripts(&project, profile == BuildProfile::Release)?
     {
-        project.include_heavy_defaults(&library, server_only)?;
+        project.include_heavy_defaults(&library, with_server, server_only)?;
         Some(path)
     } else {
         None
@@ -273,6 +275,9 @@ pub(crate) fn build_distribution(
         platform::patch_executable_icon(&output_binary, &ico)?;
     }
 
+    project
+        .snapshot
+        .check_journals(&project.project_dir.join("Assets"))?;
     match platform::publish_directory_no_replace(staging.path(), &output) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(BuildError::input(
@@ -1765,6 +1770,7 @@ mod tests {
         .unwrap();
         settings.heavy_scripts = heavy_scripts.map(str::to_owned);
         ProjectBuild {
+            snapshot: Default::default(),
             project_dir: project_dir.to_path_buf(),
             bootstrap_path: project_dir.join("bootstrap.rves"),
             settings,
@@ -2104,8 +2110,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn auto_character_heavy_default_restores_only_the_referenced_asset() {
+    fn character_default_project() -> TempDir {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-actor-default").unwrap();
         create_demo_like_project(root.path());
         let settings = root.path().join("project.rveproject");
@@ -2134,12 +2139,51 @@ name = "CharacterDefault"
 "#,
         )
         .unwrap();
+        root
+    }
+
+    #[test]
+    fn auto_character_heavy_default_rechecks_server_limits_on_repeat_preparation() {
+        use engine_terrain::{ChunkCoord, TerrainDesc, TerrainLayer};
+
+        let root = character_default_project();
+        let library = test_library();
+        let mut project = crate::project::prepare_project_with_server(root.path()).unwrap();
+        // The scene grew while the script library was being built. Stop before reading chunks.
+        let assets = root.path().join("Assets");
+        let scene = assets.join("scenes/main.rvescene");
+        let mut source = fs::read_to_string(&scene).unwrap();
+        source.push_str("[[assets]]\npath='/large.rveterrain'\n");
+        for n in 0..5 {
+            source += &format!(
+                "[[objects]]\nid='land{n}'\nstatic=true\n[objects.terrain]\nterrain='/large.rveterrain'\ncollides=true\n"
+            );
+        }
+        fs::write(scene, source).unwrap();
+        let mut desc =
+            TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/textures/shared.png")]);
+        desc.chunks = (0..1024).map(|x| ChunkCoord::new(x, 0)).collect();
+        fs::write(assets.join("large.rveterrain"), desc.to_toml().unwrap()).unwrap();
+        for (with_server, server_only) in [(true, false), (false, true)] {
+            let error = project
+                .include_heavy_defaults(&library, with_server, server_only)
+                .unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains("5120"), "{error}");
+        }
+    }
+
+    #[test]
+    fn auto_character_heavy_default_restores_only_the_referenced_asset() {
+        let root = character_default_project();
         let mut project = crate::project::prepare_project_for_build(root.path()).unwrap();
         let path = VirtualPath::parse("models/draft.fbx").unwrap();
         assert!(!project.files.contains_key(&path));
         let library = test_library();
         validate_heavy_scripts(&library, &project.heavy_scripts).unwrap();
-        project.include_heavy_defaults(&library, false).unwrap();
+        project
+            .include_heavy_defaults(&library, false, false)
+            .unwrap();
         assert_eq!(project.assignments[&path], "scene-main");
         assert!(engine_assets::is_prebuilt_model(
             &fs::read(&project.files[&path]).unwrap()

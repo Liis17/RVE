@@ -175,10 +175,20 @@ impl NavFile {
     }
 
     pub fn read(input: &mut (impl Read + Seek)) -> Result<Self, NavFormatError> {
+        Self::read_header_and_index(input, None)
+    }
+
+    fn read_header_and_index(
+        input: &mut (impl Read + Seek),
+        digest: Option<&mut blake3::Hasher>,
+    ) -> Result<Self, NavFormatError> {
         let mut bytes = Vec::with_capacity(HEADER_SIZE);
         input.seek(SeekFrom::Start(0))?;
         input.take(HEADER_SIZE as u64).read_to_end(&mut bytes)?;
         let header = NavHeader::parse(&bytes)?;
+        if let Some(hash) = digest {
+            hash.update(&bytes);
+        }
         let len = input.seek(SeekFrom::End(0))?;
         if len != header.file_len {
             return Err(if len < header.file_len {
@@ -334,18 +344,56 @@ pub fn verify_nav_file(
     expected_hash: Option<[u8; 32]>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<bool, NavFormatError> {
-    let file = NavFile::read(input)?;
+    Ok(verify_sections(input, expected_hash, cancelled, None)?.is_some())
+}
+
+/// Length and BLAKE3 of the verified file bytes in wire order. A stale input
+/// hash returns None without reading tiles. No second pass over tile data.
+pub fn verify_nav_revision(
+    input: &mut (impl Read + Seek),
+    expected_hash: [u8; 32],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(u64, [u8; 32])>, NavFormatError> {
+    let mut digest = blake3::Hasher::new();
+    Ok(
+        verify_sections(input, Some(expected_hash), cancelled, Some(&mut digest))?
+            .map(|len| (len, *digest.finalize().as_bytes())),
+    )
+}
+
+fn verify_sections(
+    input: &mut (impl Read + Seek),
+    expected_hash: Option<[u8; 32]>,
+    cancelled: &dyn Fn() -> bool,
+    mut digest: Option<&mut blake3::Hasher>,
+) -> Result<Option<u64>, NavFormatError> {
+    let file = NavFile::read_header_and_index(input, digest.as_deref_mut())?;
     if expected_hash.is_some_and(|expected| expected != file.header.input_hash) {
-        return Ok(false);
+        return Ok(None);
     }
     for (number, info) in file.index.tiles.iter().enumerate() {
         if cancelled() {
             return Err(NavFormatError::Cancelled);
         }
-        let tile = decode_tile(&read_section(input, &info.nav)?, &file.index, number as u32)?;
-        decode_detail(&read_section(input, &info.detail)?, &tile)?;
+        let nav = read_section(input, &info.nav)?;
+        if let Some(hash) = digest.as_deref_mut() {
+            hash.update(&nav);
+        }
+        let tile = decode_tile(&nav, &file.index, number as u32)?;
+        drop(nav);
+        let detail = read_section(input, &info.detail)?;
+        if let Some(hash) = digest.as_deref_mut() {
+            hash.update(&detail);
+        }
+        decode_detail(&detail, &tile)?;
     }
-    Ok(true)
+    if let Some(hash) = digest {
+        // Re-read just the index against its original checksum instead of
+        // retaining a second copy of it while verifying the tiles.
+        drop(file.index);
+        hash.update(&read_section(input, &file.header.index)?);
+    }
+    Ok(Some(file.header.file_len))
 }
 
 pub(super) fn check_section(section: &Section, bytes: &[u8]) -> Result<(), NavFormatError> {
@@ -408,19 +456,33 @@ impl<'a, W: Write + Seek> NavWriter<'a, W> {
 
     /// Записывает навигацию плитки и высоты её клеток.
     pub fn tile(&mut self, tile: &NavTile, detail: &[f32]) -> Result<[Section; 2], BakeError> {
-        let nav = encode_tile(tile);
-        let detail: Vec<u8> = detail.iter().flat_map(|y| y.to_le_bytes()).collect();
-        if nav.len().max(detail.len()) > MAX_SECTION_BYTES as usize {
+        let nav_len = TILE_COUNTS
+            + tile.components.len() * 8
+            + tile.polys.len() * POLY_RECORD
+            + tile.portals.len() * PORTAL_RECORD
+            + tile.edges.len() * EDGE_RECORD
+            + size_of_val(&tile.hops[..]);
+        if nav_len.max(size_of_val(detail)) > MAX_SECTION_BYTES as usize {
             return Err(BakeError::TileTooComplex);
         }
+        let nav = encode_tile(tile, nav_len);
+        debug_assert_eq!(nav.len(), nav_len);
+        let detail: Vec<u8> = detail.iter().flat_map(|y| y.to_le_bytes()).collect();
         Ok([self.section(&nav)?, self.section(&detail)?])
     }
 
     pub fn finish(mut self, index: &NavIndex) -> Result<u64, BakeError> {
-        let index = encode_index(index);
-        if index.len() > MAX_INDEX_BYTES {
+        let len = INDEX_COUNTS
+            + index.tiles.len() * TILE_RECORD
+            + index.components.len() * COMPONENT_RECORD
+            + index.entries.len() * ENTRY_RECORD
+            + index.links.len() * LINK_RECORD
+            + size_of_val(&index.costs[..]);
+        if len > MAX_INDEX_BYTES {
             return Err(BakeError::IndexTooLarge);
         }
+        let index = encode_index(index, len);
+        debug_assert_eq!(index.len(), len);
         let index = self.section(&index)?;
         let mut header = Vec::with_capacity(HEADER_SIZE);
         header.extend_from_slice(MAGIC);
@@ -450,8 +512,8 @@ fn write_error(error: std::io::Error) -> BakeError {
     BakeError::Write(error.kind())
 }
 
-fn encode_tile(tile: &NavTile) -> Vec<u8> {
-    let mut bytes = Vec::new();
+fn encode_tile(tile: &NavTile, len: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(len);
     for count in [
         tile.components.len(),
         tile.polys.len(),
@@ -688,8 +750,8 @@ fn decode_detail(bytes: &[u8], tile: &NavTile) -> Result<Vec<f32>, NavFormatErro
     Ok(heights)
 }
 
-fn encode_index(index: &NavIndex) -> Vec<u8> {
-    let mut bytes = Vec::new();
+fn encode_index(index: &NavIndex, len: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(len);
     for count in [
         index.tiles.len(),
         index.components.len(),

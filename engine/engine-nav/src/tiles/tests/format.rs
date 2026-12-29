@@ -32,6 +32,20 @@ fn bake_is_deterministic_and_verifies() {
     let bytes = fixture();
     assert_eq!(bytes, fixture());
     assert_eq!(verify(&bytes), Ok(true));
+    assert_eq!(
+        verify_nav_revision(&mut Cursor::new(&bytes), [7; 32], &|| false),
+        Ok(Some((bytes.len() as u64, *blake3::hash(&bytes).as_bytes())))
+    );
+    assert_eq!(
+        verify_nav_revision(&mut Cursor::new(&bytes), [8; 32], &|| false),
+        Ok(None)
+    );
+    let mut corrupted = bytes.clone();
+    corrupted[NavHeader::SIZE] ^= 1;
+    assert_eq!(
+        verify_nav_revision(&mut Cursor::new(corrupted), [7; 32], &|| false),
+        Err(NavFormatError::Corrupted)
+    );
     let mut resealed = bytes.clone();
     reseal(&mut resealed);
     assert_eq!(resealed, bytes);

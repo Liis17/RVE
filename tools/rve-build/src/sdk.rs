@@ -493,7 +493,7 @@ pub(crate) fn sync_guest_sdk(source: &Path, destination: &Path) -> Result<(), Bu
     sync(&source.join("src"), &destination.join("src"))
 }
 
-fn copy_directory(source: &Path, destination: &Path) -> Result<(), BuildError> {
+pub(crate) fn copy_directory(source: &Path, destination: &Path) -> Result<(), BuildError> {
     player::create_dir_all(destination)?;
     let entries = fs::read_dir(source).map_err(|error| {
         BuildError::operational(format!(

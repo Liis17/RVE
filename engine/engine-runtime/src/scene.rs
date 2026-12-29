@@ -47,7 +47,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 // Kept in sync with engine-render's renderer-enforced terrain capacity limit.
-const MAX_TERRAIN_CHUNKS: usize = 1024;
+const MAX_TERRAIN_CHUNKS: usize = engine_terrain::MAX_FAR_CHUNKS;
 
 /// Ресурсы одного объекта с мешом: уровни LOD (модель и текстура) и замена материала.
 #[derive(Clone, Debug)]
@@ -7774,17 +7774,27 @@ mod terrain_prepare_tests {
         use engine_terrain::{FarRegionCoord, TerrainCoverage, TerrainFarBuilder};
         let c = ChunkCoord::new(0, 0);
         let manifest_path = "/terrain/island.rveterrain";
-        let text = manifest(vec![c]);
+        let distant = ChunkCoord::new(100, 0);
+        let text = manifest(vec![c, distant]);
         let desc = TerrainDesc::from_toml(&text).unwrap();
         let full = TerrainChunk::new(c, 0).unwrap();
         let bytes = full.encode().unwrap();
         let len = bytes.len() as u64;
+        let remote = TerrainChunk::new(distant, 0).unwrap();
+        let remote_bytes = remote.encode().unwrap();
         let mut builder = TerrainFarBuilder::new(&desc);
+        builder.add(&remote, remote_bytes.len() as u64).unwrap();
         builder.add(&full, len).unwrap();
         let legacy = builder.finish().unwrap().encode().unwrap();
         let region = TerrainCoverage::new(&desc)
             .unwrap()
             .build_region(FarRegionCoord::of(c), |_| Ok((full.clone(), len)))
+            .unwrap();
+        let remote_region = TerrainCoverage::new(&desc)
+            .unwrap()
+            .build_region(FarRegionCoord::of(distant), |_| {
+                Ok((remote.clone(), remote_bytes.len() as u64))
+            })
             .unwrap();
         let nav_world = || {
             World::from_document(
@@ -7811,7 +7821,8 @@ terrain="/terrain/island.rveterrain"
             .unwrap()
         };
         let mut sidecar = std::io::Cursor::new(Vec::new());
-        let ground = engine_terrain::Terrain::from_parts(desc.clone(), vec![full.clone()]).unwrap();
+        let ground =
+            engine_terrain::Terrain::from_parts(desc.clone(), vec![full.clone(), remote]).unwrap();
         engine_nav_scene::bake(
             engine_nav_scene::NavInputs {
                 world: &nav_world(),
@@ -7833,6 +7844,10 @@ terrain="/terrain/island.rveterrain"
                 let mut files = std::collections::BTreeMap::from([
                     (manifest_path, text.as_bytes().to_vec()),
                     ("/terrain/island.chunks/c_0_0.rvetchunk", bytes.clone()),
+                    (
+                        "/terrain/island.chunks/c_100_0.rvetchunk",
+                        remote_bytes.clone(),
+                    ),
                 ]);
                 if mode == "stale" {
                     files
@@ -7851,6 +7866,10 @@ terrain="/terrain/island.rveterrain"
                         *data.last_mut().unwrap() ^= 1
                     }
                     files.insert("/terrain/island.chunks/far/r_0_0.rvetfar", data);
+                    files.insert(
+                        "/terrain/island.chunks/far/r_6_0.rvetfar",
+                        remote_region.clone(),
+                    );
                 }
                 if auto {
                     files.insert("/scene.rvenav", sidecar.get_ref().clone());
@@ -7916,6 +7935,16 @@ terrain="/terrain/island.rveterrain"
                         panic!()
                     };
                     assert!(initial.nav.is_some());
+                    let snapshot = initial.snapshot_before_upload();
+                    let sample = |allow| snapshot.sample([0.; 3], 25_601., 1., allow);
+                    assert_eq!(sample(false), Err(engine_script::TerrainMiss::NotLoaded));
+                    if mode == "v1" {
+                        assert!(sample(true).unwrap().approximate);
+                    } else {
+                        assert_eq!(sample(true), Err(engine_script::TerrainMiss::NotLoaded));
+                    }
+                    assert!(!snapshot.is_loaded([0.; 3], 25_601., 1.));
+                    assert!(!snapshot.sample([0.; 3], 1., 1., true).unwrap().approximate);
                     assert!(super::load_navigation(&handle, "scene.rvescene", prepared).is_some());
                 }
                 system.shutdown().unwrap();

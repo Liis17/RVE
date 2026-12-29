@@ -20,7 +20,7 @@ The headless server validates each distinct layer PNG once per scene and keeps i
 
 ### Chunk streaming
 
-The player and separate-process Play load full chunks around the active camera. At greater distances the surface uses a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor, embedded Play and dedicated server keep the whole terrain loaded.
+The player and separate-process Play load full chunks around the active camera. Far data starts with a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Regional builds can combine these pages into coarser levels at a distance. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor, embedded Play and dedicated server keep the whole terrain loaded.
 
 The default radius is the larger of eight times the resolved `lod_base_distance` and the longest `max_distance` among drawable foliage types. On a one-metre grid with default LOD settings and 300 m foliage, the radius is 480 m. A tree visible for 2 km can therefore increase memory use substantially. To limit the radius, enable **Custom Stream Distance** in the Terrain Inspector and set **Stream Distance** (initially 500 m, minimum 1 m in the Inspector). Foliage beyond the loaded chunks disappears even when its own draw distance is greater.
 
@@ -30,9 +30,27 @@ Distance is measured horizontally to the nearest point on each chunk. Loading ad
 
 ### Derived far data
 
-For `Assets/terrain/hill.rveterrain`, Save writes `Assets/terrain/hill.chunks/far.rvetfar` (version 1). You may omit this derived file from source control. The loose player rebuilds it in memory if it is absent, unreadable, incompatible with the grid or chunk list, or any chunk file length differs. Save the terrain again to avoid this startup cost. Every listed chunk file must exist. An invalid or missing far file in a game archive fails scene loading (startup exit code 2).
+Keep the manifest and every listed source chunk. The editor saves `Assets/terrain/hill.chunks/far.rvetfar` (RVTF v1) for `Assets/terrain/hill.rveterrain`. You may omit this derived file from source control. A [graphical export](../build/archives.md#terrain-data) builds its own far data from source chunks and checks shared edges and corners, including diagonal neighbors.
 
-If a chunk changes without changing its file length, the player detects the content mismatch when it loads that chunk. It logs the path, keeps the distant surface and leaves collision pending. Reopen the project in the editor and save it, even if you made no edits. The editor compares the decoded chunks with the stored content hashes and replaces stale far data on Save. Rebuild packaged games. A failed read during streaming also leaves the chunk pending until scene reload.
+#### Regional exports
+
+A normal export stores `/terrain/hill.chunks/far/r_<rx>_<rz>.rvetfar` (RVTF v2) for each occupied 16 × 16 region. Divide each signed chunk coordinate by 16 and round down. Chunk [−1, 2] belongs to `r_-1_0.rvetfar`. Empty coverage creates no region files. Each file has a 64-byte header followed by a 120-byte entry per occupied chunk and one independently compressed page per entry. The player reads the header and index together, then requests page ranges as needed.
+
+The builder selects one format for every scene sharing a manifest. It switches that manifest to v1 if any scene exceeds a regional budget. The check accounts for distinct paths including empty terrain, every placement including inactive objects, layer maps, foliage buffers and level distances. The renderer also checks device limits at runtime.
+
+Exact script queries use full chunks. With v2, an approximate query only sees resident L0 pages, up to 64 per terrain snapshot. A distant point may be unavailable even inside coverage. A query never starts a load. To retain approximate coverage of the whole terrain, add the exact legacy path to a scene that declares the manifest. The builder regenerates the file even when it is absent.
+
+```toml
+[[assets]]
+path = "/terrain/hill.rveterrain"
+
+[[assets]]
+path = "/terrain/hill.chunks/far.rvetfar"
+```
+
+The player gives v1 priority when it exists. For loose projects it can rebuild missing or stale data in memory at startup. Save the terrain in the editor to refresh the derived file. A missing or corrupt required archive region at startup fails scene loading (exit code 2). A later read failure can leave a chunk pending until scene reload. Rebuild a damaged export. See [Lua sampling](../scripting/lua/terrain.md) and [Rust sampling](../scripting/rust/terrain.md).
+
+#### Legacy file layout
 
 All multi-byte fields are little-endian. A 26-byte header stores ASCII `RVTF`, version 1 (`u16`), `cell_size` and `height_step` (two `f64` values matching the manifest), and the record count (`u32`, at most 1,024). One Zstandard frame contains records sorted by X then Z with no duplicate coordinates. Each record contains these fields in order.
 
@@ -59,10 +77,12 @@ The optional sibling `.rveterraingen` contains editor-only [generator settings](
 | `version` | integer | required | Format version 2 |
 | `cell_size` | number | 1 | Horizontal spacing 0.25–4 |
 | `height_step` | number | 0.015625 | Positive vertical increment representable as finite f32 |
-| `chunks` | pairs | [] | Unique signed 32-bit [x,z] coordinates including negatives |
+| `chunks` | pairs | [] | Up to 1,024 unique signed [x,z] coordinates. Graphical builds require each local coordinate to be in −32,767…32,767. |
 | `layers` | tables | required | 1–32 terrain surfaces |
 | `foliage_types` | tables | [] | Up to 255 types with unique IDs 0–254 |
 | `render` | table | absent | Rendering overrides |
+
+Move distant terrain with the scene object’s translation. Local chunk coordinates still have to fit the range above. Each chunk must fit a 65,535-quantum height span and produce finite heights. Legacy uploads must also fit their one-vertex neighbor border in that span and keep the far base plus 65,535 within signed 32-bit range. If a shared manifest switches to v1, a seam that was valid with v2 may exceed these bounds. Adjust heights or `height_step` and save the chunks together.
 
 ### `[[layers]]`
 
@@ -139,6 +159,8 @@ With billboards, an instance farther from the camera than `billboard_distance` i
 | `payload` | bytes | required | One Zstandard frame |
 
 For `Assets/terrain/hill.rveterrain`, coordinate [−1,2] resolves to `Assets/terrain/hill.chunks/c_-1_2.rvetchunk`. Multi-byte values are little-endian. The 22-byte header contains ASCII `RVTC`, unsigned 16-bit version 1, signed 32-bit X, Z and height base, then unsigned 32-bit decompressed length. One Zstandard frame follows.
+
+A graphical build, including `--with-server`, accepts a complete chunk file of at most 2 MiB (2,097,152 bytes, including the header) for both far data versions. The server-only build loads terrain eagerly and does not apply this streaming limit.
 
 ### Decompressed payload
 

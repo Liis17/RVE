@@ -399,6 +399,18 @@ mod tests {
             error.to_string().contains("/terrain/island.rveterrain"),
             "{error}"
         );
+        assert!(
+            error
+                .to_string()
+                .contains("/terrain/island.chunks/c_0_0.rvetchunk"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("/terrain/island.chunks/c_1_0.rvetchunk"),
+            "{error}"
+        );
     }
 
     #[test]

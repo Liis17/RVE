@@ -23,14 +23,14 @@ pub struct BuildError {
 }
 
 impl BuildError {
-    fn input(message: impl Into<String>) -> Self {
+    pub fn input(message: impl Into<String>) -> Self {
         Self {
             kind: BuildErrorKind::Input,
             message: message.into(),
         }
     }
 
-    fn operational(message: impl Into<String>) -> Self {
+    pub fn operational(message: impl Into<String>) -> Self {
         Self {
             kind: BuildErrorKind::Operational,
             message: message.into(),
@@ -416,7 +416,15 @@ pub fn build_archive_set(
     defaults: BuildCompression,
     options: BuildOptions,
 ) -> Result<BuildReport, BuildError> {
-    build_programmatic_set(archives, output.as_ref(), defaults, options, None)
+    build_archive_set_checked(
+        archives,
+        output,
+        defaults,
+        options,
+        None,
+        &BTreeSet::new(),
+        |_| Ok(()),
+    )
 }
 
 /// Like [`build_archive_set`], but compressed chunks are taken from and stored in `cache`.
@@ -431,15 +439,28 @@ pub fn build_archive_set_with_cache(
     options: BuildOptions,
     cache: &mut BlockCache,
 ) -> Result<BuildReport, BuildError> {
-    build_programmatic_set(archives, output.as_ref(), defaults, options, Some(cache))
+    build_archive_set_checked(
+        archives,
+        output,
+        defaults,
+        options,
+        Some(cache),
+        &BTreeSet::new(),
+        |_| Ok(()),
+    )
 }
 
-fn build_programmatic_set(
+/// Build an archive set with per-path storage requirements and a publication check.
+/// Deduplication keeps the first physical owner, but applies the requested compression
+/// of any required alias to that owner. A conflict or a failed check drops staging.
+pub fn build_archive_set_checked(
     archives: Vec<ProgrammaticArchive>,
-    output: &Path,
+    output: impl AsRef<Path>,
     defaults: BuildCompression,
     options: BuildOptions,
     cache: Option<&mut BlockCache>,
+    required: &BTreeSet<VirtualPath>,
+    before_publish: impl FnOnce(&BuildReport) -> Result<(), BuildError>,
 ) -> Result<BuildReport, BuildError> {
     if archives.is_empty() {
         return Err(BuildError::input(
@@ -448,7 +469,7 @@ fn build_programmatic_set(
     }
     validate_compression(defaults)?;
 
-    let destination = prepare_output_directory(output)?;
+    let destination = prepare_output_directory(output.as_ref())?;
 
     let mut folded_names = BTreeSet::new();
     let mut canonical_archives = Vec::with_capacity(archives.len());
@@ -478,7 +499,8 @@ fn build_programmatic_set(
     execute_with_publish_hook(
         finalize_build_plan(destination, archives, options)?,
         cache,
-        |_| Ok(()),
+        required,
+        before_publish,
     )
 }
 
@@ -547,12 +569,9 @@ fn finalize_build_plan(
                 hash_source(&source_root, &source)?
             } else {
                 let file = open_checked_source(&source_root, &source)?;
-                let metadata = file.metadata().map_err(|error| {
-                    BuildError::input(format!(
-                        "cannot inspect input {}: {error}",
-                        source.display()
-                    ))
-                })?;
+                let metadata = file
+                    .metadata()
+                    .map_err(|error| source_error("inspect", &source, error))?;
                 (metadata.len(), ContentHash::from_bytes([0; 32]))
             };
             planned_inputs.push(PlannedInput {
@@ -579,14 +598,44 @@ fn finalize_build_plan(
 /// Streams every archive into a sibling staging directory, validates the complete catalog,
 /// then publishes the directory with an atomic no-replace rename.
 pub fn execute(plan: BuildPlan) -> Result<BuildReport, BuildError> {
-    execute_with_publish_hook(plan, None, |_| Ok(()))
+    execute_with_publish_hook(plan, None, &BTreeSet::new(), |_| Ok(()))
 }
 
 fn execute_with_publish_hook(
     plan: BuildPlan,
     mut cache: Option<&mut BlockCache>,
-    before_publish: impl FnOnce(&Path) -> io::Result<()>,
+    required: &BTreeSet<VirtualPath>,
+    before_publish: impl FnOnce(&BuildReport) -> Result<(), BuildError>,
 ) -> Result<BuildReport, BuildError> {
+    let mut storage = BTreeMap::new();
+    if !required.is_empty() {
+        let mut matched = 0;
+        for input in plan.archives.iter().flat_map(|a| &a.inputs) {
+            if !required.contains(&input.path) {
+                continue;
+            }
+            matched += 1;
+            if let Some(hash) = input.content_hash {
+                let key = ContentKey {
+                    hash,
+                    size: input.size,
+                };
+                if let Some(previous) = storage.insert(key, input.compression)
+                    && !compression_equivalent(previous, input.compression)
+                {
+                    return Err(BuildError::input(format!(
+                        "conflicting storage requirements for {}",
+                        input.path
+                    )));
+                }
+            }
+        }
+        if matched != required.len() {
+            return Err(BuildError::input(
+                "required storage path missing from archive set",
+            ));
+        }
+    }
     let parent = plan
         .destination
         .parent()
@@ -695,17 +744,38 @@ fn execute_with_publish_hook(
                     );
                     continue;
                 }
-                let blob_id = add_local(&mut writer, input, Some(hash), cache.as_deref_mut())?;
+                let compression = storage.get(&key).copied().unwrap_or(input.compression);
+                record_ignored_override(
+                    &mut ignored_overrides,
+                    archive,
+                    input,
+                    &archive.name,
+                    &input.path,
+                    compression,
+                );
+                let blob_id = add_local(
+                    &mut writer,
+                    input,
+                    compression,
+                    Some(hash),
+                    cache.as_deref_mut(),
+                )?;
                 let pending = PendingOwner {
                     path: input.path.clone(),
                     blob_id,
-                    compression: input.compression,
+                    compression,
                 };
                 local_owners.insert(key, pending.clone());
                 new_owners.push((key, pending));
                 owners.push((archive.name.clone(), input.path.clone(), blob_id));
             } else {
-                let blob_id = add_local(&mut writer, input, None, cache.as_deref_mut())?;
+                let blob_id = add_local(
+                    &mut writer,
+                    input,
+                    input.compression,
+                    None,
+                    cache.as_deref_mut(),
+                )?;
                 owners.push((archive.name.clone(), input.path.clone(), blob_id));
             }
         }
@@ -818,12 +888,16 @@ fn execute_with_publish_hook(
     };
 
     drop(catalog);
-    before_publish(&destination).map_err(|error| {
-        BuildError::operational(format!(
-            "publication precondition failed for {}: {error}",
-            destination.display()
-        ))
-    })?;
+    let report = BuildReport {
+        output_directory: destination.clone(),
+        archives: built_archives,
+        assets: catalog_entries,
+        owners: report_owners,
+        dependencies: report_dependencies,
+        ignored_overrides,
+        stats,
+    };
+    before_publish(&report)?;
     publish_noreplace(staging.path(), &destination).map_err(|error| {
         BuildError::operational(format!(
             "cannot publish archive directory {}: {error}",
@@ -831,28 +905,21 @@ fn execute_with_publish_hook(
         ))
     })?;
     staging.disarm();
-    Ok(BuildReport {
-        output_directory: destination,
-        archives: built_archives,
-        assets: catalog_entries,
-        owners: report_owners,
-        dependencies: report_dependencies,
-        ignored_overrides,
-        stats,
-    })
+    Ok(report)
 }
 
 fn add_local(
     writer: &mut ArchiveWriter<File>,
     input: &PlannedInput,
+    compression: BuildCompression,
     expected_hash: Option<ContentHash>,
     cache: Option<&mut BlockCache>,
 ) -> Result<BlobId, BuildError> {
     let source = open_checked_source(&input.source_root, &input.source)?;
     let blob_options = BlobOptions {
-        codec: input.compression.codec,
-        chunk_size: input.compression.chunk_size,
-        zstd_level: input.compression.zstd_level,
+        codec: compression.codec,
+        chunk_size: compression.chunk_size,
+        zstd_level: compression.zstd_level,
     };
     let result = match cache {
         Some(cache) => writer.add_local_with_encoder(
@@ -1006,31 +1073,29 @@ fn validate_programmatic_archive_name(name: &str) -> Result<(), BuildError> {
     }
 }
 
+fn source_error(operation: &str, path: &Path, error: io::Error) -> BuildError {
+    let message = format!("cannot {operation} input {}: {error}", path.display());
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput => {
+            BuildError::input(message)
+        }
+        _ => BuildError::operational(message),
+    }
+}
+
 fn canonical_programmatic_source(source: &Path) -> Result<PathBuf, BuildError> {
-    let metadata = fs::symlink_metadata(source).map_err(|error| {
-        BuildError::input(format!(
-            "cannot inspect input {}: {error}",
-            source.display()
-        ))
-    })?;
+    let metadata =
+        fs::symlink_metadata(source).map_err(|error| source_error("inspect", source, error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(BuildError::input(format!(
             "input must be a regular file, not a symlink: {}",
             source.display()
         )));
     }
-    let canonical = fs::canonicalize(source).map_err(|error| {
-        BuildError::input(format!(
-            "cannot resolve input {}: {error}",
-            source.display()
-        ))
-    })?;
-    let canonical_metadata = fs::symlink_metadata(&canonical).map_err(|error| {
-        BuildError::input(format!(
-            "cannot inspect input {}: {error}",
-            canonical.display()
-        ))
-    })?;
+    let canonical =
+        fs::canonicalize(source).map_err(|error| source_error("resolve", source, error))?;
+    let canonical_metadata = fs::symlink_metadata(&canonical)
+        .map_err(|error| source_error("inspect", &canonical, error))?;
     if canonical_metadata.file_type().is_symlink() || !canonical_metadata.is_file() {
         return Err(BuildError::input(format!(
             "input must resolve to a regular file: {}",
@@ -1255,12 +1320,8 @@ fn ensure_no_symlink_components(root: &Path, relative: &Path) -> Result<(), Buil
             )));
         };
         current.push(part);
-        let metadata = fs::symlink_metadata(&current).map_err(|error| {
-            BuildError::input(format!(
-                "cannot inspect input {}: {error}",
-                current.display()
-            ))
-        })?;
+        let metadata = fs::symlink_metadata(&current)
+            .map_err(|error| source_error("inspect", &current, error))?;
         if metadata.file_type().is_symlink() {
             return Err(BuildError::input(format!(
                 "symlink input is not allowed: {}",
@@ -1277,9 +1338,9 @@ fn hash_source(root: &Path, path: &Path) -> Result<(u64, ContentHash), BuildErro
     let mut buffer = [0_u8; 64 * 1024];
     let mut size = 0_u64;
     loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            BuildError::input(format!("cannot read input {}: {error}", path.display()))
-        })?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| source_error("read", path, error))?;
         if read == 0 {
             break;
         }
@@ -1307,27 +1368,22 @@ fn open_checked_source(root: &Path, path: &Path) -> Result<File, BuildError> {
         .strip_prefix(root)
         .map_err(|_| BuildError::input(format!("input escaped source root: {}", path.display())))?;
     ensure_no_symlink_components(root, relative)?;
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        BuildError::input(format!("cannot inspect input {}: {error}", path.display()))
-    })?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| source_error("inspect", path, error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(BuildError::input(format!(
             "input changed type after preflight: {}",
             path.display()
         )));
     }
-    let canonical = fs::canonicalize(path).map_err(|error| {
-        BuildError::input(format!("cannot resolve input {}: {error}", path.display()))
-    })?;
+    let canonical = fs::canonicalize(path).map_err(|error| source_error("resolve", path, error))?;
     if !canonical.starts_with(root) {
         return Err(BuildError::input(format!(
             "input escaped source root: {}",
             path.display()
         )));
     }
-    File::open(canonical).map_err(|error| {
-        BuildError::input(format!("cannot read input {}: {error}", path.display()))
-    })
+    File::open(canonical).map_err(|error| source_error("read", path, error))
 }
 
 fn record_ignored_override(
@@ -1596,9 +1652,11 @@ mod tests {
         )
         .unwrap();
 
-        let error = execute_with_publish_hook(plan, None, |destination| {
-            fs::create_dir(destination)?;
-            fs::write(destination.join("preserved.txt"), b"existing destination")
+        let error = execute_with_publish_hook(plan, None, &Default::default(), |report| {
+            let destination = &report.output_directory;
+            fs::create_dir(destination).unwrap();
+            fs::write(destination.join("preserved.txt"), b"existing destination").unwrap();
+            Ok(())
         })
         .unwrap_err();
 
@@ -1635,9 +1693,11 @@ mod tests {
         )
         .unwrap();
 
-        let error =
-            execute_with_publish_hook(plan, None, |destination| fs::create_dir(destination))
-                .unwrap_err();
+        let error = execute_with_publish_hook(plan, None, &Default::default(), |report| {
+            fs::create_dir(&report.output_directory).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
 
         assert_eq!(error.kind(), BuildErrorKind::Operational);
         assert!(base.join("output").is_dir());
@@ -1695,6 +1755,96 @@ mod tests {
         assert_eq!(second.archive_id, ids["second"]);
         assert_eq!(second.owner_archive_id, ids["first"]);
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn required_storage_follows_content_across_aliases_and_archive_order() {
+        let base = temp_dir("required-storage");
+        let source = base.join("source");
+        let bytes = vec![7u8; 65_537];
+        fs::write(&source, &bytes).unwrap();
+        let mut regular = programmatic_archive("a", source.clone(), "ordinary.bin");
+        regular
+            .inputs
+            .push(BuildFileInput::new(&source, virtual_path("alias.bin")));
+        let mut ranged = programmatic_archive("b", source, "range.bin");
+        ranged.inputs[0].codec = Some(Codec::None);
+        ranged.inputs[0].chunk_size = Some(32 * 1024);
+        let path = virtual_path("range.bin");
+        let mut archives = vec![regular, ranged];
+        for i in 0..2 {
+            let out = base.join(format!("checked-{i}"));
+            let report = super::build_archive_set_checked(
+                archives.clone(),
+                &out,
+                BuildCompression::default(),
+                BuildOptions::default(),
+                None,
+                &std::collections::BTreeSet::from([path.clone()]),
+                |report| {
+                    assert!(!out.exists());
+                    assert_eq!(report.assets.len(), 3);
+                    for asset in &report.assets {
+                        assert_eq!(asset.size, bytes.len() as u64);
+                        assert_eq!(
+                            asset.content_hash.as_bytes(),
+                            blake3::hash(&bytes).as_bytes()
+                        );
+                        assert_eq!(asset.chunk_count, 3);
+                        assert_eq!(asset.codec, Codec::None);
+                        assert_eq!(asset.owner_archive_id, report.archives[0].archive_id);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(report.ignored_overrides.len(), 2);
+            for ignored in &report.ignored_overrides {
+                assert_ne!(ignored.path, path);
+                assert_eq!(ignored.requested, BuildCompression::default());
+                assert_eq!(ignored.applied.codec, Codec::None);
+                assert_eq!(ignored.applied.chunk_size, 32768);
+                assert_eq!(ignored.owner_path, archives[0].inputs[0].path);
+            }
+            archives.reverse();
+        }
+        let ordinary = build_archive_set(
+            archives.clone(),
+            base.join("ordinary"),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(ordinary.owners[0].codec, Codec::Zstd);
+        assert_eq!(ordinary.ignored_overrides.len(), 1);
+        assert_eq!(ordinary.ignored_overrides[0].path, path);
+        let conflict = std::collections::BTreeSet::from([virtual_path("ordinary.bin"), path]);
+        let failed = base.join("failed");
+        let error = super::build_archive_set_checked(
+            archives.clone(),
+            &failed,
+            Default::default(),
+            Default::default(),
+            None,
+            &conflict,
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), BuildErrorKind::Input);
+        let error = super::build_archive_set_checked(
+            archives,
+            &failed,
+            Default::default(),
+            Default::default(),
+            None,
+            &Default::default(),
+            |_| Err(super::BuildError::input("revision changed")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), BuildErrorKind::Input);
+        assert!(!failed.exists());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 4);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

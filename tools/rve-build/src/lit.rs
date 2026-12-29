@@ -26,6 +26,7 @@ pub(crate) struct Cooker {
     pub roles: BTreeMap<VirtualPath, BTreeSet<LitMap>>,
     mode: ModelPreparationMode,
     root: PathBuf,
+    project_dir: PathBuf,
     pub temp: Option<Arc<TempDir>>,
     tables: BTreeMap<VirtualPath, Vec<Entry>>,
     roots: BTreeSet<VirtualPath>,
@@ -36,7 +37,7 @@ pub(crate) struct Cooker {
     terrains: BTreeMap<VirtualPath, engine_assets::lit::TerrainMaps>,
 }
 impl Cooker {
-    pub fn new(root: PathBuf, mode: ModelPreparationMode) -> Self {
+    pub fn new(project_dir: PathBuf, mode: ModelPreparationMode) -> Self {
         Self {
             decal_materials: BTreeMap::new(),
             #[cfg(test)]
@@ -45,7 +46,8 @@ impl Cooker {
             terrains: BTreeMap::new(),
             roles: BTreeMap::new(),
             mode,
-            root,
+            root: project_dir.join(".rve/texture-cache"),
+            project_dir,
             temp: None,
             tables: BTreeMap::new(),
             staged: BTreeMap::new(),
@@ -177,15 +179,15 @@ impl Cooker {
         assets: &Assets,
         path: &VirtualPath,
         bytes: &[u8],
-    ) -> Result<(), BuildError> {
+    ) -> Result<usize, BuildError> {
         if self.mode == ModelPreparationMode::Direct {
-            return Ok(());
+            return Ok(0);
         }
         let Some(model) = assets
             .staged_model(&format!("/{path}"), bytes)
             .map_err(|e| BuildError::input(e.to_string()))?
         else {
-            return Ok(());
+            return Ok(0);
         };
         // RVEMODEL v3 LODs reuse these slots in the same order.
         for (i, mesh) in model.meshes.iter().enumerate() {
@@ -211,12 +213,12 @@ impl Cooker {
                 }
             }
         }
-        Ok(())
+        Ok(model.meshes.len())
     }
 
     fn stage(&mut self, bytes: &[u8]) -> Result<PathBuf, BuildError> {
         if self.temp.is_none() {
-            self.temp = Some(Arc::new(TempDir::create(&std::env::temp_dir(), "rve-lit")?))
+            self.temp = Some(Arc::new(TempDir::create(&self.project_dir, "rve-lit")?))
         }
         let file = self
             .temp
@@ -294,10 +296,9 @@ impl Cooker {
         Ok(())
     }
 
-    pub fn card(&mut self, assets: &Assets, path: &VirtualPath) -> Result<(), BuildError> {
+    pub fn card(&mut self, path: &VirtualPath, bytes: &[u8]) -> Result<(), BuildError> {
         if self.mode != ModelPreparationMode::Direct {
-            let [w, h] = assets
-                .texture_dimensions(&format!("/{path}"))
+            let [w, h] = engine_assets::png_dimensions(bytes)
                 .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
             LitTexture::validate_dimensions(w, h)
                 .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
@@ -309,22 +310,18 @@ impl Cooker {
         Ok(())
     }
 
-    pub fn layer_dimensions(
-        &self,
-        assets: &Assets,
-        path: &str,
-    ) -> Result<[u32; 2], engine_assets::AssetError> {
+    pub fn layer_dimensions(&self, bytes: &[u8]) -> Result<[u32; 2], String> {
         if self.mode == ModelPreparationMode::Direct {
-            let t = assets.load_texture(path)?;
+            let t = engine_assets::decode_png(bytes)?;
             Ok([t.width, t.height])
         } else {
-            assets.texture_dimensions(path)
+            engine_assets::png_dimensions(bytes)
         }
     }
 
     pub fn terrain(
         &mut self,
-        assets: &Assets,
+        mut load: impl FnMut(&VirtualPath) -> Result<TextureData, BuildError>,
         path: &VirtualPath,
         desc: &engine_terrain::TerrainDesc,
         size: [u32; 2],
@@ -332,16 +329,24 @@ impl Cooker {
         if self.mode == ModelPreparationMode::Direct || self.terrains.contains_key(path) {
             return Ok(());
         }
+        // The compression callbacks carry strings. Keep operational I/O errors typed.
+        let failure = std::cell::Cell::new(None);
+        let failed = |error: BuildError| {
+            failure.set(Some(error));
+            String::new()
+        };
         let meta = prepare(
             &desc.layers,
             size,
-            |p| assets.load_texture(p).map_err(|e| format!("{p}: {e}")),
-            |id, map, t| {
-                self.add(path, u32::from(id), map, t, false)
-                    .map_err(|e| e.to_string())
-            },
+            |p| load(&VirtualPath::parse(p).map_err(|e| e.to_string())?).map_err(failed),
+            |id, map, t| self.add(path, u32::from(id), map, t, false).map_err(failed),
         )
-        .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
+        .map_err(|e| {
+            failure
+                .take()
+                .unwrap_or_else(|| BuildError::input(e))
+                .context(format!("/{path}"))
+        })?;
         if !meta.bc5 {
             eprintln!("/{path}: negative Z, keeping original terrain normal array");
             self.tables
@@ -355,7 +360,7 @@ impl Cooker {
 
     pub fn finish(
         &mut self,
-        assets: &Assets,
+        mut load: impl FnMut(&VirtualPath) -> Result<TextureData, BuildError>,
         files: &mut BTreeMap<VirtualPath, PathBuf>,
         assignments: &mut BTreeMap<VirtualPath, String>,
         reasons: &mut BTreeMap<VirtualPath, ArchiveReason>,
@@ -374,9 +379,7 @@ impl Cooker {
             if !assignments.contains_key(&path) {
                 continue;
             }
-            let t = assets
-                .load_texture(&format!("/{path}"))
-                .map_err(|e| BuildError::input(e.to_string()))?;
+            let t = load(&path)?;
             for map in roles {
                 self.add(&path, 0, map, &t, false)?
             }
@@ -479,7 +482,7 @@ mod tests {
                     .map(|p| (p.clone(), ArchiveReason::NoScene))
                     .collect();
                 c.finish(
-                    &Assets::new("."),
+                    |_| unreachable!("no standalone maps in this fixture"),
                     &mut BTreeMap::new(),
                     &mut assignments,
                     &mut reasons,
@@ -512,7 +515,7 @@ mod tests {
     #[test]
     fn cold_read_only_deduplicates_before_encoding_even_neutral_layers() {
         let dir = TempDir::create(&std::env::temp_dir(), "terrain-cold").unwrap();
-        let mut c = Cooker::new(dir.path().join("cache"), ModelPreparationMode::ReadOnly);
+        let mut c = Cooker::new(dir.path().to_path_buf(), ModelPreparationMode::ReadOnly);
         let p = VirtualPath::parse("test.rveterrain").unwrap();
         let layers: Vec<_> = (0..32)
             .map(|id| engine_terrain::TerrainLayer::new(id, "ground", "same.png"))
@@ -546,7 +549,7 @@ mod tests {
             height: 1,
             rgba: vec![123, 65, 210, 255],
         };
-        let mut c = Cooker::new(dir.path().join("cache"), ModelPreparationMode::ReadOnly);
+        let mut c = Cooker::new(dir.path().to_path_buf(), ModelPreparationMode::ReadOnly);
         c.add(&p, 0, LitMap::Occlusion, &t, false).unwrap();
         assert!(!c.root.exists());
         c.encoded.clear();

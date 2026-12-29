@@ -17,7 +17,7 @@ The mesh is fixed after the bake. Opening doors, spawned prefabs, moving bodies 
 
 The mesh is stored in tiles of 256 × 256 cells, 51.2 metres wide at the default `cell_size`, anchored at the world origin. Only tiles with walkable surface exist, so long roads and distant islands cost only their own area. A small mesh is loaded with the scene. A mesh larger than 8 MiB or 16,384 polygons is read in the background around the paths scripts ask for, with up to 64 MiB of tiles in memory. Positions stay accurate to a centimetre 10,000 km from the origin.
 
-The mesh remembers the settings, exact transforms, colliders, collision models and terrain heights it was baked from. When any of them changes, the file is stale. When running a loose project, the player checks full-resolution heights across the entire terrain, including chunks outside the streaming distance. Meshes written by earlier engine versions are stale: bake them again in the editor. `rve-build` regenerates stale meshes automatically.
+The mesh remembers the settings, exact transforms, colliders, collision models and terrain heights it was baked from. When any of them changes, the file is stale. When running a loose project, the player checks the full-resolution height hashes across the entire terrain, including chunks outside the streaming distance. Packaged games rely on the builder to match the navigation mesh to the shipped scene. Changing the far data format alone leaves a current navigation mesh usable. `rve-build` regenerates stale meshes automatically.
 
 | Where the scene runs | Missing, stale or damaged mesh |
 |---|---|
@@ -57,7 +57,11 @@ The bake uses the scene as it is in the editor, including unsaved edits. The sce
 
 ### Baking in builds
 
-[`rve-build build`](../build/builder.md) uses the file next to the scene when it is current, then its cache under `.rve/nav-cache/`, and otherwise bakes. Server builds include the mesh. `rve-build check` validates the inputs without baking. `rve-build explain` lists the mesh as a dependency of its scene. Bake errors stop the build with exit code 2.
+[`rve-build build`](../build/builder.md) uses the file next to the scene when it is current, then its cache under `.rve/nav-cache/`, and otherwise bakes. Server builds include the mesh. `rve-build check` validates the inputs without baking. `rve-build explain` lists the mesh as a dependency of its scene. A missing, stale or damaged mesh triggers a new bake during export. The builder verifies the completed file before replacing a cache entry. The cache holds up to 1 GiB after cleanup. If one mesh exceeds the budget, the next export bakes it again unless a current file exists beside the scene. Save a verified editor bake there to avoid repeated work.
+
+The builder reopens navigation scenes one at a time after preparing terrain. It checks the scene and its nested prefabs against their first read before using a mesh or baking one. If a file changed during the build, finish saving and run the build again.
+
+For terrain, the builder projects chunk bounds onto tiles and reads full-resolution heights for each tile and its border. It preserves the cell diagonal and narrow ridges between distant rendering samples. A shared height cache is bounded at 8 MiB. The number of occupied tiles and the index still grow with coverage. Invalid inputs and bake limits stop the export with code 2. Read or write failures stop it with code 1.
 
 ### Limits
 
@@ -70,7 +74,7 @@ The bake uses the scene as it is in the editor, including unsaved edits. The sce
 | Points in one path | 256 |
 | Search steps of one query | 65,536 |
 
-There is no fixed limit on the size of the walkable area. A road 100 km long and 5 metres wide with a cell size of 0.2 fits. A bake over a limit fails and names it. Increase `cell_size` or exclude layers.
+There is no fixed limit on the size of the walkable area. A road 100 km long and 5 metres wide with a cell size of 0.2 fits. A bake over a limit fails and names it. Dense ground can reach the 64 MiB index limit before the tile count limit. A much coarser navigation grid also puts more terrain triangles into each tile. For example, a 10 m navigation cell spans 40 cells of a 0.25 m terrain. Such a combination can exceed the per-tile raster budget. Adjust `cell_size` explicitly or exclude layers. The builder preserves your chosen resolution.
 
 ### Path queries
 

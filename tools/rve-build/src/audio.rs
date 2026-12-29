@@ -40,6 +40,7 @@ enum CacheRead {
 pub(crate) struct AudioPreparer {
     mode: ModelPreparationMode,
     cache: Option<AudioCache>,
+    project_dir: PathBuf,
     temp_dir: Option<TempDir>,
     files: BTreeMap<VirtualPath, PathBuf>,
 }
@@ -58,6 +59,7 @@ impl AudioPreparer {
         Self {
             mode,
             cache,
+            project_dir: project_dir.to_path_buf(),
             temp_dir: None,
             files: BTreeMap::new(),
         }
@@ -93,8 +95,7 @@ impl AudioPreparer {
             let temp_dir = match self.temp_dir.as_mut() {
                 Some(temp_dir) => temp_dir,
                 None => {
-                    self.temp_dir =
-                        Some(TempDir::create(&std::env::temp_dir(), "rve-build-audio")?);
+                    self.temp_dir = Some(TempDir::create(&self.project_dir, "rve-build-audio")?);
                     self.temp_dir.as_mut().expect("created above")
                 }
             };

@@ -8,7 +8,9 @@ Use the object's handle, even if two objects share a manifest. Each object's tra
 
 The player, packed games and separate-process Play stream verified full chunks, including neighbors. An exact result takes priority even when approximation is allowed. GPU uploads and collision bodies have independent lifetimes. Dedicated servers and embedded Play use complete resources. Embedded Play includes unsaved editor changes and works with collision disabled.
 
-Height and X/Z use double precision in metres. Object translations and the returned unit normal use single precision. Height, geometric normal and weights come from the same triangle. With fractional grid coordinates `fx >= fz` the triangle uses corners 00, 11 and 10. Otherwise it uses 00, 01 and 11. The far grid spans four cells per side. At a boundary, test the lower cell first on X, then on Z for each X. The first cell in manifest coverage owns the point even if only another neighbor is loaded.
+In a regional RVTF v2 build, `sample(..., true)` can approximate only from resident L0 pages (up to 64 per terrain snapshot). A distant point inside coverage can still return `Err(TerrainError::NotLoaded)`. Sampling never starts a load. To keep far samples across the whole terrain, explicitly list its `<stem>.chunks/far.rvetfar` in the scene assets. The builder then regenerates RVTF v1 for every scene sharing that terrain.
+
+Height, X/Z and the terrain origin use double precision in metres. The returned unit normal uses single precision. Height, geometric normal and weights come from the same triangle. With fractional grid coordinates `fx >= fz` the triangle uses corners 00, 11 and 10. Otherwise it uses 00, 01 and 11. The far grid spans four cells per side. At a boundary, test the lower cell first on X, then on Z for each X. The first cell in manifest coverage owns the point even if only another neighbor is loaded.
 
 ## Reference
 

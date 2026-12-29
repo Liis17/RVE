@@ -36,6 +36,41 @@ fn terrain(coords: &[(i32, i32)]) -> Terrain {
     terrain
 }
 
+#[test]
+fn legacy_bounds_include_only_covered_halo_lines_and_diagonal_tips() {
+    let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "/ground.png")]);
+    let center = ChunkCoord::new(-1, -1);
+    desc.chunks = vec![center, ChunkCoord::new(-2, -1), ChunkCoord::new(0, 0)];
+    let mut ground = Terrain::new(desc).unwrap();
+    for (x, z, q) in [
+        (-256, -32, 32),
+        (-257, -7, -1),
+        (-258, -7, -200),
+        (0, 1, 65535),
+        (1, 1, 54),
+        (1, 0, 320),
+    ] {
+        ground
+            .write_heights_q(GridRect::new(x, z, x + 1, z + 1), &[q])
+            .unwrap();
+    }
+    let mut builder = TerrainFarBuilder::new(ground.desc());
+    assert!(builder.legacy_height_bounds(center).is_err());
+    for (_, chunk) in ground.chunks() {
+        builder.add(chunk, 1024).unwrap();
+    }
+    assert_eq!(
+        builder.legacy_height_bounds(center).unwrap(),
+        ([-1, 65535], 0)
+    );
+    assert!(
+        builder
+            .legacy_height_bounds(ChunkCoord::new(0, -1))
+            .is_err()
+    );
+    assert_eq!(builder.finish().unwrap().chunks().len(), 3);
+}
+
 fn sources(terrain: &Terrain) -> BTreeMap<ChunkCoord, TerrainFarSource> {
     terrain
         .chunks()

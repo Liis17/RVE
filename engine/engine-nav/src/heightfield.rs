@@ -131,124 +131,16 @@ impl Heightfield {
             .map(|solid| solid.iter().map(mark).collect())
             .collect();
         let surfaces: Vec<SlopedTriangle> = input.triangles.iter().map(mark).collect();
-        Self::rasterize_grid(&surfaces, &solids, grid, max, config, cancelled)
-    }
-
-    /// Растеризует геометрию в квадрат `side × side` клеток с углом `min`; части геометрии вне
-    /// квадрата не учитываются. Высоты отсчитываются от того же начала, что и геометрия.
-    pub(crate) fn rasterize_window(
-        surfaces: &[SlopedTriangle],
-        solids: &[Vec<SlopedTriangle>],
-        min: Vec2,
-        side: usize,
-        config: NavConfig,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, BakeError> {
-        let grid = RasterGrid {
-            min: Vec3::new(min.x, 0.0, min.y),
-            width: side,
-            depth: side,
-            cell_size: config.cell_size,
-        };
-        let size = side as f32 * config.cell_size;
-        let max = grid.min + Vec3::new(size, 0.0, size);
-        Self::rasterize_grid(surfaces, solids, grid, max, config, cancelled)
-    }
-
-    fn rasterize_grid(
-        surfaces: &[SlopedTriangle],
-        solids: &[Vec<SlopedTriangle>],
-        grid: RasterGrid,
-        max: Vec3,
-        config: NavConfig,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, BakeError> {
-        let mut candidate_count = 0usize;
-        for sloped in surfaces.iter().chain(solids.iter().flatten()) {
-            let (x0, x1, z0, z1) = grid.triangle_range(sloped.triangle);
-            let cells = (x1 - x0 + 1)
-                .checked_mul(z1 - z0 + 1)
-                .ok_or(BakeError::SpanBudgetExceeded)?;
-            candidate_count = candidate_count
-                .checked_add(cells)
-                .ok_or(BakeError::SpanBudgetExceeded)?;
-            if candidate_count > MAX_SPANS {
-                return Err(BakeError::SpanBudgetExceeded);
-            }
+        let mut raster = Rasterizer::new(grid, max, config);
+        raster.check(&surfaces)?;
+        for solid in &solids {
+            raster.check(solid)?;
         }
-
-        let mut cells: HashMap<usize, Vec<RasterSpan>> = HashMap::new();
-        for SlopedTriangle { triangle, walkable } in surfaces {
-            if cancelled() {
-                return Err(BakeError::Cancelled);
-            }
-            if *walkable {
-                grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
-                    let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5) else {
-                        return;
-                    };
-                    let bottom = clipped_height_range(*triangle, cell_min, cell_max)
-                        .map_or(floor, |(low, _)| low.min(floor));
-                    cells.entry(key).or_default().push(RasterSpan {
-                        bottom,
-                        floor,
-                        walkable: true,
-                    });
-                });
-            } else {
-                grid.for_each_touched_cell(*triangle, |key, low, high| {
-                    cells.entry(key).or_default().push(RasterSpan {
-                        bottom: low,
-                        floor: high,
-                        walkable: false,
-                    });
-                });
-            }
+        raster.surfaces(&surfaces, cancelled)?;
+        for solid in &solids {
+            raster.solid(solid, cancelled)?;
         }
-        for solid in solids {
-            if cancelled() {
-                return Err(BakeError::Cancelled);
-            }
-            let mut columns = HashMap::<usize, (f32, f32)>::new();
-            for SlopedTriangle { triangle, walkable } in solid {
-                grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
-                    let Some((low, high)) = clipped_height_range(*triangle, cell_min, cell_max)
-                    else {
-                        return;
-                    };
-                    let column = columns.entry(key).or_insert((low, high));
-                    column.0 = column.0.min(low);
-                    column.1 = column.1.max(high);
-                    if *walkable
-                        && let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5)
-                    {
-                        cells.entry(key).or_default().push(RasterSpan {
-                            bottom: floor,
-                            floor,
-                            walkable: true,
-                        });
-                    }
-                });
-            }
-            for (key, (bottom, floor)) in columns {
-                cells.entry(key).or_default().push(RasterSpan {
-                    bottom,
-                    floor,
-                    walkable: false,
-                });
-            }
-        }
-        for spans in cells.values_mut() {
-            merge_spans(spans, config.cell_height * 0.51, config.max_climb);
-        }
-        Ok(Self {
-            bounds: Bounds { min: grid.min, max },
-            width: grid.width,
-            depth: grid.depth,
-            cell_size: config.cell_size,
-            cell_height: config.cell_height,
-            cells,
-        })
+        Ok(raster.finish())
     }
 
     pub fn dimensions(&self) -> (usize, usize) {
@@ -785,6 +677,158 @@ fn erode(
             span_index += 1;
             keep
         });
+    }
+}
+
+/// One heightfield across all blocks of a layer. The span budget is cumulative.
+pub(crate) struct Rasterizer {
+    grid: RasterGrid,
+    max: Vec3,
+    config: NavConfig,
+    candidates: usize,
+    cells: HashMap<usize, Vec<RasterSpan>>,
+}
+
+impl Rasterizer {
+    fn new(grid: RasterGrid, max: Vec3, config: NavConfig) -> Self {
+        Self {
+            grid,
+            max,
+            config,
+            candidates: 0,
+            cells: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn window(min: Vec2, side: usize, config: NavConfig) -> Self {
+        let grid = RasterGrid {
+            min: Vec3::new(min.x, 0.0, min.y),
+            width: side,
+            depth: side,
+            cell_size: config.cell_size,
+        };
+        let size = side as f32 * config.cell_size;
+        let max = grid.min + Vec3::new(size, 0.0, size);
+        Self::new(grid, max, config)
+    }
+
+    pub(crate) fn check(&mut self, triangles: &[SlopedTriangle]) -> Result<(), BakeError> {
+        for sloped in triangles {
+            let (x0, x1, z0, z1) = self.grid.triangle_range(sloped.triangle);
+            let cells = (x1 - x0 + 1)
+                .checked_mul(z1 - z0 + 1)
+                .ok_or(BakeError::SpanBudgetExceeded)?;
+            self.candidates = self
+                .candidates
+                .checked_add(cells)
+                .ok_or(BakeError::SpanBudgetExceeded)?;
+            if self.candidates > MAX_SPANS {
+                return Err(BakeError::SpanBudgetExceeded);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn surfaces(
+        &mut self,
+        surfaces: &[SlopedTriangle],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), BakeError> {
+        let grid = self.grid;
+        let cells = &mut self.cells;
+        for SlopedTriangle { triangle, walkable } in surfaces {
+            if cancelled() {
+                return Err(BakeError::Cancelled);
+            }
+            if *walkable {
+                grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
+                    let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5) else {
+                        return;
+                    };
+                    let bottom = clipped_height_range(*triangle, cell_min, cell_max)
+                        .map_or(floor, |(low, _)| low.min(floor));
+                    cells.entry(key).or_default().push(RasterSpan {
+                        bottom,
+                        floor,
+                        walkable: true,
+                    });
+                });
+            } else {
+                grid.for_each_touched_cell(*triangle, |key, low, high| {
+                    cells.entry(key).or_default().push(RasterSpan {
+                        bottom: low,
+                        floor: high,
+                        walkable: false,
+                    });
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn solid(
+        &mut self,
+        solid: &[SlopedTriangle],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), BakeError> {
+        let grid = self.grid;
+        let cells = &mut self.cells;
+        if cancelled() {
+            return Err(BakeError::Cancelled);
+        }
+        let mut columns = HashMap::<usize, (f32, f32)>::new();
+        for SlopedTriangle { triangle, walkable } in solid {
+            if cancelled() {
+                return Err(BakeError::Cancelled);
+            }
+            grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
+                let Some((low, high)) = clipped_height_range(*triangle, cell_min, cell_max) else {
+                    return;
+                };
+                let column = columns.entry(key).or_insert((low, high));
+                column.0 = column.0.min(low);
+                column.1 = column.1.max(high);
+                if *walkable
+                    && let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5)
+                {
+                    cells.entry(key).or_default().push(RasterSpan {
+                        bottom: floor,
+                        floor,
+                        walkable: true,
+                    });
+                }
+            });
+        }
+        for (key, (bottom, floor)) in columns {
+            cells.entry(key).or_default().push(RasterSpan {
+                bottom,
+                floor,
+                walkable: false,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Heightfield {
+        let Self {
+            grid,
+            max,
+            config,
+            mut cells,
+            ..
+        } = self;
+        for spans in cells.values_mut() {
+            merge_spans(spans, config.cell_height * 0.51, config.max_climb);
+        }
+        Heightfield {
+            bounds: Bounds { min: grid.min, max },
+            width: grid.width,
+            depth: grid.depth,
+            cell_size: config.cell_size,
+            cell_height: config.cell_height,
+            cells,
+        }
     }
 }
 

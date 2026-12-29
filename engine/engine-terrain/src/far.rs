@@ -428,6 +428,50 @@ impl<'a> TerrainFarBuilder<'a> {
         Ok(())
     }
 
+    /// Exact height interval of a legacy 259×259 upload (including the one-vertex halo),
+    /// and the base of its decimated far grid. Call after adding all chunks.
+    pub fn legacy_height_bounds(&self, coord: ChunkCoord) -> Result<([i32; 2], i32), TerrainError> {
+        if self.chunks.len() != self.desc.chunks.len() {
+            return Err(invalid("incomplete legacy terrain coverage"));
+        }
+        let (far, _) = self
+            .chunks
+            .get(&coord)
+            .ok_or(TerrainError::ChunkMissing(coord))?;
+        let mut range = far.height_range_q();
+        let mut include = |q: i64| {
+            range[0] = range[0].min(q as i32);
+            range[1] = range[1].max(q as i32);
+        };
+        for other in neighborhood(coord).filter(|&c| c != coord) {
+            let Some((_, border)) = self.chunks.get(&other) else {
+                continue;
+            };
+            let dx = other.x - coord.x;
+            let dz = other.z - coord.z;
+            let line = |d| if d > 0 { 1 } else { CHUNK_CELLS - 1 };
+            let edge = |d| if d > 0 { 0 } else { CHUNK_CELLS };
+            // With only a diagonal neighbour, the two ends of the adjacent halo
+            // lines are still covered. Missing vertices clamp to the central chunk.
+            match (dx, dz) {
+                (0, _) => border.lines[2 + usize::from(dz < 0)]
+                    .iter()
+                    .copied()
+                    .for_each(&mut include),
+                (_, 0) => border.lines[usize::from(dx < 0)]
+                    .iter()
+                    .copied()
+                    .for_each(&mut include),
+                _ => {
+                    include(border.height_q(line(dx), line(dz)).unwrap());
+                    include(border.height_q(edge(dx), line(dz)).unwrap());
+                    include(border.height_q(line(dx), edge(dz)).unwrap());
+                }
+            }
+        }
+        Ok((range, far.base()))
+    }
+
     /// Checks all shared vertices and completes the data once every declared chunk was added.
     pub fn finish(self) -> Result<TerrainFar, TerrainError> {
         if let Some(coord) = self
@@ -443,14 +487,15 @@ impl<'a> TerrainFarBuilder<'a> {
             |coord| self.chunks.get(&coord).map(|(_, border)| border),
         )?;
         let mut chunks = Vec::with_capacity(self.chunks.len());
-        for (far, _) in self.chunks.values() {
-            let mut far = far.clone();
-            write_border_normals(self.desc, &mut far, |coord, x, z| {
-                self.chunks
-                    .get(&coord)
-                    .and_then(|(_, border)| border.height_q(x, z))
-            });
+        let mut borders = BTreeMap::new();
+        for (coord, (far, border)) in self.chunks {
             chunks.push(far);
+            borders.insert(coord, border);
+        }
+        for far in &mut chunks {
+            write_border_normals(self.desc, far, |coord, x, z| {
+                borders.get(&coord)?.height_q(x, z)
+            });
         }
         TerrainFar::from_records(self.desc.cell_size, self.desc.height_step, chunks)
     }

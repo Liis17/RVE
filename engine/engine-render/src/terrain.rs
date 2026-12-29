@@ -405,19 +405,52 @@ fn validate_far_chunks(desc: &TerrainDesc<'_>) -> Result<(), RenderError> {
             return Err(invalid_terrain("far chunk must contain 65 * 65 vertices"));
         }
         validate_palette(desc.layers.len(), &chunk.palette)?;
-        let max_q = i64::from(chunk.base) + i64::from(u16::MAX);
-        if i32::try_from(max_q).is_err()
-            || !(chunk.base as f32 * desc.height_step as f32).is_finite()
-            || !(max_q as f32 * desc.height_step as f32).is_finite()
-        {
-            return Err(invalid_terrain(
-                "quantized far chunk height is not finite in f32",
-            ));
-        }
+        validate_far_height(chunk.base, desc.height_step as f32)?;
         for weights in chunk.weights {
             validate_weights(&chunk.palette, weights.iter().copied())?;
         }
     }
+    Ok(())
+}
+
+/// Device-independent upload checks. Legacy chunks include the one-vertex halo
+/// in their range and have an additional base for the decimated grid.
+pub fn validate_terrain_chunk_bounds(
+    coord: [i32; 2],
+    height_step: f32,
+    range: [i32; 2],
+    legacy_far_base: Option<i32>,
+) -> Result<(), RenderError> {
+    validate_chunk_coord(coord)?;
+    if let Some(base) = legacy_far_base {
+        validate_far_height(base, height_step)?;
+    }
+    validate_full_height(range, height_step)
+}
+
+fn validate_far_height(base: i32, height_step: f32) -> Result<(), RenderError> {
+    let max_q = i64::from(base) + i64::from(u16::MAX);
+    if i32::try_from(max_q).is_err()
+        || !(base as f32 * height_step).is_finite()
+        || !(max_q as f32 * height_step).is_finite()
+    {
+        return Err(invalid_terrain(
+            "quantized far chunk height is not finite in f32",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_full_height([min_q, max_q]: [i32; 2], height_step: f32) -> Result<(), RenderError> {
+    if min_q > max_q || i64::from(max_q) - i64::from(min_q) > u16::MAX as i64 {
+        return Err(invalid_terrain("chunk height span exceeds 65535 quanta"));
+    }
+    if !(min_q as f32 * height_step).is_finite() || !(max_q as f32 * height_step).is_finite() {
+        return Err(invalid_terrain(
+            "quantized chunk height is not finite in f32",
+        ));
+    }
+
     Ok(())
 }
 
@@ -524,14 +557,7 @@ fn validate_chunk_parts(
     }
     validate_palette(layer_count, &chunk.palette)?;
     let [min_q, max_q] = chunk_height_span(chunk.heights_q, hierarchy);
-    if i64::from(max_q) - i64::from(min_q) > u16::MAX as i64 {
-        return Err(invalid_terrain("chunk height span exceeds 65535 quanta"));
-    }
-    if !(min_q as f32 * height_step).is_finite() || !(max_q as f32 * height_step).is_finite() {
-        return Err(invalid_terrain(
-            "quantized chunk height is not finite in f32",
-        ));
-    }
+    validate_full_height([min_q, max_q], height_step)?;
 
     for (first, second) in chunk.weights[0]
         .as_chunks::<4>()
