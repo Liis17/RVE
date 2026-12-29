@@ -317,7 +317,116 @@ impl TerrainResource {
     }
 }
 
+fn scatter_bytes(parts: usize, billboards: bool, max: usize) -> Result<usize, RenderError> {
+    use terrain_foliage::scatter::*;
+    if parts > u32::MAX as usize {
+        return Err(invalid("too many foliage parts"));
+    }
+    let buffers = terrain_foliage::cull::buffer_sizes(parts, billboards)
+        .into_iter()
+        .chain([CANDIDATE_BYTES, TILE_BYTES, RANGE_BYTES]);
+    let mut bytes = 65536;
+    for size in buffers {
+        if size > max {
+            return Err(invalid("scatter buffer exceeds storage limit"));
+        }
+        bytes += size;
+    }
+    Ok(bytes)
+}
+
 impl TerrainHierarchyBudget {
+    /// Player shares the scene budget between unique paths, including empty manifests.
+    /// Inactive instances can be activated later and count against the same pool.
+    pub fn for_scene(resources: usize, instances: usize) -> Self {
+        let count = resources.max(1);
+        let limits = Self::default();
+        let slots = (limits.slots as usize / count) as u32;
+        Self {
+            slots,
+            reserve: limits.reserve.min(slots / 4),
+            full_reserve: 2,
+            gpu_bytes: limits.gpu_bytes / count,
+            scratch_bytes: limits.scratch_bytes / count,
+            patch_bytes: limits.patch_bytes / count,
+            instances: instances.max(1),
+            ..limits
+        }
+    }
+
+    /// One full chunk per four page slots (128 in total), excluding replacement slots.
+    pub fn full_limit(self) -> usize {
+        self.slots as usize / 4
+    }
+
+    pub fn check_window(self, chunks: usize) -> Result<(), RenderError> {
+        // A root and up to four occupied siblings at each of four levels.
+        let chains = self.instances.min(chunks);
+        let minimum = chains.saturating_mul(17).min(chunks.saturating_mul(5));
+        if self.slots < 24
+            || self.instances > 16
+            || self.full_limit() < chains
+            || (self.slots.saturating_sub(self.reserve) as usize) < minimum
+        {
+            return Err(invalid("insufficient terrain scene budget"));
+        }
+        Ok(())
+    }
+
+    /// Conservative preflight without a device. Foliage supplies the extra mesh,
+    /// shadow and billboard draws beyond the reserved card commands, if enabled.
+    pub fn preflight(
+        mut self,
+        chunks: usize,
+        lod_base_distance: f32,
+        map_size: [u32; 2],
+        layers: usize,
+        foliage: Option<(usize, bool)>,
+    ) -> Result<(), RenderError> {
+        if chunks == 0 {
+            return Ok(());
+        }
+        self.check_window(chunks)?;
+        check_hierarchy_lod(lod_base_distance)?;
+        let full = self.full_limit().min(chunks) + self.full_reserve as usize;
+        let scatter = match foliage {
+            Some((extra, billboards)) => scatter_bytes(
+                terrain_foliage::cull::TYPE_COUNT.saturating_add(extra),
+                billboards,
+                usize::MAX,
+            )?,
+            None => 0,
+        };
+        // Account for decompression fallback as well as block padding on small maps.
+        let mut maps = 0;
+        for mask in 0..8 {
+            let direct = std::array::from_fn(|i| mask & (1 << i) != 0);
+            maps = maps.max(
+                engine_assets::lit::terrain_map_bytes(map_size, layers, direct)
+                    .map_err(RenderError::InvalidTerrain)?,
+            );
+        }
+        self.check_memory(full, usize::MAX, scatter, maps)
+            .map(|_| ())
+    }
+
+    fn check_memory(
+        &mut self,
+        full: usize,
+        max: usize,
+        scatter: usize,
+        maps: usize,
+    ) -> Result<usize, RenderError> {
+        let bytes = self.check(full, max, scatter)?
+            + maps
+            + TERRAIN_LAYER_PARAMS_HEADER_SIZE
+            + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>();
+        if bytes > self.gpu_bytes {
+            return Err(invalid("terrain layer arrays exceed hierarchy budget"));
+        }
+        Ok(bytes)
+    }
+
     fn accepts_updates(self, updates: &Vec<PreparedTerrainPage>) -> bool {
         let slots = self.slots as usize;
         if updates.len() > slots.saturating_mul(2) {
@@ -383,6 +492,13 @@ impl TerrainHierarchyBudget {
     }
 }
 
+fn check_hierarchy_lod(distance: f32) -> Result<(), RenderError> {
+    if !(distance * 256.).is_finite() {
+        return Err(invalid("hierarchy LOD distance overflows"));
+    }
+    Ok(())
+}
+
 impl Renderer {
     pub fn create_terrain_hierarchy(
         &mut self,
@@ -396,9 +512,9 @@ impl Renderer {
         desc: &TerrainDesc<'_>,
         mut config: TerrainHierarchyConfig,
     ) -> Result<Hierarchy, RenderError> {
+        check_hierarchy_lod(desc.lod_base_distance)?;
         if config.steps != [desc.cell_size, desc.height_step]
             || !desc.far_chunks.is_empty()
-            || !(desc.lod_base_distance * 256.).is_finite()
             || config.materials.len() != desc.layers.len()
         {
             return Err(invalid("incompatible hierarchy description"));
@@ -426,17 +542,7 @@ impl Renderer {
         let mut types = desc.foliage_types.clone();
         let parts = terrain_foliage::mesh::resolve(self, &mut types);
         let scatter = if types.iter().any(|t| t.kind.is_some() && t.density > 0.) {
-            use terrain_foliage::scatter::*;
-            let mut sizes = terrain_foliage::cull::buffer_sizes(
-                parts.len(),
-                terrain_foliage::has_billboards(&types),
-            )
-            .to_vec();
-            sizes.extend([CANDIDATE_BYTES, TILE_BYTES, RANGE_BYTES]);
-            if sizes.iter().any(|&n| n > max) {
-                return Err(invalid("scatter buffer exceeds storage limit"));
-            }
-            sizes.into_iter().sum::<usize>() + 65536
+            scatter_bytes(parts.len(), terrain_foliage::has_billboards(&types), max)?
         } else {
             0
         };
@@ -444,13 +550,7 @@ impl Renderer {
         let maps =
             engine_assets::lit::terrain_map_bytes(desc.layers[0].size, desc.layers.len(), direct)
                 .map_err(RenderError::InvalidTerrain)?;
-        let gpu_bytes = config.budget.check(full_slots, max, scatter)?
-            + maps
-            + TERRAIN_LAYER_PARAMS_HEADER_SIZE
-            + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>();
-        if gpu_bytes > config.budget.gpu_bytes {
-            return Err(invalid("terrain layer arrays exceed hierarchy budget"));
-        }
+        let gpu_bytes = config.budget.check_memory(full_slots, max, scatter, maps)?;
         if desc.layers[0].cooked.is_none() {
             let [w, h] = desc.layers[0].size;
             let largest: usize = (0..mip_level_count(w, h))

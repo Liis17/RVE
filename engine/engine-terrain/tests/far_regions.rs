@@ -137,6 +137,7 @@ fn one_region_reads_only_its_exact_halo_at_every_world_size() {
             )
             .unwrap();
         assert_eq!(header.index_range(), 64..30_784);
+        assert_eq!(coverage.region_prefix_range(HOME, len).unwrap(), 0..30_784);
         let idx = header
             .decode_index(slice(&bytes, header.index_range()))
             .unwrap();
@@ -418,6 +419,46 @@ fn resign(bytes: &mut [u8], count: usize) {
         .update(&bytes[HEADER..HEADER + count * ENTRY])
         .finalize();
     bytes[32..HEADER].copy_from_slice(digest.as_bytes());
+}
+
+#[test]
+fn combined_prefix_is_bounded_by_membership_and_checks_both_sections() {
+    let d = desc(&[c(0, 0), c(0, 1)]);
+    let coverage = TerrainCoverage::new(&d).unwrap();
+    let mut bytes = coverage.build_region(HOME, flat).unwrap();
+    let len = bytes.len() as u64;
+    let end = HEADER + 2 * ENTRY;
+    let range = coverage.region_prefix_range(HOME, len).unwrap();
+    assert_eq!(range, 0..end as u64);
+    let idx = coverage
+        .decode_region_prefix(HOME, len, slice(&bytes, range))
+        .unwrap();
+    assert_eq!(idx.entries()[0].range.start, end as u64);
+    assert_eq!(decode(&idx, &bytes, c(0, 1)).coord(), c(0, 1));
+    assert!(
+        coverage
+            .region_prefix_range(FarRegionCoord { x: -1, z: 0 }, len)
+            .is_err()
+    );
+    for size in [0, end as u64 + 1, u64::MAX] {
+        assert!(coverage.region_prefix_range(HOME, size).is_err());
+    }
+    for size in [0, HEADER - 1, HEADER, end - 1, end + 1] {
+        assert!(
+            coverage
+                .decode_region_prefix(HOME, len, &bytes[..size])
+                .is_err()
+        );
+    }
+    for offset in [0, 30, 32, HEADER, end - 1] {
+        bytes[offset] ^= 1;
+        assert!(
+            coverage
+                .decode_region_prefix(HOME, len, &bytes[..end])
+                .is_err()
+        );
+        bytes[offset] ^= 1;
+    }
 }
 
 #[test]

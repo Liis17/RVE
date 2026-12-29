@@ -174,6 +174,33 @@ impl<'a> TerrainCoverage<'a> {
         encode(region, far)
     }
 
+    /// Bound a single metadata read using the expected membership, never a count from disk.
+    pub fn region_prefix_range(
+        &self,
+        region: FarRegionCoord,
+        file_len: u64,
+    ) -> Result<Range<u64>, TerrainError> {
+        let count = self.region_chunks(region).len();
+        if !(1..=CAPACITY).contains(&count) || !size_bounds(count).contains(&file_len) {
+            return Err(invalid("invalid region coverage or file size"));
+        }
+        Ok(0..(HEADER + ENTRY * count) as u64)
+    }
+
+    /// Decode exactly the header and index, with the same checks as two separate reads.
+    pub fn decode_region_prefix(
+        &self,
+        region: FarRegionCoord,
+        file_len: u64,
+        bytes: &[u8],
+    ) -> Result<FarRegionIndex, TerrainError> {
+        let (header, index) = bytes
+            .split_at_checked(HEADER)
+            .ok_or_else(|| invalid("truncated region header"))?;
+        self.decode_header(region, file_len, header)?
+            .decode_index(index)
+    }
+
     /// Checks all header fields against the expected manifest and bounds the index read.
     pub fn decode_header(
         &self,

@@ -104,6 +104,8 @@ fn regional_index_cache_bounds_network_reads_and_separates_revisions() {
     let (desc, data) = make((0..17).map(|x| ChunkCoord::new(x * 16, 0)).collect());
     let data = Arc::new(data);
     let first = open(&desc, data.clone());
+    assert_eq!(data.calls.load(Ordering::Relaxed), 17);
+    assert_eq!(data.bytes.load(Ordering::Relaxed), 17 * (64 + 120));
     let second = open(&desc, data.clone());
     let mut cache = IndexCache::default();
     let get = |cache: &mut IndexCache, terrain: &Regional, coord| {
@@ -122,7 +124,7 @@ fn regional_index_cache_bounds_network_reads_and_separates_revisions() {
     let b = get(&mut cache, &second, coord);
     assert!(!Arc::ptr_eq(&a, &b));
     assert_eq!(cache.entries.len(), 1);
-    assert_eq!(data.calls.load(Ordering::Relaxed), calls + 2);
+    assert_eq!(data.calls.load(Ordering::Relaxed), calls + 1);
     assert!(first.full_indices.is_empty() && second.full_indices.is_empty());
 }
 

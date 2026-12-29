@@ -108,6 +108,7 @@ pub use terrain::{
     TERRAIN_FAR_STEP, TERRAIN_FAR_VERTICES, TERRAIN_PALETTE_SLOTS, TerrainArrayRole,
     TerrainChunkData, TerrainDesc, TerrainFarChunkData, TerrainFrame, TerrainId, TerrainLayerDesc,
     TerrainPreviewStep, TerrainTileVariation, TerrainVariationProjections, average_srgb_rgba8,
+    validate_terrain_chunk_bounds,
 };
 pub use terrain_gpu::{
     PreparedTerrainChunk, PreparedTerrainPage, TerrainChunkFormat, TerrainDemand,

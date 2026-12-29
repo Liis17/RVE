@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "ash",
  "engine-assets",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "blake3",
  "crash-handler",
@@ -1492,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "engine-terrain"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "blake3",
  "engine-files",
