@@ -991,7 +991,7 @@ impl Search {
         };
         let (mut from, to) = (find(poly)?, find(target)?);
         let side = self.index().entries[entry as usize].side;
-        let border = if side % 2 == 0 { 0 } else { SIDE - 1 };
+        let border = if side.is_multiple_of(2) { 0 } else { SIDE - 1 };
         while from != to {
             let next = if from < to { from + 1 } else { from - 1 };
             let (current, following) = (edges[from], edges[next]);

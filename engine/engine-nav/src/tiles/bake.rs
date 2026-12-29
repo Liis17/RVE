@@ -845,7 +845,7 @@ fn entries(
 /// Середина входа на границе плитки, в клетках.
 pub(super) fn entry_point(entry: &EntryInfo) -> DVec2 {
     let middle = f64::from(entry.start + entry.end) * 0.5;
-    let line = if entry.side % 2 == 0 {
+    let line = if entry.side.is_multiple_of(2) {
         0.0
     } else {
         f64::from(SIDE)
