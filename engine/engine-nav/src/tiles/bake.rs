@@ -303,12 +303,9 @@ fn bake_column<E: From<BakeError> + Send>(
             TileBlock::Surfaces(triangles) => {
                 for triangle in triangles {
                     // Unclipped triangles charge at least one candidate cell each.
-                    let inside = triangle.iter().all(|v| {
-                        let x = v.x - corner.x;
-                        let z = v.z - corner.y;
-                        let extent = -CLIP_DISTANCE..=size + CLIP_DISTANCE;
-                        extent.contains(&x) && extent.contains(&z)
-                    });
+                    let inside = triangle
+                        .iter()
+                        .all(|v| inside_clip_bounds(v.x - corner.x, v.z - corner.y, size));
                     add_interval(&mut layers, std::slice::from_ref(triangle), inside, config)?;
                 }
             }
@@ -429,6 +426,12 @@ fn add_interval(
     Ok(())
 }
 
+/// Use the same inclusive bounds for the candidate count and actual clipping.
+fn inside_clip_bounds(x: f64, z: f64, size: f64) -> bool {
+    let extent = -CLIP_DISTANCE..=size + CLIP_DISTANCE;
+    extent.contains(&x) && extent.contains(&z)
+}
+
 /// Переводит мировой треугольник в координаты плитки. Уклон определяется до обрезки, поэтому
 /// узкие обрезки не меняют проходимость.
 fn localize(
@@ -447,12 +450,7 @@ fn localize(
         .cross(local[2] - local[0])
         .normalize_or_zero();
     let walkable = normal.y.abs() as f32 >= config.max_slope.to_radians().cos();
-    let outside = |point: &DVec3| {
-        [point.x, point.z]
-            .iter()
-            .any(|value| *value < -CLIP_DISTANCE || *value > size + CLIP_DISTANCE)
-    };
-    if !local.iter().any(outside) {
+    if local.iter().all(|v| inside_clip_bounds(v.x, v.z, size)) {
         output.push(SlopedTriangle {
             triangle: as_triangle(local),
             walkable,

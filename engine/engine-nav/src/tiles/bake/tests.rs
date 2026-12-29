@@ -131,6 +131,31 @@ fn dense_4096_at_default_cell_size_reaches_index_budget() {
 }
 
 #[test]
+fn clipping_starts_one_float_outside_each_inclusive_boundary() {
+    let config = NavConfig::default();
+    let size = TILE_CELLS as f64 * f64::from(config.cell_size);
+    let low = -CLIP_DISTANCE;
+    let high = size + CLIP_DISTANCE;
+    for (value, inside) in [
+        (low.next_down(), false),
+        (low, true),
+        (high, true),
+        (high.next_up(), false),
+    ] {
+        let wall = [
+            DVec3::new(value, 0., 0.),
+            DVec3::new(value, 1., 0.),
+            DVec3::new(value, 0., 1.),
+        ];
+        for triangle in [wall, wall.map(|v| DVec3::new(v.z, v.y, v.x))] {
+            let mut local = Vec::new();
+            localize(&triangle, DVec3::ZERO, size, config, &mut local);
+            assert_eq!(local.len(), usize::from(inside), "{triangle:?}");
+        }
+    }
+}
+
+#[test]
 fn layer_cost_and_grid_limits_are_checked_before_large_allocations() {
     let mut tile = NavTile::default();
     tile.components.push(TileComponent {
