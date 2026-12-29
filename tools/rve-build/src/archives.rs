@@ -9,9 +9,8 @@ use crate::project::ProjectBuild;
 use crate::temporary::TempDir;
 use engine_files::VirtualPath;
 use engine_pak::{
-    ArchiveSetRegistry, BlockCache, BuildCompression, BuildFileInput, BuildOptions, Codec,
-    DEFAULT_BLOCK_CACHE_MAX_BYTES, ProgrammaticArchive, build_archive_set,
-    build_archive_set_with_cache,
+    ArchiveSetRegistry, BlockCache, BuildCompression, BuildErrorKind, BuildFileInput, BuildOptions,
+    Codec, DEFAULT_BLOCK_CACHE_MAX_BYTES, ProgrammaticArchive, build_archive_set_checked,
 };
 use engine_project::PREFAB_CATALOG_RELEASE_PATH;
 use std::collections::BTreeMap;
@@ -75,12 +74,12 @@ pub(crate) fn build_project_archives(
     project: &ProjectBuild,
     output: &Path,
     compression: BuildCompression,
-    cache: Option<&mut BlockCache>,
+    mut cache: Option<&mut BlockCache>,
 ) -> Result<ArchiveSetRegistry, BuildError> {
     let registry = validate_project_archives(project)?;
     let [project_settings_path, registry_path, prefabs_path] = reserved_paths();
 
-    let generated = TempDir::create(&std::env::temp_dir(), "rve-build-generated")?;
+    let generated = TempDir::create(&project.project_dir, "rve-build-generated")?;
     let generated_rve = generated.path().join("rve");
     fs::create_dir_all(&generated_rve).map_err(|error| {
         BuildError::operational(format!(
@@ -131,6 +130,7 @@ pub(crate) fn build_project_archives(
         .iter()
         .map(|name| (name.clone(), Vec::<BuildFileInput>::new()))
         .collect::<BTreeMap<_, _>>();
+    let mut required = std::collections::BTreeSet::new();
     for (path, source) in &project.files {
         let archive = project
             .assignments
@@ -146,6 +146,13 @@ pub(crate) fn build_project_archives(
             })
         {
             input.codec = Some(Codec::None);
+            // An ordinary local alias or an earlier archive can own the physical bytes.
+            if project.snapshot.contains(path) {
+                required.insert(path.clone());
+            }
+        }
+        if project.snapshot.regions.contains(path) {
+            input.chunk_size = Some(32 * 1024);
         }
         archive_inputs
             .get_mut(archive)
@@ -183,29 +190,41 @@ pub(crate) fn build_project_archives(
             }
         })
         .collect();
-    let built = match cache {
-        Some(cache) => {
-            let built = build_archive_set_with_cache(
-                archives,
-                output,
-                compression,
-                BuildOptions::default(),
-                cache,
-            );
-            if built.is_ok()
-                && let Err(error) = cache.prune()
-            {
-                eprintln!(
-                    "предупреждение: не удалось ограничить размер кеша {}: {error}",
-                    cache.root().display()
-                );
-            }
-            built
+    build_archive_set_checked(
+        archives,
+        output,
+        compression,
+        BuildOptions::default(),
+        cache.as_deref_mut(),
+        &required,
+        |report| {
+            project
+                .snapshot
+                .verify(&project.project_dir.join("Assets"), report)
+                .map_err(|error| {
+                    if error.exit_code() == 2 {
+                        engine_pak::BuildError::input(error.to_string())
+                    } else {
+                        engine_pak::BuildError::operational(error.to_string())
+                    }
+                })
+        },
+    )
+    .map_err(|error| {
+        let message = format!("не удалось собрать архивы: {error}");
+        match error.kind() {
+            BuildErrorKind::Input => BuildError::input(message),
+            BuildErrorKind::Operational => BuildError::operational(message),
         }
-        None => build_archive_set(archives, output, compression, BuildOptions::default()),
-    };
-    built
-        .map_err(|error| BuildError::operational(format!("не удалось собрать архивы: {error}")))?;
+    })?;
+    if let Some(cache) = cache
+        && let Err(error) = cache.prune()
+    {
+        eprintln!(
+            "предупреждение: не удалось ограничить размер кеша {}: {error}",
+            cache.root().display()
+        );
+    }
 
     if project.model_preparation_mode == ModelPreparationMode::Build
         && let Err(error) = prune_model_cache(&project.project_dir, MODEL_CACHE_LIMIT_BYTES)
@@ -260,7 +279,8 @@ pub(crate) mod tests {
     };
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use engine_terrain::{
-        ChunkCoord, Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainLayer,
+        ChunkCoord, FarRegionCoord, Terrain, TerrainChunk, TerrainCoverage, TerrainDesc,
+        TerrainLayer,
     };
     use png::{BitDepth, ColorType, Encoder};
     use std::collections::BTreeMap;
@@ -1213,6 +1233,9 @@ material = "/stamp.rvemat"
             .path()
             .join("Assets/terrain/island.chunks/far.rvetfar");
         fs::write(&project_far, b"stale").unwrap();
+        let project_region = project_far.with_file_name("far/r_0_0.rvetfar");
+        fs::create_dir_all(project_region.parent().unwrap()).unwrap();
+        fs::write(&project_region, b"editor-only").unwrap();
         fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n[geo]\npath = '/area.rvegeo'\n").unwrap();
         let area = project_root.path().join("Assets/area.rvegeo");
         fs::write(&area, b"editor-only area").unwrap();
@@ -1261,19 +1284,41 @@ material = "/stamp.rvemat"
         assert_eq!(archive.read_all(&chunk_path).unwrap(), expected_chunk);
         assert!(!archive.read_all(&texture_path).unwrap().is_empty());
 
-        let far_path = VirtualPath::parse("/terrain/island.chunks/far.rvetfar").unwrap();
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&TerrainDesc::far_path(&manifest_path).unwrap())
+        );
+        let coord = ChunkCoord::new(0, 0);
+        let region = FarRegionCoord::of(coord);
+        let far_path = TerrainDesc::far_region_path(&manifest_path, region).unwrap();
         assert_eq!(registry.assets()[&far_path], "scene-main");
         assert_eq!(archive.stat(&far_path).unwrap().codec, Codec::None);
-        let far = TerrainFar::decode(&archive.read_all(&far_path).unwrap()).unwrap();
-        let coord = ChunkCoord::new(0, 0);
+        let bytes = archive.read_all(&far_path).unwrap();
+        let manifest = archive.read_all(&manifest_path).unwrap();
+        let desc = TerrainDesc::from_toml(std::str::from_utf8(&manifest).unwrap()).unwrap();
+        let coverage = TerrainCoverage::new(&desc).unwrap();
+        let len = bytes.len() as u64;
+        let prefix = coverage.region_prefix_range(region, len).unwrap();
+        let far = coverage
+            .decode_region_prefix(region, len, &bytes[..prefix.end as usize])
+            .unwrap();
         let chunk = TerrainChunk::decode(&expected_chunk, coord).unwrap();
-        assert_eq!(far.chunks().len(), 1);
-        let record = far.chunk(coord).unwrap();
+        assert_eq!(far.entries().len(), 1);
+        let entry = far.entry(coord).unwrap();
+        let record = far
+            .decode_chunk(
+                coord,
+                &bytes[entry.range.start as usize..entry.range.end as usize],
+            )
+            .unwrap();
         assert_eq!(record.file_len(), expected_chunk.len() as u64);
         assert_eq!(*record.content_hash(), chunk.content_hash());
         assert_eq!(fs::read(&project_far).unwrap(), b"stale");
 
         // Без файла в проекте архив содержит те же дальние данные.
+        assert_eq!(fs::read(&project_region).unwrap(), b"editor-only");
+        fs::remove_file(&project_region).unwrap();
         fs::remove_file(&project_far).unwrap();
         let project = prepare_project(project_root.path()).unwrap();
         let without_far = project_root.path().join("out-without-far");
@@ -1807,8 +1852,14 @@ mod prefab_list_tests {
     #[test]
     fn generated_demo_packs_runtime_terrain_without_generator_settings() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/demo-game");
-        let project = prepare_project(&root).unwrap();
         let output = TempDir::create(&std::env::temp_dir(), "rve-generated-demo-pak").unwrap();
+        // All generated data stays inside the fixture even when the example is read-only.
+        let copy = output.path().join("project");
+        crate::sdk::copy_directory(&root.join("Assets"), &copy.join("Assets")).unwrap();
+        for file in ["project.rveproject", "bootstrap.rves", "prefabs.rveprefabs"] {
+            fs::copy(root.join(file), copy.join(file)).unwrap();
+        }
+        let project = prepare_project(&copy).unwrap();
         let registry = build_project_archives(
             &project,
             &output.path().join("archives"),

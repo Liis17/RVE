@@ -6,7 +6,7 @@ use crate::ico::png_to_ico;
 use crate::platform;
 use crate::project::{
     HeavyScriptUse, ProjectBuild, prepare_project, prepare_project_for_build,
-    prepare_project_for_server_build, validate_script_references,
+    prepare_project_for_server_build, prepare_project_with_server, validate_script_references,
 };
 use crate::sdk::{self, PlayerLocation};
 use crate::temporary::TempDir;
@@ -117,6 +117,8 @@ pub(crate) fn build_distribution(
     ensure_output_missing(&output)?;
     let project = if server_only {
         prepare_project_for_server_build(project_dir)?
+    } else if with_server {
+        prepare_project_with_server(project_dir)?
     } else {
         prepare_project_for_build(project_dir)?
     };
@@ -266,6 +268,9 @@ pub(crate) fn build_distribution(
         platform::patch_executable_icon(&output_binary, &ico)?;
     }
 
+    project
+        .snapshot
+        .check_journals(&project.project_dir.join("Assets"))?;
     match platform::publish_directory_no_replace(staging.path(), &output) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(BuildError::input(
@@ -1758,6 +1763,7 @@ mod tests {
         .unwrap();
         settings.heavy_scripts = heavy_scripts.map(str::to_owned);
         ProjectBuild {
+            snapshot: Default::default(),
             project_dir: project_dir.to_path_buf(),
             bootstrap_path: project_dir.join("bootstrap.rves"),
             settings,

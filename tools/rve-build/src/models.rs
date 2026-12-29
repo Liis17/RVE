@@ -1,5 +1,6 @@
 use crate::error::BuildError;
 use crate::navigation::navigation_cache_dir;
+use crate::project::snapshot::{Revision, Snapshot};
 use crate::temporary::TempDir;
 use engine_assets::{Assets, ModelSource, PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION};
 use engine_files::VirtualPath;
@@ -48,6 +49,7 @@ enum CacheRead {
 pub(crate) struct ModelPreparer {
     mode: ModelPreparationMode,
     cache: Option<ModelCache>,
+    project_dir: PathBuf,
     temp_dir: Option<TempDir>,
     files: BTreeMap<VirtualPath, PathBuf>,
     dependencies: BTreeMap<VirtualPath, Vec<String>>,
@@ -67,6 +69,7 @@ impl ModelPreparer {
         Self {
             mode,
             cache,
+            project_dir: project_dir.to_path_buf(),
             temp_dir: None,
             files: BTreeMap::new(),
             dependencies: BTreeMap::new(),
@@ -82,23 +85,25 @@ impl ModelPreparer {
         assets: &Assets,
         path: &VirtualPath,
         source_bytes: Vec<u8>,
+        snapshot: &mut Snapshot,
     ) -> Result<Vec<u8>, BuildError> {
         let asset_path = format!("/{path}");
         // Снимок включает внешние буферы и JPEG glTF: ключ кеша и преобразование видят одни байты.
         let source = assets
             .model_source_from_bytes(&asset_path, source_bytes)
-            .map_err(|error| BuildError::input(format!("модель {asset_path}: {error}")))?;
+            .map_err(|error| crate::project::asset_error(&format!("модель {asset_path}"), error))?;
+        snapshot.model(&source)?;
         let (bytes, _) = match &mut self.cache {
             Some(cache) => cache.prepare(assets, &source)?,
             None => (convert(assets, &source)?, CacheOutcome::Miss),
         };
 
+        snapshot.record(path, Revision::of(&bytes))?;
         if self.mode == ModelPreparationMode::Build {
             let temp_dir = match self.temp_dir.as_mut() {
                 Some(temp_dir) => temp_dir,
                 None => {
-                    self.temp_dir =
-                        Some(TempDir::create(&std::env::temp_dir(), "rve-build-models")?);
+                    self.temp_dir = Some(TempDir::create(&self.project_dir, "rve-build-models")?);
                     self.temp_dir.as_mut().expect("created above")
                 }
             };
@@ -512,7 +517,7 @@ fn is_hex_name(name: &str, length: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_SCHEMA_VERSION, GLTF_VERSION, MIKKTSPACE_VERSION,
         ModelCache, STALE_CACHE_TEMP_AGE, UFBX_VERSION, ZUNE_JPEG_VERSION, cache_key,
@@ -656,7 +661,7 @@ Connections: {
     }
 
     /// Треугольник: позиции в `mesh.bin`, base color — внешний файл `texture`.
-    fn write_gltf(root: &std::path::Path, texture: &str) {
+    pub(crate) fn write_gltf(root: &std::path::Path, texture: &str) {
         let json = format!(
             r#"{{"asset":{{"version":"2.0"}},
             "buffers":[{{"uri":"mesh.bin","byteLength":60}}],

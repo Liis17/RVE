@@ -26,6 +26,7 @@ pub(crate) struct Cooker {
     pub roles: BTreeMap<VirtualPath, BTreeSet<LitMap>>,
     mode: ModelPreparationMode,
     root: PathBuf,
+    project_dir: PathBuf,
     pub temp: Option<Arc<TempDir>>,
     tables: BTreeMap<VirtualPath, Vec<Entry>>,
     roots: BTreeSet<VirtualPath>,
@@ -36,7 +37,7 @@ pub(crate) struct Cooker {
     terrains: BTreeMap<VirtualPath, engine_assets::lit::TerrainMaps>,
 }
 impl Cooker {
-    pub fn new(root: PathBuf, mode: ModelPreparationMode) -> Self {
+    pub fn new(project_dir: PathBuf, mode: ModelPreparationMode) -> Self {
         Self {
             decal_materials: BTreeMap::new(),
             #[cfg(test)]
@@ -45,7 +46,8 @@ impl Cooker {
             terrains: BTreeMap::new(),
             roles: BTreeMap::new(),
             mode,
-            root,
+            root: project_dir.join(".rve/texture-cache"),
+            project_dir,
             temp: None,
             tables: BTreeMap::new(),
             staged: BTreeMap::new(),
@@ -177,15 +179,15 @@ impl Cooker {
         assets: &Assets,
         path: &VirtualPath,
         bytes: &[u8],
-    ) -> Result<(), BuildError> {
+    ) -> Result<usize, BuildError> {
         if self.mode == ModelPreparationMode::Direct {
-            return Ok(());
+            return Ok(0);
         }
         let Some(model) = assets
             .staged_model(&format!("/{path}"), bytes)
             .map_err(|e| BuildError::input(e.to_string()))?
         else {
-            return Ok(());
+            return Ok(0);
         };
         // RVEMODEL v3 LODs reuse these slots in the same order.
         for (i, mesh) in model.meshes.iter().enumerate() {
@@ -211,12 +213,12 @@ impl Cooker {
                 }
             }
         }
-        Ok(())
+        Ok(model.meshes.len())
     }
 
     fn stage(&mut self, bytes: &[u8]) -> Result<PathBuf, BuildError> {
         if self.temp.is_none() {
-            self.temp = Some(Arc::new(TempDir::create(&std::env::temp_dir(), "rve-lit")?))
+            self.temp = Some(Arc::new(TempDir::create(&self.project_dir, "rve-lit")?))
         }
         let file = self
             .temp
@@ -512,7 +514,7 @@ mod tests {
     #[test]
     fn cold_read_only_deduplicates_before_encoding_even_neutral_layers() {
         let dir = TempDir::create(&std::env::temp_dir(), "terrain-cold").unwrap();
-        let mut c = Cooker::new(dir.path().join("cache"), ModelPreparationMode::ReadOnly);
+        let mut c = Cooker::new(dir.path().to_path_buf(), ModelPreparationMode::ReadOnly);
         let p = VirtualPath::parse("test.rveterrain").unwrap();
         let layers: Vec<_> = (0..32)
             .map(|id| engine_terrain::TerrainLayer::new(id, "ground", "same.png"))
@@ -546,7 +548,7 @@ mod tests {
             height: 1,
             rgba: vec![123, 65, 210, 255],
         };
-        let mut c = Cooker::new(dir.path().join("cache"), ModelPreparationMode::ReadOnly);
+        let mut c = Cooker::new(dir.path().to_path_buf(), ModelPreparationMode::ReadOnly);
         c.add(&p, 0, LitMap::Occlusion, &t, false).unwrap();
         assert!(!c.root.exists());
         c.encoded.clear();

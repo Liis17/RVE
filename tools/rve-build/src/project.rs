@@ -1,3 +1,5 @@
+pub(crate) mod snapshot;
+mod terrain;
 use crate::acoustics::{
     AcousticBakeBackend, AcousticPreparationMode, AcousticPreparer, SteamAudioBakeBackend,
 };
@@ -31,18 +33,21 @@ use engine_scene::{
     SceneWarning, ShaderAsset, ShaderPropertyDefault, expand,
 };
 use engine_script::{ScriptInterruptHandle, lite_properties};
-use engine_terrain::{Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainFarSource};
+use engine_terrain::TerrainDesc;
+use snapshot::{Revision, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
+use terrain::Terrains;
 
 const LITE_PROPERTIES_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectBuild {
+    pub(crate) snapshot: Snapshot,
     pub(crate) _prepared_lit: Option<Arc<TempDir>>,
     pub(crate) project_dir: PathBuf,
     pub(crate) bootstrap_path: PathBuf,
@@ -125,36 +130,9 @@ struct AssetPreparers {
     audio: AudioPreparer,
     acoustics: AcousticPreparer,
     navigation: NavigationPreparer,
-    terrain_far: TerrainFarFiles,
-}
-
-/// Дальние данные тирейна, построенные из чанков: файлу из проекта сборка не доверяет.
-#[derive(Default)]
-struct TerrainFarFiles {
-    temp_dir: Option<TempDir>,
-    files: BTreeMap<VirtualPath, PathBuf>,
-}
-
-impl TerrainFarFiles {
-    fn write(&mut self, path: &VirtualPath, bytes: &[u8]) -> Result<(), BuildError> {
-        if self.files.contains_key(path) {
-            return Ok(());
-        }
-        let directory = match &self.temp_dir {
-            Some(directory) => directory,
-            None => self
-                .temp_dir
-                .insert(TempDir::create(&std::env::temp_dir(), "rve-build-far")?),
-        };
-        let file = directory
-            .path()
-            .join(format!("{}.rvetfar", self.files.len()));
-        fs::write(&file, bytes).map_err(|error| {
-            BuildError::operational(format!("не удалось записать {}: {error}", file.display()))
-        })?;
-        self.files.insert(path.clone(), file);
-        Ok(())
-    }
+    terrains: Terrains,
+    snapshot: Snapshot,
+    mesh_parts: BTreeMap<VirtualPath, usize>,
 }
 
 #[derive(Clone)]
@@ -169,6 +147,7 @@ pub(crate) fn prepare_project(project_dir: &Path) -> Result<ProjectBuild, BuildE
         None,
         ModelPreparationMode::Direct,
         AcousticPreparationMode::Direct,
+        false,
     )
 }
 
@@ -178,6 +157,17 @@ pub(crate) fn prepare_project_for_build(project_dir: &Path) -> Result<ProjectBui
         None,
         ModelPreparationMode::Build,
         AcousticPreparationMode::Build,
+        false,
+    )
+}
+
+pub(crate) fn prepare_project_with_server(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
+    prepare_project_with_trace(
+        project_dir,
+        None,
+        ModelPreparationMode::Build,
+        AcousticPreparationMode::Build,
+        true,
     )
 }
 
@@ -189,6 +179,7 @@ pub(crate) fn prepare_project_for_server_build(
         None,
         ModelPreparationMode::Build,
         AcousticPreparationMode::ServerOnly,
+        true,
     )
 }
 
@@ -198,6 +189,7 @@ pub(crate) fn prepare_project_for_check(project_dir: &Path) -> Result<ProjectBui
         None,
         ModelPreparationMode::ReadOnly,
         AcousticPreparationMode::Check,
+        false,
     )
 }
 
@@ -211,6 +203,7 @@ pub(crate) fn prepare_project_traced(
         Some(&mut trace),
         ModelPreparationMode::ReadOnly,
         AcousticPreparationMode::Check,
+        false,
     )?;
     Ok((project, trace))
 }
@@ -220,12 +213,14 @@ fn prepare_project_with_trace(
     trace: Option<&mut BuildTrace>,
     model_mode: ModelPreparationMode,
     acoustic_mode: AcousticPreparationMode,
+    with_server: bool,
 ) -> Result<ProjectBuild, BuildError> {
     let project = prepare_project_with_backend(
         project_dir,
         trace,
         model_mode,
         acoustic_mode,
+        with_server,
         Arc::new(SteamAudioBakeBackend),
     )?;
     // Direct готовит только скрипты или запуск player, который предупредит при загрузке сцены.
@@ -247,6 +242,7 @@ pub(crate) fn prepare_project_for_build_with_backend(
         None,
         ModelPreparationMode::Build,
         AcousticPreparationMode::Build,
+        false,
         backend,
     )
 }
@@ -262,6 +258,7 @@ pub(crate) fn prepare_project_traced_with_backend(
         Some(&mut trace),
         ModelPreparationMode::ReadOnly,
         AcousticPreparationMode::Check,
+        false,
         backend,
     )?;
     Ok((project, trace))
@@ -272,6 +269,7 @@ fn prepare_project_with_backend(
     trace: Option<&mut BuildTrace>,
     model_mode: ModelPreparationMode,
     acoustic_mode: AcousticPreparationMode,
+    with_server: bool,
     acoustic_backend: Arc<dyn AcousticBakeBackend>,
 ) -> Result<ProjectBuild, BuildError> {
     let project_dir = fs::canonicalize(project_dir).map_err(|error| {
@@ -323,6 +321,7 @@ fn prepare_project_with_backend(
         trace,
         model_mode,
         acoustic_mode,
+        with_server,
         acoustic_backend,
     );
     let shutdown = resources.shutdown().map_err(|error| {
@@ -345,6 +344,7 @@ fn prepare_with_resources(
     mut trace: Option<&mut BuildTrace>,
     model_mode: ModelPreparationMode,
     acoustic_mode: AcousticPreparationMode,
+    with_server: bool,
     acoustic_backend: Arc<dyn AcousticBakeBackend>,
 ) -> Result<ProjectBuild, BuildError> {
     let assets_dir = project_dir.join("Assets");
@@ -358,7 +358,7 @@ fn prepare_with_resources(
     };
     let mut preparers = AssetPreparers {
         lit: crate::lit::Cooker::new(
-            project_dir.join(".rve/texture-cache"),
+            project_dir.clone(),
             if acoustic_mode == AcousticPreparationMode::ServerOnly {
                 ModelPreparationMode::Direct
             } else {
@@ -367,7 +367,9 @@ fn prepare_with_resources(
         ),
         models: ModelPreparer::new(&project_dir, model_mode),
         audio: AudioPreparer::new(&project_dir, model_mode),
-        terrain_far: TerrainFarFiles::default(),
+        terrains: Terrains::default(),
+        snapshot: Snapshot::default(),
+        mesh_parts: BTreeMap::new(),
         acoustics: AcousticPreparer::new(
             &project_dir,
             &settings.audio,
@@ -375,6 +377,13 @@ fn prepare_with_resources(
             acoustic_backend,
         )?,
         navigation: NavigationPreparer::new(&project_dir, model_mode),
+    };
+    let graphical = acoustic_mode != AcousticPreparationMode::ServerOnly;
+    let mut navigation_scenes = Vec::new();
+    let mut documents = PrefabReader {
+        handle: &handle,
+        revisions: BTreeMap::new(),
+        failure: None,
     };
     let mut enabled_scenes = Vec::new();
     let mut heavy_scripts = Vec::new();
@@ -396,6 +405,7 @@ fn prepare_with_resources(
             .read_all(format!("/{path}"))
             .and_then(|request| request.wait())
             .map_err(|error| resource_error(&format!("сцена /{path}"), error))?;
+        preparers.snapshot.record(&path, Revision::of(&bytes))?;
         let source = String::from_utf8(bytes).map_err(|error| {
             BuildError::input(format!("сцена /{path} должна быть UTF-8: {error}"))
         })?;
@@ -410,7 +420,7 @@ fn prepare_with_resources(
         // Зависимости, скрипты и параметры берутся из раскрытого документа: префабы
         // приносят свои `[[assets]]` и объекты.
         let expansion = expand(&document, &mut |prefab: &VirtualPath| {
-            let loaded = load_prefab(&handle, prefab)?;
+            let loaded = documents.load(prefab)?;
             // The original projector can still spawn after a scene material override.
             preparers.lit.decals(prefab, &loaded.objects);
             if let Some(trace) = trace.as_deref_mut() {
@@ -418,7 +428,7 @@ fn prepare_with_resources(
             }
             Ok(loaded)
         })
-        .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
+        .map_err(|error| documents.error(format!("ошибка сцены /{path}: {error}")))?;
         let document = expansion.document;
         add_precision_warning(
             &mut precision_warnings,
@@ -435,9 +445,9 @@ fn prepare_with_resources(
                 .filter(|a| expansion.prefabs.contains(&a.path))
             {
                 let template = PrefabTemplate::load(&asset.path, &mut |child: &VirtualPath| {
-                    read_prefab_text(&handle, child)
+                    documents.text(child)
                 })
-                .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
+                .map_err(|e| documents.error(format!("/{path}: {e}")))?;
                 if template.check_spawnable().is_ok() {
                     preparers
                         .lit
@@ -445,13 +455,17 @@ fn prepare_with_resources(
                 }
             }
         }
+        let navigation = document.navigation.is_some() && preparers.navigation.is_enabled();
+        let has_terrain = document.objects.iter().any(|o| o.terrain.is_some());
+        let world = (preparers.acoustics.needs_scene_snapshot() || has_terrain || navigation)
+            .then(|| World::from_document(&document))
+            .transpose()
+            .map_err(|error| BuildError::input(format!("ошибка мира сцены /{path}: {error}")))?;
         let sidecar = if preparers.acoustics.needs_scene_snapshot() {
-            let world = World::from_document(&document).map_err(|error| {
-                BuildError::input(format!("ошибка мира сцены /{path}: {error}"))
-            })?;
+            let world = world.as_ref().unwrap();
             preparers.acoustics.prepare_scene(
                 &path,
-                &world,
+                world,
                 &settings.audio,
                 |material_path| {
                     let material_path = VirtualPath::parse(material_path)
@@ -472,13 +486,6 @@ fn prepare_with_resources(
             usages.entry(sidecar.clone()).or_default().add_owner(&owner);
             if let Some(trace) = trace.as_deref_mut() {
                 trace.add_dependency(&owner, &path, &sidecar, "запечённая акустика");
-            }
-        }
-        if document.navigation.is_some() && preparers.navigation.is_enabled() {
-            let sidecar = prepare_navigation(&path, &document, &sources, &mut preparers)?;
-            usages.entry(sidecar.clone()).or_default().add_owner(&owner);
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.add_dependency(&owner, &path, &sidecar, "навигационная сетка");
             }
         }
         validate_lite_params(
@@ -518,7 +525,7 @@ fn prepare_with_resources(
             &mut preparers.lit,
             &path,
             &unused_prefabs,
-            &handle,
+            &mut documents,
             &mut lite_schemas,
             &mut heavy_scripts,
             &mut precision_warnings,
@@ -566,6 +573,18 @@ fn prepare_with_resources(
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive);
             }
         }
+        if let Some(world) = world {
+            preparers.terrains.scene(
+                &path,
+                &world,
+                graphical,
+                with_server,
+                &preparers.mesh_parts,
+            )?;
+            if navigation {
+                navigation_scenes.push((path, owner, world));
+            }
+        }
     }
 
     // Тяжёлые префабы из списка проекта: файл и его зависимости получают явный архив записи,
@@ -584,7 +603,7 @@ fn prepare_with_resources(
         let template = load_spawn_template(
             &path,
             &format!("префаб /{path}"),
-            &handle,
+            &mut documents,
             &mut lite_schemas,
             &mut heavy_scripts,
             &owner,
@@ -619,6 +638,26 @@ fn prepare_with_resources(
             }
         }
     }
+
+    for (path, revision) in documents.revisions {
+        preparers.snapshot.record(&path, revision)?;
+    }
+    preparers.terrains.prepare(
+        &sources,
+        &mut preparers.snapshot,
+        &mut usages,
+        trace.as_deref_mut(),
+        graphical,
+        model_mode != ModelPreparationMode::ReadOnly,
+    )?;
+    for (path, owner, world) in navigation_scenes {
+        let sidecar = prepare_navigation(&path, &world, &sources, &mut preparers)?;
+        usages.entry(sidecar.clone()).or_default().add_owner(&owner);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.add_dependency(&owner, &path, &sidecar, "навигационная сетка");
+        }
+    }
+    preparers.snapshot.check_journals(&assets_dir)?;
 
     let icon = bootstrap
         .app_icon
@@ -700,7 +739,10 @@ fn prepare_with_resources(
                 source.to_path_buf()
             } else if let Some(source) = preparers.audio.file_for(path) {
                 source.to_path_buf()
-            } else if let Some(source) = preparers.terrain_far.files.get(path) {
+            } else if let Some(source) = preparers.terrains.files.get(path) {
+                let Some(source) = source else {
+                    return Ok(None);
+                };
                 source.clone()
             } else if let Some(source) = preparers.acoustics.file_for(path) {
                 source.to_path_buf()
@@ -752,7 +794,8 @@ fn prepare_with_resources(
         heavy_scripts,
         _prepared_model_temp: prepared_model_temp,
         _prepared_audio_temp: prepared_audio_temp,
-        _terrain_far_temp: preparers.terrain_far.temp_dir.map(Arc::new),
+        _terrain_far_temp: preparers.terrains.temp.map(Arc::new),
+        snapshot: preparers.snapshot,
         model_preparation_mode: model_mode,
         precision_warnings,
     })
@@ -775,7 +818,7 @@ fn unused_prefab_assets(
     lit: &mut crate::lit::Cooker,
     scene: &VirtualPath,
     unused: &[VirtualPath],
-    handle: &ResourceHandle,
+    documents: &mut PrefabReader<'_>,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
     precision_warnings: &mut Vec<String>,
@@ -787,7 +830,7 @@ fn unused_prefab_assets(
         let template = load_spawn_template(
             path,
             &format!("сцена /{scene}"),
-            handle,
+            documents,
             schemas,
             heavy_scripts,
             owner,
@@ -807,7 +850,7 @@ fn unused_prefab_assets(
 fn load_spawn_template(
     path: &VirtualPath,
     owner: &str,
-    handle: &ResourceHandle,
+    documents: &mut PrefabReader<'_>,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
     trace_owner: &Owner,
@@ -815,7 +858,7 @@ fn load_spawn_template(
 ) -> Result<PrefabTemplate, BuildError> {
     let template =
         PrefabTemplate::load(path, &mut |child: &VirtualPath| -> Result<String, String> {
-            let text = read_prefab_text(handle, child)?;
+            let text = documents.text(child)?;
             if let Some(trace) = trace.as_deref_mut()
                 && let Ok(document) = SceneDocument::parse_prefab(format!("/{child}"), &text)
             {
@@ -823,7 +866,7 @@ fn load_spawn_template(
             }
             Ok(text)
         })
-        .map_err(|error| BuildError::input(format!("ошибка префаба /{path}: {error}")))?;
+        .map_err(|error| documents.error(format!("ошибка префаба /{path}: {error}")))?;
     if let Some(trace) = trace {
         trace.record_template_objects(trace_owner, path, template.objects());
     }
@@ -845,7 +888,7 @@ fn load_spawn_template(
         &reference_objects,
         template.assets(),
         &format!("префаб /{path}"),
-        handle,
+        documents.handle,
         schemas,
     )?;
     let references = Arc::new(ScriptReferenceContext {
@@ -993,12 +1036,12 @@ fn record_usage(
     path: &VirtualPath,
     owner: &Owner,
     list_archive: Option<&str>,
-    walk: &mut AssetWalk<'_, '_>,
+    trace: Option<&mut BuildTrace>,
 ) {
     usages.entry(path.clone()).or_default().add_owner(owner);
     if let Some(archive) = list_archive {
         add_explicit_archive(usages, path, owner, archive.to_owned());
-        if let Some(trace) = walk.trace.as_deref_mut() {
+        if let Some(trace) = trace {
             trace.record_list_archive(path, owner, archive);
         }
     }
@@ -1016,8 +1059,10 @@ fn record_asset_recursive(
     if walk.preparers.acoustics.should_ignore_asset(path) {
         return Ok(());
     }
-    record_usage(usages, path, owner, list_archive, walk);
-    if !visited.insert(path.clone()) {
+    record_usage(usages, path, owner, list_archive, walk.trace.as_deref_mut());
+    // A later owner can force regeneration of a missing or stale far file.
+    // Non-derived paths still go through require_asset_file when files are resolved.
+    if !visited.insert(path.clone()) || extension_is(path.as_str(), "rvetfar") {
         return Ok(());
     }
     sources
@@ -1288,11 +1333,14 @@ fn record_asset_recursive(
                     .read_all(asset_path.clone())
                     .and_then(|request| request.wait())
                     .map_err(|error| resource_error(&format!("модель {asset_path}"), error))?;
-                let prepared = walk
-                    .preparers
-                    .models
-                    .prepare(sources.assets, path, source_bytes)?;
-                walk.preparers.lit.model(sources.assets, path, &prepared)?;
+                let prepared = walk.preparers.models.prepare(
+                    sources.assets,
+                    path,
+                    source_bytes,
+                    &mut walk.preparers.snapshot,
+                )?;
+                let count = walk.preparers.lit.model(sources.assets, path, &prepared)?;
+                walk.preparers.mesh_parts.insert(path.clone(), count);
                 let dependencies = sources
                     .assets
                     .model_dependencies_from_bytes(&asset_path, &prepared)
@@ -1305,10 +1353,10 @@ fn record_asset_recursive(
         } else {
             if tree {
                 // Проверяем также бюджет геометрии и декодирование внешних текстур.
-                sources
-                    .assets
-                    .load_model(&format!("/{path}"))
-                    .map_err(|error| asset_error(&format!("дерево /{path}"), error))?;
+                let model = load_tree(sources, path, &mut walk.preparers.snapshot)?;
+                walk.preparers
+                    .mesh_parts
+                    .insert(path.clone(), model.meshes.len());
             }
             sources
                 .assets
@@ -1346,110 +1394,87 @@ fn record_asset_recursive(
     Ok(())
 }
 
-struct LoadedTerrain {
-    terrain: Terrain,
-    chunk_paths: Vec<VirtualPath>,
-    far_sources: BTreeMap<engine_terrain::ChunkCoord, TerrainFarSource>,
-}
-
-fn load_terrain(
+fn load_tree(
     sources: &AssetSources<'_>,
     path: &VirtualPath,
-) -> Result<LoadedTerrain, BuildError> {
-    let stem = TerrainDesc::manifest_stem(path)
-        .map_err(|_| BuildError::input(format!("неверный путь манифеста тирейна /{path}")))?;
-    let journal = VirtualPath::parse(&format!("{stem}.chunks/.save-journal"))
-        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
-    match sources
-        .handle
-        .stat(format!("/{journal}"))
-        .and_then(|request| request.wait())
-    {
-        Ok(_) => {
-            return Err(BuildError::input(format!(
-                "манифест тирейна /{path}: журнал /{journal}: незавершённое сохранение тирейна, откройте проект в редакторе"
-            )));
-        }
-        Err(error) if error.kind() == ResourceErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(resource_error(
-                &format!("журнал сохранения тирейна /{journal}"),
-                error,
-            ));
-        }
-    }
-
-    let source = read_asset_text(sources, path, "манифест тирейна")?;
-    let desc = TerrainDesc::from_toml(&source)
-        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
-    let mut chunks = Vec::with_capacity(desc.chunks.len());
-    let mut chunk_paths = Vec::with_capacity(desc.chunks.len());
-    let mut far_sources = BTreeMap::new();
-    for &coord in &desc.chunks {
-        let chunk_path = TerrainDesc::chunk_path(path, coord)
-            .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
-        let chunk_label = format!("/{chunk_path}");
-        let bytes = sources
-            .handle
-            .read_all(chunk_label.clone())
-            .and_then(|request| request.wait())
-            .map_err(|error| resource_error(&format!("чанк тирейна {chunk_label}"), error))?;
-        let chunk = TerrainChunk::decode(&bytes, coord)
-            .map_err(|error| BuildError::input(format!("чанк тирейна {chunk_label}: {error}")))?;
-        far_sources.insert(
-            coord,
-            TerrainFarSource {
-                file_len: bytes.len() as u64,
-                content_hash: chunk.content_hash(),
-            },
-        );
-        chunks.push(chunk);
-        chunk_paths.push(chunk_path);
-    }
-    let terrain = Terrain::from_parts(desc, chunks)
-        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
-    Ok(LoadedTerrain {
-        terrain,
-        chunk_paths,
-        far_sources,
-    })
+    snapshot: &mut Snapshot,
+) -> Result<Model, BuildError> {
+    let name = format!("/{path}");
+    let (model, hashes) = sources
+        .assets
+        .load_model_with_hashes(&name, &std::sync::atomic::AtomicBool::new(false))
+        .map_err(|e| asset_error(&format!("дерево {name}"), e))?;
+    let file = require_asset_file(sources.assets_dir, path)?;
+    let len = fs::metadata(&file)
+        .map_err(|e| asset_file_error(path, &file, e))?
+        .len();
+    snapshot.record(
+        path,
+        Revision {
+            len,
+            hash: *hashes[&name].as_bytes(),
+        },
+    )?;
+    Ok(model)
 }
 
-/// Собирает входы навигационной сетки раскрытой сцены и готовит её файл.
+/// Geometry must come from the same RVEMODEL as the release. In read-only
+/// mode there is no staged file, so check the conversion against its first hash.
 fn prepare_navigation(
     scene_path: &VirtualPath,
-    document: &SceneDocument,
+    world: &World,
     sources: &AssetSources<'_>,
     preparers: &mut AssetPreparers,
 ) -> Result<VirtualPath, BuildError> {
     let context = format!("навигация сцены /{scene_path}");
-    let parse = |path: &str| {
-        VirtualPath::parse(path).map_err(|error| BuildError::input(format!("{context}: {error}")))
-    };
-    let world = World::from_document(document)
-        .map_err(|error| BuildError::input(format!("ошибка мира сцены /{scene_path}: {error}")))?;
     let mut models = Vec::new();
-    for path in engine_nav_scene::collider_models(&world) {
-        let model = sources
-            .assets
-            .load_model(&format!("/{}", parse(&path)?))
-            .map_err(|error| asset_error(&format!("{context}, модель /{path}"), error))?;
-        models.push(model_geometry(&path, &model));
-    }
-    let mut terrains = BTreeMap::new();
-    for path in engine_nav_scene::collider_terrains(&world) {
-        let LoadedTerrain { terrain, .. } =
-            load_terrain(sources, &parse(&path)?).map_err(|error| error.context(&context))?;
-        terrains.insert(path, terrain);
+    for name in engine_nav_scene::collider_models(world) {
+        let path =
+            VirtualPath::parse(&name).map_err(|e| BuildError::input(format!("{context}: {e}")))?;
+        let model = if extension_is(path.as_str(), "rvetree") {
+            load_tree(sources, &path, &mut preparers.snapshot)?
+        } else {
+            let bytes = if let Some(file) = preparers.models.file_for(&path) {
+                let bytes = fs::read(file).map_err(|e| asset_file_error(&path, file, e))?;
+                preparers.snapshot.check(&path, Revision::of(&bytes))?;
+                bytes
+            } else {
+                let file = require_asset_file(sources.assets_dir, &path)?;
+                let bytes = fs::read(&file).map_err(|e| asset_file_error(&path, &file, e))?;
+                preparers
+                    .models
+                    .prepare(sources.assets, &path, bytes, &mut preparers.snapshot)?
+            };
+            sources
+                .assets
+                .staged_model(&format!("/{path}"), &bytes)
+                .map_err(|e| asset_error(&format!("{context}, модель /{path}"), e))?
+                .ok_or_else(|| {
+                    BuildError::input(format!("{context}: модель /{path} не содержит геометрии"))
+                })?
+        };
+        models.push(model_geometry(&name, &model));
     }
     let inputs = NavInputs {
-        world: &world,
+        world,
         models: &models,
-        terrain: &|path| terrains.get(path),
+        terrain: &|_| None,
     };
-    preparers
-        .navigation
-        .prepare(scene_path, inputs, sources.assets_dir)
+    let hash =
+        engine_nav_scene::input_hash_with_digests(inputs, &|path| preparers.terrains.digest(path))
+            .map_err(|e| BuildError::input(format!("{context}: {e}")))?;
+    let (path, revision) = {
+        let source = preparers
+            .terrains
+            .source(sources.handle, &preparers.snapshot);
+        preparers
+            .navigation
+            .prepare(scene_path, inputs, hash, &source, sources.assets_dir)?
+    };
+    if let Some(revision) = revision {
+        preparers.snapshot.record(&path, revision)?;
+    }
+    Ok(path)
 }
 
 /// Геометрия частей модели, участвующих в столкновениях, — та же, что получает физика игрока.
@@ -1481,28 +1506,17 @@ fn record_terrain_dependencies(
     visited: &mut BTreeSet<VirtualPath>,
     walk: &mut AssetWalk<'_, '_>,
 ) -> Result<(), BuildError> {
-    let LoadedTerrain {
-        terrain,
-        chunk_paths,
-        far_sources,
-    } = load_terrain(sources, path)?;
-
-    let far_path = TerrainDesc::far_path(path)
-        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
-    let far = TerrainFar::from_terrain(&terrain, None, &far_sources)
-        .and_then(|far| far.encode())
-        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
-    walk.preparers.terrain_far.write(&far_path, &far)?;
-    note_dependency(
-        walk.trace.as_deref_mut(),
-        owner,
+    let coverage = walk.preparers.terrains.register(
+        sources,
+        &mut walk.preparers.snapshot,
         path,
-        &far_path,
-        "дальние данные тирейна",
-    );
-    record_usage(usages, &far_path, owner, list_archive, walk);
-
-    for chunk_path in chunk_paths {
+        owner,
+        list_archive,
+    )?;
+    let desc = coverage.description();
+    for &coord in &desc.chunks {
+        let chunk_path = TerrainDesc::chunk_path(path, coord)
+            .map_err(|e| BuildError::input(format!("манифест тирейна /{path}: {e}")))?;
         note_dependency(
             walk.trace.as_deref_mut(),
             owner,
@@ -1510,18 +1524,16 @@ fn record_terrain_dependencies(
             &chunk_path,
             "чанк тирейна",
         );
-        record_asset_recursive(
+        record_usage(
             usages,
-            sources,
             &chunk_path,
             owner,
             list_archive,
-            visited,
-            walk,
-        )?;
+            walk.trace.as_deref_mut(),
+        );
     }
 
-    for foliage in &terrain.desc().foliage_types {
+    for foliage in &desc.foliage_types {
         for (source, extensions) in foliage
             .texture
             .iter()
@@ -1549,6 +1561,20 @@ fn record_terrain_dependencies(
                     foliage.id,
                     extensions.join(" или .")
                 )));
+            }
+            if !walk.preparers.models.converts_models()
+                && extensions.len() > 1
+                && !walk.preparers.mesh_parts.contains_key(&dependency)
+            {
+                let model = sources
+                    .assets
+                    .load_model(&format!("/{dependency}"))
+                    .map_err(|e| {
+                        asset_error(&format!("растительность /{path}, модель /{dependency}"), e)
+                    })?;
+                walk.preparers
+                    .mesh_parts
+                    .insert(dependency.clone(), model.meshes.len());
             }
             if foliage.kind == Some(engine_terrain::TerrainFoliageKind::Mesh)
                 && extensions != ["png"]
@@ -1596,7 +1622,7 @@ fn record_terrain_dependencies(
     }
 
     let mut layer_paths = BTreeSet::new();
-    for layer in &terrain.desc().layers {
+    for layer in &desc.layers {
         for texture in [
             Some(layer.albedo.as_str()),
             layer.normal.as_deref(),
@@ -1650,9 +1676,8 @@ fn record_terrain_dependencies(
             walk,
         )?;
     }
-    walk.preparers
-        .lit
-        .terrain(sources.assets, path, terrain.desc(), size)
+    walk.preparers.terrains.maps(path, size);
+    walk.preparers.lit.terrain(sources.assets, path, desc, size)
 }
 
 fn read_asset_text(
@@ -2179,7 +2204,7 @@ fn resource_error_ref(context: &str, error: &ResourceError) -> BuildError {
     }
 }
 
-fn asset_error(context: &str, error: AssetError) -> BuildError {
+pub(crate) fn asset_error(context: &str, error: AssetError) -> BuildError {
     match error {
         AssetError::Io { error, .. } => {
             if let Some(resource) = error
@@ -2602,25 +2627,48 @@ mod lite_params_tests {
     }
 }
 
-/// Префаб читается из `Assets` через тот же `ResourceHandle`, что и сцены.
-fn load_prefab(handle: &ResourceHandle, path: &VirtualPath) -> Result<SceneDocument, SceneError> {
-    let label = format!("/{path}");
-    let text = read_prefab_text(handle, path).map_err(|message| SceneError {
-        source: label.clone(),
-        object_id: None,
-        message,
-    })?;
-    SceneDocument::parse_prefab(label, &text)
+struct PrefabReader<'a> {
+    handle: &'a ResourceHandle,
+    revisions: BTreeMap<VirtualPath, Revision>,
+    failure: Option<BuildError>,
 }
 
-/// Текст префаба для [`PrefabTemplate::load`] и раскрытия экземпляров.
-fn read_prefab_text(handle: &ResourceHandle, path: &VirtualPath) -> Result<String, String> {
-    let label = format!("/{path}");
-    let bytes = handle
-        .read_all(label.as_str())
-        .and_then(|request| request.wait())
-        .map_err(|resource| resource.to_string())?;
-    String::from_utf8(bytes).map_err(|utf8| format!("файл должен быть UTF-8: {utf8}"))
+impl PrefabReader<'_> {
+    fn error(&mut self, message: String) -> BuildError {
+        self.failure.take().map_or_else(
+            || BuildError::input(message.clone()),
+            |error| error.context(&message),
+        )
+    }
+
+    fn load(&mut self, path: &VirtualPath) -> Result<SceneDocument, SceneError> {
+        let label = format!("/{path}");
+        let text = self.text(path).map_err(|message| SceneError {
+            source: label.clone(),
+            object_id: None,
+            message,
+        })?;
+        SceneDocument::parse_prefab(label, &text)
+    }
+
+    fn text(&mut self, path: &VirtualPath) -> Result<String, String> {
+        let label = format!("/{path}");
+        let bytes = self
+            .handle
+            .read_all(label.as_str())
+            .and_then(|r| r.wait())
+            .map_err(|error| {
+                self.failure = Some(resource_error(&label, error));
+                format!("не удалось прочитать {label}")
+            })?;
+        let revision = Revision::of(&bytes);
+        self.revisions
+            .entry(path.clone())
+            .or_insert(revision)
+            .check(path, revision)
+            .map_err(|e| e.to_string())?;
+        String::from_utf8(bytes).map_err(|utf8| format!("файл должен быть UTF-8: {utf8}"))
+    }
 }
 
 #[cfg(test)]
