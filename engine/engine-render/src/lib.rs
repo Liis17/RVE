@@ -496,6 +496,7 @@ pub struct Renderer {
     present_mode: PresentMode,
     /// Номер кадра renderer; задаёт сид зерна постобработки.
     frame_serial: u32,
+    shadow_only: Option<frame::ShadowOnlyDraws>,
     last_warned_present_mode: Option<PresentMode>,
     output_extent: vk::Extent2D,
     swapchain_dirty: bool,

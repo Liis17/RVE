@@ -1,3 +1,4 @@
+mod characters;
 mod components;
 mod joints;
 mod platform;
@@ -51,7 +52,6 @@ use engine_scene::{
     RigidBodyKind, Tonemapper, VoiceId,
 };
 use glam::Vec3;
-use rve_sdk::PhysicalInput;
 use rve_sdk::abi::{
     RVE_ACTION_AXIS, RVE_ACTION_BUTTON, RVE_ACTION_VECTOR2, RVE_ANTI_ALIASING_DLSS,
     RVE_ANTI_ALIASING_FSR, RVE_ANTI_ALIASING_FXAA, RVE_ANTI_ALIASING_NONE, RVE_ANTI_ALIASING_TAA,
@@ -536,6 +536,12 @@ impl<'a> AbiCallContext<'a> {
             object_world_position64: Some(host_position64::<true>),
             object_set_local_position64: Some(host_set_position64::<false>),
             object_local_position64: Some(host_position64::<false>),
+            character_command: Some(characters::character_command),
+            emit_noise: Some(characters::emit_noise),
+            character_frame: Some(characters::character_frame),
+            npc_status: Some(characters::npc_status),
+            observation: Some(characters::observation),
+            character_event: Some(characters::character_event),
         }
     }
 
@@ -4973,15 +4979,12 @@ unsafe extern "C" fn host_rebind_action(
         } else {
             unsafe { std::slice::from_raw_parts(inputs, input_count) }
         };
-        let mut physical_inputs = Vec::with_capacity(input_count);
+        let mut bindings = Vec::with_capacity(input_count);
         for input in input_names {
             let Ok(input) = (unsafe { read_abi_str(*input) }) else {
                 return false;
             };
-            let Some(input) = PhysicalInput::from_name(input) else {
-                return false;
-            };
-            physical_inputs.push(input);
+            bindings.push(input.to_owned());
         }
         context
             .transaction
@@ -4989,7 +4992,7 @@ unsafe extern "C" fn host_rebind_action(
                 context: context_name.to_owned(),
                 action: action.to_owned(),
                 slot: slot.to_owned(),
-                inputs: physical_inputs,
+                inputs: bindings,
             })
             .is_ok()
     })

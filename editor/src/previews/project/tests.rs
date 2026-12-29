@@ -165,6 +165,20 @@ fn shared_texture_shader_defaults_and_missing_dependencies_follow_disk() {
 }
 
 #[test]
+fn motion_only_fbx_skips_preview_but_corrupt_models_still_report_errors() {
+    let project = Project::new();
+    project.write(
+        "renamed.FBX",
+        include_bytes!("../../../resources/characters/mika/motions/idle.fbx"),
+    );
+    project.write("broken.fbx", b"bad model");
+    let (renders, log) = drain(&mut project.open());
+    assert!(renders.is_empty());
+    assert!(!log.entries().any(|e| e.message.contains("renamed.FBX")));
+    assert!(log.entries().any(|e| e.message.contains("broken.fbx")));
+}
+
+#[test]
 fn fbx_resolves_priority_candidates_again_only_when_png_inventory_changes() {
     let project = Project::new();
     project.write("models/test.FBX", FBX);

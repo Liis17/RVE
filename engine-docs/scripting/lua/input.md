@@ -13,7 +13,7 @@ All calls below belong to `rve.input`. Down means held, pressed and released are
 - `key_down(name)`, `key_pressed(name)`, `key_released(name)` return booleans. Keys are A–Z, Digit0–Digit9, F1–F12, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Space, Enter, Escape, Tab, Backspace and Shift, Control, Alt or Super suffixed Left or Right.
 - `mouse_down(name)`, `mouse_pressed(name)`, `mouse_released(name)` return booleans for Left, Right, Middle, Back, Forward. `cursor()`, `mouse_delta()`, `wheel()` each return two numbers x,y. `cursor_visible()`, `cursor_locked()` return booleans. `set_cursor_visible(boolean)`, `set_cursor_locked(boolean)` request cursor state.
 - `action_down(name)`, `action_pressed(name)`, `action_released(name)` return button booleans. `axis(name) → number`, `vector(name) → x,y` read mapped movement. `context() → string?`, `set_context(name)` select the active map. Changes apply on the next input frame.
-- `bindings(context,action,slot) → string[]`, `rebind(context,action,slot,inputs)`, `reset_bindings()` read, replace or reset bindings. Button slot is `inputs`, axis uses `negative`, `positive`, vector uses `up`, `down`, `left`, `right`. `pressed_inputs() → string[]` returns physical names such as `Enter`, `Mouse.Left`, `Gamepad1.South`.
+- `bindings(context,action,slot) → string[]`, `rebind(context,action,slot,inputs)`, `reset_bindings()` read, replace or reset bindings. Button slot is `inputs`, axis uses `negative`, `positive`, vector uses `up`, `down`, `left`, `right`. Both axis and vector support `analog`. `pressed_inputs() → string[]` returns physical names such as `Enter`, `Mouse.Left`, `Gamepad1.South`.
 
 ### Gamepads
 
@@ -486,14 +486,15 @@ return S
 | context | string | Required | Configured context |
 | action | string | Required | Configured action, Button for state queries |
 | slot | string | Required | Slot matching action type |
-| inputs | string[] | Required | Physical input names |
+| inputs | string[] | Required | Up to 16 unique digital inputs or one analog source. An empty array clears the slot. |
 
-Replaces the slot list and returns nothing. Invalid types or unknown binding names raise an error.
+Replaces the slot list and returns nothing. Invalid types or unknown binding names raise an error. For example, use `{"MouseX"}` for an axis or `{"MouseDelta"}` for a vector. Changes appear next input frame. With a user save path the host persists [slot overrides](../../input/keyboard-and-mouse.md#user-bindings) separately after the callback succeeds.
 
 ```lua
 local S = {}
 function S:on_start()
   rve.input.rebind("game","Jump","inputs",{"Enter"})
+  rve.input.rebind("game","Move","analog",{"Gamepad.LeftStick"})
 end
 return S
 ```
@@ -504,7 +505,7 @@ return S
 
 No parameters.
 
-Requests default bindings and returns nothing. Invalid types or unknown binding names raise an error.
+Restores all digital and analog bindings to the current project defaults on the next input frame, keeping the active context. Returns nothing.
 
 ```lua
 local S = {}

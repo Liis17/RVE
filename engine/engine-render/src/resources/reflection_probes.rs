@@ -447,6 +447,7 @@ impl Renderer {
             stats: &stats,
         };
         let scene = ScenePass {
+            shadow_only: None,
             pipeline: self.pipeline.ok_or_else(missing)?,
             mask_pipeline: self.mask_pipeline.ok_or_else(missing)?,
             blend_pipeline: self.blend_pipeline.ok_or_else(missing)?,

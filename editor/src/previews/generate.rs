@@ -4,7 +4,7 @@ use super::project::{Event, Prepared, RenderRequest, Surface};
 use crate::viewport::image_loader::{DecodedImage, normal_texture_chain};
 use crate::viewport::model_loader::build_normal_chains;
 use crate::viewport::render::slot_texture_role;
-use engine_assets::{Assets, decode_png};
+use engine_assets::{AssetError, Assets, decode_png};
 use engine_files::VirtualPath;
 use engine_render::{CapturedImage, TextureRole};
 use engine_scene::{MaterialAsset, ShaderAsset, ShaderSchema};
@@ -129,16 +129,29 @@ impl Inputs {
             .all(|(dep, expected)| self.hash(dep, fresh).as_ref() == Ok(expected))
     }
 
-    fn prepare(&mut self, path: &str, cancel: &AtomicBool) -> Result<(Entry, Prepared), String> {
+    fn prepare(
+        &mut self,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<(Entry, Prepared)>, String> {
         let source;
         let mut dependencies = BTreeMap::new();
         let mut png_set = None;
         let item = if super::project::fbx(path) {
             self.regular_file(path)?;
-            let (model, mut hashes) = self
-                .assets
-                .load_model_with_hashes(path, cancel)
-                .map_err(|e| e.to_string())?;
+            let (model, mut hashes) = match self.assets.load_model_with_hashes(path, cancel) {
+                Ok(loaded) => loaded,
+                // A motion-only FBX has no geometry to preview. Only skip a valid clip.
+                Err(AssetError::Decode { .. })
+                    if self
+                        .assets
+                        .is_animation_only_fbx(path, cancel)
+                        .unwrap_or(false) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             source = hashes
                 .remove(&format!("/{path}"))
                 .ok_or("missing model hash")?
@@ -202,7 +215,7 @@ impl Inputs {
                 textures,
             }))
         };
-        Ok((Entry::new(source, dependencies, png_set), item))
+        Ok(Some((Entry::new(source, dependencies, png_set), item)))
     }
 }
 
@@ -266,7 +279,10 @@ impl Pass {
             index.insert(path.to_owned(), entry);
             return Ok(changed);
         }
-        let (mut entry, item) = inputs.prepare(path, &self.cancel)?;
+        let Some((mut entry, item)) = inputs.prepare(path, &self.cancel)? else {
+            unpublished.remove(path);
+            return Ok(disk.is_some());
+        };
         let image = self.capture(item)?;
         let bytes = entry.encode(path, &image)?;
         if !inputs.matches(path, &entry, true) {

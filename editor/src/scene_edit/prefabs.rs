@@ -33,9 +33,48 @@ impl EditorScene {
             }),
             overrides: Vec::new(),
         };
+        // У сохранённого Player камера может быть активной уже в файле префаба.
+        let mut previous = None;
+        let mut incoming = None;
+        if parent.is_none() && !self.document.is_prefab() {
+            let source = (self.loader)(prefab).map_err(|error| error.to_string())?;
+            if let Some(player) = source
+                .objects
+                .iter()
+                .find(|object| object.parent.is_none())
+                .and_then(|object| object.player_controller.as_ref())
+                && let Some(camera) = source
+                    .objects
+                    .iter()
+                    .find(|object| object.id == player.camera)
+                    .and_then(|object| object.camera.as_ref())
+            {
+                let first = !self
+                    .view()
+                    .objects
+                    .iter()
+                    .any(|object| object.player_controller.is_some());
+                previous = self.camera_before_addition(first);
+                if first != camera.active {
+                    let mut camera = camera.clone();
+                    camera.active = first;
+                    incoming = Some((player.camera.clone(), camera));
+                }
+            }
+        }
         self.edit(None, |document| {
             ensure_asset(document, prefab);
             document.instances.push(instance);
+            if let Some((id, origin, camera)) = previous {
+                super::write_camera(document, id, origin, camera)?;
+            }
+            if let Some((target, camera)) = incoming {
+                let origin = engine_scene::ObjectOrigin {
+                    instance: id.clone(),
+                    target,
+                };
+                super::write_camera(document, id.clone(), Some(origin), camera)?;
+            }
             Ok(())
         })?;
         self.selection = vec![id.clone()];
@@ -52,6 +91,8 @@ impl EditorScene {
         }
         let subtree = subtree_ids(self.view(), id)?;
         let mut prefab = self.document.clone();
+        prefab.wind = None;
+        prefab.navigation = None;
         prefab.objects.retain(|object| subtree.contains(&object.id));
         prefab
             .instances
@@ -358,18 +399,40 @@ impl EditorScene {
 
     /// Объект экземпляра в раскрытии без overrides этого экземпляра.
     pub fn base_object(&self, instance: &str, id: &str) -> Result<SceneObject, String> {
-        let plain = expand_document_with(
-            &self.document,
-            self.path.as_ref(),
-            &self.loader,
-            Some(instance),
-        )?;
-        plain
+        // Без override у дубликата Player снова активна камера исходного префаба.
+        // Проверяем его отдельно, чтобы в сцене не появились две активные камеры.
+        let mut isolated;
+        let document = if let Some(source) = self.instance(instance)
+            && source
+                .overrides
+                .iter()
+                .any(|change| change.camera.is_some())
+        {
+            isolated = self.document.clone();
+            isolated.objects.clear();
+            isolated.instances = vec![PrefabInstance {
+                parent: None,
+                overrides: Vec::new(),
+                ..source.clone()
+            }];
+            &isolated
+        } else {
+            &self.document
+        };
+        let plain =
+            expand_document_with(document, self.path.as_ref(), &self.loader, Some(instance))?;
+        let mut object = plain
             .document
             .objects
             .into_iter()
             .find(|object| object.id == id)
-            .ok_or_else(|| format!("объект {id:?} не найден в префабе"))
+            .ok_or_else(|| format!("объект {id:?} не найден в префабе"))?;
+        if instance == id {
+            object.parent = self
+                .instance(instance)
+                .and_then(|source| source.parent.clone());
+        }
+        Ok(object)
     }
 
     /// Override объекта экземпляра, если он задан.
@@ -415,6 +478,9 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
     };
     let mut collected = Vec::new();
     for object in &document.objects {
+        if let Some(animator) = &object.animator {
+            collected.extend(animator.clips.iter().cloned());
+        }
         collected.extend(object.decal.iter().map(|d| d.material.clone()));
         if let Some(mesh) = &object.mesh_renderer {
             collected.push(mesh.model.clone());
@@ -448,6 +514,9 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
     for instance in &document.instances {
         collected.push(instance.prefab.clone());
         for change in &instance.overrides {
+            if let Some(animator) = &change.animator {
+                collected.extend(animator.clips.iter().cloned());
+            }
             collected.extend(change.decal.iter().map(|d| d.material.clone()));
             if let Some(mesh) = &change.mesh_renderer {
                 collected.extend(mesh.model.clone());
@@ -572,6 +641,18 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.character_controller.is_some() {
         base.character_controller = outer.character_controller;
     }
+    if outer.player_controller.is_some() {
+        base.player_controller = outer.player_controller.clone();
+    }
+    if outer.npc_controller.is_some() {
+        base.npc_controller = outer.npc_controller.clone();
+    }
+    if outer.vision.is_some() {
+        base.vision = outer.vision;
+    }
+    if outer.hearing.is_some() {
+        base.hearing = outer.hearing;
+    }
     if outer.joint.is_some() {
         base.joint = outer.joint.clone();
     }
@@ -654,6 +735,10 @@ pub(super) fn is_empty(change: &PrefabOverride) -> bool {
         && change.collider.is_none()
         && change.rigid_body.is_none()
         && change.character_controller.is_none()
+        && change.player_controller.is_none()
+        && change.npc_controller.is_none()
+        && change.vision.is_none()
+        && change.hearing.is_none()
         && change.joint.is_none()
         && change.audio_source.is_none()
         && change.audio_zone.is_none()
@@ -771,6 +856,26 @@ pub(crate) fn object_override(
     match (base.character_controller, edited.character_controller) {
         (None, None) => {}
         (Some(from), Some(to)) => change.character_controller = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.player_controller, &edited.player_controller) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.player_controller = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.npc_controller, &edited.npc_controller) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.npc_controller = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (base.vision, edited.vision) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.vision = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (base.hearing, edited.hearing) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.hearing = (to != from).then_some(to),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (&base.joint, &edited.joint) {
@@ -1005,6 +1110,10 @@ pub enum OverrideField {
     Collider,
     RigidBody,
     CharacterController,
+    PlayerController,
+    NpcController,
+    Vision,
+    Hearing,
     Joint,
     AudioSource,
     AudioZone,
@@ -1051,6 +1160,10 @@ impl EditorScene {
             OverrideField::Collider => change.collider.is_some(),
             OverrideField::RigidBody => change.rigid_body.is_some(),
             OverrideField::CharacterController => change.character_controller.is_some(),
+            OverrideField::PlayerController => change.player_controller.is_some(),
+            OverrideField::NpcController => change.npc_controller.is_some(),
+            OverrideField::Vision => change.vision.is_some(),
+            OverrideField::Hearing => change.hearing.is_some(),
             OverrideField::Joint => change.joint.is_some(),
             OverrideField::AudioSource => change.audio_source.is_some(),
             OverrideField::AudioZone => change.audio_zone.is_some(),
@@ -1109,6 +1222,10 @@ impl EditorScene {
                     OverrideField::Collider => change.collider = None,
                     OverrideField::RigidBody => change.rigid_body = None,
                     OverrideField::CharacterController => change.character_controller = None,
+                    OverrideField::PlayerController => change.player_controller = None,
+                    OverrideField::NpcController => change.npc_controller = None,
+                    OverrideField::Vision => change.vision = None,
+                    OverrideField::Hearing => change.hearing = None,
                     OverrideField::Joint => change.joint = None,
                     OverrideField::AudioSource => change.audio_source = None,
                     OverrideField::AudioZone => change.audio_zone = None,
@@ -1153,6 +1270,12 @@ impl EditorScene {
             .ok_or_else(|| format!("экземпляр {:?} не найден", origin.instance))?;
         let mut prefab = (self.loader)(&path).map_err(|error| error.to_string())?;
         // Id сцены переводится в локальный id префаба; объект вне экземпляра префаб назвать не может.
+        let prefix = format!("{}.", origin.instance);
+        super::remap_character_refs(
+            change.player_controller.as_deref_mut(),
+            change.npc_controller.as_deref_mut(),
+            |id| id.strip_prefix(&prefix).unwrap_or(id).to_owned(),
+        );
         if let Some(connected) = change
             .joint
             .as_mut()
@@ -1203,15 +1326,15 @@ impl EditorScene {
         }
         for asset in override_paths(&change) {
             if !prefab.assets.iter().any(|existing| existing.path == asset) {
-                let archive = self
+                let source = self
                     .document
                     .assets
                     .iter()
-                    .find(|existing| existing.path == asset)
-                    .and_then(|existing| existing.archive.clone());
+                    .find(|existing| existing.path == asset);
                 prefab.assets.push(engine_scene::SceneAsset {
                     path: asset,
-                    archive,
+                    archive: source.and_then(|existing| existing.archive.clone()),
+                    auto_character: source.is_some_and(|existing| existing.auto_character),
                     max_instances: None,
                 });
             }

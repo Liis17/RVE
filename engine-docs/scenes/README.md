@@ -16,6 +16,7 @@ A scene owns objects and declares assets. Prefabs package reusable object hierar
 | [Components](components.md) | Configure rendering, simulation, sound, replication, UI and scripts. |
 | [Prefabs](prefabs.md) | Place instances, override children and choose a loading strategy. |
 | [Assets](assets.md) | Prepare models, textures and environment maps. |
+| [Native characters](characters.md) | Create players and NPCs, tune movement and cameras, replace Mika and use sensors. |
 | [Animation](animation.md) | Bind clips, blend motions and place markers. |
 | [Terrain](terrain.md) | Connect a terrain manifest to its chunks, layers and foliage types. |
 | [Navigation mesh](navigation.md) | Bake the walkable surface and find paths from scripts. |

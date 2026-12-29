@@ -1,0 +1,379 @@
+[[assets]]
+path = "/Characters/Mika/Mika.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/idle.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/low.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/launch.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/fall.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/brace.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_f.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_fr.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_r.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_br.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_b.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_bl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_l.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/walk_fl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_f.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_fr.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_r.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_br.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_b.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_bl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_l.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/run_fl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_f.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_fr.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_r.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_br.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_b.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_bl.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_l.fbx"
+auto_character = true
+
+[[assets]]
+path = "/Characters/Mika/motions/crouch_fl.fbx"
+auto_character = true
+
+[[objects]]
+id = "npc"
+name = "NPC Controller"
+
+[objects.character_controller]
+radius = 0.43
+height = 0.84
+step_height = 0.24
+max_slope_deg = 45.0
+snap_distance = 0.2
+skin = 0.01
+push_strength = 1.0
+
+[objects.npc_controller]
+arrival_radius = 0.2
+repath_interval = 0.25
+
+[objects.npc_controller.locomotion]
+walk_speed = 2.325
+run_speed = 4.83
+crouch_speed = 0.83
+acceleration = 28.0
+braking = 36.0
+turn_speed_deg = 620.0
+crouch_height_ratio = 0.5952381
+crouch_time = 0.35
+jump_windup = 0.105
+jump_speed = 4.35
+gravity = 12.5
+terminal_speed = 9.0
+heavy_landing_speed = 6.0
+walk_step_length = 1.05
+run_step_length = 1.65
+crouch_step_length = 0.55
+
+[objects.npc_controller.profile]
+model = "npc_model"
+yaw_offset_deg = 180.0
+motion = "locomotion"
+pelvis = "Pelvis"
+spine = "Spine"
+head = "Head"
+blink = ["Blink.L", "Blink.R"]
+gaze = ["Gaze.L", "Gaze.R"]
+brow = ["Brow.L", "Brow.R"]
+smile = ["Smile.L", "Smile.R"]
+jaw = "Jaw"
+feet = ["Foot.L", "Foot.R"]
+hands = ["Hand.L", "Hand.R"]
+palms = ["Palm.L", "Palm.R"]
+hair = ["Locks", "Ends"]
+hem = "Breeze"
+
+[objects.vision]
+range = 15.0
+angle_deg = 90.0
+interval = 0.1
+eye_offset = [0.0, 0.6, 0.0]
+speed_sensitivity = 1.0
+crouch_multiplier = 0.25
+shadow_multiplier = 0.4
+occlusion = true
+
+[objects.hearing]
+range = 20.0
+interval = 0.1
+threshold = 1.0
+occluded_multiplier = 0.35
+
+[[objects]]
+id = "npc_model"
+name = "Mika"
+parent = "npc"
+
+[objects.transform]
+position = [0.0, -0.86, 0.0]
+rotation = [0.0, 180.0, 0.0]
+
+[objects.mesh_renderer]
+model = "/Characters/Mika/Mika.fbx"
+
+[objects.animator]
+clips = [
+    "/Characters/Mika/motions/idle.fbx",
+    "/Characters/Mika/motions/low.fbx",
+    "/Characters/Mika/motions/launch.fbx",
+    "/Characters/Mika/motions/fall.fbx",
+    "/Characters/Mika/motions/brace.fbx",
+    "/Characters/Mika/motions/walk_f.fbx",
+    "/Characters/Mika/motions/walk_fr.fbx",
+    "/Characters/Mika/motions/walk_r.fbx",
+    "/Characters/Mika/motions/walk_br.fbx",
+    "/Characters/Mika/motions/walk_b.fbx",
+    "/Characters/Mika/motions/walk_bl.fbx",
+    "/Characters/Mika/motions/walk_l.fbx",
+    "/Characters/Mika/motions/walk_fl.fbx",
+    "/Characters/Mika/motions/run_f.fbx",
+    "/Characters/Mika/motions/run_fr.fbx",
+    "/Characters/Mika/motions/run_r.fbx",
+    "/Characters/Mika/motions/run_br.fbx",
+    "/Characters/Mika/motions/run_b.fbx",
+    "/Characters/Mika/motions/run_bl.fbx",
+    "/Characters/Mika/motions/run_l.fbx",
+    "/Characters/Mika/motions/run_fl.fbx",
+    "/Characters/Mika/motions/crouch_f.fbx",
+    "/Characters/Mika/motions/crouch_fr.fbx",
+    "/Characters/Mika/motions/crouch_r.fbx",
+    "/Characters/Mika/motions/crouch_br.fbx",
+    "/Characters/Mika/motions/crouch_b.fbx",
+    "/Characters/Mika/motions/crouch_bl.fbx",
+    "/Characters/Mika/motions/crouch_l.fbx",
+    "/Characters/Mika/motions/crouch_fl.fbx",
+]
+default_motion = "locomotion"
+
+[[objects.animator.matching]]
+name = "locomotion"
+bones = ["Foot.L", "Foot.R", "Pelvis"]
+blend_time = 0.12
+velocity_weight = 0.5
+trajectory_weight = 6.0
+
+[[objects.animator.matching.clips]]
+clip = "idle"
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "low"
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "launch"
+velocity = [0.0, 3.0, 0.0]
+tag = "air"
+
+[[objects.animator.matching.clips]]
+clip = "fall"
+velocity = [0.0, -4.0, 0.0]
+tag = "air"
+
+[[objects.animator.matching.clips]]
+clip = "walk_f"
+velocity = [0.0, 0.0, 2.325]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_fr"
+velocity = [-1.411, 0.0, 1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_r"
+velocity = [-1.53, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_br"
+velocity = [-1.411, 0.0, -1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_b"
+velocity = [0.0, 0.0, -2.325]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_bl"
+velocity = [1.411, 0.0, -1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_l"
+velocity = [1.53, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "walk_fl"
+velocity = [1.411, 0.0, 1.411]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_f"
+velocity = [0.0, 0.0, 4.83]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_fr"
+velocity = [-2.792, 0.0, 2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_r"
+velocity = [-2.856, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_br"
+velocity = [-2.792, 0.0, -2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_b"
+velocity = [0.0, 0.0, -4.83]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_bl"
+velocity = [2.792, 0.0, -2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_l"
+velocity = [2.856, 0.0, 0.0]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "run_fl"
+velocity = [2.792, 0.0, 2.792]
+tag = "stand"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_f"
+velocity = [0.0, 0.0, 0.83]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_fr"
+velocity = [-0.566, 0.0, 0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_r"
+velocity = [-0.65, 0.0, 0.0]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_br"
+velocity = [-0.566, 0.0, -0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_b"
+velocity = [0.0, 0.0, -0.83]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_bl"
+velocity = [0.566, 0.0, -0.566]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_l"
+velocity = [0.65, 0.0, 0.0]
+tag = "crouch"
+
+[[objects.animator.matching.clips]]
+clip = "crouch_fl"
+velocity = [0.566, 0.0, 0.566]
+tag = "crouch"

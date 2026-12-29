@@ -1,6 +1,6 @@
 # Navigation mesh
 
-Bake the walkable surface of a scene and ask scripts for paths across it.
+Bake the walkable surface of a scene. Scripts can query individual paths or give an [NPC Controller](characters.md#npc-navigation) a destination, patrol route or chase target.
 
 ## Concepts
 

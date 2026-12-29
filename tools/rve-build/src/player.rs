@@ -115,7 +115,7 @@ pub(crate) fn build_distribution(
     progress("prepare");
     let output = absolute_output_path(output)?;
     ensure_output_missing(&output)?;
-    let project = if server_only {
+    let mut project = if server_only {
         prepare_project_for_server_build(project_dir)?
     } else if with_server {
         prepare_project_with_server(project_dir)?
@@ -125,7 +125,14 @@ pub(crate) fn build_distribution(
     if project.settings.heavy_scripts.is_some() {
         progress("scripts");
     }
-    let scripts_library = build_game_scripts(&project, profile == BuildProfile::Release)?;
+    let scripts_library = if let Some((path, library)) =
+        build_game_scripts(&project, profile == BuildProfile::Release)?
+    {
+        project.include_heavy_defaults(&library, with_server, server_only)?;
+        Some(path)
+    } else {
+        None
+    };
     progress("runtime");
     let player_flavor = if server_only {
         PlayerFlavor::Server(profile)
@@ -353,7 +360,7 @@ pub(crate) fn run_project(project_dir: &Path, player_args: &[OsString]) -> Resul
     let project_dir = normalize_build_path(&project.project_dir)?;
     let mut command = Command::new(&executable);
     command.arg("--project").arg(project_dir);
-    if let Some(library) = scripts_library {
+    if let Some((library, _)) = scripts_library {
         command.arg("--scripts").arg(library);
     }
     let status = command.args(player_args).status().map_err(|error| {
@@ -381,7 +388,7 @@ fn scripts_library_filename() -> &'static str {
 }
 
 pub(crate) fn scripts_project(project: &Path) -> Result<Option<PathBuf>, BuildError> {
-    build_game_scripts(&prepare_project(project)?, false)
+    Ok(build_game_scripts(&prepare_project(project)?, false)?.map(|(path, _)| path))
 }
 
 #[cfg(target_os = "macos")]
@@ -457,7 +464,7 @@ fn script_cargo_command(project: &Path, toolchain: Option<&Path>) -> Result<Comm
 fn build_game_scripts(
     project: &ProjectBuild,
     release: bool,
-) -> Result<Option<PathBuf>, BuildError> {
+) -> Result<Option<(PathBuf, ScriptLibrary)>, BuildError> {
     let Some(manifest_path) = heavy_scripts_manifest(project)? else {
         return Ok(None);
     };
@@ -527,8 +534,7 @@ fn build_game_scripts(
         ))
     })?;
     validate_heavy_scripts(&library, &project.heavy_scripts)?;
-    drop(library);
-    Ok(Some(library_path))
+    Ok(Some((library_path, library)))
 }
 
 fn select_library_file<'a>(filenames: &'a [PathBuf], extension: &str) -> Option<&'a PathBuf> {
@@ -1376,6 +1382,7 @@ mod tests {
         let module = rve_sdk::script_module! {
             "Bobber" => test_factory { speed: f32 = 1.4 (0.0..=10.0) },
             "Spinner" => test_factory,
+            "CharacterDefault" => test_factory { model: Asset = "models/draft.fbx" },
             "Reference" => test_factory {
                 target: Option<Object> = None,
                 camera: component(camera) = None,
@@ -1775,6 +1782,7 @@ mod tests {
             #[cfg(windows)]
             icon: None,
             heavy_scripts: Vec::new(),
+            skipped_character_assets: Default::default(),
             _prepared_lit: None,
             _prepared_model_temp: None,
             _prepared_audio_temp: None,
@@ -2100,6 +2108,86 @@ mod tests {
             assert!(error.to_string().contains("\"mesh\""), "{error}");
             assert!(error.to_string().contains("Bobber"), "{error}");
         }
+    }
+
+    fn character_default_project() -> TempDir {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-actor-default").unwrap();
+        create_demo_like_project(root.path());
+        let settings = root.path().join("project.rveproject");
+        fs::write(
+            &settings,
+            format!(
+                "heavy_scripts = 'Scripts'\n{}",
+                fs::read_to_string(&settings).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("Assets/scenes/main.rvescene"),
+            r#"
+[[assets]]
+path = "/models/draft.fbx"
+auto_character = true
+[[assets]]
+path = "/models/removed.fbx"
+auto_character = true
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects.heavy_scripts]]
+name = "CharacterDefault"
+"#,
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn auto_character_heavy_default_rechecks_server_limits_on_repeat_preparation() {
+        use engine_terrain::{ChunkCoord, TerrainDesc, TerrainLayer};
+
+        let root = character_default_project();
+        let library = test_library();
+        let mut project = crate::project::prepare_project_with_server(root.path()).unwrap();
+        // The scene grew while the script library was being built. Stop before reading chunks.
+        let assets = root.path().join("Assets");
+        let scene = assets.join("scenes/main.rvescene");
+        let mut source = fs::read_to_string(&scene).unwrap();
+        source.push_str("[[assets]]\npath='/large.rveterrain'\n");
+        for n in 0..5 {
+            source += &format!(
+                "[[objects]]\nid='land{n}'\nstatic=true\n[objects.terrain]\nterrain='/large.rveterrain'\ncollides=true\n"
+            );
+        }
+        fs::write(scene, source).unwrap();
+        let mut desc =
+            TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/textures/shared.png")]);
+        desc.chunks = (0..1024).map(|x| ChunkCoord::new(x, 0)).collect();
+        fs::write(assets.join("large.rveterrain"), desc.to_toml().unwrap()).unwrap();
+        for (with_server, server_only) in [(true, false), (false, true)] {
+            let error = project
+                .include_heavy_defaults(&library, with_server, server_only)
+                .unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains("5120"), "{error}");
+        }
+    }
+
+    #[test]
+    fn auto_character_heavy_default_restores_only_the_referenced_asset() {
+        let root = character_default_project();
+        let mut project = crate::project::prepare_project_for_build(root.path()).unwrap();
+        let path = VirtualPath::parse("models/draft.fbx").unwrap();
+        assert!(!project.files.contains_key(&path));
+        let library = test_library();
+        validate_heavy_scripts(&library, &project.heavy_scripts).unwrap();
+        project
+            .include_heavy_defaults(&library, false, false)
+            .unwrap();
+        assert_eq!(project.assignments[&path], "scene-main");
+        assert!(engine_assets::is_prebuilt_model(
+            &fs::read(&project.files[&path]).unwrap()
+        ));
     }
 
     #[test]

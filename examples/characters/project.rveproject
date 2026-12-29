@@ -1,0 +1,81 @@
+id = "characters"
+name = "RVE Characters"
+version = "1.0.0"
+start_scene = "/scenes/main.rvescene"
+
+[[scenes]]
+path = "/scenes/main.rvescene"
+enabled = true
+
+[requirements]
+min_ram_mb = 0
+min_cpu_threads = 0
+
+[runtime]
+background_tick_hz = 30
+
+[physics]
+gravity = [0.0, -9.81, 0.0]
+fixed_hz = 60
+max_substeps = 8
+
+[input]
+default_context = "game"
+
+[input.contexts.game.PlayerCaptureCursor]
+kind = "button"
+inputs = ["Mouse.Left"]
+
+[input.contexts.game.PlayerCrouch]
+kind = "button"
+inputs = ["ControlLeft", "C", "Gamepad.East"]
+
+[input.contexts.game.PlayerJump]
+kind = "button"
+inputs = ["Space", "Gamepad.South"]
+
+[input.contexts.game.PlayerLookMouse]
+kind = "vector2"
+up = []
+down = []
+left = []
+right = []
+analog = "MouseDelta"
+scale = 1.0
+
+[input.contexts.game.PlayerLookStick]
+kind = "vector2"
+up = []
+down = []
+left = []
+right = []
+analog = "Gamepad.RightStick"
+scale = 1.0
+
+[input.contexts.game.PlayerMove]
+kind = "vector2"
+up = ["W"]
+down = ["S"]
+left = ["A"]
+right = ["D"]
+analog = "Gamepad.LeftStick"
+scale = 1.0
+
+[input.contexts.game.PlayerReleaseCursor]
+kind = "button"
+inputs = ["Escape"]
+
+[input.contexts.game.PlayerRun]
+kind = "button"
+inputs = ["ShiftLeft", "Gamepad.LeftStick"]
+
+[input.contexts.game.PlayerView]
+kind = "button"
+inputs = ["V", "Gamepad.North"]
+
+[input.gamepad]
+stick_deadzone = 0.15
+trigger_threshold = 0.5
+
+[layers]
+names = ["Default", "UI"]

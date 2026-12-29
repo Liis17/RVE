@@ -56,6 +56,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+mod characters;
+
 /// Максимум маркеров анимации, доставляемых скриптам за один кадр.
 pub const MAX_ANIMATION_MARKERS_PER_FRAME: usize = 1024;
 
@@ -255,6 +257,7 @@ pub struct ScriptHost {
     dropped_animation_markers: usize,
     audio_requests: Vec<AudioRequest>,
     animation_requests: Vec<AnimationRequest>,
+    characters: characters::Characters,
     particle_requests: Vec<engine_scene::world::ParticleCommand>,
     rumble_requests: Vec<GamepadRequest>,
     delivery_messages: Vec<PendingMessage>,
@@ -266,6 +269,8 @@ pub struct ScriptHost {
     started: bool,
     destroyed: bool,
     actions: InputActions,
+    /// Если игра стартовала с меню без действий, первый Player может появиться при смене сцены.
+    deferred_player_input: Option<(InputSettings, Option<PathBuf>)>,
     current_time: ScriptTime,
     physics: Rc<RefCell<PhysicsScriptState>>,
     update_profile: ScriptUpdateProfile,
@@ -453,9 +458,23 @@ impl ScriptHost {
         let ScriptLoadOptions {
             interrupt,
             call_time_limit,
-            input: input_settings,
+            input: mut input_settings,
             prefabs,
         } = options;
+        let mut deferred_player_input = None;
+        if input_settings.contexts.values().all(BTreeMap::is_empty) {
+            if world
+                .objects()
+                .iter()
+                .any(|o| o.player_controller.is_some())
+            {
+                input_settings
+                    .ensure_player_defaults()
+                    .map_err(ScriptLoadError::Input)?;
+            } else {
+                deferred_player_input = Some((input_settings.clone(), None));
+            }
+        }
         let actions = InputActions::new(input_settings).map_err(ScriptLoadError::Input)?;
         let mut lifecycle = Lifecycle::default();
         for (path, spec) in prefabs.iter() {
@@ -560,6 +579,7 @@ impl ScriptHost {
             dropped_animation_markers: 0,
             audio_requests: Vec::new(),
             animation_requests: Vec::new(),
+            characters: characters::Characters::default(),
             particle_requests: Vec::new(),
             rumble_requests: Vec::new(),
             delivery_messages: Vec::with_capacity(MAX_MESSAGES_PER_FRAME),
@@ -572,6 +592,7 @@ impl ScriptHost {
             update_profile: ScriptUpdateProfile::default(),
             destroyed: false,
             actions,
+            deferred_player_input,
             current_time: ScriptTime::default(),
             physics: Rc::new(RefCell::new(PhysicsScriptState::default())),
             cursor: ScriptCursor::default(),
@@ -847,6 +868,10 @@ impl ScriptHost {
         if self.started || self.destroyed || self.save_writer.is_some() {
             return Err("save file must be attached once before scripts start".to_owned());
         }
+        self.actions.attach_preferences(path);
+        if let Some((_, save_path)) = &mut self.deferred_player_input {
+            *save_path = Some(path.to_owned());
+        }
         let opened = crate::save_writer::read_values(path).and_then(|data| {
             let values = match data {
                 Some(data) => crate::save_migration::migrate_save_data(
@@ -895,6 +920,12 @@ impl ScriptHost {
     /// Replaces the input snapshot used by the next update and its lifecycle callbacks.
     pub fn set_input(&mut self, input: ScriptInput) {
         self.actions.set_input(input);
+        self.characters.fresh_input = true;
+    }
+
+    /// Player actions from the same UI-filtered snapshot that scripts read.
+    pub fn player_input(&self) -> crate::actions::PlayerInput {
+        self.actions.player_input()
     }
 
     /// Returns the cursor state applied by the last successful script commit or `set_cursor`.
@@ -1355,6 +1386,22 @@ impl ScriptHost {
         world
             .check_scene_replacement(&scene)
             .map_err(|error| error.to_string())?;
+        let player_actions = if let Some((settings, path)) = &self.deferred_player_input
+            && scene
+                .objects()
+                .iter()
+                .any(|o| o.player_controller.is_some())
+        {
+            let mut settings = settings.clone();
+            settings.ensure_player_defaults()?;
+            let mut actions = InputActions::new(settings)?;
+            if let Some(path) = path {
+                actions.attach_preferences(path);
+            }
+            Some(actions)
+        } else {
+            None
+        };
         for object in scene.objects() {
             for script in &object.heavy_scripts {
                 if !self.heavy.contains_key(&script.name) {
@@ -1406,6 +1453,8 @@ impl ScriptHost {
             .map(|object| object.id.clone())
             .collect();
         self.retire_bodies(world, &doomed);
+        // Не переносим в новую сцену команды из on_disable/on_destroy старой.
+        let queued_characters = self.transaction.characters.queue.len();
         self.call_destroy_instances(world, &doomed, time);
         // Проверка и план выполнены выше на копии с теми же слотами: отказ здесь означает ошибку
         // в инварианте, а не в данных сцены. Экземпляры новой сцены уже созданы, поэтому
@@ -1431,6 +1480,11 @@ impl ScriptHost {
             lifecycle.changes.scene_replaced = Some(replacement.clone());
         }
         self.transaction.reset_acoustic_warnings();
+        if let Some(actions) = player_actions {
+            self.actions = actions;
+            self.deferred_player_input = None;
+        }
+        self.reset_characters(world, queued_characters);
         self.scene_state.borrow_mut().current = scene_name.to_owned();
         Ok(replacement)
     }
@@ -1611,6 +1665,7 @@ impl ScriptHost {
         if self.started || self.destroyed {
             return;
         }
+        self.sync_player_control(world, true);
         self.started = true;
         self.frame_time = frame_time;
         let time = ScriptTime {
@@ -1683,9 +1738,11 @@ impl ScriptHost {
         match self.fixed_step.advance(frame_time.dt) {
             Ok(substeps) => {
                 let fixed_dt = self.fixed_step.fixed_dt();
-                for _ in 0..substeps {
+                for step in 0..substeps {
+                    self.transaction.characters.repeat_fixed = step != 0;
                     self.run_phase(world, Phase::FixedUpdate(fixed_dt), time);
                 }
+                self.transaction.characters.repeat_fixed = false;
             }
             Err(error) => self.events.borrow_mut().push(ScriptEvent {
                 level: ScriptEventLevel::Error,
@@ -1704,6 +1761,7 @@ impl ScriptHost {
         self.fire_timers(world, time);
         self.sync_phase_boundary(world, time);
         self.run_phase(world, Phase::LateUpdate(frame_time.dt), time);
+        self.update_characters(world, frame_time.dt);
         let markers = advance(self, world);
         dropped_animation_markers += Self::collect_animation_markers(
             &mut self.delivery_animation_markers,
@@ -1751,6 +1809,7 @@ impl ScriptHost {
         self.due_coroutines.clear();
         self.remove_all_commands();
         self.release_all_pending(world);
+        self.reset_characters(world, 0);
         self.process_save_acknowledgements();
         if let Some(writer) = self.save_writer.take() {
             let generation = self.save_generation();
@@ -1879,6 +1938,8 @@ impl ScriptHost {
     }
 
     pub fn drain_animation_requests(&mut self) -> Vec<AnimationRequest> {
+        self.animation_requests
+            .append(&mut self.characters.animation);
         std::mem::take(&mut self.animation_requests)
     }
 
@@ -4106,6 +4167,7 @@ impl ScriptHost {
             return Err(message);
         }
         self.open_component_canvases(world, &handles);
+        self.characters.invalidate_objects();
         // Счётчик кадра растёт только после успеха: откат поддерева не тратит лимит кадра.
         self.frame_spawned += count;
 
@@ -4434,6 +4496,7 @@ impl ScriptHost {
     /// Учёт объектов, уже удалённых из мира: таймеры удаления, корни префабов, экземпляры, сеть,
     /// канвасы UI.
     fn forget_despawned(&mut self, removed: &[ObjectHandle]) {
+        self.characters.invalidate_objects();
         let removed_set: HashSet<ObjectHandle> = removed.iter().copied().collect();
         {
             let mut lifecycle = self.lifecycle.borrow_mut();
@@ -4881,6 +4944,10 @@ fn has_component(object: &engine_scene::WorldObject, component: &ComponentKind) 
         ComponentKind::RigidBody => object.rigid_body.is_some(),
         ComponentKind::Joint => object.joint.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
+        ComponentKind::PlayerController => object.player_controller.is_some(),
+        ComponentKind::NpcController => object.npc_controller.is_some(),
+        ComponentKind::Vision => object.vision.is_some(),
+        ComponentKind::Hearing => object.hearing.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
         ComponentKind::AudioZone => object.audio_zone.is_some(),
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),

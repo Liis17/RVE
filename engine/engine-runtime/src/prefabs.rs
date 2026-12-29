@@ -15,7 +15,7 @@ use crate::scene::{
     normal_texture_role, prepare_template, resolve_material, resolve_material_asset,
     template_ribbon_paths,
 };
-use engine_assets::{Assets, Model, ModelMaterial, ModelMesh, TextureData};
+use engine_assets::{Assets, Model, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
 use engine_physics::ModelGeometry;
 use engine_render::{
@@ -25,7 +25,7 @@ use engine_render::{
 use engine_resources::ResourceHandle;
 use engine_scene::ObjectHandle;
 use engine_scene::{MIX_SNAPSHOT_EXTENSION, PrefabTemplate, SoundEventCatalog};
-use engine_scene_render::create_model_mesh;
+use engine_scene_render::create_scene_part;
 use flume::{Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -55,6 +55,7 @@ pub(crate) enum LoaderRequest {
 
 /// CPU-часть готового префаба, которую получает scripts thread.
 pub(crate) struct PrefabCpu {
+    pub animation: crate::scene::AnimationAssets,
     pub template: Arc<PrefabTemplate>,
     pub sound_events: SoundEventCatalog,
     pub sources: BTreeMap<String, String>,
@@ -97,6 +98,10 @@ pub(crate) enum RenderResourceRequest {
     /// Scripts thread освободил префаб; GPU-ресурсы уничтожаются, когда снимки с `seq ≥ last_seq`
     /// обработаны.
     Release { token: PrefabToken, last_seq: u64 },
+    ReleaseSkins {
+        objects: Vec<ObjectHandle>,
+        last_seq: u64,
+    },
     /// Эмиттеры частиц: создание для объекта или уничтожение по объектам (поддеревья удалены).
     Particle(ParticleRequest),
     /// Скрипт сменил материал меш-рендерера объекта: render thread создаёт новые GPU-материалы.
@@ -208,7 +213,7 @@ pub(crate) trait GpuResources {
     type Material: Copy + Eq + Hash + Debug;
     type Shader: Copy + Eq + Hash + Debug;
 
-    fn create_mesh(&mut self, mesh: &ModelMesh) -> Result<Self::Mesh, RenderError>;
+    fn create_mesh(&mut self, model: &Model, index: usize) -> Result<Self::Mesh, RenderError>;
     fn create_texture(
         &mut self,
         texture: &TextureData,
@@ -247,8 +252,9 @@ impl GpuResources for Renderer {
     type Material = MaterialId;
     type Shader = ShaderId;
 
-    fn create_mesh(&mut self, mesh: &ModelMesh) -> Result<MeshId, RenderError> {
-        create_model_mesh(self, mesh)
+    fn create_mesh(&mut self, model: &Model, index: usize) -> Result<MeshId, RenderError> {
+        // Кэш общий для статических и анимированных префабов одного пути.
+        create_scene_part(self, model, index, true)
     }
 
     fn create_texture(
@@ -624,7 +630,7 @@ impl<G: GpuResources> PrefabGpu<G> {
                             "CPU-модель отсутствует в таблице подготовленных ресурсов",
                         ))?;
                 let mesh = &model_cpu.meshes[index];
-                let mesh_id = gpu.create_mesh(mesh)?;
+                let mesh_id = gpu.create_mesh(model_cpu, index)?;
                 let resolved = resolve_material(&mesh.material, None, None);
                 let sources = TextureSources {
                     model_path: &model,
@@ -1287,6 +1293,11 @@ pub(crate) fn load_prefab(
     Ok(LoadedPrefab {
         token,
         cpu: PrefabCpu {
+            animation: crate::scene::AnimationAssets::prepare(
+                prepared.levels.iter().flatten(),
+                &prepared.models,
+                prepared.clips,
+            ),
             template: Arc::new(template),
             sound_events,
             sources: prepared.sources,
@@ -1545,6 +1556,16 @@ impl PrefabLoads {
         self.slots.remove(path)
     }
 
+    /// Отправляется до освобождения токена, чтобы меши пережили все экземпляры.
+    pub fn release_skins(&self, objects: Vec<ObjectHandle>) {
+        if !objects.is_empty() {
+            self.send_render(RenderResourceRequest::ReleaseSkins {
+                objects,
+                last_seq: self.last_sent_seq,
+            });
+        }
+    }
+
     /// Просит render thread освободить токен после уже отправленных снимков.
     pub fn release(&self, token: PrefabToken) {
         let _ = self.render.send(RenderResourceRequest::Release {
@@ -1642,7 +1663,7 @@ mod tests {
         type Material = u32;
         type Shader = u32;
 
-        fn create_mesh(&mut self, _: &ModelMesh) -> Result<u32, RenderError> {
+        fn create_mesh(&mut self, _: &Model, _: usize) -> Result<u32, RenderError> {
             self.created += 1;
             Ok(self.id())
         }
@@ -1796,10 +1817,12 @@ mod tests {
             material: None,
             material_slots: Vec::new(),
             animated: false,
+            skin: None,
         })];
         LoadedPrefab {
             token: load,
             cpu: PrefabCpu {
+                animation: Default::default(),
                 ui: Default::default(),
                 template: Arc::new(template),
                 sound_events: Default::default(),

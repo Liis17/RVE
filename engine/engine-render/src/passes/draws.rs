@@ -78,6 +78,9 @@ pub(crate) fn record_draws(
         let index = sorted
             .as_ref()
             .map_or(position, |indices| indices[position]);
+        if scene.shadow_only.is_some_and(|mask| mask.contains(index)) {
+            return None;
+        }
         let draw = &scene.draws[index];
         let material = material_for_draw(scene.materials, draw)?;
         // Индексы проверены validate_draws до начала кадра.

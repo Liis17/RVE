@@ -173,6 +173,53 @@ impl PartialEq for InputAction {
 impl Eq for InputAction {}
 
 impl InputSettings {
+    /// Adds missing player actions to the default context, creating "game" for empty settings.
+    /// Existing bindings (including empty slots) win. Conflicts leave the settings unchanged.
+    pub fn ensure_player_defaults(&mut self) -> Result<(), String> {
+        self.validate()?;
+        let mut settings = self.clone();
+        let context = settings
+            .default_context
+            .get_or_insert_with(|| "game".to_owned());
+        let actions = settings.contexts.entry(context.clone()).or_default();
+        let button = |names: &[&str]| InputAction::Button {
+            inputs: names.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        let vector = |analog: &str, movement: bool| {
+            let keys = |key: &str| movement.then(|| key.to_owned()).into_iter().collect();
+            InputAction::Vector2 {
+                up: keys("W"),
+                down: keys("S"),
+                left: keys("A"),
+                right: keys("D"),
+                analog: Some(analog.to_owned()),
+                scale: 1.0,
+            }
+        };
+        for (name, default) in [
+            ("PlayerMove", vector("Gamepad.LeftStick", true)),
+            ("PlayerLookMouse", vector("MouseDelta", false)),
+            ("PlayerLookStick", vector("Gamepad.RightStick", false)),
+            ("PlayerRun", button(&["ShiftLeft", "Gamepad.LeftStick"])),
+            (
+                "PlayerCrouch",
+                button(&["ControlLeft", "C", "Gamepad.East"]),
+            ),
+            ("PlayerJump", button(&["Space", "Gamepad.South"])),
+            ("PlayerView", button(&["V", "Gamepad.North"])),
+            ("PlayerReleaseCursor", button(&["Escape"])),
+            ("PlayerCaptureCursor", button(&["Mouse.Left"])),
+        ] {
+            let kind = default.kind();
+            if actions.entry(name.to_owned()).or_insert(default).kind() != kind {
+                return Err(format!("input action {name:?} должен иметь kind {kind:?}"));
+            }
+        }
+        settings.validate()?;
+        *self = settings;
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.gamepad.validate()?;
         if self.contexts.len() > MAX_CONTEXTS {
@@ -677,6 +724,35 @@ mod tests {
                 .unwrap_err()
                 .contains("имя действия")
         );
+    }
+
+    #[test]
+    fn player_defaults_are_opt_in_atomic_and_preserve_custom_bindings() {
+        let mut settings = InputSettings::default();
+        settings.ensure_player_defaults().unwrap();
+        assert_eq!(settings.default_context.as_deref(), Some("game"));
+        let mut actions = settings.contexts.remove("game").unwrap();
+        actions.remove("PlayerJump");
+        let unbound = InputAction::Button { inputs: vec![] };
+        actions.insert("PlayerRun".into(), unbound.clone());
+        settings.default_context = Some("play".into());
+        settings.contexts.insert("play".into(), actions);
+        settings.ensure_player_defaults().unwrap();
+        assert_eq!(settings.contexts.len(), 1);
+        assert_eq!(settings.contexts["play"]["PlayerRun"], unbound);
+        assert!(settings.contexts["play"].contains_key("PlayerJump"));
+        let expected = settings.clone();
+        settings.ensure_player_defaults().unwrap();
+        assert_eq!(settings, expected);
+
+        settings
+            .contexts
+            .get_mut("play")
+            .unwrap()
+            .insert("PlayerMove".into(), unbound);
+        let before = settings.clone();
+        assert!(settings.ensure_player_defaults().is_err());
+        assert_eq!(settings, before);
     }
 
     #[test]

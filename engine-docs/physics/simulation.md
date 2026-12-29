@@ -84,7 +84,7 @@ Use `[objects.joint]` to tie the body to another object or to the world. See [Jo
 
 ### Character controller
 
-Use `[objects.character_controller]` alone on the character. A separate collider or body on that object fails validation.
+Use `[objects.character_controller]` on a root. A separate collider or rigid body on that object fails validation. Add a [native player or NPC controller](../scenes/characters.md) for built-in movement. Its `locomotion` settings control gravity and jumping.
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|

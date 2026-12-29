@@ -310,6 +310,11 @@ impl NavMap {
         })
     }
 
+    /// Параметры запекания сетки текущей сцены.
+    pub fn config(&self) -> NavConfig {
+        self.shared.config
+    }
+
     /// Плитки читаются по мере запросов.
     pub fn is_streaming(&self) -> bool {
         self.worker.is_some()
@@ -318,13 +323,22 @@ impl NavMap {
     /// Ищет путь, не ожидая чтения. Пока ответа нет, возвращает
     /// [`NavQueryError::Unavailable`]; повторный вызов с теми же точками забирает ответ.
     pub fn find_path(&self, from: DVec3, to: DVec3) -> Answer {
+        match self.poll_path(from, to) {
+            Poll::Ready(answer) => answer,
+            Poll::Pending => Err(NavQueryError::Unavailable),
+        }
+    }
+
+    /// Пока поиск идёт, возвращает [`Poll::Pending`]. Повторите вызов с теми же точками.
+    /// В готовом ответе [`NavQueryError::Unavailable`] означает окончательный отказ.
+    pub fn poll_path(&self, from: DVec3, to: DVec3) -> Poll<Answer> {
         let Some(worker) = &self.worker else {
             let mut search = self.search(from, to);
             let mut context = Context::from_waker(Waker::noop());
             loop {
                 // Плитки в памяти: поиск прерывается только ради других запросов.
                 if let Poll::Ready(answer) = search.as_mut().poll(&mut context) {
-                    return answer.map_err(Into::into);
+                    return Poll::Ready(answer.map_err(Into::into));
                 }
             }
         };
@@ -337,14 +351,14 @@ impl NavMap {
             let clock = state.clock;
             if let Some((answer, used)) = state.results.get_mut(&key) {
                 *used = clock;
-                return answer.clone();
+                return Poll::Ready(answer.clone());
             }
             if let Some(request) = state.requests.get_mut(&key) {
                 *request = (true, clock);
-                return Err(NavQueryError::Unavailable);
+                return Poll::Pending;
             }
             if state.stopped {
-                return Err(NavQueryError::Unavailable);
+                return Poll::Ready(Err(NavQueryError::Unavailable));
             }
             // Запись появляется до поиска: тот же запрос с другого потока его не повторит.
             state.requests.insert(key, (false, clock));
@@ -356,7 +370,7 @@ impl NavMap {
             if let Poll::Ready(answer) = search.as_mut().poll(&mut Context::from_waker(&waker)) {
                 let answer = answer.map_err(NavQueryError::from);
                 self.shared.lock().finish(key, answer.clone());
-                return answer;
+                return Poll::Ready(answer);
             }
             if !flag.woken.swap(false, Ordering::Relaxed) {
                 break;
@@ -369,7 +383,7 @@ impl NavMap {
         });
         drop(dropped);
         worker.thread().unpark();
-        Err(NavQueryError::Unavailable)
+        Poll::Pending
     }
 
     pub fn stats(&self) -> NavMapStats {

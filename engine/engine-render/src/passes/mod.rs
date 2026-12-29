@@ -228,6 +228,7 @@ pub(crate) enum DrawPass {
 }
 
 pub(crate) struct ScenePass<'a> {
+    pub(crate) shadow_only: Option<&'a crate::frame::ShadowOnlyDraws>,
     pub(crate) ssr: Option<ssr::View<'a>>,
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) mask_pipeline: vk::Pipeline,

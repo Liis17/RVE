@@ -63,6 +63,54 @@ pub(crate) struct ObjectModel {
     pub material_slots: Vec<Option<String>>,
     /// Объект имеет `animator`: его модель получает скиннинг, если у модели есть скелет.
     pub animated: bool,
+    pub skin: Option<Arc<SkinPlan>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SkinPlan {
+    pub joints: usize,
+    pub levels: Vec<SkinPartPlan>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SkinPartPlan {
+    pub parts: engine_scene_render::character::ModelParts,
+    pub remap: Option<Arc<PaletteRemap>>,
+}
+
+fn skin_plan(
+    models: &HashMap<String, Model>,
+    levels: &[(String, Option<String>)],
+) -> Option<Arc<SkinPlan>> {
+    let base = &levels.first()?.0;
+    let skeleton = models[base].skeleton.as_ref()?;
+    let mut plans = Vec::with_capacity(levels.len());
+    for (index, (path, _)) in levels.iter().enumerate() {
+        let model = &models[path];
+        let remap = if index == 0 {
+            None
+        } else if let Some(remap) = model
+            .skeleton
+            .as_ref()
+            .and_then(|lod| PaletteRemap::new(skeleton, lod))
+        {
+            Some(Arc::new(remap))
+        } else {
+            log::warn!(
+                "[animation] {path}: кости уровня LOD {index} не найдены в {base}; уровень рисуется без скиннинга"
+            );
+            plans.push(SkinPartPlan::default());
+            continue;
+        };
+        plans.push(SkinPartPlan {
+            parts: engine_scene_render::character::ModelParts::new(model),
+            remap,
+        });
+    }
+    Some(Arc::new(SkinPlan {
+        joints: skeleton.joints.len(),
+        levels: plans,
+    }))
 }
 
 pub(crate) struct PreparedRenderAssets {
@@ -102,7 +150,58 @@ pub(crate) struct PreparedRenderAssets {
     pub normal_chains: NormalChains,
 }
 
+/// Данные аниматоров без вершин и текстур, в том числе на сервере.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AnimationAssets {
+    pub models: HashMap<String, Arc<Model>>,
+    pub clips: HashMap<String, Arc<Vec<ModelAnimation>>>,
+}
+
+impl AnimationAssets {
+    pub fn prepare<'a>(
+        objects: impl Iterator<Item = &'a ObjectModel>,
+        models: &HashMap<String, Model>,
+        clips: HashMap<String, Arc<Vec<ModelAnimation>>>,
+    ) -> Self {
+        let mut result = Self {
+            models: HashMap::new(),
+            clips,
+        };
+        for object in objects.filter(|object| object.animated) {
+            let Some((path, _)) = object.levels.first() else {
+                continue;
+            };
+            result.models.entry(path.clone()).or_insert_with(|| {
+                let model = &models[path];
+                Arc::new(Model {
+                    skeleton: model.skeleton.clone(),
+                    animations: model.animations.clone(),
+                    ..empty_model()
+                })
+            });
+        }
+        result
+    }
+}
+
 impl PreparedRenderAssets {
+    pub(crate) fn cpu_table(&self) -> GpuSceneTable {
+        let animation = AnimationAssets::prepare(
+            self.objects
+                .iter()
+                .map(|(_, object)| object)
+                .chain(self.prefabs.values().flatten().flatten()),
+            &self.models,
+            self.clips.clone(),
+        );
+        GpuSceneTable {
+            full_terrains: self.full_terrains(),
+            animation_models: animation.models,
+            animation_clips: animation.clips,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn full_terrains(&self) -> HashMap<String, engine_script::TerrainSnapshot> {
         self.terrains
             .iter()
@@ -882,7 +981,6 @@ fn prepare_scene_with_loaders_interruptible(
     let mut prefab_particles = BTreeMap::new();
     let mut prefab_ribbons = BTreeMap::new();
     for (path, template) in &prefabs.templates {
-        warn_unsupported_prefab_animators(path, template);
         let mut levels = Vec::with_capacity(template.objects().len());
         let mut emitters = Vec::with_capacity(template.objects().len());
         for object in template.objects() {
@@ -891,7 +989,7 @@ fn prepare_scene_with_loaders_interruptible(
                 environment: object.environment.as_ref(),
                 mesh_renderer: object.mesh_renderer.as_ref(),
                 lod_group: object.lod_group.as_ref(),
-                animator: None,
+                animator: object.animator.as_ref(),
                 lite_scripts: &object.lite_scripts,
             };
             levels.push(set.add_object_interruptible(
@@ -1743,6 +1841,9 @@ impl RenderAssetSet {
             .flatten()
             .map(|(min, max)| LodSphere::from_bounds(min, max));
             model_object = Some(ObjectModel {
+                skin: parts
+                    .animator
+                    .and_then(|_| skin_plan(&self.models, &levels)),
                 lod_thresholds,
                 leaf_collision_levels: levels
                     .iter()
@@ -2629,6 +2730,7 @@ pub(crate) fn load_prefab_template(
 
 /// CPU-ресурсы шаблона тяжёлого префаба: то же, что для объектов сцены.
 pub(crate) struct PreparedTemplate {
+    pub clips: HashMap<String, Arc<Vec<ModelAnimation>>>,
     pub models: HashMap<String, Model>,
     pub textures: HashMap<String, TextureData>,
     pub material_assets: HashMap<String, Result<MaterialAsset, String>>,
@@ -2644,20 +2746,6 @@ pub(crate) struct PreparedTemplate {
     pub normal_chains: NormalChains,
 }
 
-/// Заспавненные объекты пока не получают анимацию: аниматор шаблона не готовится, и предупреждение
-/// выводится один раз на шаблон при его подготовке.
-fn warn_unsupported_prefab_animators(path: &str, template: &PrefabTemplate) {
-    if template
-        .objects()
-        .iter()
-        .any(|object| object.animator.is_some())
-    {
-        log::warn!(
-            "[animation] {path}: аниматор объектов префаба не поддерживается при спавне; объекты рисуются без анимации"
-        );
-    }
-}
-
 /// Готовит модели, текстуры и Lua-исходники шаблона. `stop` проверяется перед каждым объектом,
 /// моделью и исходником: прерванная подготовка возвращает ошибку, а не частичный результат.
 pub(crate) fn prepare_template(
@@ -2669,7 +2757,6 @@ pub(crate) fn prepare_template(
     stop: &dyn Fn() -> bool,
 ) -> Result<PreparedTemplate, String> {
     const STOPPED: &str = "подготовка префаба прервана";
-    warn_unsupported_prefab_animators(label, template);
     let mut set = RenderAssetSet {
         graphical: build_normal_chains,
         ..Default::default()
@@ -2690,7 +2777,7 @@ pub(crate) fn prepare_template(
             environment: object.environment.as_ref(),
             mesh_renderer: object.mesh_renderer.as_ref(),
             lod_group: object.lod_group.as_ref(),
-            animator: None,
+            animator: object.animator.as_ref(),
             lite_scripts: &object.lite_scripts,
         };
         levels.push(
@@ -2753,7 +2840,7 @@ pub(crate) fn prepare_template(
         material_assets,
         shader_assets,
         environments: _,
-        clips: _,
+        clips,
         lite_paths,
         material_paths: _,
         normal_scene_paths: _,
@@ -2771,6 +2858,7 @@ pub(crate) fn prepare_template(
         template.assets().iter().map(|asset| &asset.path),
     )?;
     Ok(PreparedTemplate {
+        clips,
         models,
         textures,
         material_assets,
@@ -3162,7 +3250,6 @@ pub(crate) fn upload_scene(
     let mut scene_texture_dependencies = HashSet::new();
     let material_assets = MaterialAssetView::from_scene(assets);
     // Модели уровней объектов с `animator` загружаются со скином; мосту нужны только модели уровня 0.
-    let animated = animated_model_paths(assets);
     let skinned_paths = skinned_model_paths(assets);
 
     let result = (|| -> Result<GpuSceneTable, RenderError> {
@@ -3190,9 +3277,7 @@ pub(crate) fn upload_scene(
         }
 
         let mut table = GpuSceneTable {
-            full_terrains: assets.full_terrains(),
             environments: assets.environments.clone(),
-            animation_clips: assets.clips.clone(),
             ui_scene_owners: HashSet::from([0]),
             material_sources: assets
                 .objects
@@ -3204,7 +3289,7 @@ pub(crate) fn upload_scene(
                 .iter()
                 .map(|(path, models)| (path.clone(), models.clone()))
                 .collect(),
-            ..GpuSceneTable::default()
+            ..assets.cpu_table()
         };
         table.terrains = upload_terrain_resources(
             renderer,
@@ -3243,21 +3328,6 @@ pub(crate) fn upload_scene(
         created
             .color_luts
             .extend(table.color_luts.values().copied());
-        for path in &animated {
-            // Мосту нужны скелет и клипы; вершины остаются только в GPU-таблице.
-            if let Some(model) = assets.models.get(*path) {
-                table.animation_models.insert(
-                    (*path).to_owned(),
-                    Arc::new(Model {
-                        lods: Vec::new(),
-                        meshes: Vec::new(),
-                        textures: Vec::new(),
-                        skeleton: model.skeleton.clone(),
-                        animations: model.animations.clone(),
-                    }),
-                );
-            }
-        }
         for (handle, object) in &assets.objects {
             let levels = upload_object_levels(
                 renderer,
@@ -3270,49 +3340,26 @@ pub(crate) fn upload_scene(
                 Some(&mut material_dependencies),
                 object,
             )?;
-            if object.animated
-                && let Some((model_path, _)) = object.levels.first()
-                && let Some(skeleton) = assets
-                    .models
-                    .get(model_path)
-                    .and_then(|model| model.skeleton.as_ref())
-            {
-                // Экземпляр skinning на каждую часть каждого уровня: выходные вершины живут
-                // отдельно. Уровень, скелет которого не переводится из палитры уровня 0,
-                // рисуется в bind pose.
+            if let Some(plan) = &object.skin {
                 let mut skins = Vec::with_capacity(levels.len());
-                for (level, ((level_path, _), meshes)) in
-                    object.levels.iter().zip(&levels).enumerate()
-                {
-                    let remap = if level == 0 {
-                        None
-                    } else {
-                        let remap = assets
-                            .models
-                            .get(level_path)
-                            .and_then(|model| model.skeleton.as_ref())
-                            .and_then(|lod| PaletteRemap::new(skeleton, lod));
-                        if remap.is_none() {
-                            log::warn!(
-                                "[animation] {level_path}: кости уровня LOD {level} не найдены в {model_path}; уровень рисуется без скиннинга"
-                            );
-                            skins.push(SkinLevel::default());
-                            continue;
-                        }
-                        remap.map(Arc::new)
-                    };
+                for (level, meshes) in plan.levels.iter().zip(&levels) {
                     let mut instances = Vec::with_capacity(meshes.len());
-                    for (mesh_id, _) in meshes {
-                        let instance = renderer.create_skin_instance(*mesh_id)?;
-                        created.skins.insert(instance);
-                        instances.push(instance);
+                    for (&skinned, (mesh_id, _)) in level.parts.skinned.iter().zip(meshes) {
+                        instances.push(if skinned {
+                            let instance = renderer.create_skin_instance(*mesh_id)?;
+                            created.skins.insert(instance);
+                            Some(instance)
+                        } else {
+                            None
+                        });
                     }
-                    skins.push(SkinLevel { instances, remap });
+                    skins.push(SkinLevel {
+                        instances,
+                        remap: level.remap.clone(),
+                    });
                 }
                 table.skin_instances.insert(*handle, skins);
-                table
-                    .joint_counts
-                    .insert(*handle, skeleton.joints.len() as u32);
+                table.joint_counts.insert(*handle, plan.joints as u32);
             }
             table.by_object.insert(*handle, levels);
         }
@@ -3568,20 +3615,9 @@ fn skinned_model_paths(assets: &PreparedRenderAssets) -> HashSet<&str> {
         .objects
         .iter()
         .map(|(_, object)| object)
+        .chain(assets.prefabs.values().flatten().flatten())
         .filter(|object| object.animated)
         .flat_map(|object| object.levels.iter())
-        .map(|(path, _)| path.as_str())
-        .collect()
-}
-
-/// Пути моделей уровня 0 у объектов сцены с `animator`.
-fn animated_model_paths(assets: &PreparedRenderAssets) -> HashSet<&str> {
-    assets
-        .objects
-        .iter()
-        .map(|(_, object)| object)
-        .filter(|object| object.animated)
-        .filter_map(|object| object.levels.first())
         .map(|(path, _)| path.as_str())
         .collect()
 }
@@ -6576,28 +6612,28 @@ distance = 10.0
     }
 
     #[test]
-    fn prefab_animators_are_not_prepared_because_spawned_animators_are_unsupported() {
-        // Регрессия: аниматор шаблона не загружает клипы и не получает скиннинг, поэтому
-        // отсутствующий клип не валит подготовку сцены.
-        let prefab_path = "prefabs/hero.rveprefab";
-        let template = PrefabTemplate::load(
-            &VirtualPath::parse(prefab_path).unwrap(),
-            &mut |_| {
-                Ok(
-                    "[[assets]]\npath = \"/models/hero.fbx\"\n[[assets]]\npath = \"/anims/missing.fbx\"\n[[objects]]\nid = \"hero\"\n[objects.mesh_renderer]\nmodel = \"models/hero.fbx\"\n[objects.animator]\nclips = [\"/anims/missing.fbx\"]\n"
-                        .to_owned(),
-                )
-            },
-        )
-        .unwrap();
+    fn animated_prefabs_load_skeleton_and_external_clip_for_both_loading_paths() {
+        let project = TempProject::new();
+        project.write(
+            "hero.fbx",
+            include_bytes!("../../engine-assets/tests/fixtures/skin_chain_bare.fbx"),
+        );
+        project.write(
+            "bend.fbx",
+            include_bytes!("../../engine-assets/tests/fixtures/bend_clip.fbx"),
+        );
+        let path = "hero.rveprefab";
+        let template = Arc::new(PrefabTemplate::load(&VirtualPath::parse(path).unwrap(), &mut |_| {
+            Ok("[[assets]]\npath = \"/hero.fbx\"\n[[assets]]\npath = \"/bend.fbx\"\n[[objects]]\nid = \"hero\"\n[objects.mesh_renderer]\nmodel = \"/hero.fbx\"\n[objects.animator]\nclips = [\"/bend.fbx\"]\ndefault_motion = \"bend\"\n".to_owned())
+        }).unwrap());
         let prefabs = PreparedPrefabs {
-            templates: BTreeMap::from([(prefab_path.to_owned(), Arc::new(template))]),
+            templates: BTreeMap::from([(path.to_owned(), template.clone())]),
             catalog: PrefabCatalog::default(),
         };
-        let project = TempProject::new();
         let resources = LooseResources::new(project.root());
-        let document = SceneDocument::parse("scene.rvescene", CAMERA_SCENE).unwrap();
-        let world = World::from_document(&document).unwrap();
+        let world =
+            World::from_document(&SceneDocument::parse("scene.rvescene", CAMERA_SCENE).unwrap())
+                .unwrap();
         let prepared = prepare_scene_with_model_loader(
             &resources.system.handle(),
             &resources.assets,
@@ -6606,21 +6642,40 @@ distance = 10.0
             prefabs,
             [0; 32],
             true,
-            |_| {
-                Ok(Model {
-                    lods: Vec::new(),
-                    meshes: Vec::new(),
-                    textures: Vec::new(),
-                    skeleton: None,
-                    animations: Vec::new(),
-                })
-            },
+            |path| resources.assets.load_model(path).map_err(|e| e.to_string()),
         )
         .unwrap();
-
-        assert!(prepared.render_assets.clips.is_empty());
-        let levels = &prepared.render_assets.prefabs[prefab_path];
-        assert!(!levels[0].as_ref().unwrap().animated);
+        let fast = &prepared.render_assets;
+        assert!(fast.prefabs[path][0].as_ref().unwrap().animated);
+        assert!(super::skinned_model_paths(fast).contains("hero.fbx"));
+        assert_eq!(fast.clips["bend.fbx"][0].name, "bend");
+        let cpu = fast.cpu_table();
+        assert!(cpu.animation_models["hero.fbx"].meshes.is_empty());
+        assert!(cpu.skin_instances.is_empty());
+        let mut world = prepared.world;
+        let mut bridge = crate::pipeline::build_animation(&world, &cpu);
+        let handles = world
+            .spawn(vec![world.reserve_object()], &template, Default::default())
+            .unwrap();
+        crate::pipeline::sync_animation(&world, &cpu, &mut bridge);
+        bridge.advance(0.125);
+        assert_eq!(
+            bridge.animator(handles[0]).unwrap().time("bend"),
+            Some(0.125)
+        );
+        assert!(!bridge.palette(handles[0]).unwrap().is_empty());
+        let heavy = super::prepare_template(
+            &resources.system.handle(),
+            &resources.assets,
+            path,
+            &template,
+            false,
+            &|| false,
+        )
+        .unwrap();
+        assert!(heavy.levels[0].as_ref().unwrap().animated);
+        assert!(heavy.models["hero.fbx"].skeleton.is_some());
+        assert_eq!(heavy.clips["bend.fbx"][0].name, "bend");
     }
     /// Хэш сцены [`TERRAIN_NETWORK_SCENE`] с рельефом [`network_terrain`]. То же значение закреплено
     /// в `editor/src/play.rs`: Play редактора, игрок и сервер обязаны считать одинаково.

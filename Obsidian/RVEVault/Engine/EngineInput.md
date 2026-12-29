@@ -48,6 +48,6 @@
 
 - [[Engine/EngineRuntime]] — опрос и доставка на scene-потоке.
 - [[Engine/RveEditor]] — опрос в `PlaySession`, общий бэкенд редактора, вибрация Play и окно Pad Presets.
-- [[Engine/EngineScript]] — `ScriptInput::set_pad`, действия, Lua-API и очередь вибрации.
+- [[Engine/EngineScript]] — `ScriptInput::set_pad`, действия, Lua-API и очередь вибрации. `PlayerInput` читает стики и кнопки из действий активного контекста после подавления удерживаемого ввода.
 - [[Engine/RveSdk]] — гостевой API, коды ABI v11 и управление падами ABI v33.
 - [[Engine/EngineProject]] — секция `[input.gamepad]` и имена источников.

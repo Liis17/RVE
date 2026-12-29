@@ -6,9 +6,11 @@ pub(super) fn update_scripts_and_animation(
     scripts: &mut ScriptHost,
     world: &mut World,
     animation: &mut AnimationBridge,
+    gpu_scene: &GpuSceneTable,
     frame_time: ScriptFrameTime,
 ) {
     scripts.update_frame_with_animation(world, frame_time, |scripts, world| {
+        sync_animation(world, gpu_scene, animation);
         animation.apply(scripts.drain_animation_requests());
         let events = animation.advance(frame_time.dt);
         let mut finished = Vec::new();
@@ -348,6 +350,7 @@ pub(crate) fn scripts_thread(
     animation.apply(scripts.drain_animation_requests());
     let mut spawned_roots = apply_world_changes(
         &mut world,
+        &mut animation,
         &mut scripts,
         physics_sync.as_mut(),
         &mut spawn_physics,
@@ -548,6 +551,7 @@ pub(crate) fn scripts_thread(
             }
             spawned_roots.extend(apply_world_changes(
                 &mut world,
+                &mut animation,
                 &mut scripts,
                 physics_sync.as_mut(),
                 &mut spawn_physics,
@@ -621,7 +625,13 @@ pub(crate) fn scripts_thread(
         scripts.set_input(input_frame);
         platform.before_update(&mut scripts);
         let update_started = Instant::now();
-        update_scripts_and_animation(&mut scripts, &mut world, &mut animation, frame_time);
+        update_scripts_and_animation(
+            &mut scripts,
+            &mut world,
+            &mut animation,
+            &gpu_scene,
+            frame_time,
+        );
         platform.after_update(&mut scripts);
         if scripts.take_quit_request() {
             break;
@@ -651,10 +661,7 @@ pub(crate) fn scripts_thread(
                 }
                 Ok(Some(upload)) => scene_switch.accept(SceneUploadReply {
                     generation: upload.generation,
-                    result: Ok(Box::new(GpuSceneTable {
-                        full_terrains: upload.assets.full_terrains(),
-                        ..Default::default()
-                    })),
+                    result: Ok(Box::new(upload.assets.cpu_table())),
                 }),
                 // Устаревшее поколение уже заменено более новым запросом; его результат отброшен.
                 Ok(None) => {}
@@ -702,6 +709,7 @@ pub(crate) fn scripts_thread(
         print_script_events(scripts.drain_events());
         spawned_roots.extend(apply_world_changes(
             &mut world,
+            &mut animation,
             &mut scripts,
             physics_sync.as_mut(),
             &mut spawn_physics,
