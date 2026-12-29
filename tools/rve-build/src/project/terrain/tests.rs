@@ -71,7 +71,10 @@ fn direct_archives_read_only_graph_and_server_only_have_their_own_staging_contra
     let direct = prepare_project(root).unwrap();
     assert_format(&direct, Some(REGION));
     let temp = direct.files[&vp(REGION)].parent().unwrap().to_path_buf();
-    assert_eq!(temp.parent(), Some(root));
+    assert_eq!(
+        fs::canonicalize(temp.parent().unwrap()).unwrap(),
+        fs::canonicalize(root).unwrap()
+    );
     let out = root.join("out");
     build_project_archives(&direct, &out, BuildCompression::default(), None).unwrap();
     let archive = Archive::open_file(out.join("scene-main.rvepak")).unwrap();

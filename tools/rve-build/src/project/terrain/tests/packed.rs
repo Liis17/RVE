@@ -296,8 +296,7 @@ impl NavReader for Route {
     }
 }
 
-#[test]
-fn compressed_navigation_route_reads_ranges_from_a_real_release_archive() {
+fn route_project() -> TempDir {
     let dir = project();
     let root = dir.path();
     let mut d = desc(4);
@@ -308,6 +307,71 @@ fn compressed_navigation_route_reads_ranges_from_a_real_release_archive() {
         MAIN,
         format!("[navigation]\ncell_size=1.0\n{}", scene(1)),
     );
+    dir
+}
+
+#[test]
+#[ignore = "measure preparation and packing with empty and populated project caches"]
+fn repeated_navigation_build_with_project_caches() {
+    let dir = route_project();
+    let root = dir.path();
+    let sidecar = root.join("Assets").join(NAV);
+    assert!(!root.join(".rve").exists() && !sidecar.exists());
+    let run = |label: &str| {
+        let start = Instant::now();
+        let build = prepare_project_for_build(root).unwrap();
+        let prepared = start.elapsed();
+
+        let out = root.join(label);
+        let mut cache = crate::archives::open_pak_cache(&build.project_dir).unwrap();
+        let start = Instant::now();
+        build_project_archives(&build, &out, BuildCompression::default(), Some(&mut cache))
+            .unwrap();
+        let packed = start.elapsed();
+
+        let stats = cache.stats();
+        let source = fs::canonicalize(&build.files[&vp(NAV)]).unwrap();
+        let archive = Archive::open_file(out.join("scene-main.rvepak")).unwrap();
+        let bytes = archive.read_all(&vp(NAV)).unwrap();
+        assert!(bytes == fs::read(&source).unwrap());
+        eprintln!(
+            "{label}: prepare={prepared:?} pack={packed:?} nav_bytes={} {stats:?}",
+            bytes.len()
+        );
+        (source, bytes, stats)
+    };
+    let (cached, baked, cold) = run("cold");
+    let nav_cache = crate::navigation::navigation_cache_dir(root);
+    assert!(cached.starts_with(fs::canonicalize(nav_cache).unwrap()));
+    assert!(cold.misses > 0);
+    assert_eq!(cold.write_failures, 0);
+
+    // A fresh bake could have identical bytes. Mark the cache entry to detect replacement.
+    let marker = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&cached)
+        .unwrap()
+        .set_modified(marker)
+        .unwrap();
+    let (reused, bytes, warm) = run("warm");
+    assert_eq!(reused, cached);
+    assert_eq!(fs::metadata(&cached).unwrap().modified().unwrap(), marker);
+    assert!(bytes == baked);
+    assert_eq!(warm.misses, 0);
+    assert_eq!(warm.hits, cold.hits + cold.misses);
+
+    put(root, NAV, &baked);
+    let (selected, bytes, stats) = run("sidecar");
+    assert_eq!(selected, fs::canonicalize(sidecar).unwrap());
+    assert!(bytes == baked);
+    assert_eq!(stats, warm);
+}
+
+#[test]
+fn compressed_navigation_route_reads_ranges_from_a_real_release_archive() {
+    let dir = route_project();
+    let root = dir.path();
     let build = prepare_project_for_build(root).unwrap();
     let out = root.join("game");
     build_project_archives(&build, &out, BuildCompression::default(), None).unwrap();
