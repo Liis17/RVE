@@ -530,3 +530,6 @@ fn hundred_kilometer_road_ten_thousand_kilometers_east() {
 fn hundred_kilometer_road_ten_thousand_kilometers_west() {
     long_route(-9765, false);
 }
+
+#[path = "long_route/terrain_windows.rs"]
+mod terrain_windows;

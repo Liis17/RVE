@@ -675,3 +675,5 @@ fn failed_region_cleans_only_its_own_staging_directory() {
         .collect();
     assert_eq!(remaining, [other]);
 }
+
+mod packed;
