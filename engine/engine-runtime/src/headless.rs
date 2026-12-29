@@ -58,10 +58,10 @@ pub(crate) fn run_resource_responder(
                 }
             }
             Ok(RenderResourceRequest::Scene(upload)) => {
-                // Без GPU загрузка сцены не создаёт ресурсов: ответ пустой.
+                // Скелеты, внешние клипы и рельеф доступны без GPU.
                 let reply = ScriptControl::Scene(Box::new(SceneUploadReply {
                     generation: upload.generation,
-                    result: Ok(Box::default()),
+                    result: Ok(Box::new(upload.assets.cpu_table())),
                 }));
                 if script_tx.send(reply).is_err() {
                     break;
@@ -69,6 +69,7 @@ pub(crate) fn run_resource_responder(
             }
             Ok(
                 RenderResourceRequest::Particle(_)
+                | RenderResourceRequest::ReleaseSkins { .. }
                 | RenderResourceRequest::Release { .. }
                 | RenderResourceRequest::ReleaseMaterials { .. }
                 | RenderResourceRequest::ReleaseScene { .. },
@@ -134,6 +135,7 @@ mod tests {
                 load_id: 7,
             },
             cpu: PrefabCpu {
+                animation: Default::default(),
                 ui: Default::default(),
                 template: Arc::new(template),
                 sound_events: Default::default(),

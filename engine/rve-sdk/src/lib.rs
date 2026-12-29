@@ -4,6 +4,7 @@
 //! `panic = "abort"` still terminates the process on panic because aborting panics cannot unwind.
 
 pub mod abi;
+mod characters;
 mod components;
 mod joint;
 mod math;
@@ -48,6 +49,7 @@ use abi::{
     RVE_UI_VALUE_INDEX, RVE_UI_VALUE_INTEGER, RVE_UI_VALUE_NONE, RVE_UI_VALUE_NUMBER,
     RVE_UI_VALUE_TEXT, RveUiRect, RveUiValue,
 };
+pub use characters::*;
 pub use components::{ComponentError, FogQuality, LightKind, MAX_LOD_READ};
 pub use joint::{HingeMotor, Joint, JointBreak, JointKind};
 pub use math::{Quat, Vec3};
@@ -2401,14 +2403,31 @@ impl<'a> Context<'a> {
         slot: &str,
         inputs: &[PhysicalInput],
     ) -> bool {
-        let Some(callback) = self.host.rebind_action else {
-            return false;
-        };
         let names: Vec<_> = inputs.iter().map(|input| input.name()).collect();
         let abi_names: Vec<_> = names
             .iter()
             .map(|name| RveStr::from_str_ref(name))
             .collect();
+        self.rebind_names(context, action, slot, &abi_names)
+    }
+
+    /// Replaces an axis or vector's analog source. Pass None to clear it.
+    /// Returns false for an invalid source, action, or a host without analog rebinding.
+    pub fn rebind_analog(&mut self, context: &str, action: &str, source: Option<&str>) -> bool {
+        let name = source.map(RveStr::from_str_ref);
+        self.rebind_names(context, action, "analog", name.as_slice())
+    }
+
+    fn rebind_names(
+        &mut self,
+        context: &str,
+        action: &str,
+        slot: &str,
+        abi_names: &[RveStr],
+    ) -> bool {
+        let Some(callback) = self.host.rebind_action else {
+            return false;
+        };
         // SAFETY: all strings and the array remain alive for the callback.
         unsafe {
             callback(

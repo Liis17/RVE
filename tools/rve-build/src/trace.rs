@@ -6,7 +6,7 @@ use engine_files::VirtualPath;
 use engine_scene::audio::AudioSourceComponent;
 use engine_scene::audio_zone::AudioZoneComponent;
 use engine_scene::{AcousticShapeComponent, SceneDocument, SceneObject};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Вид ссылки от документа или ресурса к другому файлу.
@@ -83,6 +83,16 @@ pub(crate) struct BuildTrace {
 }
 
 impl BuildTrace {
+    pub(crate) fn remove_unused(&mut self, owner: &Owner, unused: &BTreeSet<VirtualPath>) {
+        if !unused.is_empty()
+            && let Some(nodes) = self.edges.get_mut(owner)
+        {
+            for edges in nodes.values_mut() {
+                edges.retain(|edge| !unused.contains(&edge.to));
+            }
+        }
+    }
+
     pub(crate) fn add_root(&mut self, owner: Owner, path: VirtualPath) {
         self.roots.push((owner, path));
     }

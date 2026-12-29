@@ -62,7 +62,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","player_controller","npc_controller","vision","hearing","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -82,7 +82,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","environment","collider","rigid_body","character_controller","player_controller","npc_controller","vision","hearing","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -324,6 +324,16 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
             patch.clone()
         }
     };
+    if matches!(
+        kind,
+        ComponentKind::PlayerController | ComponentKind::NpcController
+    ) && scene_mut(state)?
+        .object(id)
+        .and_then(|object| Component::read(object, kind))
+        .is_none()
+    {
+        return Err("Create the controller in Hierarchy before editing its settings".into());
+    }
     let mut component = component_from_value(kind, value)?;
     if let Component::Transform(transform) = &mut component
         && has_position(Some(patch))
@@ -482,6 +492,10 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         })?,
         _ => scene.edit_object(id, None, |object| {
             match kind {
+                ComponentKind::PlayerController => object.player_controller = None,
+                ComponentKind::NpcController => object.npc_controller = None,
+                ComponentKind::Vision => object.vision = None,
+                ComponentKind::Hearing => object.hearing = None,
                 ComponentKind::DirectionalLight => object.directional_light = None,
                 ComponentKind::Decal => object.decal = None,
                 ComponentKind::ReflectionProbe => object.reflection_probe = None,
@@ -662,6 +676,15 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::CharacterController => {
             parse!(CharacterControllerComponent, CharacterController)
         }
+        ComponentKind::PlayerController => parse!(
+            Box<engine_scene::PlayerControllerComponent>,
+            PlayerController
+        ),
+        ComponentKind::NpcController => {
+            parse!(Box<engine_scene::NpcControllerComponent>, NpcController)
+        }
+        ComponentKind::Vision => parse!(engine_scene::VisionComponent, Vision),
+        ComponentKind::Hearing => parse!(engine_scene::HearingComponent, Hearing),
         ComponentKind::Joint => parse!(JointComponent, Joint),
         ComponentKind::AudioSource => parse!(AudioSourceComponent, AudioSource),
         ComponentKind::AudioZone => parse!(AudioZoneComponent, AudioZone),
@@ -808,6 +831,69 @@ mod tests {
                 .unwrap()
                 .terrain_stroke_active()
         );
+    }
+
+    #[test]
+    fn character_settings_and_independent_sensors_round_trip_through_mcp() {
+        use crate::scene_edit::{CharacterRole, NewObject};
+        let mut fixture = TempProject::new();
+        let state = &mut fixture.state;
+        let get = |state: &mut EditorState, id: &str, kind: &str| {
+            crate::mcp::read::call(
+                "get_component",
+                &json!({"id":id,"kind":kind}),
+                state,
+                engine_mcp::Permissions::default(),
+            )
+            .unwrap()["value"]
+                .clone()
+        };
+        for (role, kind) in [
+            (CharacterRole::Player, "player_controller"),
+            (CharacterRole::Npc, "npc_controller"),
+        ] {
+            state.create_object(&NewObject::Character(role), None);
+            let id = state
+                .scene
+                .as_ref()
+                .unwrap()
+                .selection()
+                .unwrap()
+                .to_owned();
+            let before = get(state, &id, kind);
+            call(
+                "set_component",
+                &json!({"id":id,"kind":kind,"value":{"locomotion":{"run_speed":7.0}}}),
+                state,
+            )
+            .unwrap();
+            let after = get(state, &id, kind);
+            assert_eq!(after["profile"], before["profile"]);
+            assert_eq!(after["locomotion"]["run_speed"], 7.0);
+            call("undo", &json!({}), state).unwrap();
+            assert_eq!(get(state, &id, kind), before);
+        }
+        for kind in ["vision", "hearing"] {
+            let args = json!({"id":"camera","kind":kind});
+            call(
+                "set_component",
+                &json!({"id":"camera","kind":kind,"value":{"range":8.0}}),
+                state,
+            )
+            .unwrap();
+            assert!(
+                call(
+                    "set_component",
+                    &json!({"id":"camera","kind":kind,"value":{"interval":0.0}}),
+                    state
+                )
+                .is_err()
+            );
+            assert_eq!(get(state, "camera", kind)["range"], 8.0);
+            call("remove_component", &args, state).unwrap();
+            call("undo", &json!({}), state).unwrap();
+            assert_eq!(get(state, "camera", kind)["range"], 8.0);
+        }
     }
 
     #[test]

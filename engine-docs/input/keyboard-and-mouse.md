@@ -45,6 +45,29 @@ In `project.rveproject`, `[input]` defaults to no contexts. Set `default_context
 
 Slots default to empty arrays of up to 16 unique key names, `Mouse.Left` style names or `Gamepad.South` style names. Prefix gamepad analog sources the same way. `Gamepad2.` selects a specific slot (1–4). Axis and vector actions accept finite `scale` (default 1). Invalid settings reject the project. Unknown actions or incorrect types raise Lua errors and yield false or None in Rust.
 
+### Player actions
+
+The player defaults fill missing actions in the project's default context. An empty map gets a `game` context. Existing actions keep all their settings, including empty slots. An incompatible action kind or a context over the limit rejects the whole addition.
+
+| Action | Keyboard and mouse | Gamepad | Read as |
+|---|---|---|---|
+| `PlayerMove` | W, S, A, D | Left stick | Right and forward, length up to 1 |
+| `PlayerRun` | Left Shift | Left stick click | Hold |
+| `PlayerCrouch` | Left Ctrl or C | East | Toggle on press |
+| `PlayerJump` | Space | South | Press |
+| `PlayerView` | V | North | Toggle on press |
+| `PlayerReleaseCursor` | Escape | — | Press |
+| `PlayerCaptureCursor` | Left mouse button | — | Press |
+| `PlayerLookMouse` | Mouse motion | — | Delta while locked |
+| `PlayerLookStick` | — | Right stick | Turn rate |
+
+The two look vectors allow simultaneous mouse and stick input. Mouse motion already covers one frame. Multiply the stick rate by elapsed seconds once. Stick Y is positive up and mouse Y is positive down. UI capture filters the frame before player actions run.
+
+### User bindings
+
+For an axis or vector, read the `analog` slot with `bindings`. It contains zero or one name from the project settings table. Use Lua `rve.input.rebind("game", "PlayerMove", "analog", {"Gamepad2.LeftStick"})` or Rust `ctx.rebind_analog("game", "PlayerMove", Some("Gamepad2.LeftStick"))`. Pass `{}` or `None` to clear the source. Switching contexts or replacing a binding suppresses held controls until release or stick neutral. Other gamepad slots remain available.
+
+With a user save path, successful callbacks store changed slots separately beside the save. For example, `save.toml` uses `save.toml.input.toml`. The host writes only when bindings change. Untouched slots follow project updates. A failed callback discards its changes. Without a save path changes last for the session. Lua `rve.input.reset_bindings()` and Rust `ctx.reset_bindings()` restore all digital and analog slots to current project defaults. The active context stays unchanged.
 
 Try one example at a time. Place Rust helpers at module scope and call them from `on_update`. Use Lua calls directly in `on_update`. Lua takes strings for names and Rust takes the indicated variants or `&str`. Invalid Lua arguments raise errors. Rust returns neutral physical state, false or None for unavailable reads. Writes return no Lua value and a Rust acceptance boolean.
 
@@ -560,7 +583,7 @@ fn example(ctx: &mut Context<'_>) {
 |---|---|---|---|
 | context | string | required | Configured context |
 | action | string | required | Existing action |
-| slot | string | required | Digital slot for this kind |
+| slot | string | required | Digital slot or `analog` for axis and vector actions |
 
 Return the slot's physical names.
 
@@ -586,8 +609,8 @@ fn example(ctx: &mut Context<'_>) {
 |---|---|---|---|
 | context | string | required | Configured context |
 | action | string | required | Existing action |
-| slot | string | required | Digital slot for this kind |
-| inputs | array | required | 0–16 unique controls |
+| slot | string | required | Digital slot or `analog` for axis and vector actions |
+| inputs | array | required | 0–16 unique digital controls or 0–1 analog source |
 
 Replace the slot next frame.
 

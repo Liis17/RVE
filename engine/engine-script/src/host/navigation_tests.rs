@@ -1,10 +1,12 @@
 use super::*;
+use crate::navigation::{NavFailure, Navigation};
+use crate::npc::{NpcCommand, NpcResult, NpcState, NpcStatus};
 use engine_nav::{
     NavConfig, NavFile, NavGraph, NavHeader, NavMap, NavMapOptions, NavRead, NavReader,
     TileGeometry, TileSource, bake_tiles, triangle_tiles,
 };
-use engine_scene::{SceneDocument, World};
-use glam::{DVec2, DVec3};
+use engine_scene::{SceneDocument, World, WorldPosition};
+use glam::{DVec2, DVec3, Quat, Vec3};
 use rve_sdk::navigation::{NavError, NavPathStatus};
 use rve_sdk::{Context, Params, Script};
 use std::collections::BTreeMap;
@@ -325,6 +327,149 @@ const STREAMED: NavMapOptions = NavMapOptions {
     cache_bytes: 1 << 20,
     preload: false,
 };
+
+fn npc_scene() -> (World, ObjectHandle, ObjectHandle) {
+    let world = world(
+        "nav.lua",
+        r#"
+[[objects]]
+id="guard"
+[objects.transform]
+position=[1.0,0.9,1.0]
+[objects.character_controller]
+[objects.npc_controller]
+[[objects]]
+id="target"
+[objects.transform]
+position=[1.1,0.9,1.0]
+[objects.character_controller]
+"#,
+    );
+    let guard = world.handle("guard").unwrap();
+    let target = world.handle("target").unwrap();
+    (world, guard, target)
+}
+
+#[test]
+fn npc_chase_keeps_precise_positions_and_direction_on_a_far_map() {
+    let (mut world, guard, target) = npc_scene();
+    let offset = DVec3::new(1e7, 0., -1e7);
+    let position =
+        |x, z| WorldPosition::from_meters((offset + DVec3::new(x, 0.9, z)).to_array()).unwrap();
+    world
+        .set_exact_root_pose(guard, position(1.125, 0.875), Quat::IDENTITY)
+        .unwrap();
+    world
+        .set_exact_root_pose(target, position(3.375, 1.375), Quat::IDENTITY)
+        .unwrap();
+    let (_, map) = map_from_file(NavMapOptions::default(), true, corner_file_at(offset));
+    let nav = Navigation::Map(map);
+    let physics = PhysicsScriptState::default();
+    let mut state = NpcState::default();
+    state.replace(NpcCommand::Chase(target)).unwrap();
+    let step = state.tick(&world, &physics, Some(&nav), guard, 0.1);
+    // При округлении обеих позиций до f32 разность по Z стала бы нулём.
+    assert!((step.direction - Vec3::new(2.25, 0., 0.5).normalize_or_zero()).length() < 0.0001);
+    world
+        .set_exact_root_pose(guard, position(3.25, 1.375), Quat::IDENTITY)
+        .unwrap();
+    assert_eq!(
+        state.tick(&world, &physics, Some(&nav), guard, 0.1).event,
+        Some(NpcResult::Arrived)
+    );
+}
+
+#[test]
+fn npc_chase_polls_one_request_while_both_objects_move_and_skips_stale_arrival() {
+    let (mut world, guard, target) = npc_scene();
+    let (gate, map) = streamed_map(STREAMED, false);
+    let nav = Navigation::Map(map.clone());
+    let physics = PhysicsScriptState::default();
+    let mut state = NpcState::default();
+    state.replace(NpcCommand::Chase(target)).unwrap();
+    let tick = |s: &mut NpcState, w: &World| s.tick(w, &physics, Some(&nav), guard, 0.5);
+    for i in 0..5 {
+        let x = i as f32;
+        world
+            .set_root_pose(guard, Vec3::new(1.0 + x * 0.05, 0.9, 1.), Quat::IDENTITY)
+            .unwrap();
+        world
+            .set_root_pose(target, Vec3::new(1.1 + x, 0.9, 1.), Quat::IDENTITY)
+            .unwrap();
+        let step = tick(&mut state, &world);
+        assert_eq!((step.direction, step.event), (Vec3::ZERO, None));
+        assert_eq!(state.status(), NpcStatus::Waiting);
+    }
+    assert_eq!(map.stats().pending, 1);
+    gate.open();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while map.stats().pending > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(tick(&mut state, &world).event, None);
+    assert_eq!(tick(&mut state, &world).direction, Vec3::X);
+}
+
+#[test]
+fn npc_chase_rechecks_reach_after_a_small_move_during_loading() {
+    let (mut world, guard, target) = npc_scene();
+    let (gate, map) = streamed_map(STREAMED, false);
+    let nav = Navigation::Map(map);
+    let physics = PhysicsScriptState::default();
+    let mut state = NpcState::default();
+    state.replace(NpcCommand::Chase(target)).unwrap();
+    let tick = |s: &mut NpcState, w: &World| s.tick(w, &physics, Some(&nav), guard, 0.05);
+    let place = |w: &mut World, x| {
+        w.set_root_pose(target, Vec3::new(x, 0.9, 1.), Quat::IDENTITY)
+            .unwrap();
+    };
+    // Радиус двух капсул с допуском 0,9 м. Смещение меньше порога перепланирования.
+    place(&mut world, 1.88);
+    assert_eq!(tick(&mut state, &world).event, None);
+    assert_eq!(state.status(), NpcStatus::Waiting);
+    place(&mut world, 1.94);
+    gate.open();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let step = tick(&mut state, &world);
+        assert_eq!(step.event, None);
+        assert_ne!(state.status(), NpcStatus::InReach);
+        if step.direction == Vec3::X {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    world
+        .set_root_pose(guard, Vec3::new(1.08, 0.9, 1.), Quat::IDENTITY)
+        .unwrap();
+    assert_eq!(tick(&mut state, &world).event, Some(NpcResult::Arrived));
+    assert_eq!(tick(&mut state, &world).event, None);
+}
+
+#[test]
+fn npc_fails_on_permanent_tile_read_error() {
+    let (world, guard, target) = npc_scene();
+    let mut bytes = corner_file();
+    bytes[NavHeader::SIZE] ^= 1;
+    let (_, map) = map_from_file(STREAMED, true, bytes);
+    let nav = Navigation::Map(map);
+    let physics = PhysicsScriptState::default();
+    let mut state = NpcState::default();
+    state.replace(NpcCommand::Chase(target)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let step = state.tick(&world, &physics, Some(&nav), guard, 0.1);
+        if let Some(event) = step.event {
+            assert_eq!(event, NpcResult::Failed(NavFailure::Unavailable));
+            break;
+        }
+        assert_eq!(state.status(), NpcStatus::Waiting);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 
 fn walk_until(host: &mut ScriptHost, world: &mut World, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);

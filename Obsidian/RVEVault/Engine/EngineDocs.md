@@ -22,7 +22,7 @@ Parent: [[Index]]
 | `build/` | `tools/rve-build`, `tools/rvepak`, `engine-pak`, `engine-runtime` (layout релиза, коды выхода, отчёты о падении), `rve-player`, `rve-server`, `rve-crash-monitor` |
 | `scripting/` (общие концепции и `rust/`) | `rve-sdk`, `engine-script` (`abi_host`, `library`, lifecycle, сохранения и миграции, timeline, actions, `terrain.md` для запросов поверхности) |
 | `scripting/lua/` | `engine-script` (`lite`, `math_lua`, `platform_lua`, `ui_lua`, `net`, `physics`, `nav`, `terrain`) |
-| `scenes/` | `engine-scene`, `engine-assets`, `engine-animation`, `engine-terrain`, `engine-nav`, `engine-nav-scene` (`navigation.md`) |
+| `scenes/` | `engine-scene`, `engine-assets`, `engine-animation`, `engine-locomotion` и `engine-script` (`characters.md`), `engine-terrain`, `engine-nav`, `engine-nav-scene` (`navigation.md`) |
 | `rendering/` | `engine-render` (пользовательские настройки), материалы и шейдеры, `.postprocess`, screen shaders, `.camerasettings` |
 | `physics/` | `engine-physics`, `.rvephysmat` |
 | `audio/` | `engine-audio`, звуковые события, микс-снапшоты, акустика и Steam Audio |

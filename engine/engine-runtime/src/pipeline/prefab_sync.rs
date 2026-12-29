@@ -44,6 +44,7 @@ pub(crate) fn drain_prefab_replies(
                     continue;
                 }
                 let PrefabCpu {
+                    animation,
                     template,
                     sound_events,
                     sources,
@@ -74,6 +75,9 @@ pub(crate) fn drain_prefab_replies(
                 ui_registry.commit(scripts, ui_registration);
                 let geometry_paths = geometry.iter().map(|model| model.path.clone()).collect();
                 spawn_physics.add_heavy_geometry(geometry);
+                gpu_scene
+                    .heavy_animations
+                    .insert(token.path.clone(), animation);
                 gpu_scene.prefabs.insert(token.path.clone(), gpu);
                 gpu_scene.decal_templates.insert(token.path.clone(), decals);
                 gpu_scene
@@ -163,7 +167,21 @@ pub(crate) fn detach_material_sources(gpu_scene: &mut GpuSceneTable, handles: &[
     }
 }
 
-pub(crate) fn detach_object_render_data(gpu_scene: &mut GpuSceneTable, handles: &[ObjectHandle]) {
+pub(crate) fn detach_object_render_data(
+    gpu_scene: &mut GpuSceneTable,
+    handles: &[ObjectHandle],
+) -> Vec<ObjectHandle> {
+    let animated = handles
+        .iter()
+        .copied()
+        .filter(|object| {
+            gpu_scene
+                .material_sources
+                .get(object)
+                .is_some_and(|source| source.skin.is_some())
+                && !gpu_scene.skin_instances.contains_key(object)
+        })
+        .collect();
     detach_objects(&mut gpu_scene.by_object, handles);
     detach_material_sources(gpu_scene, handles);
     for handle in handles {
@@ -171,6 +189,7 @@ pub(crate) fn detach_object_render_data(gpu_scene: &mut GpuSceneTable, handles: 
         gpu_scene.decals.remove(handle);
         gpu_scene.ribbons.remove(handle);
     }
+    animated
 }
 
 pub(crate) fn detach_objects<T>(

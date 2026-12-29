@@ -600,6 +600,42 @@ impl Assets {
         prebuilt::encode(&prepared).map_err(|message| AssetError::Decode { path, message })
     }
 
+    /// Отличает FBX только с анимацией от повреждённой модели при подготовке превью.
+    /// Для положительного результата нужны дорожки с ключами и отсутствие треугольников.
+    pub fn is_animation_only_fbx(
+        &self,
+        asset_path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<bool, AssetError> {
+        let path = self.resolve(asset_path)?;
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("fbx"))
+        {
+            return Ok(false);
+        }
+        check_cancel(cancel, &path)?;
+        let bytes = self.read_model_asset(asset_path, &path)?;
+        if prebuilt::is_prebuilt_model(&bytes) {
+            let model = decode_prebuilt(&bytes, &path)?;
+            return Ok(model.meshes.is_none() && !model.clips.is_empty());
+        }
+        #[cfg(feature = "fbx")]
+        {
+            let scene =
+                load_fbx_scene_cancellable(&bytes, &virtual_asset_path(asset_path), &path, cancel)?;
+            if scene_has_triangles(&scene) {
+                return Ok(false);
+            }
+            check_cancel(cancel, &path)?;
+            let clips = animation::bake_clip_file(&scene, "clip")
+                .map_err(|message| AssetError::Decode { path, message })?;
+            Ok(!clips.is_empty())
+        }
+        #[cfg(not(feature = "fbx"))]
+        Err(unsupported_source(&path, "FBX"))
+    }
+
     /// Загружает клипы файла FBX или glTF; мешей в нём может не быть, например в файле Mixamo
     /// только с анимацией.
     ///
@@ -4291,6 +4327,11 @@ mod tests {
         let source = temp.assets();
         let direct_model = source.load_model("/marker_clip.fbx").unwrap();
         let direct_file_clips = source.load_animations("/marker_clip.fbx").unwrap();
+        assert!(
+            !source
+                .is_animation_only_fbx("/marker_clip.fbx", &Default::default())
+                .unwrap()
+        );
 
         assert!(
             direct_model
@@ -4390,6 +4431,11 @@ mod tests {
             Err(AssetError::Decode { message, .. }) if message.contains("нет треугольников")
         ));
         let clips = assets.load_animations("/bend_clip.fbx").unwrap();
+        assert!(
+            assets
+                .is_animation_only_fbx("/bend_clip.fbx", &Default::default())
+                .unwrap()
+        );
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].name, "bend_clip");
         assert!(!clips[0].tracks.is_empty());

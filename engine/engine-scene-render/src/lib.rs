@@ -15,6 +15,7 @@ use engine_scene::{
 };
 
 pub mod billboard;
+pub mod character;
 #[cfg(feature = "compression")]
 pub mod compression;
 pub mod foliage;

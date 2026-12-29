@@ -588,6 +588,23 @@ character_controller = { radius = 0.4 }
 }
 
 #[test]
+fn active_camera_in_an_instance_is_checked_after_expansion() {
+    let document = scene(&format!(
+        "{CAMERA}[[objects]]\nid = \"second\"\n[objects.camera]\n[[assets]]\npath = \"/eye.rveprefab\"\n[[instances]]\nid = \"eye\"\nprefab = \"/eye.rveprefab\"\n"
+    ));
+    let active = format!("{CAMERA}active = true\n");
+    let expanded = Library::new(&[("eye.rveprefab", &active)])
+        .expand(&document)
+        .unwrap();
+    let world = World::from_document(&expanded.document).unwrap();
+    assert_eq!(world.active_camera(), world.handle("eye").unwrap());
+    let error = Library::new(&[("eye.rveprefab", CAMERA)])
+        .expand(&document)
+        .unwrap_err();
+    assert!(error.message.contains("active = true"), "{error}");
+}
+
+#[test]
 fn camera_only_in_a_prefab_satisfies_the_scene() {
     let prefab = "[[objects]]\nid = \"eye\"\n[objects.camera]\n";
     let library = Library::new(&[("prefabs/eye.rveprefab", prefab)]);

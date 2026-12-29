@@ -963,6 +963,7 @@ struct FakeBackend {
     /// Куда сообщать об освобождении токенов: тест ждёт событие, а не опрашивает состояние.
     released: Option<mpsc::Sender<PrefabToken>>,
     released_materials: Option<mpsc::Sender<Vec<MaterialId>>>,
+    released_skins: Vec<ObjectHandle>,
     /// Куда сообщать о смене debug view: тест ждёт, что цикл уже обработал её.
     #[cfg(feature = "dev-console")]
     debug_views: Option<mpsc::Sender<engine_render::DebugView>>,
@@ -1009,6 +1010,10 @@ impl RenderBackend for FakeBackend {
         if let Some(released) = &self.released {
             let _ = released.send(token.clone());
         }
+    }
+
+    fn release_spawn_skins(&mut self, objects: &[ObjectHandle]) {
+        self.released_skins.extend_from_slice(objects);
     }
 
     fn release_materials(&mut self, materials: &[MaterialId]) {
@@ -1269,6 +1274,8 @@ fn empty_snapshot() -> FrameSnapshot {
         environment: None,
         draws: Vec::<DrawCommand>::new(),
         joint_palettes: Vec::new(),
+        spawned_skins: Vec::new(),
+        shadow_only: None,
         object_motion: HashMap::new(),
     }
 }
@@ -1339,6 +1346,8 @@ fn motion_snapshot(
         local_light_shadows: Vec::new(),
         environment: None,
         joint_palettes: Vec::new(),
+        spawned_skins: Vec::new(),
+        shadow_only: None,
         draws: Vec::new(),
         object_motion: objects
             .iter()
@@ -2694,6 +2703,7 @@ fn material_source() -> ObjectModel {
         material: None,
         material_slots: vec![None, None],
         animated: false,
+        skin: None,
     }
 }
 
@@ -3032,6 +3042,7 @@ fn set_material_path_covers_parts_from_every_lod_level() {
             material: None,
             material_slots: vec![None; 2],
             animated: false,
+            skin: None,
         },
     );
     world
@@ -3522,6 +3533,7 @@ fn headless_reply_to_a_heavy_upload_materializes_the_spawn() {
     let loaded = LoadedPrefab {
         token,
         cpu: PrefabCpu {
+            animation: Default::default(),
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
             sound_events: Default::default(),
@@ -6503,6 +6515,7 @@ fn heavy_ready(token: PrefabToken) -> PrefabReply {
         decals: Vec::new(),
         ribbons: Vec::new(),
         cpu: PrefabCpu {
+            animation: Default::default(),
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
             sound_events: Default::default(),
@@ -6515,6 +6528,7 @@ fn heavy_ready(token: PrefabToken) -> PrefabReply {
 
 /// Скрипты, PrefabLoads и мир без потоков: тест сам передаёт ответы и применяет изменения.
 struct HeavyHarness {
+    animation: AnimationBridge,
     world: World,
     scripts: ScriptHost,
     loads: PrefabLoads,
@@ -6550,6 +6564,7 @@ impl HeavyHarness {
         Self {
             world,
             scripts,
+            animation: AnimationBridge::default(),
             loads: PrefabLoads::new(loader_tx, render_tx),
             gpu: GpuSceneTable::default(),
             spawn_physics: SpawnPhysics::default(),
@@ -6572,6 +6587,7 @@ impl HeavyHarness {
     fn apply(&mut self) {
         apply_world_changes(
             &mut self.world,
+            &mut self.animation,
             &mut self.scripts,
             None,
             &mut self.spawn_physics,
@@ -6606,8 +6622,21 @@ impl HeavyHarness {
     fn update(&mut self) {
         self.frame += 1;
         self.elapsed += 0.016;
-        let time = self.time();
-        self.scripts.update(&mut self.world, 0.016, time);
+        let time = engine_script::ScriptFrameTime::advance(
+            0.016,
+            1.0,
+            self.elapsed - 0.016,
+            self.elapsed - 0.016,
+            self.scripts.fixed_dt(),
+            self.frame,
+        );
+        super::update_scripts_and_animation(
+            &mut self.scripts,
+            &mut self.world,
+            &mut self.animation,
+            &self.gpu,
+            time,
+        );
         self.apply();
     }
 
@@ -6621,6 +6650,104 @@ impl HeavyHarness {
     fn ball_alive(&self) -> bool {
         self.world.object_by_id("ball").is_some()
     }
+}
+
+#[test]
+fn animated_heavy_spawn_uses_per_object_palettes_and_retires_skins_after_the_last_frame() {
+    let mut harness = HeavyHarness::new(
+        r#"
+local S = {}
+function S:on_start()
+  rve.spawn("prefabs/ball.rveprefab", {id="a"})
+  rve.spawn("prefabs/ball.rveprefab", {id="b"})
+end
+function S:on_update(dt)
+  if rve.time.frame == 2 then rve.destroy("a") end
+end
+return S
+"#,
+    );
+    harness.start();
+    let token = harness.next_load();
+    let PrefabReply::Ready(mut ready) = heavy_ready(token) else {
+        unreachable!()
+    };
+    ready.cpu.template = prefab_template(
+        BALL_PATH,
+        r#"
+[[assets]]
+path = "/models/crate.fbx"
+[[objects]]
+id = "actor"
+[objects.mesh_renderer]
+model = "/models/crate.fbx"
+[objects.animator]
+"#,
+    );
+    ready
+        .cpu
+        .animation
+        .models
+        .insert("models/crate.fbx".into(), Arc::new(single_bone_model()));
+    let mut source = material_source();
+    source.animated = true;
+    let mut parts = engine_scene_render::character::ModelParts::default();
+    parts.skinned = vec![true, false];
+    source.skin = Some(Arc::new(crate::scene::SkinPlan {
+        joints: 1,
+        levels: vec![crate::scene::SkinPartPlan { parts, remap: None }],
+    }));
+    ready.cpu.material_models = vec![Some(source)];
+    ready.gpu = vec![material_levels(10)];
+    harness.reply(PrefabReply::Ready(ready));
+    harness.update();
+    let a = harness.world.handle("a").unwrap();
+    let b = harness.world.handle("b").unwrap();
+    harness
+        .animation
+        .apply([engine_scene::AnimationRequest::LocalBoneOffset {
+            object: a,
+            name: "bone".into(),
+            offset: [0.3, 0., 0.],
+        }]);
+    harness.animation.advance(0.);
+    let mut snapshot = make_snapshot(
+        harness.world.build_frame().0,
+        &harness.world,
+        &harness.gpu,
+        &harness.animation,
+        &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::Off,
+    )
+    .unwrap();
+    assert_eq!(snapshot.spawned_skins.len(), 2);
+    assert_eq!(snapshot.joint_palettes.len(), 2);
+    assert_ne!(snapshot.joint_palettes[0], snapshot.joint_palettes[1]);
+    for request in &snapshot.spawned_skins {
+        assert_eq!(snapshot.draws[request.draw].mesh, fake_mesh_id(10));
+        assert_eq!(
+            snapshot.joint_palettes[request.palette as usize],
+            harness.animation.palette(request.object).unwrap()
+        );
+    }
+    snapshot.sequence = 7;
+    harness.loads.set_last_sent_seq(7);
+    harness.update();
+    assert!(!harness.animation.has_animator(a));
+    assert!(harness.animation.has_animator(b));
+    let mut backend = FakeBackend::default();
+    let mut pending = Vec::new();
+    let (tx, _) = flume::unbounded();
+    for request in harness.render_rx.try_iter() {
+        super::handle_resource_request(&mut backend, request, &mut pending, &tx);
+    }
+    let mut latest = Some(Arc::new(snapshot));
+    finish_releases(&mut backend, &mut pending, 6, &mut latest);
+    assert!(backend.released_skins.is_empty());
+    assert!(latest.is_some());
+    finish_releases(&mut backend, &mut pending, 7, &mut latest);
+    assert_eq!(backend.released_skins, [a]);
+    assert!(latest.is_none());
 }
 
 #[test]
@@ -6674,6 +6801,7 @@ fn unload_then_respawn_uses_a_new_load_and_releases_only_the_old_token() {
     harness.update();
     assert!(!harness.ball_alive());
     harness.update();
+    assert!(!harness.gpu.heavy_animations.contains_key(BALL_PATH));
     // Заявки эмиттеров удалённых объектов идут в том же канале раньше освобождения.
     let released = std::iter::from_fn(|| harness.render_rx.try_recv().ok())
         .find(|request| matches!(request, RenderResourceRequest::Release { .. }));
@@ -6730,6 +6858,7 @@ fn ready_with_a_stale_load_id_is_released_immediately() {
         load_id: current.load_id + 100,
     };
     harness.reply(heavy_ready(stale.clone()));
+    assert!(harness.gpu.heavy_animations.is_empty());
     match harness.render_rx.try_recv() {
         Ok(RenderResourceRequest::Release { token, .. }) => assert_eq!(token, stale),
         _ => panic!("устаревшая загрузка должна освобождаться сразу"),
@@ -6963,6 +7092,7 @@ fn prefab_upload_completes_while_the_render_is_paused() {
     let prefab = LoadedPrefab {
         token: render_token(1),
         cpu: PrefabCpu {
+            animation: Default::default(),
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
             sound_events: Default::default(),
@@ -7162,7 +7292,13 @@ return S
             scripts.fixed_dt(),
             frame,
         );
-        super::update_scripts_and_animation(&mut scripts, &mut world, &mut animation, time);
+        super::update_scripts_and_animation(
+            &mut scripts,
+            &mut world,
+            &mut animation,
+            &GpuSceneTable::default(),
+            time,
+        );
         let messages: Vec<_> = scripts
             .drain_events()
             .into_iter()

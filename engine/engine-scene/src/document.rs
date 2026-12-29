@@ -9,6 +9,9 @@ use crate::animation::{AnimatorComponent, validate_animator};
 use crate::asset_kind::AssetKind;
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
+use crate::character::{
+    HearingComponent, NpcControllerComponent, PlayerControllerComponent, VisionComponent,
+};
 use crate::decal::{DecalComponent, validate_decal};
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
 use crate::joint::{JointBody, JointComponent, joint_bodies_problem, joint_problem};
@@ -225,6 +228,16 @@ impl SceneDocument {
                     format!("некорректное имя архива {archive:?}"),
                 ));
             }
+            if asset.auto_character && AssetKind::of(asset.path.as_str()) != AssetKind::Model {
+                return Err(SceneError::new(
+                    source,
+                    None,
+                    format!(
+                        "ресурс /{}: auto_character = true допускается только для моделей и клипов персонажа",
+                        asset.path.as_str()
+                    ),
+                ));
+            }
             if let Some(max_instances) = asset.max_instances {
                 let is_prefab = Path::new(asset.path.as_str())
                     .extension()
@@ -406,6 +419,7 @@ impl SceneDocument {
             }
             validate_static_object(source, object)?;
             validate_physics_components(source, object)?;
+            crate::character::validate_character(self, object, &object_indices)?;
             validate_network_object(source, object)?;
             if let Some(camera) = &object.camera {
                 if let Some(far) = camera.far
@@ -643,7 +657,8 @@ impl SceneDocument {
                 "в сцене допускается не более одной активной камеры",
             ));
         }
-        if camera_count > 1 && active_camera_count == 0 {
+        // До раскрытия активная камера может находиться внутри экземпляра.
+        if camera_count > 1 && active_camera_count == 0 && !local_only {
             return Err(SceneError::new(
                 source,
                 None,
@@ -802,6 +817,9 @@ pub struct SceneAsset {
     /// Лимит живых spawn-экземпляров; допустим только для `.rveprefab` и больше нуля.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_instances: Option<u32>,
+    /// Автоматическая регистрация модели или клипа персонажа редактором.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_character: bool,
 }
 
 /// Объект сцены в порядке документа.
@@ -856,6 +874,14 @@ pub struct SceneObject {
     pub joint: Option<JointComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_controller: Option<CharacterControllerComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_controller: Option<Box<PlayerControllerComponent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc_controller: Option<Box<NpcControllerComponent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing: Option<HearingComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<AudioSourceComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -916,6 +942,10 @@ impl Default for SceneObject {
             rigid_body: None,
             joint: None,
             character_controller: None,
+            player_controller: None,
+            npc_controller: None,
+            vision: None,
+            hearing: None,
             audio_source: None,
             audio_zone: None,
             acoustic_shape: None,

@@ -1001,3 +1001,53 @@ fn spawned_nested_prefabs_belong_to_their_nearest_instance() {
     assert_ne!(nearest(".north.wall"), nearest(".south.wall"));
     assert_ne!(nearest(".north.wall"), Some(id_of(root)));
 }
+
+#[test]
+fn npc_instances_bind_their_own_animated_child() {
+    let mut world = world(CAMERA_SCENE);
+    let npc = template(
+        r#"
+[[assets]]
+path = "/skin.fbx"
+[[objects]]
+id = "root"
+[objects.character_controller]
+[objects.npc_controller.profile]
+model = "body"
+[[objects]]
+id = "body"
+parent = "root"
+[objects.mesh_renderer]
+model = "/skin.fbx"
+[[objects.animator.matching]]
+name = "locomotion"
+clips = [{ clip = "idle" }]
+"#,
+    );
+    for id in ["first", "second"] {
+        let handles = spawn(
+            &mut world,
+            &npc,
+            SpawnOptions {
+                id: Some(id.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let role = world
+            .object(handles[0])
+            .unwrap()
+            .npc_controller
+            .as_ref()
+            .unwrap();
+        let model = world
+            .object_by_id(role.profile.model.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(model.handle, handles[1]);
+        assert_eq!(
+            world.has_component(handles[0], &crate::ComponentKind::NpcController),
+            Some(true)
+        );
+        assert!(model.animator.is_some());
+    }
+}

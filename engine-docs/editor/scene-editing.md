@@ -11,6 +11,9 @@ Use **GameObject** to create an empty object, Camera, Directional Light, Point L
 ### Hierarchy
 
 Select objects in Hierarchy or Scene. Drag a Hierarchy entry onto a parent to organize the subtree. Copy and duplicate include descendants. Deleting a parent also deletes its descendants.
+
+Right-click empty space in Hierarchy for **Player Controller** or **NPC Controller**. See [native characters](../scenes/characters.md) for the generated hierarchy, default controls and model setup.
+
 ### Inspector
 
 Use Inspector for name, ID, active state, tag, layer and local Transform. Distinguish a display name from the ID used for references. Mark stationary objects Static. **Apply to children** extends the setting down the subtree. Clearing Static clears descendants. Change prefab static flags in the prefab.
@@ -33,6 +36,8 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | Mesh Renderer and LOD Group | Model, materials and detail levels. Select a material or shader in Project for Material Preview. Orbit by dragging and compare Plane, Cube and Sphere. **Mode** of LOD Group switches between Distance and Screen Size thresholds. Changing it replaces all thresholds with defaults for the new mode |
 | Lights and Environment | Choose the light type, adjust illumination and check Game. Use environment settings for the scene background |
 | Collider, Rigid Body, Character Controller | Check shape, motion and layer assignment together |
+| Player Controller, NPC Controller | Tune movement, jump and step lengths. Set the player's view or the NPC's arrival and path update settings |
+| Vision, Hearing | Add independently to any object. Set range and sampling interval, then configure detection or sound attenuation |
 | Rigid Body → CCD | Auto checks fast relative motion. On checks any motion. Off allows the body to be a sweep target. Only dynamic bodies initiate checks. |
 | Joint | Offered for objects with a Dynamic rigid body. Choose Kind and drag the second object into Connected, or leave None for the world. See [Joint editing](#joint-editing) |
 | Spline | Choose Kind, edit the points in the list or press Edit Points to move them in Scene. See [Spline editing](#spline-editing) |

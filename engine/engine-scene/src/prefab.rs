@@ -11,6 +11,9 @@ use crate::acoustics::{
 use crate::animation::{AnimatorComponent, validate_animator_fields};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
+use crate::character::{
+    HearingComponent, NpcControllerComponent, PlayerControllerComponent, VisionComponent,
+};
 use crate::decal::{DecalComponent, validate_decal};
 use crate::document::{
     CameraComponent, CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
@@ -99,6 +102,14 @@ pub struct PrefabOverride {
     pub joint: Option<JointComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_controller: Option<CharacterControllerComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_controller: Option<Box<PlayerControllerComponent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc_controller: Option<Box<NpcControllerComponent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing: Option<HearingComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<AudioSourceComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,6 +403,30 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .ok_or("override character_controller: у объекта нет character_controller")?;
         *target = controller;
     }
+    if let Some(value) = &change.player_controller {
+        *object
+            .player_controller
+            .as_mut()
+            .ok_or("override player_controller: у объекта нет player_controller")? = value.clone();
+    }
+    if let Some(value) = &change.npc_controller {
+        *object
+            .npc_controller
+            .as_mut()
+            .ok_or("override npc_controller: у объекта нет npc_controller")? = value.clone();
+    }
+    if let Some(value) = change.vision {
+        *object
+            .vision
+            .as_mut()
+            .ok_or("override vision: у объекта нет vision")? = value;
+    }
+    if let Some(value) = change.hearing {
+        *object
+            .hearing
+            .as_mut()
+            .ok_or("override hearing: у объекта нет hearing")? = value;
+    }
     if let Some(audio) = &change.audio_source {
         let target = object
             .audio_source
@@ -630,6 +665,7 @@ impl PrefabTemplate {
                 path: path.clone(),
                 archive: None,
                 max_instances: None,
+                auto_character: false,
             }],
             objects: Vec::new(),
             instances: vec![PrefabInstance {
@@ -854,6 +890,13 @@ pub(crate) fn validate_instances(
         require_extension(source, id, &instance.prefab, PREFAB_EXTENSION, "префаб")?;
         let mut targets = HashSet::with_capacity(instance.overrides.len());
         for change in &instance.overrides {
+            crate::character::validate_fields(
+                change.player_controller.as_deref(),
+                change.npc_controller.as_deref(),
+                change.vision,
+                change.hearing,
+            )
+            .map_err(|message| SceneError::new(source, Some(id), message))?;
             if !valid_expanded_id(&change.target) {
                 return Err(SceneError::new(
                     source,
@@ -1194,7 +1237,7 @@ impl Expander<'_, '_> {
     }
 }
 
-/// Переносит ссылки на объекты в параметрах скриптов и соединении.
+/// Переносит ссылки на объекты в параметрах скриптов, соединении и контроллерах.
 pub(crate) fn remap_object_refs(
     object: &mut SceneObject,
     mut remap: impl FnMut(&str) -> Option<String>,
@@ -1221,6 +1264,22 @@ pub(crate) fn remap_object_refs(
         for value in params.values_mut() {
             visit(value, remap);
         }
+    }
+    if let Some(player) = &mut object.player_controller {
+        if let Some(mapped) = remap(&player.camera) {
+            player.camera = mapped;
+        }
+        if let Some(model) = &mut player.profile.model
+            && let Some(mapped) = remap(model)
+        {
+            *model = mapped;
+        }
+    }
+    if let Some(npc) = &mut object.npc_controller
+        && let Some(model) = &mut npc.profile.model
+        && let Some(mapped) = remap(model)
+    {
+        *model = mapped;
     }
     if let Some(connected) = object
         .joint
@@ -1282,9 +1341,12 @@ impl AssetMerge {
                         ..asset.clone()
                     });
                 }
-                Some((_, true)) => {}
-                Some((position, false)) => {
+                Some((position, own_archive)) => {
                     let existing = &mut self.entries[position];
+                    existing.auto_character &= asset.auto_character;
+                    if own_archive {
+                        continue;
+                    }
                     match (&existing.archive, &asset.archive) {
                         (Some(left), Some(right)) if left != right => {
                             return Err(SceneError::new(

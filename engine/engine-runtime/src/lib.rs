@@ -677,12 +677,9 @@ fn run_from_args(
             };
             let clock: Arc<dyn Clock> = Arc::new(MonotonicClock::new());
             if headless {
-                // Сервер без render thread работает фоновыми тиками с пустой GPU-таблицей.
+                // Сервер без render thread работает фоновыми тиками с CPU-данными сцены.
                 let _ = script_tx.send(ScriptControl::Background(true));
-                let _ = script_tx.send(ScriptControl::Go(Box::new(pipeline::GpuSceneTable {
-                    full_terrains: render_assets.full_terrains(),
-                    ..Default::default()
-                })));
+                let _ = script_tx.send(ScriptControl::Go(Box::new(render_assets.cpu_table())));
             }
             let script_thread = match start_scripts(
                 &mut modules,

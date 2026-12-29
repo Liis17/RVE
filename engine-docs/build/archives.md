@@ -8,6 +8,14 @@ The builder follows enabled scenes, declared assets, prefab references and depen
 
 ## Reference
 
+### Automatic character assets
+
+Creating a [native character](../scenes/characters.md) marks newly declared models and clips with `auto_character = true` in `[[assets]]`. When a model or clip is replaced or removed, the builder can omit the unused file without editing the declaration or deleting the project file.
+
+The builder checks mesh models, LOD models, Animator clip lists and script parameters (including arrays and defaults) for each enabled scene and heavy prefab. It also checks spawnable templates, including the original assets of a placed prefab with overrides. A reference in another included scene or prefab can still bring the file into the release.
+
+Manual declarations and explicit `archive` assignments on asset entries keep the file. If code constructs a path at runtime, remove `auto_character` from that asset entry to include it explicitly.
+
 ### Built-in Lit textures
 
 Player exports keep the original PNG files and ready models. The builder also places a texture table and KTX2 files under the reserved `/rve/lit/` prefix in the same archive as their source. This increases package size. Each file contains every mip level through 1×1. The player uploads supported BC formats directly and decodes the same levels to RGBA8 on devices without the required sampling and transfer support. Older packages without a table follow the original path. A missing or damaged file referenced by a table is a load error.

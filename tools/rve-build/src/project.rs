@@ -30,7 +30,7 @@ use engine_scene::{
     ParamSchema, ParamValue, PrefabTemplate, SceneAsset, SceneDocument, SceneError, SceneObject,
     SceneWarning, ShaderAsset, ShaderPropertyDefault, expand,
 };
-use engine_script::{ScriptInterruptHandle, lite_properties};
+use engine_script::{ScriptInterruptHandle, ScriptLibrary, lite_properties};
 use engine_terrain::{Terrain, TerrainChunk, TerrainDesc, TerrainFar, TerrainFarSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -55,6 +55,7 @@ pub(crate) struct ProjectBuild {
     #[cfg(windows)]
     pub(crate) icon: Option<VirtualPath>,
     pub(crate) heavy_scripts: Vec<HeavyScriptUse>,
+    pub(crate) skipped_character_assets: BTreeSet<VirtualPath>,
     /// Keeps staged ready models alive until `build_project_archives` has consumed them.
     pub(crate) _prepared_model_temp: Option<Arc<TempDir>>,
     /// Keeps staged ready audio files alive until `build_project_archives` has consumed them.
@@ -163,6 +164,128 @@ struct EnabledScene {
     stem: String,
 }
 
+/// Filter only the owner's file list. The original scene and prefab declarations
+/// are needed to validate the documents before applying instance overrides.
+#[derive(Default)]
+struct CharacterModels(BTreeSet<VirtualPath>);
+
+impl CharacterModels {
+    fn collect(
+        &mut self,
+        objects: &[SceneObject],
+        schemas: &BTreeMap<VirtualPath, Option<ParamSchema>>,
+        library: Option<&ScriptLibrary>,
+    ) {
+        for object in objects {
+            if let Some(mesh) = &object.mesh_renderer {
+                self.0.insert(mesh.model.clone());
+            }
+            if let Some(animator) = &object.animator {
+                self.0.extend(animator.clips.iter().cloned());
+            }
+            if let Some(lod) = &object.lod_group {
+                self.0.extend(
+                    lod.levels
+                        .iter()
+                        .filter_map(|l| VirtualPath::parse(&l.model).ok()),
+                );
+            }
+            for script in &object.lite_scripts {
+                self.script(&script.params, schemas[&script.path].as_ref());
+            }
+            for script in &object.heavy_scripts {
+                self.script(
+                    &script.params,
+                    library.and_then(|lib| lib.schema(&script.name)),
+                );
+            }
+        }
+    }
+
+    fn script(&mut self, params: &BTreeMap<String, ParamValue>, schema: Option<&ParamSchema>) {
+        for value in params.values() {
+            self.param(value);
+        }
+        self.defaults(params, schema);
+    }
+
+    fn defaults(&mut self, params: &BTreeMap<String, ParamValue>, schema: Option<&ParamSchema>) {
+        if let Some(schema) = schema {
+            for spec in schema.specs() {
+                if !params.contains_key(&spec.name) {
+                    self.param(&spec.default);
+                }
+            }
+        }
+    }
+
+    fn param(&mut self, value: &ParamValue) {
+        match value {
+            ParamValue::Asset(path) => {
+                self.0.insert(path.clone());
+            }
+            ParamValue::String(path) => self.0.extend(VirtualPath::parse(path)),
+            ParamValue::Array(items) => {
+                for item in items {
+                    self.param(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn unused(&self, assets: &[SceneAsset]) -> BTreeSet<VirtualPath> {
+        let mut unused = assets
+            .iter()
+            .filter(|a| a.auto_character && a.archive.is_none() && !self.0.contains(&a.path))
+            .map(|a| a.path.clone())
+            .collect::<BTreeSet<_>>();
+        // A fast spawn template may explicitly declare the same path as the scene.
+        if !unused.is_empty() {
+            for asset in assets
+                .iter()
+                .filter(|a| !a.auto_character || a.archive.is_some())
+            {
+                unused.remove(&asset.path);
+            }
+        }
+        unused
+    }
+}
+
+impl ProjectBuild {
+    /// Rust defaults are available only after the project's library has been compiled.
+    /// Repeat preparation only if a default actually restores a skipped file.
+    pub(crate) fn include_heavy_defaults(
+        &mut self,
+        library: &ScriptLibrary,
+        server_only: bool,
+    ) -> Result<(), BuildError> {
+        if self.skipped_character_assets.is_empty() {
+            return Ok(());
+        }
+        let mut models = CharacterModels::default();
+        for script in &self.heavy_scripts {
+            models.defaults(&script.params, library.schema(&script.name));
+        }
+        if !models.0.is_disjoint(&self.skipped_character_assets) {
+            *self = prepare_project_with_backend(
+                &self.project_dir,
+                None,
+                ModelPreparationMode::Build,
+                if server_only {
+                    AcousticPreparationMode::ServerOnly
+                } else {
+                    AcousticPreparationMode::Build
+                },
+                Arc::new(SteamAudioBakeBackend),
+                Some(library),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn prepare_project(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
     prepare_project_with_trace(
         project_dir,
@@ -227,6 +350,7 @@ fn prepare_project_with_trace(
         model_mode,
         acoustic_mode,
         Arc::new(SteamAudioBakeBackend),
+        None,
     )?;
     // Direct готовит только скрипты или запуск player, который предупредит при загрузке сцены.
     if model_mode != ModelPreparationMode::Direct {
@@ -248,6 +372,7 @@ pub(crate) fn prepare_project_for_build_with_backend(
         ModelPreparationMode::Build,
         AcousticPreparationMode::Build,
         backend,
+        None,
     )
 }
 
@@ -263,6 +388,7 @@ pub(crate) fn prepare_project_traced_with_backend(
         ModelPreparationMode::ReadOnly,
         AcousticPreparationMode::Check,
         backend,
+        None,
     )?;
     Ok((project, trace))
 }
@@ -273,6 +399,7 @@ fn prepare_project_with_backend(
     model_mode: ModelPreparationMode,
     acoustic_mode: AcousticPreparationMode,
     acoustic_backend: Arc<dyn AcousticBakeBackend>,
+    library: Option<&ScriptLibrary>,
 ) -> Result<ProjectBuild, BuildError> {
     let project_dir = fs::canonicalize(project_dir).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -324,6 +451,7 @@ fn prepare_project_with_backend(
         model_mode,
         acoustic_mode,
         acoustic_backend,
+        library,
     );
     let shutdown = resources.shutdown().map_err(|error| {
         BuildError::operational(format!("не удалось остановить ResourceSystem: {error}"))
@@ -346,6 +474,7 @@ fn prepare_with_resources(
     model_mode: ModelPreparationMode,
     acoustic_mode: AcousticPreparationMode,
     acoustic_backend: Arc<dyn AcousticBakeBackend>,
+    library: Option<&ScriptLibrary>,
 ) -> Result<ProjectBuild, BuildError> {
     let assets_dir = project_dir.join("Assets");
     let bootstrap_path = project_dir.join("bootstrap.rves");
@@ -381,6 +510,7 @@ fn prepare_with_resources(
     let mut usages = BTreeMap::<VirtualPath, AssetUsage>::new();
     let mut base_paths = BTreeSet::<VirtualPath>::new();
     let mut lite_schemas = BTreeMap::new();
+    let mut skipped_character_assets = BTreeSet::new();
     let mut precision_warnings = Vec::new();
 
     for scene in settings.scenes.iter().filter(|scene| scene.enabled) {
@@ -420,6 +550,8 @@ fn prepare_with_resources(
         })
         .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
         let document = expansion.document;
+        let mut models = CharacterModels::default();
+        let has_auto = document.assets.iter().any(|asset| asset.auto_character);
         add_precision_warning(
             &mut precision_warnings,
             document.precision_warning().as_ref(),
@@ -428,7 +560,7 @@ fn prepare_with_resources(
             .lit
             .objects(&path, &document.objects, &document.assets);
         // Declared instances can also spawn with their original (unoverridden) slots.
-        if model_mode != ModelPreparationMode::Direct {
+        if model_mode != ModelPreparationMode::Direct || has_auto {
             for asset in document
                 .assets
                 .iter()
@@ -439,6 +571,17 @@ fn prepare_with_resources(
                 })
                 .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
                 if template.check_spawnable().is_ok() {
+                    if template.assets().iter().any(|asset| asset.auto_character) {
+                        validate_template_scripts(
+                            &template,
+                            &asset.path,
+                            &format!("сцена /{path}"),
+                            &handle,
+                            &mut lite_schemas,
+                            &mut heavy_scripts,
+                        )?;
+                        models.collect(template.objects(), &lite_schemas, library);
+                    }
                     preparers
                         .lit
                         .objects(&path, template.objects(), template.assets());
@@ -507,6 +650,9 @@ fn prepare_with_resources(
             })
         }));
         let mut scene_assets = document.assets.clone();
+        if has_auto {
+            models.collect(&document.objects, &lite_schemas, library);
+        }
         let unused_prefabs = document
             .assets
             .iter()
@@ -516,6 +662,8 @@ fn prepare_with_resources(
             .collect::<Vec<_>>();
         scene_assets.extend(unused_prefab_assets(
             &mut preparers.lit,
+            &mut models,
+            library,
             &path,
             &unused_prefabs,
             &handle,
@@ -525,6 +673,12 @@ fn prepare_with_resources(
             &owner,
             trace.as_deref_mut(),
         )?);
+        let skipped = models.unused(&scene_assets);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.remove_unused(&owner, &skipped);
+        }
+        scene_assets.retain(|asset| !skipped.contains(&asset.path));
+        skipped_character_assets.extend(skipped);
 
         base_paths.insert(path.clone());
         enabled_scenes.push(EnabledScene {
@@ -597,7 +751,19 @@ fn prepare_with_resources(
         template.check_spawnable().map_err(|error| {
             BuildError::input(format!("тяжёлый префаб /{path} нельзя заспавнить: {error}"))
         })?;
-        for asset in template.assets() {
+        let mut models = CharacterModels::default();
+        if template.assets().iter().any(|asset| asset.auto_character) {
+            models.collect(template.objects(), &lite_schemas, library);
+        }
+        let skipped = models.unused(template.assets());
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.remove_unused(&owner, &skipped);
+        }
+        for asset in template
+            .assets()
+            .iter()
+            .filter(|a| !skipped.contains(&a.path))
+        {
             let result = record_asset(
                 &mut usages,
                 &sources,
@@ -618,6 +784,7 @@ fn prepare_with_resources(
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive.clone());
             }
         }
+        skipped_character_assets.extend(skipped);
     }
 
     let icon = bootstrap
@@ -750,6 +917,7 @@ fn prepare_with_resources(
         #[cfg(windows)]
         icon,
         heavy_scripts,
+        skipped_character_assets,
         _prepared_model_temp: prepared_model_temp,
         _prepared_audio_temp: prepared_audio_temp,
         _terrain_far_temp: preparers.terrain_far.temp_dir.map(Arc::new),
@@ -773,6 +941,8 @@ fn add_precision_warning(warnings: &mut Vec<String>, warning: Option<&SceneWarni
 #[allow(clippy::too_many_arguments)]
 fn unused_prefab_assets(
     lit: &mut crate::lit::Cooker,
+    models: &mut CharacterModels,
+    library: Option<&ScriptLibrary>,
     scene: &VirtualPath,
     unused: &[VirtualPath],
     handle: &ResourceHandle,
@@ -796,6 +966,9 @@ fn unused_prefab_assets(
         if template.check_spawnable().is_ok() {
             add_precision_warning(precision_warnings, template.precision_warning());
             lit.objects(scene, template.objects(), template.assets());
+            if template.assets().iter().any(|asset| asset.auto_character) {
+                models.collect(template.objects(), schemas, library);
+            }
         }
         extra.extend(template.assets().iter().cloned());
     }
@@ -827,6 +1000,18 @@ fn load_spawn_template(
     if let Some(trace) = trace {
         trace.record_template_objects(trace_owner, path, template.objects());
     }
+    validate_template_scripts(&template, path, owner, handle, schemas, heavy_scripts)?;
+    Ok(template)
+}
+
+fn validate_template_scripts(
+    template: &PrefabTemplate,
+    path: &VirtualPath,
+    owner: &str,
+    handle: &ResourceHandle,
+    schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
+    heavy_scripts: &mut Vec<HeavyScriptUse>,
+) -> Result<(), BuildError> {
     let reference_objects = template
         .objects()
         .iter()
@@ -865,7 +1050,7 @@ fn load_spawn_template(
             references: references.clone(),
         })
     }));
-    Ok(template)
+    Ok(())
 }
 
 /// Учитывает использование файла `path` владельцем `owner`: файл должен существовать, настройки
@@ -1804,6 +1989,10 @@ fn has_component(object: &SceneObject, component: &ComponentKind) -> bool {
         ComponentKind::Collider => object.collider.is_some(),
         ComponentKind::RigidBody => object.rigid_body.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
+        ComponentKind::PlayerController => object.player_controller.is_some(),
+        ComponentKind::NpcController => object.npc_controller.is_some(),
+        ComponentKind::Vision => object.vision.is_some(),
+        ComponentKind::Hearing => object.hearing.is_some(),
         ComponentKind::Joint => object.joint.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
         ComponentKind::AudioZone => object.audio_zone.is_some(),
@@ -2382,6 +2571,30 @@ mod lite_params_tests {
 
     const SCRIPT: &str =
         "return { properties = { speed = { type = \"float\", default = 30, min = 0 } } }\n";
+
+    #[test]
+    fn character_component_references_distinguish_roles_and_senses() {
+        let player = SceneObject {
+            player_controller: Some(Default::default()),
+            hearing: Some(Default::default()),
+            ..Default::default()
+        };
+        let npc = SceneObject {
+            npc_controller: Some(Default::default()),
+            vision: Some(Default::default()),
+            ..Default::default()
+        };
+        for (name, present, absent) in [
+            ("player_controller", &player, &npc),
+            ("npc_controller", &npc, &player),
+            ("hearing", &player, &npc),
+            ("vision", &npc, &player),
+        ] {
+            let kind = ComponentKind::parse(name).unwrap();
+            assert!(super::has_component(present, &kind));
+            assert!(!super::has_component(absent, &kind));
+        }
+    }
 
     #[test]
     fn ui_canvas_is_available_to_component_reference_parameters() {

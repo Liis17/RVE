@@ -155,6 +155,36 @@ impl CharacterController {
         Shape::capsule(self.radius, self.height)
     }
 
+    /// Проверяет пространство над присевшим персонажем без перемещения и push.
+    /// При неподвижных стопах новый объём — верхняя сфера, вытянутая вверх
+    /// на разницу высот цилиндров. Пол под нижней сферой не мешает вставанию.
+    pub fn can_stand(
+        &self,
+        snapshot: &QuerySnapshot,
+        body: BodyHandle,
+        center: impl Into<ExactPosition>,
+        standing_height: f32,
+        overrides: QueryOverrides<'_>,
+    ) -> Result<bool, CharacterError> {
+        let center = center.into();
+        if !center.is_finite() || !standing_height.is_finite() {
+            return Err(CharacterError::NonFiniteInput);
+        }
+        if standing_height <= self.height {
+            return Ok(true);
+        }
+        let extra = Shape::capsule(self.radius, standing_height - self.height)?;
+        let pose = ExactPose::new(center + Vec3::Y * (standing_height * 0.5), Quat::IDENTITY)?;
+        let filter = QueryFilter {
+            ignore: Some(body),
+            include_triggers: false,
+            layer_mask: snapshot.collision_layer_mask(body),
+        };
+        Ok(snapshot
+            .overlap(&extra, pose, filter, overrides)?
+            .is_empty())
+    }
+
     pub fn move_capsule(
         &self,
         snapshot: &QuerySnapshot,
@@ -625,6 +655,93 @@ mod tests {
             .insert_body(BodyDesc::static_collider(floor(), Pose::IDENTITY))
             .unwrap();
         world
+    }
+
+    #[test]
+    fn stand_clearance_respects_self_floor_layers_triggers_and_staged_dynamic_ceiling() {
+        let mut world = world_with_floor();
+        let mut masks = [u32::MAX; crate::PHYSICS_LAYER_COUNT];
+        masks[1] &= !(1 << 2);
+        world.set_collision_matrix(masks);
+        let crouched = controller(0.3, 45.0, 0.2);
+        let center = Vec3::Y * 0.5;
+        let mut actor = BodyDesc::new(
+            BodyKind::Kinematic,
+            Pose::new(center, Quat::IDENTITY).unwrap(),
+            crate::ColliderDesc::new(crouched.capsule().unwrap()),
+        );
+        actor.layer = 1;
+        actor.character_controller = true;
+        let actor = world.insert_body(actor).unwrap();
+        let mut ceiling = BodyDesc::dynamic(
+            Shape::cuboid(Vec3::new(0.5, 0.05, 0.5)).unwrap(),
+            Pose::new(Vec3::Y * 1.3, Quat::IDENTITY).unwrap(),
+            1.0,
+        );
+        ceiling.layer = 2;
+        world.insert_body(ceiling.clone()).unwrap();
+        ceiling.layer = 0;
+        ceiling.collider.trigger = true;
+        world.insert_body(ceiling.clone()).unwrap();
+        ceiling.collider.trigger = false;
+        ceiling.collider.enabled = false;
+        let ceiling = world.insert_body(ceiling).unwrap();
+        let snapshot = world.query_snapshot().unwrap();
+        let clear = |enabled: &[_]| {
+            crouched
+                .can_stand(
+                    &snapshot,
+                    actor,
+                    center,
+                    1.0,
+                    crate::QueryOverrides {
+                        excluded: &[],
+                        enabled,
+                    },
+                )
+                .unwrap()
+        };
+        assert!(clear(&[]));
+        assert!(!clear(&[(ceiling, true)]));
+        assert!(clear(&[(ceiling, true), (ceiling, false)]));
+    }
+
+    #[test]
+    fn capsule_slides_on_broad_floor_at_and_inside_skin() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let floor = Shape::cuboid(Vec3::new(30.0, 0.5, 30.0)).unwrap();
+        let floor_pose = Pose::new(-Vec3::Y * 0.5, Quat::IDENTITY).unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(floor, floor_pose))
+            .unwrap();
+        let snapshot = world.query_snapshot().unwrap();
+        for (radius, height, skin, y) in [
+            (0.35, 1.1, 0.02, 0.90),
+            (0.43, 0.84, 0.01, 0.86),
+            (0.43, 0.84, 0.01, 0.85),
+        ] {
+            let mover =
+                CharacterController::new(radius, height, 0.0, 45.0, 0.0, skin, 1.0).unwrap();
+            for x in -5..5 {
+                let mut pose = Pose::new(Vec3::new(x as f32, y, 0.0), Quat::IDENTITY).unwrap();
+                for delta in [
+                    Vec3::new(0.0, -0.0625, -0.13597),
+                    Vec3::Z * 0.04,
+                    Vec3::new(0.0, -0.0017, -0.0039),
+                ] {
+                    let result = mover
+                        .move_capsule(&snapshot, BodyHandle(u64::MAX), pose, delta)
+                        .unwrap();
+                    assert!(!result.degraded, "{result:?}");
+                    assert_eq!(result.grounded, delta.y < 0.0, "{pose:?} {result:?}");
+                    assert!(
+                        (result.translation - delta.with_y(0.0)).length() < 1e-5,
+                        "{pose:?} {result:?}"
+                    );
+                    pose.position += result.translation;
+                }
+            }
+        }
     }
 
     #[test]

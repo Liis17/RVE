@@ -30,6 +30,8 @@ use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod characters;
+
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     if state.viewer.is_none()
         && let Some(path) = state.inspected_asset.clone()
@@ -452,8 +454,15 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if let Some(body) = object.rigid_body {
         show_rigid_body(ui, state, id, body);
     }
+    characters::show(ui, state, object);
     if let Some(controller) = object.character_controller {
-        show_character_controller(ui, state, id, controller);
+        show_character_controller(
+            ui,
+            state,
+            id,
+            controller,
+            own && object.player_controller.is_none() && object.npc_controller.is_none(),
+        );
     }
     if let Some(joint) = &object.joint {
         show_joint(ui, state, id, joint);
@@ -1068,7 +1077,26 @@ fn run_menu_action(state: &mut EditorState, id: &str, kind: ComponentKind, actio
             .filter(|copied| copied.kind() == kind),
         HeaderAction::None | HeaderAction::Remove | HeaderAction::Revert => None,
     };
-    if let Some(component) = component {
+    if let Some(mut component) = component {
+        // При переносе настроек между персонажами дочерние объекты остаются своими.
+        if action == HeaderAction::Paste {
+            match &mut component {
+                Component::PlayerController(player) => {
+                    let Some(target) = &object.player_controller else {
+                        return;
+                    };
+                    player.camera.clone_from(&target.camera);
+                    player.profile.model.clone_from(&target.profile.model);
+                }
+                Component::NpcController(npc) => {
+                    let Some(target) = &object.npc_controller else {
+                        return;
+                    };
+                    npc.profile.model.clone_from(&target.profile.model);
+                }
+                _ => {}
+            }
+        }
         state.edit_scene(|scene| scene.set_component(id, component));
     }
 }
@@ -5719,6 +5747,7 @@ fn show_character_controller(
     state: &mut EditorState,
     id: &str,
     controller: CharacterControllerComponent,
+    removable: bool,
 ) {
     let field = OverrideField::CharacterController;
     let menu = component_menu(state, id, ComponentKind::CharacterController);
@@ -5731,7 +5760,7 @@ fn show_character_controller(
         id,
         mark(state, id, field.clone()),
         Some(menu),
-        true,
+        removable,
         |ui| {
             egui::Grid::new("character_controller")
                 .num_columns(2)
@@ -6738,6 +6767,10 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::Collider => object.collider.is_some(),
         ScriptComponentKind::RigidBody => object.rigid_body.is_some(),
         ScriptComponentKind::CharacterController => object.character_controller.is_some(),
+        ScriptComponentKind::PlayerController => object.player_controller.is_some(),
+        ScriptComponentKind::NpcController => object.npc_controller.is_some(),
+        ScriptComponentKind::Vision => object.vision.is_some(),
+        ScriptComponentKind::Hearing => object.hearing.is_some(),
         ScriptComponentKind::Joint => object.joint.is_some(),
         ScriptComponentKind::AudioSource => object.audio_source.is_some(),
         ScriptComponentKind::AudioZone => object.audio_zone.is_some(),
@@ -6864,6 +6897,15 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                     id,
                     Component::CharacterController(CharacterControllerComponent::default()),
                 )
+            });
+        }
+        if object.vision.is_none() && ui.button("Vision").clicked() {
+            state
+                .edit_scene(|scene| scene.set_component(id, Component::Vision(Default::default())));
+        }
+        if object.hearing.is_none() && ui.button("Hearing").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::Hearing(Default::default()))
             });
         }
         // Новое соединение закрепляет объект в мире, поэтому тело должно быть dynamic.
@@ -7229,6 +7271,58 @@ mod tests {
         assert!(camera(&state, &other).settings.is_none());
         assert!(state.scene.as_mut().unwrap().undo());
         assert!(camera(&state, &other).settings.is_some());
+    }
+
+    #[test]
+    fn character_inspector_preserves_references_when_drawing_and_pasting() {
+        let mut state = state();
+        let scene = state.scene.as_mut().unwrap();
+        let root = scene.create_object(&NewObject::Empty, None).unwrap();
+        let camera = scene
+            .create_object(&NewObject::Camera, Some(&root))
+            .unwrap();
+        scene
+            .edit_object(&root, None, |object| {
+                object.character_controller = Some(Default::default());
+                object.player_controller =
+                    Some(Box::new(engine_scene::PlayerControllerComponent {
+                        camera: camera.clone(),
+                        sensitivity: 0.5,
+                        ..Default::default()
+                    }));
+                object.vision = Some(Default::default());
+                object.hearing = Some(Default::default());
+                Ok(())
+            })
+            .unwrap();
+        let other = scene.duplicate_object(&root).unwrap();
+        let object = scene.object(&root).unwrap().clone();
+        assert!(reference_matches(
+            &ParamKind::Component(ScriptComponentKind::PlayerController),
+            &object
+        ));
+        let revision = scene.revision();
+        let context = egui::Context::default();
+        let mut output = context.run_ui(Default::default(), |ui| {
+            characters::show(ui, &mut state, &object)
+        });
+        output.textures_delta.clear();
+        assert_eq!(state.scene.as_ref().unwrap().revision(), revision);
+        let kind = ComponentKind::PlayerController;
+        run_menu_action(&mut state, &root, kind, HeaderAction::Copy);
+        run_menu_action(&mut state, &other, kind, HeaderAction::Reset);
+        run_menu_action(&mut state, &other, kind, HeaderAction::Paste);
+        let target = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .object(&other)
+            .unwrap()
+            .player_controller
+            .as_ref()
+            .unwrap();
+        assert_ne!(target.camera, camera);
+        assert_eq!(target.sensitivity, 0.5);
     }
 
     #[test]

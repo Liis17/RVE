@@ -5,6 +5,13 @@ use rve_sdk::{GamepadAxis, GamepadButton, GamepadStick, Key, MouseButton, Physic
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
+
+mod player;
+#[cfg(test)]
+mod player_tests;
+mod preferences;
+pub use player::PlayerInput;
+
 const MAX_INPUTS_PER_SLOT: usize = rve_sdk::abi::RVE_INPUT_MAX_BINDINGS;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +48,29 @@ enum AnalogSource {
 }
 
 impl AnalogSource {
+    fn name(self) -> String {
+        match self {
+            Self::GamepadAxis { pad, axis } => format!(
+                "Gamepad{}.{axis:?}",
+                pad.map_or(String::new(), |p| p.to_string())
+            ),
+            Self::GamepadStick { pad, stick } => format!(
+                "Gamepad{}.{stick:?}Stick",
+                pad.map_or(String::new(), |p| p.to_string())
+            ),
+            _ => format!("{self:?}"),
+        }
+    }
+
+    fn matches_kind(self, kind: InputActionKind) -> bool {
+        match self {
+            Self::MouseDelta | Self::Wheel | Self::GamepadStick { .. } => {
+                kind == InputActionKind::Vector2
+            }
+            _ => kind == InputActionKind::Axis,
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value {
             "MouseDelta" => Some(Self::MouseDelta),
@@ -91,6 +121,8 @@ pub(crate) struct ActionValue {
     pub(crate) pressed: bool,
     pub(crate) released: bool,
     pub(crate) value: [f32; 2],
+    /// Portion of a vector that is already integrated over this frame (mouse or wheel).
+    delta: [f32; 2],
 }
 
 /// Immutable action values and binding definitions for one input frame.
@@ -110,7 +142,7 @@ pub(crate) enum ActionMutation {
         context: String,
         action: String,
         slot: String,
-        inputs: Vec<PhysicalInput>,
+        inputs: Vec<String>,
     },
     ResetBindings,
 }
@@ -127,14 +159,14 @@ pub(crate) struct InputActions {
     changed_bindings: Vec<bool>,
     active_actions: Vec<bool>,
     tombstones: Vec<usize>,
-    pending_mutations: Vec<ActionMutation>,
+    preferences_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct InputMask {
     keys: u128,
     mouse: u8,
-    /// Suppressed gamepad button bits, per slot.
+    /// Per-slot button bits (0..=17) and held analog controls (24..=27).
     pads: [u32; RVE_GAMEPAD_SLOTS],
 }
 
@@ -201,7 +233,7 @@ impl InputActions {
             changed_bindings: vec![false; binding_count],
             active_actions: vec![false; action_count],
             tombstones: Vec::with_capacity(action_count),
-            pending_mutations: Vec::new(),
+            preferences_path: None,
         })
     }
 
@@ -210,7 +242,41 @@ impl InputActions {
     }
 
     pub(crate) fn queue_mutations(&mut self, mutations: Vec<ActionMutation>) {
-        self.pending_mutations.extend(mutations);
+        if mutations.is_empty() {
+            return;
+        }
+        // Persist the committed layout even if this is the last callback before shutdown.
+        // Readers keep the previous Arc until set_input publishes the next snapshot.
+        let previous = Arc::clone(&self.definitions);
+        for mutation in mutations {
+            match mutation {
+                ActionMutation::SetContext(name) => self.context = Some(Arc::from(name)),
+                ActionMutation::Rebind {
+                    context,
+                    action,
+                    slot,
+                    inputs,
+                } => {
+                    let actions = Arc::make_mut(&mut self.definitions)
+                        .contexts
+                        .get_mut(&context)
+                        .unwrap();
+                    let definition = actions.get_mut(&action).unwrap();
+                    if slot == "analog" {
+                        definition.analog =
+                            inputs.first().and_then(|name| AnalogSource::parse(name));
+                    } else {
+                        definition
+                            .slots
+                            .insert(slot, parse_inputs(&inputs).expect("validated inputs"));
+                    }
+                }
+                ActionMutation::ResetBindings => self.definitions = Arc::clone(&self.base),
+            }
+        }
+        if !Arc::ptr_eq(&previous, &self.definitions) && previous != self.definitions {
+            self.save_preferences();
+        }
     }
 
     pub(crate) fn set_input(&mut self, input: ScriptInput) {
@@ -223,46 +289,11 @@ impl InputActions {
         self.changed_bindings.fill(false);
         self.active_actions.fill(false);
         self.tombstones.clear();
-        let old_context = self.context.clone();
-        let mut context = old_context.clone();
-        let mut definitions = None;
-        for mutation in self.pending_mutations.drain(..) {
-            match mutation {
-                ActionMutation::SetContext(name) => context = Some(Arc::from(name)),
-                ActionMutation::Rebind {
-                    context,
-                    action,
-                    slot,
-                    inputs,
-                } => {
-                    definitions
-                        .get_or_insert_with(|| (*self.definitions).clone())
-                        .contexts
-                        .get_mut(&context)
-                        .unwrap()
-                        .get_mut(&action)
-                        .unwrap()
-                        .slots
-                        .insert(slot, inputs);
-                }
-                ActionMutation::ResetBindings => definitions = Some((*self.base).clone()),
-            }
-        }
-
-        let changed_context = context != old_context;
-        let changed_actions = definitions
-            .as_ref()
-            .map(|definitions| changed_action_bindings(&self.definitions, definitions));
-        let definitions = if let Some(definitions) = definitions {
-            if changed_actions.as_ref().is_some_and(BTreeSet::is_empty) {
-                Arc::clone(&self.definitions)
-            } else {
-                Arc::new(definitions)
-            }
-        } else {
-            Arc::clone(&self.definitions)
-        };
-        let changed_actions = changed_actions.filter(|actions| !actions.is_empty());
+        let context = &self.context;
+        let definitions = &self.definitions;
+        let changed_context = *context != self.frame.context;
+        let changed_actions = (!Arc::ptr_eq(definitions, &self.frame.definitions))
+            .then(|| changed_action_bindings(&self.frame.definitions, definitions));
 
         if let Some(changed_actions) = &changed_actions {
             for (context_name, action_name) in changed_actions {
@@ -330,8 +361,6 @@ impl InputActions {
             };
         }
 
-        self.context = context;
-        self.definitions = definitions;
         frame.input = input;
         frame.context = self.context.clone();
         frame.definitions = Arc::clone(&self.definitions);
@@ -340,14 +369,13 @@ impl InputActions {
     pub(crate) fn clear_frame_transients(&mut self) {
         let mut input = self.frame.input;
         input.clear_frame_transients();
-        let definitions = &self.definitions;
         let catalog = &self.catalog;
         let context_suppression = self.context_suppression;
         let binding_suppression = &self.binding_suppression;
         self.active_actions.fill(false);
         let frame = Arc::make_mut(&mut self.frame);
-        if let Some(context) = self.context.as_deref()
-            && let Some(actions) = definitions.contexts.get(context)
+        if let Some(context) = frame.context.as_deref()
+            && let Some(actions) = frame.definitions.contexts.get(context)
         {
             for (name, definition) in actions {
                 let action_index = catalog.action_indices[name];
@@ -369,8 +397,6 @@ impl InputActions {
             }
         }
         frame.input = input;
-        frame.context = self.context.clone();
-        frame.definitions = Arc::clone(&self.definitions);
     }
 }
 
@@ -428,8 +454,7 @@ impl ActionFrame {
             .get(action)
             .ok_or_else(|| format!("unknown input action {action:?} in context {context:?}"))?;
         validate_slot_name(*kind, slot)?;
-        let values = &self.definitions.contexts[context][action].slots[slot];
-        Ok(values.iter().copied().map(PhysicalInput::name).collect())
+        Ok(self.definitions.contexts[context][action].bindings(slot))
     }
     pub(crate) fn validate_mutation(&self, mutation: &ActionMutation) -> Result<(), String> {
         match mutation {
@@ -453,17 +478,45 @@ impl ActionFrame {
                     format!("unknown input action {action:?} in context {context:?}")
                 })?;
                 validate_slot_name(*kind, slot)?;
+                if slot == "analog" {
+                    if inputs.len() > 1
+                        || inputs.first().is_some_and(|name| {
+                            !AnalogSource::parse(name)
+                                .is_some_and(|source| source.matches_kind(*kind))
+                        })
+                    {
+                        return Err(format!("expected at most one valid {kind:?} analog source"));
+                    }
+                    return Ok(());
+                }
                 if inputs.len() > MAX_INPUTS_PER_SLOT {
                     return Err(format!("input slot exceeds {MAX_INPUTS_PER_SLOT} bindings"));
                 }
                 let mut seen = HashSet::new();
-                if inputs.iter().any(|input| !seen.insert(*input)) {
+                if parse_inputs(inputs)?
+                    .into_iter()
+                    .any(|input| !seen.insert(input))
+                {
                     return Err("input slot contains a duplicate binding".to_owned());
                 }
             }
             ActionMutation::ResetBindings => {}
         }
         Ok(())
+    }
+}
+
+impl ActionDefinition {
+    fn bindings(&self, slot: &str) -> Vec<String> {
+        if slot == "analog" {
+            self.analog.into_iter().map(AnalogSource::name).collect()
+        } else {
+            self.slots[slot]
+                .iter()
+                .copied()
+                .map(PhysicalInput::name)
+                .collect()
+        }
     }
 }
 
@@ -608,6 +661,7 @@ fn evaluate_action(
                 pressed: !previous_down && (down || any_pressed),
                 released: !down && (previous_down || any_pressed),
                 value: [if down { 1.0 } else { 0.0 }, 0.0],
+                delta: [0.0; 2],
             }
         }
         InputActionKind::Axis => {
@@ -619,7 +673,7 @@ fn evaluate_action(
                 Some(AnalogSource::WheelX) => input.wheel()[0],
                 Some(AnalogSource::WheelY) => input.wheel()[1],
                 Some(AnalogSource::GamepadAxis { pad, axis }) => {
-                    gamepad_axis_value(input, pad, axis)
+                    gamepad_axis_value(input, pad, axis, suppressed)
                 }
                 _ => 0.0,
             };
@@ -654,15 +708,14 @@ fn evaluate_action(
                 Some(AnalogSource::MouseDelta) => input.mouse_delta(),
                 Some(AnalogSource::Wheel) => input.wheel(),
                 Some(AnalogSource::GamepadStick { pad, stick }) => {
-                    gamepad_stick_value(input, pad, stick)
+                    gamepad_stick_value(input, pad, stick, suppressed)
                 }
                 _ => [0.0; 2],
             };
-            let mut value = [
-                x + analog[0] * definition.scale,
-                y + analog[1] * definition.scale,
-            ];
-            if definition.analog.is_some_and(AnalogSource::is_gamepad) {
+            let analog = analog.map(|v| v * definition.scale);
+            let mut value = [x + analog[0], y + analog[1]];
+            let gamepad = definition.analog.is_some_and(AnalogSource::is_gamepad);
+            if gamepad {
                 let length = value[0].hypot(value[1]);
                 if length > 1.0 {
                     value = [value[0] / length, value[1] / length];
@@ -670,6 +723,7 @@ fn evaluate_action(
             }
             ActionValue {
                 value,
+                delta: if gamepad { [0.0; 2] } else { analog },
                 ..ActionValue::default()
             }
         }
@@ -719,16 +773,38 @@ fn pad_slots(pad: Option<u8>) -> Range<usize> {
     }
 }
 
+// Suppress both components until the whole stick returns to its dead zone.
+fn stick_bit(stick: GamepadStick) -> u32 {
+    match stick {
+        GamepadStick::Left => 1 << 24,
+        GamepadStick::Right => 1 << 25,
+    }
+}
+
+fn axis_bit(axis: GamepadAxis) -> u32 {
+    match axis {
+        GamepadAxis::LeftX | GamepadAxis::LeftY => stick_bit(GamepadStick::Left),
+        GamepadAxis::RightX | GamepadAxis::RightY => stick_bit(GamepadStick::Right),
+        GamepadAxis::LeftTrigger => 1 << 26,
+        GamepadAxis::RightTrigger => 1 << 27,
+    }
+}
+
 /// Returns the stick component of the covered slot with the longest stick. Triggers take the value
 /// with the largest magnitude among the covered slots.
-fn gamepad_axis_value(input: ScriptInput, pad: Option<u8>, axis: GamepadAxis) -> f32 {
+fn gamepad_axis_value(
+    input: ScriptInput,
+    pad: Option<u8>,
+    axis: GamepadAxis,
+    suppressed: InputMask,
+) -> f32 {
     let stick = match axis {
         GamepadAxis::LeftX | GamepadAxis::LeftY => Some(GamepadStick::Left),
         GamepadAxis::RightX | GamepadAxis::RightY => Some(GamepadStick::Right),
         GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => None,
     };
     if let Some(stick) = stick {
-        let [x, y] = gamepad_stick_value(input, pad, stick);
+        let [x, y] = gamepad_stick_value(input, pad, stick, suppressed);
         return if matches!(axis, GamepadAxis::LeftX | GamepadAxis::RightX) {
             x
         } else {
@@ -736,14 +812,21 @@ fn gamepad_axis_value(input: ScriptInput, pad: Option<u8>, axis: GamepadAxis) ->
         };
     }
     pad_slots(pad)
+        .filter(|slot| suppressed.pads[*slot] & axis_bit(axis) == 0)
         .map(|slot| input.pad(slot).axis(axis))
         .max_by(|a, b| a.abs().total_cmp(&b.abs()))
         .unwrap_or(0.0)
 }
 
 /// Returns the whole stick vector of the covered slot with the longest vector.
-fn gamepad_stick_value(input: ScriptInput, pad: Option<u8>, stick: GamepadStick) -> [f32; 2] {
+fn gamepad_stick_value(
+    input: ScriptInput,
+    pad: Option<u8>,
+    stick: GamepadStick,
+    suppressed: InputMask,
+) -> [f32; 2] {
     pad_slots(pad)
+        .filter(|slot| suppressed.pads[*slot] & stick_bit(stick) == 0)
         .map(|slot| input.pad(slot).stick(stick))
         .max_by(|a, b| (a[0] * a[0] + a[1] * a[1]).total_cmp(&(b[0] * b[0] + b[1] * b[1])))
         .unwrap_or([0.0; 2])
@@ -765,6 +848,16 @@ fn unreleased_down_inputs(input: ScriptInput) -> InputMask {
     }
     for (slot, mask) in held.pads.iter_mut().enumerate() {
         let pad = input.pad(slot);
+        for stick in [GamepadStick::Left, GamepadStick::Right] {
+            if pad.stick(stick) != [0.0; 2] {
+                *mask |= stick_bit(stick);
+            }
+        }
+        for trigger in [GamepadAxis::LeftTrigger, GamepadAxis::RightTrigger] {
+            if pad.axis(trigger) != 0.0 {
+                *mask |= axis_bit(trigger);
+            }
+        }
         for button in GamepadButton::ALL {
             let state = pad.button_state(button);
             if state & RVE_INPUT_DOWN != 0 && state & RVE_INPUT_RELEASED == 0 {
@@ -777,6 +870,16 @@ fn unreleased_down_inputs(input: ScriptInput) -> InputMask {
 
 fn bound_inputs(definition: &ActionDefinition) -> InputMask {
     let mut bound = InputMask::default();
+    let analog = match definition.analog {
+        Some(AnalogSource::GamepadAxis { pad, axis }) => Some((pad, axis_bit(axis))),
+        Some(AnalogSource::GamepadStick { pad, stick }) => Some((pad, stick_bit(stick))),
+        _ => None,
+    };
+    if let Some((pad, bit)) = analog {
+        for slot in pad_slots(pad) {
+            bound.pads[slot] |= bit;
+        }
+    }
     for inputs in definition.slots.values() {
         for input in inputs {
             match input {
@@ -796,8 +899,8 @@ fn bound_inputs(definition: &ActionDefinition) -> InputMask {
 fn validate_slot_name(kind: InputActionKind, slot: &str) -> Result<(), String> {
     let valid = match kind {
         InputActionKind::Button => slot == "inputs",
-        InputActionKind::Axis => matches!(slot, "negative" | "positive"),
-        InputActionKind::Vector2 => matches!(slot, "up" | "down" | "left" | "right"),
+        InputActionKind::Axis => matches!(slot, "negative" | "positive" | "analog"),
+        InputActionKind::Vector2 => matches!(slot, "up" | "down" | "left" | "right" | "analog"),
     };
     if valid {
         Ok(())
@@ -815,7 +918,7 @@ mod tests {
     use super::{ActionMutation, InputActions};
     use crate::types::ScriptInput;
     use engine_project::{InputAction, InputActionKind, InputSettings};
-    use rve_sdk::{Key, PhysicalInput};
+    use rve_sdk::Key;
     use std::collections::BTreeMap;
 
     fn settings() -> InputSettings {
@@ -906,10 +1009,6 @@ mod tests {
 
     fn actions() -> InputActions {
         InputActions::new(settings()).unwrap()
-    }
-
-    fn physical(name: &str) -> PhysicalInput {
-        PhysicalInput::from_name(name).unwrap()
     }
 
     #[test]
@@ -1118,7 +1217,7 @@ mod tests {
             context: "game".to_owned(),
             action: "Jump".to_owned(),
             slot: "inputs".to_owned(),
-            inputs: vec![physical("D")],
+            inputs: vec!["D".to_owned()],
         }]);
         input.set_key(Key::D, true);
         actions.set_input(input.take_frame());
@@ -1173,7 +1272,7 @@ mod tests {
             context: "menu".to_owned(),
             action: "Jump".to_owned(),
             slot: "inputs".to_owned(),
-            inputs: vec![physical("B")],
+            inputs: vec!["B".to_owned()],
         }]);
         actions.set_input(input.take_frame());
 
@@ -1209,7 +1308,7 @@ mod tests {
             context: "game".to_owned(),
             action: "Jump".to_owned(),
             slot: "inputs".to_owned(),
-            inputs: vec![physical("D")],
+            inputs: vec!["D".to_owned()],
         }]);
         input.set_key(Key::D, true);
         actions.set_input(input.take_frame());
@@ -1560,7 +1659,7 @@ mod tests {
             context: "game".to_owned(),
             action: "Fire".to_owned(),
             slot: "inputs".to_owned(),
-            inputs: vec![physical("Gamepad.East")],
+            inputs: vec!["Gamepad.East".to_owned()],
         }]);
         actions.set_input(pad_snapshot(&[(1, EAST_BIT, [0.0; 6])]));
         assert!(
@@ -1632,7 +1731,7 @@ mod tests {
             context: "game".to_owned(),
             action: "Fire".to_owned(),
             slot: "inputs".to_owned(),
-            inputs: vec![physical("Gamepad3.South")],
+            inputs: vec!["Gamepad3.South".to_owned()],
         }]);
         actions.set_input(other);
         assert!(
