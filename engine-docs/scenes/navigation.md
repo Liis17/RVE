@@ -59,6 +59,8 @@ The bake uses the scene as it is in the editor, including unsaved edits. The sce
 
 [`rve-build build`](../build/builder.md) uses the file next to the scene when it is current, then its cache under `.rve/nav-cache/`, and otherwise bakes. Server builds include the mesh. `rve-build check` validates the inputs without baking. `rve-build explain` lists the mesh as a dependency of its scene. A missing, stale or damaged mesh triggers a new bake during export. The builder verifies the completed file before replacing a cache entry. The cache holds up to 1 GiB after cleanup. If one mesh exceeds the budget, the next export bakes it again unless a current file exists beside the scene. Save a verified editor bake there to avoid repeated work.
 
+The builder reopens navigation scenes one at a time after preparing terrain. It checks the scene and its nested prefabs against their first read before using a mesh or baking one. If a file changed during the build, finish saving and run the build again.
+
 For terrain, the builder projects chunk bounds onto tiles and reads full-resolution heights for each tile and its border. It preserves the cell diagonal and narrow ridges between distant rendering samples. A shared height cache is bounded at 8 MiB. The number of occupied tiles and the index still grow with coverage. Invalid inputs and bake limits stop the export with code 2. Read or write failures stop it with code 1.
 
 ### Limits

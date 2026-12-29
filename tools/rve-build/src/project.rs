@@ -29,8 +29,8 @@ use engine_scene::{
     PhysicsMaterialSettings, PostProcessSettings, SoundEvent, World,
 };
 use engine_scene::{
-    ParamSchema, ParamValue, PrefabTemplate, SceneAsset, SceneDocument, SceneError, SceneObject,
-    SceneWarning, ShaderAsset, ShaderPropertyDefault, expand,
+    Expansion, ParamSchema, ParamValue, PrefabTemplate, SceneAsset, SceneDocument, SceneError,
+    SceneObject, SceneWarning, ShaderAsset, ShaderPropertyDefault, expand,
 };
 use engine_script::{ScriptInterruptHandle, lite_properties};
 use engine_terrain::TerrainDesc;
@@ -380,7 +380,7 @@ fn prepare_with_resources(
     };
     let graphical = acoustic_mode != AcousticPreparationMode::ServerOnly;
     let mut navigation_scenes = Vec::new();
-    let mut documents = PrefabReader {
+    let mut documents = DocumentReader {
         handle: &handle,
         revisions: BTreeMap::new(),
         failure: None,
@@ -400,35 +400,20 @@ fn prepare_with_resources(
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_owned();
-        require_asset_file(&assets_dir, &path)?;
-        let bytes = handle
-            .read_all(format!("/{path}"))
-            .and_then(|request| request.wait())
-            .map_err(|error| resource_error(&format!("сцена /{path}"), error))?;
-        preparers.snapshot.record(&path, Revision::of(&bytes))?;
-        let source = String::from_utf8(bytes).map_err(|error| {
-            BuildError::input(format!("сцена /{path} должна быть UTF-8: {error}"))
-        })?;
-        let document = SceneDocument::parse(format!("/{path}"), &source)
-            .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
         let scene_index = enabled_scenes.len();
         let owner = Owner::Scene(scene_index);
         if let Some(trace) = trace.as_deref_mut() {
             trace.add_root(owner.clone(), path.clone());
-            trace.record_document(&owner, &path, &document);
         }
-        // Зависимости, скрипты и параметры берутся из раскрытого документа: префабы
-        // приносят свои `[[assets]]` и объекты.
-        let expansion = expand(&document, &mut |prefab: &VirtualPath| {
-            let loaded = documents.load(prefab)?;
-            // The original projector can still spawn after a scene material override.
-            preparers.lit.decals(prefab, &loaded.objects);
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.record_document(&owner, prefab, &loaded);
+        let expansion = documents.expand_scene(&assets_dir, &path, |source, document| {
+            if source != &path {
+                // The original projector can still spawn after a scene material override.
+                preparers.lit.decals(source, &document.objects);
             }
-            Ok(loaded)
-        })
-        .map_err(|error| documents.error(format!("ошибка сцены /{path}: {error}")))?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.record_document(&owner, source, document);
+            }
+        })?;
         let document = expansion.document;
         add_precision_warning(
             &mut precision_warnings,
@@ -458,9 +443,8 @@ fn prepare_with_resources(
         let navigation = document.navigation.is_some() && preparers.navigation.is_enabled();
         let has_terrain = document.objects.iter().any(|o| o.terrain.is_some());
         let world = (preparers.acoustics.needs_scene_snapshot() || has_terrain || navigation)
-            .then(|| World::from_document(&document))
-            .transpose()
-            .map_err(|error| BuildError::input(format!("ошибка мира сцены /{path}: {error}")))?;
+            .then(|| scene_world(&path, &document))
+            .transpose()?;
         let sidecar = if preparers.acoustics.needs_scene_snapshot() {
             let world = world.as_ref().unwrap();
             preparers.acoustics.prepare_scene(
@@ -582,7 +566,7 @@ fn prepare_with_resources(
                 &preparers.mesh_parts,
             )?;
             if navigation {
-                navigation_scenes.push((path, owner, world));
+                navigation_scenes.push(scene_index);
             }
         }
     }
@@ -639,9 +623,6 @@ fn prepare_with_resources(
         }
     }
 
-    for (path, revision) in documents.revisions {
-        preparers.snapshot.record(&path, revision)?;
-    }
     preparers.terrains.prepare(
         &sources,
         &mut preparers.snapshot,
@@ -650,12 +631,25 @@ fn prepare_with_resources(
         graphical,
         model_mode != ModelPreparationMode::ReadOnly,
     )?;
-    for (path, owner, world) in navigation_scenes {
-        let sidecar = prepare_navigation(&path, &world, &sources, &mut preparers)?;
+    // Keep only scene indices across terrain preparation. Recheck every document
+    // against its first read without recording dependencies or cooking assets twice.
+    for index in navigation_scenes {
+        let path = &enabled_scenes[index].path;
+        let owner = Owner::Scene(index);
+        let world = scene_world(
+            path,
+            &documents
+                .expand_scene(&assets_dir, path, |_, _| {})?
+                .document,
+        )?;
+        let sidecar = prepare_navigation(path, &world, &sources, &mut preparers)?;
         usages.entry(sidecar.clone()).or_default().add_owner(&owner);
         if let Some(trace) = trace.as_deref_mut() {
-            trace.add_dependency(&owner, &path, &sidecar, "навигационная сетка");
+            trace.add_dependency(&owner, path, &sidecar, "навигационная сетка");
         }
+    }
+    for (path, revision) in documents.revisions {
+        preparers.snapshot.record(&path, revision)?;
     }
     preparers.snapshot.check_journals(&assets_dir)?;
 
@@ -826,7 +820,7 @@ fn unused_prefab_assets(
     lit: &mut crate::lit::Cooker,
     scene: &VirtualPath,
     unused: &[VirtualPath],
-    documents: &mut PrefabReader<'_>,
+    documents: &mut DocumentReader<'_>,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
     precision_warnings: &mut Vec<String>,
@@ -858,7 +852,7 @@ fn unused_prefab_assets(
 fn load_spawn_template(
     path: &VirtualPath,
     owner: &str,
-    documents: &mut PrefabReader<'_>,
+    documents: &mut DocumentReader<'_>,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
     trace_owner: &Owner,
@@ -2650,13 +2644,39 @@ mod lite_params_tests {
     }
 }
 
-struct PrefabReader<'a> {
+fn scene_world(path: &VirtualPath, document: &SceneDocument) -> Result<World, BuildError> {
+    World::from_document(document)
+        .map_err(|error| BuildError::input(format!("ошибка мира сцены /{path}: {error}")))
+}
+
+struct DocumentReader<'a> {
     handle: &'a ResourceHandle,
     revisions: BTreeMap<VirtualPath, Revision>,
     failure: Option<BuildError>,
 }
 
-impl PrefabReader<'_> {
+impl DocumentReader<'_> {
+    fn expand_scene(
+        &mut self,
+        assets_dir: &Path,
+        path: &VirtualPath,
+        mut observe: impl FnMut(&VirtualPath, &SceneDocument),
+    ) -> Result<Expansion, BuildError> {
+        require_asset_file(assets_dir, path)?;
+        let source = self
+            .text(path)
+            .map_err(|e| self.error(format!("сцена /{path}: {e}")))?;
+        let document = SceneDocument::parse(format!("/{path}"), &source)
+            .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
+        observe(path, &document);
+        expand(&document, &mut |prefab: &VirtualPath| {
+            let loaded = self.load(prefab)?;
+            observe(prefab, &loaded);
+            Ok(loaded)
+        })
+        .map_err(|error| self.error(format!("ошибка сцены /{path}: {error}")))
+    }
+
     fn error(&mut self, message: String) -> BuildError {
         self.failure.take().map_or_else(
             || BuildError::input(message.clone()),
@@ -2801,6 +2821,54 @@ mod prefab_tests {
         assert_eq!(archive("/scripts/rotate.lua"), "shared");
         assert_eq!(archive("/prefabs/sign.rveprefab"), "scene-main");
         assert!(build.files.contains_key(&path("/prefabs/bulb.rveprefab")));
+    }
+
+    #[test]
+    fn navigation_reloads_one_scene_at_a_time_with_shared_nested_prefabs() {
+        let dir = TempDir::create(&std::env::temp_dir(), "rve-build-nav-prefabs").unwrap();
+        let root = dir.path();
+        project(root);
+        let lamp = path("/prefabs/lamp.rveprefab");
+        let bulb = path("/prefabs/bulb.rveprefab");
+        write(
+            root,
+            bulb.as_str(),
+            "[[objects]]\nid='floor'\n[objects.collider]\nshape='box'\nhalf_extents=[4.0,0.5,4.0]\n",
+        );
+        for name in ["main", "second"] {
+            let file = root.join(format!("Assets/scenes/{name}.rvescene"));
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(file, format!("[navigation]\n{text}")).unwrap();
+        }
+
+        let (check, trace) = super::prepare_project_traced(root).unwrap();
+        assert!(!root.join(".rve").exists());
+        assert_eq!(trace.roots.len(), 2);
+        assert_eq!(check.assignments[&bulb], "shared");
+        let build = super::prepare_project_for_build(root).unwrap();
+        assert_eq!(check.assignments, build.assignments);
+        for (index, name) in ["main", "second"].into_iter().enumerate() {
+            let owner = super::Owner::Scene(index);
+            let scene = path(&format!("/scenes/{name}.rvescene"));
+            let nav = path(&format!("/scenes/{name}.rvenav"));
+            assert_eq!(trace.roots[index], (owner.clone(), scene.clone()));
+            for (from, to) in [(&scene, &lamp), (&lamp, &bulb), (&scene, &nav)] {
+                assert!(
+                    trace
+                        .edges_from(&owner, from)
+                        .iter()
+                        .any(|edge| &edge.to == to)
+                );
+            }
+            assert_eq!(check.assignments[&nav], format!("scene-{name}"));
+            assert!(!check.files.contains_key(&nav));
+            let bytes = fs::read(&build.files[&nav]).unwrap();
+            let mesh = engine_nav_scene::load(&bytes, None).unwrap();
+            assert!(
+                mesh.find_path([-2.0, 0.5, 0.0].into(), [2.0, 0.5, 0.0].into())
+                    .is_ok()
+            );
+        }
     }
 
     #[test]
@@ -3318,7 +3386,7 @@ material = "/stamp.rvemat"
 
 #[cfg(test)]
 mod demo_game_tests {
-    use super::prepare_project;
+    use super::prepare_project_for_check;
     use engine_files::VirtualPath;
     use std::fs;
     use std::path::Path;
@@ -3330,7 +3398,9 @@ mod demo_game_tests {
     #[test]
     fn demo_game_packs_scene_switch_targets_and_lists_their_script_assets() {
         let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/demo-game");
-        let build = prepare_project(Path::new(demo)).unwrap();
+        let build = prepare_project_for_check(Path::new(demo)).unwrap();
+        assert!(build._terrain_far_temp.is_none());
+        assert!(build._prepared_lit.is_none());
 
         for (resource, archive) in [
             ("/terrain/hills.layers/grass.png", "shared"),
