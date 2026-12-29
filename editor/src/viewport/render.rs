@@ -3142,7 +3142,7 @@ impl SceneRenderer {
         self.capture_draws.clear();
         self.sync_particles(renderer, world, frame, particle_commands, particle_dt)?;
         let bridge = play_bridge.or(self.animation.bridge());
-        let palette_index = palette_indices(&self.skins, bridge);
+        let palette_index = palette_indices(world, &self.skins, bridge);
         self.lod_palettes.clear();
         let used_object_materials = {
             let mut resources = DrawResources {
@@ -3158,6 +3158,7 @@ impl SceneRenderer {
                 lod_palettes: &mut self.lod_palettes,
                 lod_palette_index: HashMap::new(),
                 first_person_head: None,
+                shadow_only: Vec::new(),
             };
             let [scene_motion, game_motion, capture_motion] = &mut self.motion;
             append_world_draws(
@@ -3176,8 +3177,7 @@ impl SceneRenderer {
                 && game_motion.source == Some((Some(world.active_camera()), true))
             {
                 resources.first_person_head =
-                    engine_scene_render::character::first_person_head(world)
-                        .map(|(model, head)| (self.game_viewport, model, head));
+                    engine_scene_render::character::first_person_head(world);
             }
             append_world_draws(
                 renderer,
@@ -3192,6 +3192,13 @@ impl SceneRenderer {
                 None,
             )?;
             resources.first_person_head = None;
+            if !resources.shadow_only.is_empty() {
+                renderer.set_shadow_only_draws(
+                    Some(self.game_viewport),
+                    0,
+                    std::mem::take(&mut resources.shadow_only).into(),
+                );
+            }
             if let Some(view) = capture_view {
                 append_world_draws(
                     renderer,
@@ -3285,6 +3292,7 @@ impl SceneRenderer {
                 lod_palettes: &mut Vec::new(),
                 lod_palette_index: HashMap::new(),
                 first_person_head: None,
+                shadow_only: Vec::new(),
             };
             let start = self.scene_draws.len();
             // The origin-relative cached prefab gives the same LOD as placing it at offset.
@@ -3536,12 +3544,13 @@ impl SceneRenderer {
     /// мост Play, иначе мост редактора.
     pub fn joint_palette_refs<'b>(
         &'b self,
+        world: &World,
         play_bridge: Option<&'b AnimationBridge>,
     ) -> Vec<&'b [[[f32; 4]; 4]]> {
         let Some(bridge) = play_bridge.or(self.animation.bridge()) else {
             return Vec::new();
         };
-        palette_objects(&self.skins, bridge)
+        palette_objects(world, &self.skins, bridge)
             .into_iter()
             .filter_map(|object| bridge.palette(object))
             .chain(self.lod_palettes.iter().map(Vec::as_slice))
@@ -4203,7 +4212,8 @@ fn lod_texture_path<'a>(
 }
 
 struct DrawResources<'a> {
-    first_person_head: Option<(ViewportId, ObjectHandle, &'a str)>,
+    first_person_head: Option<(ObjectHandle, &'a str)>,
+    shadow_only: Vec<usize>,
     models: &'a HashMap<String, Option<GpuModel>>,
     textures: &'a HashMap<EditorTextureKey, Option<TextureId>>,
     asset_materials: &'a HashMap<String, (Material, MaterialId)>,
@@ -4411,12 +4421,24 @@ fn append_object_draws(
             .copied()
             .flatten()
     });
-    if let Some((viewport, body, head)) = resources.first_person_head
-        && let Some(parts) = model
-            .skinned_parts
-            .shadow_only(instance.object, Some((body, head)))
-    {
-        renderer.set_shadow_only_draws(Some(viewport), draws.len(), parts);
+    if let Some(head) = resources.first_person_head {
+        model.skinned_parts.append_shadow_only(
+            object,
+            head,
+            || {
+                let lod = if level == 0 {
+                    None
+                } else {
+                    let skin = resources.skins.get(&instance.object)?;
+                    Some(skin.lods.get(level - 1)?.as_ref()?.remap.as_deref()?)
+                };
+                resources
+                    .bridge?
+                    .remapped_subtree(instance.object, head.1, lod)
+            },
+            draws.len(),
+            &mut resources.shadow_only,
+        );
     }
     for (mesh_index, (mesh_id, base_material, base_material_id)) in model.meshes.iter().enumerate()
     {
@@ -4638,15 +4660,16 @@ fn visible_mesh_levels<'a>(
 /// Объекты, у которых есть экземпляры скиннинга и палитра моста той же длины, что число
 /// костей меша, по порядку handle. Объект с другой длиной палитры рисуется статично.
 fn palette_objects<M, S>(
+    world: &World,
     skins: &HashMap<ObjectHandle, SkinnedObject<M, S>>,
     bridge: &AnimationBridge,
 ) -> Vec<ObjectHandle> {
     let mut objects: Vec<ObjectHandle> = skins
         .iter()
         .filter(|(object, skin)| {
-            bridge
-                .palette(**object)
-                .is_some_and(|palette| palette.len() == skin.joint_count as usize)
+            world.object(**object).is_some_and(|item| item.mesh_visible)
+                && world.active_in_hierarchy(**object) == Some(true)
+                && bridge.joint_count(**object) == Some(skin.joint_count as usize)
         })
         .map(|(object, _)| *object)
         .collect();
@@ -4663,8 +4686,8 @@ fn palette_mismatches<M, S>(
         .iter()
         .filter(|(object, skin)| {
             bridge
-                .palette(**object)
-                .is_some_and(|palette| palette.len() != skin.joint_count as usize)
+                .joint_count(**object)
+                .is_some_and(|count| count != skin.joint_count as usize)
         })
         .map(|(object, skin)| (*object, skin.model.clone()))
         .collect();
@@ -4692,11 +4715,12 @@ fn mismatch_warnings(
 
 /// Индекс палитры каждого объекта: тот же порядок, что у `joint_palette_refs`.
 fn palette_indices<M, S>(
+    world: &World,
     skins: &HashMap<ObjectHandle, SkinnedObject<M, S>>,
     bridge: Option<&AnimationBridge>,
 ) -> HashMap<ObjectHandle, u32> {
     bridge.map_or_else(HashMap::new, |bridge| {
-        palette_objects(skins, bridge)
+        palette_objects(world, skins, bridge)
             .into_iter()
             .enumerate()
             .map(|(index, object)| (object, index as u32))
@@ -7408,7 +7432,7 @@ range = 10
 
     #[test]
     fn palette_indices_follow_the_bridge_order_of_skinned_objects() {
-        let world = skin_world();
+        let mut world = skin_world();
         let hero = world.handle("hero").unwrap();
         let guard = world.handle("guard").unwrap();
         let bridge = AnimationBridge::build(
@@ -7425,17 +7449,22 @@ range = 10
             (hero, skin("models/hero.fbx", &[1])),
         ]);
         assert_eq!(
-            palette_indices(&skins, Some(&bridge)),
+            palette_indices(&world, &skins, Some(&bridge)),
             HashMap::from([(hero, 0), (guard, 1)])
         );
         assert!(
-            palette_indices(&skins, None).is_empty(),
+            palette_indices(&world, &skins, None).is_empty(),
             "без моста палитр нет"
         );
         let hero_only = HashMap::from([(hero, skin("models/hero.fbx", &[1]))]);
         assert_eq!(
-            palette_indices(&hero_only, Some(&bridge)),
+            palette_indices(&world, &hero_only, Some(&bridge)),
             HashMap::from([(hero, 0)])
+        );
+        world.set_mesh_visible(hero, false).unwrap();
+        assert_eq!(
+            palette_indices(&world, &skins, Some(&bridge)),
+            HashMap::from([(guard, 0)])
         );
     }
 
@@ -7456,7 +7485,7 @@ range = 10
         let mut two_joints = skin("models/hero.fbx", &[1]);
         two_joints.joint_count = 2;
         let skins = HashMap::from([(hero, two_joints)]);
-        assert!(palette_indices(&skins, Some(&bridge)).is_empty());
+        assert!(palette_indices(&world, &skins, Some(&bridge)).is_empty());
         assert_eq!(
             palette_mismatches(&skins, &bridge),
             vec![(hero, "models/hero.fbx".to_owned())]

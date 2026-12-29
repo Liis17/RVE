@@ -4,7 +4,7 @@ use crate::pose::{Pose, Transform};
 use crate::skeleton::Skeleton;
 use engine_assets::{ModelAnimation, ModelMarker};
 use glam::{Quat, Vec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Ключ дорожки: время в секундах от начала клипа и значение.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,15 +46,11 @@ impl Clip {
         markers: &[ModelMarker],
         skeleton: &Skeleton,
     ) -> Self {
-        let mut node_by_name: HashMap<&str, usize> = HashMap::new();
-        for (index, node) in skeleton.nodes().iter().enumerate() {
-            node_by_name.entry(node.name.as_str()).or_insert(index);
-        }
         let mut bound = HashSet::new();
         let mut tracks = Vec::new();
         let mut unmatched = Vec::new();
         for track in &animation.tracks {
-            let node = node_by_name.get(track.node.as_str()).copied();
+            let node = skeleton.node_index(&track.node);
             match node {
                 Some(node) if bound.insert(node) => tracks.push(Track {
                     node,

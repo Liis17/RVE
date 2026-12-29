@@ -479,12 +479,12 @@ impl CharacterController {
         let probe = |origin: ExactPosition| -> Result<Option<QueryHit>, CharacterError> {
             let pose = ExactPose::new(origin, start_pose.rotation)?;
             Ok(snapshot
-                .shape_cast_with_overrides(shape, pose, down, self.skin, filter, overrides)?
-                .filter(|hit| self.is_walkable(-hit.normal)))
+                .shape_cast_with_overrides(shape, pose, down, self.skin, filter, overrides)?)
         };
+        let walkable = |hit: &QueryHit| self.is_walkable(-hit.normal);
         let ground = match probe(stepped.position)? {
-            Some(hit) => hit,
-            None => {
+            Some(hit) if walkable(&hit) => hit,
+            mut edge => {
                 // Центр у грани ступени, опора на ребре: нижняя полусфера касается ребра
                 // наклонной нормалью. Двигаем капсулу минимально вдоль направления запроса,
                 // не дальше свободного пути и радиуса + skin, и ищем опору заново.
@@ -500,23 +500,31 @@ impl CharacterController {
                     )?
                     .map_or(max_extra, |hit| hit.distance);
                 let mut high = free;
-                if probe(stepped.position + dir * high)?.is_none() {
+                let Some(mut landing) = probe(stepped.position + dir * high)?.filter(walkable)
+                else {
                     return Ok(None);
-                }
+                };
                 let mut low = 0.0_f32;
                 for _ in 0..STEP_EXTRA_ITERATIONS {
                     let middle = 0.5 * (low + high);
-                    if probe(stepped.position + dir * middle)?.is_some() {
-                        high = middle;
-                    } else {
-                        low = middle;
+                    match probe(stepped.position + dir * middle)? {
+                        Some(hit) if walkable(&hit) => {
+                            high = middle;
+                            landing = hit;
+                        }
+                        other => {
+                            low = middle;
+                            edge = other;
+                        }
                     }
                 }
-                stepped.position += dir * high;
-                let Some(hit) = probe(stepped.position)? else {
+                // При подъёме капсула движется в сторону ребра. Если она от него
+                // удаляется, нашли пол за углом стены, даже когда пол идёт вверх.
+                if edge.is_none_or(|hit| hit.normal.dot(dir) <= 1.0e-6) {
                     return Ok(None);
-                };
-                hit
+                }
+                stepped.position += dir * high;
+                landing
             }
         };
         let final_position = stepped.position + down * ground.fraction;
@@ -960,6 +968,99 @@ mod tests {
         assert!(
             (result.translation.z - requested.z).abs() < 1.0e-3,
             "{result:?}"
+        );
+    }
+
+    #[test]
+    fn stepping_does_not_accelerate_the_capsule_around_tall_corners() {
+        let mut world = world_with_floor();
+        let half = Vec3::new(0.337, 0.281, 0.334);
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::cuboid(half).unwrap(),
+                Pose::new(Vec3::new(-half.x, half.y, half.z), Quat::IDENTITY).unwrap(),
+            ))
+            .unwrap();
+        let snapshot = world.query_snapshot().unwrap();
+        let motor = CharacterController::new(0.38, 0.96, 0.25, 45.0, 0.22, 0.01, 1.0).unwrap();
+        // Обход угла шкафа с разным начальным зазором между капсулой, стеной и полом.
+        for (x, y, dx, dz) in [
+            (0.38234, 0.86, -0.00705, -0.01381),
+            (0.38234, 0.87, -0.00705, -0.01381),
+            (0.378, 0.86, -0.0058, -0.0144),
+        ] {
+            let requested = Vec3::new(dx, 0.0, dz);
+            let start = Vec3::new(x, y, -0.09179);
+            let result = motor
+                .move_capsule(
+                    &snapshot,
+                    BodyHandle(u64::MAX),
+                    Pose::new(start, Quat::IDENTITY).unwrap(),
+                    requested,
+                )
+                .unwrap();
+            assert!(result.grounded);
+            assert!(
+                super::horizontal_progress(result.translation) <= requested.length() + 1.0e-4,
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_corner_on_an_incline_does_not_turn_the_slope_into_a_step() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(slope_mesh(1.2), Pose::IDENTITY))
+            .unwrap();
+        let half = Vec3::new(0.95, 0.25, 1.13);
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::cuboid(half).unwrap(),
+                Pose::new(half, Quat::IDENTITY).unwrap(),
+            ))
+            .unwrap();
+        let snapshot = world.query_snapshot().unwrap();
+        let motor = CharacterController::new(0.38, 0.96, 0.25, 45.0, 0.22, 0.01, 1.0).unwrap();
+        let start = Vec3::new(-0.24, 0.865, -0.31);
+        let requested = Vec3::new(0.10357, 0.0, -0.034);
+        let result = motor
+            .move_capsule(
+                &snapshot,
+                BodyHandle(u64::MAX),
+                Pose::new(start, Quat::IDENTITY).unwrap(),
+                requested,
+            )
+            .unwrap();
+        assert!(result.grounded);
+        assert!(
+            super::horizontal_progress(result.translation) <= requested.length() + 1.0e-4,
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_can_first_raise_the_capsule_by_less_than_its_skin() {
+        let mut world = world_with_floor();
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::cuboid(Vec3::new(0.5, 0.06, 1.0)).unwrap(),
+                Pose::new(Vec3::new(1.5, 0.06, 0.0), Quat::IDENTITY).unwrap(),
+            ))
+            .unwrap();
+        let snapshot = world.query_snapshot().unwrap();
+        let motor = CharacterController::new(0.38, 0.96, 0.25, 45.0, 0.22, 0.01, 1.0).unwrap();
+        // У ребра высотой 12 см первая доступная опора при 45° выше пола всего на 6 мм.
+        let mut pose = Pose::new(Vec3::new(0.716, 0.87, 0.0), Quat::IDENTITY).unwrap();
+        for _ in 0..210 {
+            let result = motor
+                .move_capsule(&snapshot, BodyHandle(u64::MAX), pose, Vec3::X * 0.003)
+                .unwrap();
+            pose.position += result.translation;
+        }
+        assert!(
+            pose.position.x > 1.0 && (pose.position.y - 0.99).abs() < 0.001,
+            "{pose:?}"
         );
     }
 

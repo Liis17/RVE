@@ -9,6 +9,7 @@ pub(super) fn update_scripts_and_animation(
     gpu_scene: &GpuSceneTable,
     frame_time: ScriptFrameTime,
 ) {
+    let mut had_markers = false;
     scripts.update_frame_with_animation(world, frame_time, |scripts, world| {
         sync_animation(world, gpu_scene, animation);
         animation.apply(scripts.drain_animation_requests());
@@ -28,8 +29,12 @@ pub(super) fn update_scripts_and_animation(
         }
         scripts.queue_animation_events(world, finished);
         scripts.set_animation_matches(animation.matches());
+        had_markers = !markers.is_empty();
         markers
     });
+    if had_markers && animation.pose_parents_changed(world) {
+        sync_animation(world, gpu_scene, animation);
+    }
 }
 
 pub(crate) fn start_scripts(

@@ -179,6 +179,9 @@ fn roles_require_capsule_distinct_camera_and_valid_motion() {
             "[objects.character_controller]\n[objects.npc_controller]",
         ),
         ("camera = \"eyes\"", "camera = \"missing\""),
+        ("camera = \"eyes\"", "camera='eyes'\ninitial_pitch_deg=-90"),
+        ("camera = \"eyes\"", "camera='eyes'\ninitial_pitch_deg=81"),
+        ("camera = \"eyes\"", "camera='eyes'\ninitial_pitch_deg=nan"),
         ("model = \"skin\"", "model = \"eyes\""),
         ("parent = \"root\"", ""),
         ("name = \"locomotion\"", "name = \"other\""),
@@ -243,4 +246,57 @@ fn sensors_are_independent_and_values_are_checked() {
         );
         assert!(SceneDocument::parse("level", &input).is_err());
     }
+}
+
+#[test]
+fn replacement_measurements_and_optional_bones_are_validated() {
+    let source = r#"
+[[objects]]
+id = "other"
+[objects.character_controller]
+[objects.npc_controller.locomotion.sideways]
+walk = [1.02, 0.34]
+run = [2.04, 0.544]
+crouch = [0.65, 0.325]
+[objects.npc_controller.profile]
+jaw = ""
+brow = ["",""]
+leg = {hip_height=0.877,ankle_height=0.082,length=0.800}
+[[objects.npc_controller.profile.springs]]
+bone = "Fringe"
+frequency_hz = 2.7
+gain = 0.35
+limit_deg = 6.0
+"#;
+    let scene = SceneDocument::parse_prefab("other", source).unwrap();
+    let round_trip = SceneDocument::parse_prefab("other", &scene.to_toml().unwrap()).unwrap();
+    assert_eq!(round_trip.objects, scene.objects);
+    for (value, bad) in [
+        ("0.34", "-0.01"),
+        ("2.04", "nan"),
+        ("2.04", "1.02"),
+        ("2.04", "0.80"),
+        (
+            "[objects.npc_controller.locomotion.sideways]",
+            "[objects.npc_controller.locomotion]\nrun_speed=1.0\n[objects.npc_controller.locomotion.sideways]",
+        ),
+        ("0.877", "0.005"),
+        ("0.082", "inf"),
+        ("0.800", "0"),
+        ("Fringe", "Head"),
+        ("Fringe", " "),
+        ("2.7", "0.0"),
+        ("0.35", "-1.0"),
+        ("6.0", "nan"),
+        ("jaw = \"\"", "jaw = \" \""),
+    ] {
+        assert!(
+            SceneDocument::parse_prefab("bad", &source.replace(value, bad)).is_err(),
+            "{value} → {bad}"
+        );
+    }
+    let repeated = format!(
+        "{source}\n[[objects.npc_controller.profile.springs]]\nbone='Fringe'\nfrequency_hz=3.0\ngain=0.4\nlimit_deg=7.0"
+    );
+    assert!(SceneDocument::parse_prefab("bad", &repeated).is_err());
 }

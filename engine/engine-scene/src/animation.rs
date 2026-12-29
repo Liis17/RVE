@@ -19,6 +19,9 @@ pub const MAX_MATCHING_BONES: usize = 16;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnimatorComponent {
+    /// Use the direct parent's final skinning pose without a playback controller.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_pose: bool,
     /// Дополнительные FBX только с клипами; обязаны быть объявлены в `[[assets]]`.
     #[serde(default, with = "clip_paths", skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<VirtualPath>,
@@ -49,6 +52,7 @@ impl AnimatorComponent {
     /// Аниматор с настройками по умолчанию; редактор использует его при добавлении компонента.
     pub fn new() -> Self {
         Self {
+            inherit_pose: false,
             clips: Vec::new(),
             default_motion: None,
             play_on_start: true,
@@ -217,6 +221,8 @@ pub enum AnimationRequest {
         velocity: [f32; 3],
         tag: String,
     },
+    /// Темп motion matching от контроллера персонажа. Не ускоряет отдельные жесты.
+    SetMatchingSpeed { object: ObjectHandle, speed: f32 },
     /// `obj:set_animation_speed(speed)`.
     SetSpeed { object: ObjectHandle, speed: f32 },
     /// `obj:stop_animation()`: мгновенная остановка всех движений.
@@ -241,6 +247,22 @@ pub(crate) fn validate_animator(
     validate_animator_fields(source, id, asset_paths, animator)
 }
 
+pub(crate) fn validate_pose_parent(
+    source: &str,
+    id: &str,
+    animator: Option<&AnimatorComponent>,
+    parent: Option<&AnimatorComponent>,
+) -> Result<(), SceneError> {
+    if animator.is_some_and(|a| a.inherit_pose) && parent.is_none_or(|a| a.inherit_pose) {
+        return Err(SceneError::new(
+            source,
+            Some(id),
+            "animator.inherit_pose requires a direct parent with a non-inheriting animator",
+        ));
+    }
+    Ok(())
+}
+
 /// Проверяет поля компонента: скорость, клипы, имена и blend tree.
 ///
 /// Используется и для override префаба, который заменяет компонент целиком.
@@ -251,6 +273,19 @@ pub(crate) fn validate_animator_fields(
     animator: &AnimatorComponent,
 ) -> Result<(), SceneError> {
     let error = |message: String| SceneError::new(source, Some(id), message);
+    if animator.inherit_pose {
+        let inherited = AnimatorComponent {
+            inherit_pose: true,
+            ..Default::default()
+        };
+        if *animator != inherited {
+            return Err(error(
+                "animator.inherit_pose cannot be combined with clips, markers or playback settings"
+                    .into(),
+            ));
+        }
+        return Ok(());
+    }
     if !animator.speed.is_finite() || animator.speed < 0.0 {
         return Err(error(
             "animator.speed должен быть конечным и не меньше 0".to_owned(),
@@ -594,6 +629,7 @@ mod tests {
         let text = document.to_toml().unwrap();
         assert!(text.contains("[objects.animator]"), "{text}");
         for field in [
+            "inherit_pose",
             "play_on_start",
             "looping",
             "speed",
@@ -606,6 +642,46 @@ mod tests {
             assert!(
                 !text.contains(field),
                 "{field} не должен сохраняться: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_pose_requires_a_direct_playback_parent_and_no_own_motions() {
+        let child = r#"
+[[objects]]
+id = "coat"
+parent = "hero"
+[objects.mesh_renderer]
+model = "/models/hero.fbx"
+[objects.animator]
+inherit_pose = true
+"#;
+        let scene = format!("{}{child}", source(""));
+        let saved = parse(&scene).unwrap().to_toml().unwrap();
+        assert!(
+            parse(&saved).unwrap().objects[2]
+                .animator
+                .as_ref()
+                .unwrap()
+                .inherit_pose
+        );
+        let nested = child
+            .replace("parent = \"hero\"", "parent = \"coat\"")
+            .replace("id = \"coat\"", "id = \"hat\"");
+        for invalid in [
+            source("inherit_pose = true"),
+            scene.replace("parent = \"hero\"", "parent = \"camera\""),
+            format!("{scene}{nested}"),
+            format!("{scene}clips = [\"/anims/run.fbx\"]"),
+            format!("{scene}default_motion = \"Walk\""),
+            format!("{scene}markers = [{{clip='Walk', name='step', time=0.1}}]"),
+        ] {
+            assert!(
+                parse(&invalid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("inherit_pose")
             );
         }
     }

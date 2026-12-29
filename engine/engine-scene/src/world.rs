@@ -2582,6 +2582,12 @@ impl World {
                 ));
             }
         }
+        crate::animation::validate_pose_parent(
+            source,
+            root_id,
+            template.objects[template.root].animator.as_ref(),
+            options.parent.and_then(|handle| self.animator(handle)),
+        )?;
         let ids = spawned_ids(root_id, template);
         if let Some(id) = ids.iter().find(|id| id.len() > MAX_EXPANDED_ID_BYTES) {
             return Err(SceneError::new(

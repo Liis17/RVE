@@ -357,6 +357,50 @@ fn animator_rejects_seek_bad_goals_and_foreign_clips() {
 }
 
 #[test]
+fn slowing_to_idle_does_not_slow_a_gesture_or_lose_cadence_after_chaining() {
+    let mut animator = Animator::new(
+        clips(),
+        vec![
+            Motion {
+                name: "loco".into(),
+                source: MotionSource::Matching {
+                    database: database(),
+                },
+            },
+            Motion {
+                name: "take".into(),
+                source: MotionSource::Clip { clip: JUMP },
+            },
+        ],
+        true,
+    )
+    .unwrap();
+    animator.play("loco", PlayOptions::default()).unwrap();
+    animator.set_matching_speed(1.2).unwrap();
+    animator.advance(0.05);
+    animator
+        .play(
+            "take",
+            PlayOptions {
+                looping: Some(false),
+                then: Some("loco".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    animator.set_matching_speed(1.0 / 2.4).unwrap();
+    assert!(animator.set_matching_speed(f32::NAN).is_err());
+    animator.advance(0.5);
+    assert_eq!(animator.time("take"), Some(0.5));
+    animator.set_speed(0.5).unwrap();
+    animator.advance(0.5);
+    assert_eq!(animator.time("take"), Some(0.75));
+    animator.advance(0.6);
+    animator.advance(0.12);
+    assert!((animator.time("loco").unwrap() - 0.025).abs() < 1e-5);
+}
+
+#[test]
 fn matching_motion_blends_by_weight_and_reports_no_frame_before_advance() {
     let mut animator = animator();
     assert!(animator.matched().is_none());

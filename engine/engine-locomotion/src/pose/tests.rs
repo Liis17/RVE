@@ -13,6 +13,7 @@ fn frame(velocity: Vec3) -> Frame {
         direction: None,
         phase: 0.0,
         rate: velocity.with_y(0.0).length() / 2.1,
+        run_weight: ((velocity.with_y(0.0).length() - 2.325) / (4.83 - 2.325)).clamp(0.0, 1.0),
         events: vec![],
     }
 }
@@ -80,11 +81,9 @@ fn each_octant_keeps_measured_direction_and_one_animator() {
     requests.clear();
     pose.update(input(&p, &stopped), floor, &mut requests);
     assert!(requests.iter().any(|r|matches!(r,AnimationRequest::MatchGoal{velocity,tag,..} if *velocity==[0.0;3] && tag=="stand")));
-    assert!(
-        requests
-            .iter()
-            .any(|r| matches!(r,AnimationRequest::SetSpeed{speed,..} if *speed>0.0 && *speed<1.0))
-    );
+    assert!(requests.iter().any(
+        |r| matches!(r,AnimationRequest::SetMatchingSpeed{speed,..} if *speed>0.0 && *speed<1.0)
+    ));
 }
 
 #[test]
@@ -143,6 +142,40 @@ fn support_is_in_world_space_across_frame_rates_and_releases_at_edge() {
         pose.update(input(&p, &f), |_, _| None, &mut requests);
         assert!(requests.iter().any(|r|matches!(r,AnimationRequest::FootIk{name,weight,..} if name=="Foot.L" && *weight==0.0)));
     }
+}
+
+#[test]
+fn measured_legs_lift_on_a_short_run_without_changing_legacy_gait() {
+    let peak = |profile: CharacterProfile, run_weight| {
+        let mut pose = Pose::default();
+        let mut f = frame(Vec3::NEG_Z * 2.1);
+        f.run_weight = run_weight;
+        f.rate = 1.0;
+        let mut peak = 0.0f32;
+        for n in 0..120 {
+            f.phase = (n as f32 / 60.0).fract();
+            let i = PoseInput {
+                origin: f.velocity * (n as f32 / 60.0),
+                ..input(&profile, &f)
+            };
+            let dy = pose.update(i, floor, &mut Vec::new());
+            peak = peak.max(dy + pose.corrections.feet[0].target.y);
+        }
+        peak
+    };
+    let legacy = peak(CharacterProfile::default(), 0.0);
+    assert_eq!(peak(CharacterProfile::default(), 1.0), legacy);
+    let measured = CharacterProfile {
+        leg: Some(engine_scene::LegDimensions {
+            hip_height: 0.804,
+            ankle_height: 0.10,
+            length: 0.726,
+        }),
+        ..Default::default()
+    };
+    let sprint = peak(measured, 1.0);
+    assert!((legacy - 0.155).abs() < 0.002, "{legacy}");
+    assert!((sprint - 0.285).abs() < 0.002, "{sprint}");
 }
 
 #[test]
@@ -461,4 +494,47 @@ fn blink_is_staggered_and_inertia_settles_at_different_rates() {
         assert!(first.iter().all(Option::is_some));
         assert_ne!(first[0], first[1]);
     }
+}
+
+#[test]
+fn replacement_ankle_rests_at_measured_height_and_springs_settle() {
+    let mut profile = CharacterProfile {
+        leg: Some(engine_scene::LegDimensions {
+            hip_height: 0.877,
+            ankle_height: 0.082,
+            length: 0.800,
+        }),
+        springs: vec![engine_scene::BoneSpring {
+            bone: "Hem_02".into(),
+            frequency_hz: 2.6,
+            gain: 0.5,
+            limit_deg: 1.5,
+        }],
+        ..Default::default()
+    };
+    let mut pose = Pose::default();
+    let mut requests = vec![];
+    let idle = frame(Vec3::ZERO);
+    let walking = frame(Vec3::NEG_Z * 4.5);
+    let dy = pose.update(input(&profile, &idle), floor, &mut requests);
+    for foot in pose.corrections.feet {
+        assert!((foot.target.y + dy - 0.082).abs() < 1.0e-4);
+    }
+    let spring = |r: &AnimationRequest| matches!(r, AnimationRequest::BoneOffset { name, .. } if name=="Hem_02");
+    assert!(!requests.iter().any(spring));
+    pose.update(input(&profile, &walking), floor, &mut requests);
+    assert!(requests.iter().any(spring));
+    for _ in 0..150 {
+        requests.clear();
+        pose.update(input(&profile, &idle), floor, &mut requests);
+        assert!(pose.secondary[0].angle.length() <= 1.501f32.to_radians());
+    }
+    assert!(!requests.iter().any(spring));
+    assert_eq!(pose.secondary[0].angle, Vec3::ZERO);
+    pose.update(input(&profile, &walking), floor, &mut requests);
+    requests.clear();
+    profile.springs.clear();
+    pose.update(input(&profile, &idle), floor, &mut requests);
+    assert!(requests.iter().any(|r| matches!(r,AnimationRequest::BoneOffset {name, offset,..} if name=="Hem_02" && *offset == [0.0;3])));
+    assert!(pose.secondary.is_empty());
 }

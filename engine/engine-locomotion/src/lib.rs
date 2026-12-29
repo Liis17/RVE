@@ -2,7 +2,7 @@
 //! Один вызов `tick` на подшаг симуляции. Движение и push выполняет только
 //! реализация [Motor] в транзакции хоста. Визуальная поза не нужна для расчёта шагов.
 
-use engine_scene::{CharacterControllerComponent, LocomotionSettings};
+use engine_scene::{CharacterControllerComponent, DirectionalGait, LocomotionSettings};
 use glam::{Quat, Vec3};
 
 pub mod pose;
@@ -83,6 +83,32 @@ pub enum Direction {
     ForwardLeft,
 }
 
+/// Вперёд и назад симметричны. Аналоговый стик не должен менять скорость
+/// скачком при переходе между двумя направлениями клипов.
+fn gait(s: &LocomotionSettings, local: Vec3) -> DirectionalGait {
+    let straight = DirectionalGait {
+        walk: [s.walk_speed, s.walk_step_length],
+        run: [s.run_speed, s.run_step_length],
+        crouch: [s.crouch_speed, s.crouch_step_length],
+    };
+    if s.diagonal.is_none() && s.sideways.is_none() {
+        return straight;
+    }
+    let diagonal = s.diagonal.unwrap_or(straight);
+    let angle = local.x.abs().atan2(local.z.abs()) / std::f32::consts::FRAC_PI_4;
+    let (from, to, t) = if angle <= 1.0 {
+        (straight, diagonal, angle)
+    } else {
+        (diagonal, s.sideways.unwrap_or(straight), angle - 1.0)
+    };
+    let blend = |a: [f32; 2], b: [f32; 2]| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+    DirectionalGait {
+        walk: blend(from.walk, to.walk),
+        run: blend(from.run, to.run),
+        crouch: blend(from.crouch, to.crouch),
+    }
+}
+
 impl Direction {
     fn from_local(v: Vec3) -> Option<Self> {
         if v.with_y(0.0).length_squared() < 0.01 {
@@ -136,6 +162,8 @@ pub struct Frame {
     /// Фаза полного цикла левой и правой ноги в [0, 1), скорость в циклах/с.
     pub phase: f32,
     pub rate: f32,
+    /// Доля бега по фактической скорости с учётом направления и приседа, 0..1.
+    pub run_weight: f32,
     pub events: Vec<LocomotionEvent>,
 }
 
@@ -251,15 +279,15 @@ impl Locomotion {
         next.contact(settings, result, self.vertical, dt, &mut events);
         let velocity = result.translation / dt;
         let local = Quat::from_rotation_y(-next.yaw_deg.to_radians()) * result.translation;
-        let rate = if self.grounded && next.grounded && !plan.airborne {
+        let (rate, run_weight) = if self.grounded && next.grounded && !plan.airborne {
             next.steps(
-                settings,
+                gait(settings, local),
                 result.translation.with_y(0.0).length(),
                 dt,
                 &mut events,
             )
         } else {
-            0.0
+            (0.0, 0.0)
         };
         let (state, compression) = next.pose_state(settings);
         *self = next;
@@ -275,17 +303,20 @@ impl Locomotion {
             direction: Direction::from_local(local / dt),
             phase: next.phase,
             rate,
+            run_weight,
             events,
         })
     }
 
     fn travel(&mut self, s: &LocomotionSettings, intent: Intent, dt: f32) -> Vec3 {
+        let local = Quat::from_rotation_y(-self.yaw_deg.to_radians()) * intent.direction;
+        let g = gait(s, local);
         let speed = if self.crouch > 0.0 || intent.crouch {
-            s.crouch_speed
+            g.crouch[0]
         } else if intent.run {
-            s.run_speed
+            g.run[0]
         } else {
-            s.walk_speed
+            g.walk[0]
         };
         let target = intent.direction.with_y(0.0).clamp_length_max(1.0) * speed;
         let delta = target - self.horizontal;
@@ -404,19 +435,21 @@ impl Locomotion {
 
     fn steps(
         &mut self,
-        s: &LocomotionSettings,
+        gait: DirectionalGait,
         distance: f32,
         dt: f32,
         events: &mut Vec<LocomotionEvent>,
-    ) -> f32 {
+    ) -> (f32, f32) {
         let speed = distance / dt;
         if speed < 0.1 {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        let run = ((speed - s.walk_speed) / (s.run_speed - s.walk_speed).max(f32::EPSILON))
-            .clamp(0.0, 1.0);
-        let length = s.walk_step_length + (s.run_step_length - s.walk_step_length) * run;
-        let length = length + (s.crouch_step_length - length) * self.crouch;
+        let [walk_speed, walk_length] = gait.walk;
+        let [run_speed, run_length] = gait.run;
+        let run =
+            ((speed - walk_speed) / (run_speed - walk_speed).max(f32::EPSILON)).clamp(0.0, 1.0);
+        let length = walk_length + (run_length - walk_length) * run;
+        let length = length + (gait.crouch[1] - length) * self.crouch;
         let cycles = distance / (2.0 * length);
         let end = self.phase + cycles;
         let half = if self.phase < 0.5 { 0.5 } else { 1.0 };
@@ -432,7 +465,7 @@ impl Locomotion {
             });
         }
         self.phase = end.fract();
-        cycles / dt
+        (cycles / dt, run * (1.0 - self.crouch))
     }
 }
 

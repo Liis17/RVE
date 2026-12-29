@@ -1431,6 +1431,7 @@ impl PlaySession {
         self.frame = frame_time.frame;
         self.watchdog
             .set_deadline(Some(Instant::now() + self.time_limit));
+        let mut had_markers = false;
         self.host
             .update_frame_with_animation(&mut self.world, frame_time, |host, world| {
                 sync_spawned_animation(world, &mut self.animation, &self.prefab_animations);
@@ -1453,8 +1454,12 @@ impl PlaySession {
                 }
                 host.queue_animation_events(world, finished);
                 host.set_animation_matches(self.animation.matches());
+                had_markers = !markers.is_empty();
                 markers
             });
+        if had_markers && self.animation.pose_parents_changed(&self.world) {
+            sync_spawned_animation(&self.world, &mut self.animation, &self.prefab_animations);
+        }
         self.watchdog.set_deadline(None);
         self.gamepad_requests = self.host.take_gamepad_requests();
         if let Some(network) = &mut self.network {

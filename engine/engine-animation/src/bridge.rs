@@ -5,23 +5,27 @@
 //! замыкания, поэтому тот же код работает в runtime и в редакторе.
 
 use crate::animator::{
-    Animator, Motion, MotionEvent, MotionSource, PlayOptions, SampleBuffers, TreePoint,
+    Animator, AnimatorError, Motion, MotionEvent, MotionSource, PlayOptions, SampleBuffers,
+    TreePoint,
 };
 use crate::clip::Clip;
 use crate::ik::Correction;
 use crate::matching::{MatchClip, MatchDatabase, MatchSettings};
 use crate::pose::Pose;
+use crate::remap::PaletteRemap;
 use crate::skeleton::Skeleton;
-use engine_assets::{Model, ModelAnimation, ModelMarker};
+use engine_assets::{Model, ModelAnimation, ModelMarker, ModelSkeleton};
 use engine_files::VirtualPath;
 use engine_scene::{
     AnimationMatch, AnimationRequest, AnimatorComponent, MotionMatching, ObjectHandle, World,
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Сколько предупреждений моста хранится до того, как их заберёт владелец.
 const WARNING_LIMIT: usize = 32;
+/// A stream of invalid names from one script cannot evict another animator's errors.
+const REQUEST_WARNING_LIMIT: usize = 8;
 
 /// Событие объекта, которое порождает [`AnimationBridge::advance`].
 #[derive(Clone, Debug, PartialEq)]
@@ -44,10 +48,22 @@ pub enum AnimationEvent {
 struct ObjectAnimation {
     id: String,
     animator: Animator,
+    request_errors: Vec<AnimatorError>,
     skeleton: Skeleton,
     scratch: Pose,
     corrections: std::collections::BTreeMap<usize, Correction>,
     palette: Vec<[[f32; 4]; 4]>,
+}
+
+/// A follower has no animator. Only a mesh requested by a view needs a translated palette.
+struct InheritedPose {
+    source: ObjectHandle,
+    // Play's spawn loader only knows prefab assets. Keep the rig, never the model geometry.
+    skeleton: ModelSkeleton,
+    remap: Option<PaletteRemap>,
+    palette: OnceLock<Vec<[[f32; 4]; 4]>>,
+    // Reuse the previous allocation on the first palette request of the next visible frame.
+    buffer: Mutex<Vec<[[f32; 4]; 4]>>,
 }
 
 /// Имя объекта для предупреждения; неизвестный объект выводится по индексу.
@@ -75,11 +91,12 @@ pub struct AnimationBridge {
     /// Порядок объектов как в сцене: события выходят в детерминированном порядке.
     order: Vec<ObjectHandle>,
     objects: HashMap<ObjectHandle, ObjectAnimation>,
+    inherited: HashMap<ObjectHandle, InheritedPose>,
     warnings: Vec<String>,
-    /// Объекты с `animator`, аниматор которых не собрался: запросы к ним дают предупреждение.
-    unbuilt: HashMap<ObjectHandle, String>,
-    /// Уже переданные предупреждения: повтор одного и того же сообщения не попадает в журнал.
-    reported: HashSet<String>,
+    /// Keep the handle until despawn and the ID only until the first request warning is queued.
+    unbuilt: HashMap<ObjectHandle, Option<String>>,
+    /// Recent warnings across frames. Spawned object IDs can be unique for the entire session.
+    reported: VecDeque<String>,
     /// Рабочие позы для сэмплинга. Один набор на все объекты: они обрабатываются по очереди.
     buffers: SampleBuffers,
 }
@@ -95,7 +112,9 @@ impl AnimationBridge {
         load_model: impl FnMut(&VirtualPath) -> Result<Arc<Model>, String>,
         load_clips: impl FnMut(&VirtualPath) -> Result<Arc<Vec<ModelAnimation>>, String>,
     ) -> Self {
-        Self::build_filtered(world, |_| true, load_model, load_clips)
+        let mut bridge = Self::default();
+        bridge.add_objects(world, |_| true, load_model, load_clips);
+        bridge
     }
 
     /// Заменяет аниматоры после замены сцены: аниматоры `removed` снимаются, аниматоры
@@ -112,18 +131,20 @@ impl AnimationBridge {
         let doomed: HashSet<ObjectHandle> = removed.iter().copied().collect();
         self.order.retain(|object| !doomed.contains(object));
         self.objects.retain(|object, _| !doomed.contains(object));
+        self.inherited.retain(|object, _| !doomed.contains(object));
         self.unbuilt.retain(|object, _| !doomed.contains(object));
-        let incoming: HashSet<ObjectHandle> = added.iter().copied().collect();
-        let fresh = Self::build_filtered(
+        let mut incoming: HashSet<ObjectHandle> = added.iter().copied().collect();
+        for (&child, pose) in &self.inherited {
+            if doomed.contains(&pose.source) {
+                incoming.insert(child);
+            }
+        }
+        self.add_objects(
             world,
             |object| incoming.contains(&object),
             load_model,
             load_clips,
         );
-        self.order.extend(fresh.order);
-        self.objects.extend(fresh.objects);
-        self.unbuilt.extend(fresh.unbuilt);
-        self.warnings.extend(fresh.warnings);
     }
 
     /// Подхватывает spawn до обработки команд того же тика, включая команды из on_start.
@@ -137,6 +158,7 @@ impl AnimationBridge {
         let removed: Vec<_> = self
             .order
             .iter()
+            .chain(self.inherited.keys())
             .chain(self.unbuilt.keys())
             .copied()
             .filter(|&object| !world.is_alive(object))
@@ -148,6 +170,10 @@ impl AnimationBridge {
                 object.animator.is_some()
                     && object.mesh_renderer.is_some()
                     && !self.objects.contains_key(&object.handle)
+                    && self
+                        .inherited
+                        .get(&object.handle)
+                        .is_none_or(|pose| Some(pose.source) != object.parent)
                     && !self.unbuilt.contains_key(&object.handle)
             })
             .map(|object| object.handle)
@@ -157,14 +183,24 @@ impl AnimationBridge {
         }
     }
 
+    /// Marker callbacks run after advance and can move an existing mesh to a new pose source.
+    pub fn pose_parents_changed(&self, world: &World) -> bool {
+        self.inherited.iter().any(|(&child, pose)| {
+            world
+                .object(child)
+                .is_some_and(|object| object.parent != Some(pose.source))
+        })
+    }
+
     /// Собирает аниматоры объектов мира, для которых `include` вернул true.
-    fn build_filtered(
+    fn add_objects(
+        &mut self,
         world: &World,
         include: impl Fn(ObjectHandle) -> bool,
         mut load_model: impl FnMut(&VirtualPath) -> Result<Arc<Model>, String>,
         mut load_clips: impl FnMut(&VirtualPath) -> Result<Arc<Vec<ModelAnimation>>, String>,
-    ) -> Self {
-        let mut bridge = Self::default();
+    ) {
+        let mut followers = Vec::new();
         let mut models: HashMap<String, Result<Arc<Model>, String>> = HashMap::new();
         let mut clip_files: HashMap<String, Result<Arc<Vec<ModelAnimation>>, String>> =
             HashMap::new();
@@ -175,6 +211,10 @@ impl AnimationBridge {
             let (Some(animator), Some(renderer)) = (&object.animator, &object.mesh_renderer) else {
                 continue;
             };
+            if let Some(pose) = self.inherited.remove(&object.handle) {
+                followers.push((object, pose.skeleton));
+                continue;
+            }
             let model = models
                 .entry(renderer.model.as_str().to_owned())
                 .or_insert_with(|| load_model(&renderer.model))
@@ -188,30 +228,70 @@ impl AnimationBridge {
                 match loaded {
                     Ok(animations) => clips.push(animations),
                     Err(error) => {
-                        bridge.warn(format!("{}: клип {}: {error}", object.id, path.as_str()));
+                        self.warn(format!("{}: клип {}: {error}", object.id, path.as_str()));
                     }
                 }
             }
             let model = match model {
                 Ok(model) => model,
                 Err(error) => {
-                    bridge.warn(format!("{}: модель не загружена: {error}", object.id));
-                    bridge.unbuilt.insert(object.handle, object.id.clone());
+                    self.warn(format!("{}: модель не загружена: {error}", object.id));
+                    self.unbuilt.insert(object.handle, Some(object.id.clone()));
                     continue;
                 }
             };
-            match bridge.build_object(&object.id, animator, &model, &clips) {
+            if animator.inherit_pose {
+                if let Some(skeleton) = &model.skeleton {
+                    followers.push((object, skeleton.clone()));
+                } else {
+                    self.warn(format!(
+                        "{}: inherit_pose: model has no skeleton",
+                        object.id
+                    ));
+                    self.unbuilt.insert(object.handle, Some(object.id.clone()));
+                }
+                continue;
+            }
+            match self.build_object(&object.id, animator, &model, &clips) {
                 Ok(state) => {
-                    bridge.order.push(object.handle);
-                    bridge.objects.insert(object.handle, state);
+                    self.order.push(object.handle);
+                    self.objects.insert(object.handle, state);
                 }
                 Err(message) => {
-                    bridge.warn(format!("{}: {message}", object.id));
-                    bridge.unbuilt.insert(object.handle, object.id.clone());
+                    self.warn(format!("{}: {message}", object.id));
+                    self.unbuilt.insert(object.handle, Some(object.id.clone()));
                 }
             }
         }
-        bridge
+        // Scene order is arbitrary. A parent may also predate this spawn.
+        for (object, skeleton) in followers {
+            let Some(source) = object.parent else {
+                self.warn(format!("{}: inherit_pose requires a parent", object.id));
+                self.unbuilt.insert(object.handle, Some(object.id.clone()));
+                continue;
+            };
+            let remap = self
+                .objects
+                .get(&source)
+                .and_then(|parent| PaletteRemap::from_skeleton(&parent.skeleton, &skeleton));
+            if remap.is_none() {
+                let parent = world.object(source).map_or("?", |o| o.id.as_str());
+                self.warn(format!(
+                    "{}: inherit_pose: missing or incompatible skeleton for parent {parent}",
+                    object.id
+                ));
+            }
+            self.inherited.insert(
+                object.handle,
+                InheritedPose {
+                    source,
+                    skeleton,
+                    remap,
+                    palette: OnceLock::new(),
+                    buffer: Mutex::default(),
+                },
+            );
+        }
     }
 
     /// Применяет запросы скриптов за кадр. Запросы к объектам без аниматора игнорируются;
@@ -226,12 +306,21 @@ impl AnimationBridge {
                 | AnimationRequest::BoneOffset { object, .. }
                 | AnimationRequest::LocalBoneOffset { object, .. }
                 | AnimationRequest::MatchGoal { object, .. }
+                | AnimationRequest::SetMatchingSpeed { object, .. }
                 | AnimationRequest::SetSpeed { object, .. }
                 | AnimationRequest::Stop { object } => *object,
             };
             let Some(state) = self.objects.get_mut(&object) else {
-                if let Some(id) = self.unbuilt.get(&object).cloned() {
-                    self.warn(format!("{id}: аниматор не собран; запрос пропущен"));
+                if let Some(id) = self.unbuilt.get_mut(&object) {
+                    if self.warnings.len() < WARNING_LIMIT
+                        && let Some(id) = id.take()
+                    {
+                        self.warnings
+                            .push(format!("{id}: аниматор не собран; запрос пропущен"));
+                    }
+                } else if let Some(pose) = self.inherited.get(&object) {
+                    let source = state_id(&self.objects, pose.source);
+                    self.warn(format!("inherit_pose: send animation requests to {source}"));
                 }
                 continue;
             };
@@ -309,12 +398,23 @@ impl AnimationBridge {
                 AnimationRequest::MatchGoal { velocity, tag, .. } => {
                     state.animator.set_goal(velocity, &tag)
                 }
+                AnimationRequest::SetMatchingSpeed { speed, .. } => {
+                    state.animator.set_matching_speed(speed)
+                }
                 AnimationRequest::SetSpeed { speed, .. } => state.animator.set_speed(speed),
                 AnimationRequest::Stop { .. } => state.animator.stop(0.0),
             };
-            if let Err(error) = result {
-                let message = format!("{}: {error}", state_id(&self.objects, object));
-                self.warn(message);
+            if let Err(error) = result
+                && self.warnings.len() < WARNING_LIMIT
+                && state.request_errors.len() < REQUEST_WARNING_LIMIT
+                && !state.request_errors.contains(&error)
+            {
+                let mut message = format!("{}: {error}", state.id);
+                state.request_errors.push(error);
+                if state.request_errors.len() == REQUEST_WARNING_LIMIT {
+                    message.push_str(". Остальные ошибки запросов к этому аниматору скрыты.");
+                }
+                self.warnings.push(message);
             }
         }
     }
@@ -322,6 +422,11 @@ impl AnimationBridge {
     /// Продвигает все аниматоры на `dt` секунд, пересчитывает палитры и возвращает события.
     pub fn advance(&mut self, dt: f32) -> Vec<AnimationEvent> {
         let mut events = Vec::new();
+        for pose in self.inherited.values_mut() {
+            if let Some(palette) = pose.palette.take() {
+                *pose.buffer.get_mut().unwrap() = palette;
+            }
+        }
         for &object in &self.order {
             let Some(state) = self.objects.get_mut(&object) else {
                 continue;
@@ -356,11 +461,57 @@ impl AnimationBridge {
         events
     }
 
-    /// Палитра skinning объекта на текущий момент, если у него есть аниматор со скелетом.
+    /// Joint count without evaluating a hidden mesh's inherited palette.
+    pub fn joint_count(&self, object: ObjectHandle) -> Option<usize> {
+        if let Some(state) = self.objects.get(&object) {
+            return Some(state.palette.len());
+        }
+        Some(self.inherited.get(&object)?.remap.as_ref()?.joint_count())
+    }
+
+    /// Test a visible mesh's joints against the source hierarchy, even if the mesh or its
+    /// LOD omits the root of the subtree. Follow the same joint mappings as skinning.
+    pub fn remapped_subtree<'a>(
+        &'a self,
+        object: ObjectHandle,
+        bone: &str,
+        lod: Option<&'a PaletteRemap>,
+    ) -> Option<impl Fn(usize) -> bool + 'a> {
+        // A source LOD maps directly to its animator. A follower LOD maps to the
+        // follower's base mesh first. The source base mesh uses its local mask.
+        let (source, to_source, to_base) = match self.inherited.get(&object) {
+            Some(pose) => (pose.source, pose.remap.as_ref()?, lod),
+            None => (object, lod?, None),
+        };
+        let skeleton = &self.objects.get(&source)?.skeleton;
+        // Match the names on the mapped joint's own ancestor chain, as ModelParts does.
+        // The first node with this name may be a helper elsewhere in the FBX hierarchy.
+        let root_name = skeleton.nodes()[skeleton.node_index(bone)?].name.as_str();
+        Some(move |joint| {
+            let base = to_base.map_or(Some(joint), |level| level.source_joint(joint));
+            let Some(source) = base.and_then(|index| to_source.source_joint(index)) else {
+                return false;
+            };
+            std::iter::successors(Some(skeleton.joints()[source].node), |&node| {
+                skeleton.nodes()[node].parent
+            })
+            .any(|node| skeleton.nodes()[node].name == root_name)
+        })
+    }
+
+    /// The current final pose, including corrections. All views share a single remap per tick.
     pub fn palette(&self, object: ObjectHandle) -> Option<&[[[f32; 4]; 4]]> {
-        self.objects
-            .get(&object)
-            .map(|state| state.palette.as_slice())
+        if let Some(state) = self.objects.get(&object) {
+            return Some(&state.palette);
+        }
+        let pose = self.inherited.get(&object)?;
+        let remap = pose.remap.as_ref()?;
+        let source = self.objects.get(&pose.source)?;
+        Some(pose.palette.get_or_init(|| {
+            let mut out = std::mem::take(&mut *pose.buffer.lock().unwrap());
+            remap.apply(&source.palette, &mut out);
+            out
+        }))
     }
 
     /// Текущие кадры motion matching в порядке объектов сцены, для чтения скриптами.
@@ -403,9 +554,14 @@ impl AnimationBridge {
     }
 
     fn warn(&mut self, message: String) {
-        if self.warnings.len() < WARNING_LIMIT && self.reported.insert(message.clone()) {
-            self.warnings.push(message);
+        if self.warnings.len() == WARNING_LIMIT || self.reported.contains(&message) {
+            return;
         }
+        if self.reported.len() == WARNING_LIMIT {
+            self.reported.pop_front();
+        }
+        self.reported.push_back(message.clone());
+        self.warnings.push(message);
     }
 
     fn build_object(
@@ -600,6 +756,7 @@ impl AnimationBridge {
         let mut state = ObjectAnimation {
             id: id.to_owned(),
             animator,
+            request_errors: Vec::new(),
             corrections: Default::default(),
             scratch: Pose::rest(&skeleton),
             skeleton,
@@ -741,6 +898,367 @@ mod tests {
             })
             .collect();
         model
+    }
+
+    fn wardrobe() -> World {
+        let scene = format!(
+            r#"
+[[assets]]
+path = "/coat.glb"
+[[objects]]
+id = "coat"
+parent = "hero"
+[objects.mesh_renderer]
+model = "/coat.glb"
+[objects.animator]
+inherit_pose = true
+{SCENE}
+[objects.animator]
+[[objects]]
+id = "shirt"
+parent = "hero"
+[objects.mesh_renderer]
+model = "/models/hero.fbx"
+[objects.animator]
+inherit_pose = true
+"#
+        );
+        World::from_document(&SceneDocument::parse("wardrobe", &scene).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn duplicate_node_names_resolve_to_the_first_node() {
+        let mut model = walk_model();
+        let skeleton = model.skeleton.as_mut().unwrap();
+        skeleton.nodes.push(skeleton.nodes[0].clone());
+        let rig = crate::Skeleton::from_model(skeleton);
+        assert_eq!(rig.node_index("bone"), Some(0));
+        assert_eq!(rig.node_index("missing"), None);
+    }
+
+    #[test]
+    fn remapped_subtree_uses_source_ancestors_for_reduced_skeletons_and_lods() {
+        let world = wardrobe();
+        let hero = world.handle("hero").unwrap();
+        let coat = world.handle("coat").unwrap();
+        let mut parent = walk_model();
+        let rig = parent.skeleton.as_mut().unwrap();
+        // FBX may also have a non-joint helper with the same name in a different branch.
+        let mut helper = rig.nodes[0].clone();
+        helper.name = "Head".into();
+        helper.parent = Some(0);
+        rig.nodes.push(helper);
+        for (name, parent) in [("Head", 0), ("Hair", 2)] {
+            let mut node = rig.nodes[0].clone();
+            node.name = name.into();
+            node.parent = Some(parent);
+            rig.nodes.push(node);
+            rig.joints.push(ModelJoint {
+                node: rig.nodes.len() - 1,
+                ..rig.joints[0].clone()
+            });
+        }
+        let mut child = walk_model();
+        let reduced = child.skeleton.as_mut().unwrap();
+        reduced.nodes[0].name = "Hair".into();
+        let source_lod = crate::PaletteRemap::new(rig, reduced).unwrap();
+        reduced.nodes.push(rig.nodes[0].clone());
+        reduced.joints.push(ModelJoint {
+            node: 1,
+            ..rig.joints[0].clone()
+        });
+        let mut level = reduced.clone();
+        level.joints.reverse();
+        let lod = crate::PaletteRemap::new(reduced, &level).unwrap();
+        let bridge = AnimationBridge::build(
+            &world,
+            |path| {
+                Ok(Arc::new(if path.as_str() == "coat.glb" {
+                    child.clone()
+                } else {
+                    parent.clone()
+                }))
+            },
+            |_| unreachable!(),
+        );
+        assert!(bridge.remapped_subtree(hero, "Head", None).is_none());
+        let source_head = bridge
+            .remapped_subtree(hero, "Head", Some(&source_lod))
+            .unwrap();
+        assert!(source_head(0));
+        let in_head = bridge.remapped_subtree(coat, "Head", None).unwrap();
+        assert!(in_head(0));
+        assert!(!in_head(1));
+        let in_lod_head = bridge.remapped_subtree(coat, "Head", Some(&lod)).unwrap();
+        assert!(!in_lod_head(0));
+        assert!(in_lod_head(1));
+        assert!(bridge.inherited[&coat].palette.get().is_none());
+    }
+
+    #[test]
+    fn inherited_pose_remaps_the_corrected_source_on_demand_without_extra_events() {
+        use glam::{Mat4, Vec3};
+        let mut world = wardrobe();
+        let hero = world.handle("hero").unwrap();
+        let coat = world.handle("coat").unwrap();
+        let shirt = world.handle("shirt").unwrap();
+        let mut base = model_with_markers(&[("step", 0.2)]);
+        let skeleton = base.skeleton.as_mut().unwrap();
+        let mut extra = skeleton.nodes[0].clone();
+        extra.name = "other".into();
+        skeleton.nodes.push(extra);
+        skeleton.joints.insert(
+            0,
+            ModelJoint {
+                node: 1,
+                inverse_bind: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+        );
+        let mut target = model_with_markers(&[("ignored", 0.2)]);
+        let bind = Mat4::from_translation(Vec3::X);
+        target.skeleton.as_mut().unwrap().joints[0].inverse_bind = bind.to_cols_array_2d();
+        let mut bridge = AnimationBridge::build(
+            &world,
+            |path| {
+                Ok(Arc::new(if path.as_str() == "coat.glb" {
+                    target.clone()
+                } else {
+                    base.clone()
+                }))
+            },
+            |_| unreachable!(),
+        );
+        assert!(bridge.take_warnings().is_empty());
+        assert!(bridge.animator(coat).is_none() && bridge.animator(shirt).is_none());
+        world.set_mesh_visible(hero, false).unwrap();
+        world.set_mesh_visible(shirt, false).unwrap();
+        bridge.apply([AnimationRequest::LocalBoneOffset {
+            object: hero,
+            name: "bone".into(),
+            offset: [0., 0., 0.7],
+        }]);
+        let events = bridge.advance(0.25);
+        assert!(
+            matches!(events.as_slice(), [AnimationEvent::Marker { object, marker, .. }] if *object == hero && marker == "step")
+        );
+        let expected = Mat4::from_translation(0.5 * Vec3::X) * Mat4::from_rotation_z(0.7);
+        let actual = Mat4::from_cols_array_2d(&bridge.palette(coat).unwrap()[0]);
+        assert!(actual.abs_diff_eq(expected * bind, 1e-5));
+        assert_eq!(bridge.joint_count(shirt), Some(2));
+        assert!(bridge.inherited[&shirt].palette.get().is_none());
+        world.set_mesh_visible(coat, false).unwrap();
+        world.set_mesh_visible(shirt, true).unwrap();
+        assert_eq!(bridge.palette(shirt), bridge.palette(hero));
+        let buffer = bridge.palette(shirt).unwrap().as_ptr();
+        bridge.advance(0.25);
+        assert!(bridge.inherited[&coat].palette.get().is_none());
+        assert!((bridge.palette(shirt).unwrap()[1][3][0] - 1.).abs() < 1e-5);
+        assert_eq!(bridge.palette(shirt).unwrap().as_ptr(), buffer);
+    }
+
+    #[test]
+    fn inherited_pose_warns_on_missing_or_incompatible_models_without_retrying_each_frame() {
+        let world = wardrobe();
+        let coat = world.handle("coat").unwrap();
+        for missing in [true, false] {
+            let mut bridge = AnimationBridge::build(
+                &world,
+                |path| {
+                    let mut model = walk_model();
+                    if path.as_str() == "coat.glb" {
+                        if missing {
+                            model.skeleton = None;
+                        } else {
+                            model.skeleton.as_mut().unwrap().nodes[0].name = "unknown".into();
+                        }
+                    }
+                    Ok(Arc::new(model))
+                },
+                |_| unreachable!(),
+            );
+            assert!(bridge.palette(coat).is_none());
+            assert!(
+                bridge
+                    .take_warnings()
+                    .iter()
+                    .any(|w| w.contains("coat") && w.contains("skeleton"))
+            );
+            bridge.sync_spawned(&world, |_| unreachable!(), |_| unreachable!());
+        }
+    }
+
+    fn coat_template() -> engine_scene::PrefabTemplate {
+        use engine_files::VirtualPath;
+        engine_scene::PrefabTemplate::load(
+            &VirtualPath::parse("coat.rveprefab").unwrap(),
+            &mut |_| {
+                Ok(r#"
+[[assets]]
+path = "/coat.glb"
+[[objects]]
+id = "coat"
+[objects.mesh_renderer]
+model = "/coat.glb"
+[objects.animator]
+inherit_pose = true
+"#
+                .into())
+            },
+        )
+        .unwrap()
+    }
+
+    fn many_animators() -> World {
+        let mut scene = SCENE.to_owned();
+        for i in 0..super::WARNING_LIMIT * 2 {
+            scene.push_str(&format!(
+                "\n[[objects]]\nid = 'actor{i}'\n[objects.mesh_renderer]\nmodel = '/models/hero.fbx'\n[objects.animator]\n"
+            ));
+        }
+        World::from_document(&SceneDocument::parse("actors", &scene).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn unbuilt_animators_warn_once_each_even_when_the_warning_queue_fills() {
+        let mut world = many_animators();
+        let mut bridge =
+            AnimationBridge::build(&world, |_| Err("missing".into()), |_| unreachable!());
+        let objects = bridge.unbuilt.keys().copied().collect::<Vec<_>>();
+        assert_eq!(objects.len(), super::WARNING_LIMIT * 2);
+        bridge.take_warnings();
+        let mut seen = std::collections::HashSet::new();
+        for expected in [super::WARNING_LIMIT, super::WARNING_LIMIT, 0, 0] {
+            bridge.apply(
+                objects
+                    .iter()
+                    .map(|&object| AnimationRequest::Stop { object }),
+            );
+            let warnings = bridge.take_warnings();
+            assert_eq!(warnings.len(), expected);
+            for warning in warnings {
+                assert!(seen.insert(warning));
+            }
+        }
+        world.despawn_many(&objects).unwrap();
+        bridge.sync_spawned(&world, |_| unreachable!(), |_| unreachable!());
+        assert!(bridge.unbuilt.is_empty());
+    }
+
+    #[test]
+    fn missing_motion_warnings_are_bounded_per_live_animator() {
+        let mut world = many_animators();
+        let mut bridge = build(&world);
+        let objects = bridge.order.clone();
+        assert_eq!(objects.len(), super::WARNING_LIMIT * 2);
+        let missing = |object, index| AnimationRequest::Play {
+            object,
+            motion: format!("Missing{index}"),
+            fade: 0.,
+            looping: None,
+            then: None,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for expected in [super::WARNING_LIMIT, super::WARNING_LIMIT, 0, 0] {
+            bridge.apply(objects.iter().map(|&object| missing(object, 0)));
+            let warnings = bridge.take_warnings();
+            assert_eq!(warnings.len(), expected);
+            for warning in warnings {
+                assert!(warning.contains("Missing0") && seen.insert(warning));
+            }
+        }
+        let actor = objects[0];
+        bridge.apply((1..=super::REQUEST_WARNING_LIMIT).map(|i| missing(actor, i)));
+        let warnings = bridge.take_warnings();
+        assert_eq!(warnings.len(), super::REQUEST_WARNING_LIMIT - 1);
+        bridge.apply([missing(actor, 0), missing(objects[1], 1)]);
+        let warnings = bridge.take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Missing1"));
+        world.despawn_many(&objects).unwrap();
+        bridge.sync_spawned(&world, |_| unreachable!(), |_| unreachable!());
+        assert!(bridge.objects.is_empty());
+    }
+
+    #[test]
+    fn inherited_pose_spawn_warnings_have_bounded_history() {
+        let template = coat_template();
+        let mut world = world("");
+        let mut bridge = build(&world);
+        let parent = world.handle("hero");
+        let mut model = walk_model();
+        model.skeleton.as_mut().unwrap().nodes[0].name = "other".into();
+        let model = Arc::new(model);
+        for _ in 0..super::WARNING_LIMIT * 2 {
+            let handles = world
+                .spawn(
+                    vec![world.reserve_object()],
+                    &template,
+                    engine_scene::SpawnOptions {
+                        parent,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            bridge.sync_spawned(&world, |_| Ok(model.clone()), |_| unreachable!());
+            assert_eq!(bridge.take_warnings().len(), 1);
+            world.despawn_many(&handles).unwrap();
+            bridge.sync_spawned(&world, |_| unreachable!(), |_| unreachable!());
+        }
+        assert!(bridge.reported.len() <= super::WARNING_LIMIT);
+    }
+
+    #[test]
+    fn spawned_pose_can_bind_to_a_live_parent_reparent_and_leave_without_resetting_it() {
+        use engine_files::VirtualPath;
+        use engine_scene::SpawnOptions;
+        let template = coat_template();
+        let mut world = scene_with_npc(true);
+        let hero = world.handle("hero").unwrap();
+        let npc = world.handle("npc").unwrap();
+        let mut bridge = build(&world);
+        bridge.apply([AnimationRequest::Stop { object: npc }]);
+        bridge.advance(0.25);
+        assert!(
+            world
+                .spawn(vec![world.reserve_object()], &template, Default::default())
+                .is_err()
+        );
+        let coat = world
+            .spawn(
+                vec![world.reserve_object()],
+                &template,
+                SpawnOptions {
+                    parent: Some(hero),
+                    ..Default::default()
+                },
+            )
+            .unwrap()[0];
+        let load = |path: &VirtualPath| {
+            assert_eq!(path.as_str(), "coat.glb");
+            Ok(Arc::new(walk_model()))
+        };
+        bridge.sync_spawned(&world, load, |_| unreachable!());
+        assert!((palette_x(&bridge, coat) - 0.5).abs() < 1e-5);
+        assert!(world.set_parent(coat, None, false).is_err());
+        world.set_parent(coat, Some(npc), false).unwrap();
+        bridge.sync_spawned(&world, |_| unreachable!(), |_| unreachable!());
+        assert_eq!(bridge.palette(coat), bridge.palette(npc));
+        world.despawn_many(&[coat]).unwrap();
+        bridge.sync_spawned(&world, |_| unreachable!(), |_| unreachable!());
+        assert!(bridge.palette(coat).is_none());
+        assert!((palette_x(&bridge, hero) - 0.5).abs() < 1e-5);
+        let change = world.replace_nonpersistent(wardrobe()).unwrap();
+        bridge.replace_objects(
+            &world,
+            &change.removed,
+            &change.added,
+            |_| Ok(Arc::new(walk_model())),
+            |_| unreachable!(),
+        );
+        assert!(bridge.palette(hero).is_none());
+        let new_coat = world.handle("coat").unwrap();
+        bridge.advance(0.25);
+        assert!((palette_x(&bridge, new_coat) - 0.5).abs() < 1e-5);
     }
 
     /// Мир с `hero` и, если `npc`, вторым аниматором. Порядок объектов совпадает в обоих вариантах.

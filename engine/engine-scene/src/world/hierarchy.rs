@@ -177,6 +177,12 @@ impl World {
                 ));
             }
         }
+        crate::animation::validate_pose_parent(
+            &self.source_label,
+            &self.objects[index].id,
+            self.objects[index].animator.as_ref(),
+            parent.and_then(|handle| self.animator(handle)),
+        )?;
         let parent_active = parent_index.is_none_or(|parent| self.active_in_hierarchy_at(parent));
         let effective_active = self.objects[index].active && parent_active;
         if !effective_active && self.subtree(&[handle]).contains(&self.active_camera) {

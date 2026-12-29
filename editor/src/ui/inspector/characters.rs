@@ -70,6 +70,17 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObj
                             );
                             merge_response(
                                 &mut response,
+                                drag_row(
+                                    ui,
+                                    "Initial pitch",
+                                    &mut p.initial_pitch_deg,
+                                    0.1,
+                                    engine_scene::PlayerControllerComponent::PITCH_LIMITS,
+                                    "°",
+                                ),
+                            );
+                            merge_response(
+                                &mut response,
                                 vec3_row(ui, "First person", &mut p.first_person_offset, 0.01, ""),
                             );
                             merge_response(

@@ -3,6 +3,7 @@
 use crate::pose::Transform;
 use engine_assets::{ModelInheritMode, ModelSkeleton};
 use glam::Mat4;
+use std::collections::HashMap;
 
 /// Узел скелета; родитель всегда имеет меньший индекс.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,12 +26,17 @@ pub struct Joint {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skeleton {
     nodes: Vec<SkeletonNode>,
+    node_indices: HashMap<String, usize>,
     joints: Vec<Joint>,
 }
 
 impl Skeleton {
     /// Строит скелет из данных `engine-assets`; порядок узлов сохраняется.
     pub fn from_model(model: &ModelSkeleton) -> Self {
+        let mut node_indices = HashMap::with_capacity(model.nodes.len());
+        for (index, node) in model.nodes.iter().enumerate() {
+            node_indices.entry(node.name.clone()).or_insert(index);
+        }
         let nodes = model
             .nodes
             .iter()
@@ -50,7 +56,11 @@ impl Skeleton {
                 inverse_bind: Mat4::from_cols_array_2d(&joint.inverse_bind),
             })
             .collect();
-        Self { nodes, joints }
+        Self {
+            nodes,
+            node_indices,
+            joints,
+        }
     }
 
     pub fn nodes(&self) -> &[SkeletonNode] {
@@ -63,6 +73,6 @@ impl Skeleton {
 
     /// Индекс первого узла с таким именем. Имена в FBX могут повторяться; выбирается первый.
     pub fn node_index(&self, name: &str) -> Option<usize> {
-        self.nodes.iter().position(|node| node.name == name)
+        self.node_indices.get(name).copied()
     }
 }

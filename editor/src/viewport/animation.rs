@@ -243,9 +243,11 @@ pub fn animator_fingerprint(world: &World, model_version: impl Fn(&str) -> u64) 
         };
         let path = renderer.model.as_str();
         parts.push(format!(
-            "{}|{path}|{}|{animator:?}",
+            "{}|{path}|{}|{animator:?}|{:?}|{:?}",
             object.id,
-            model_version(path)
+            model_version(path),
+            object.handle,
+            object.parent.filter(|_| animator.inherit_pose)
         ));
     }
     parts.join("\n")
@@ -330,7 +332,7 @@ fn rest_all(bridge: &mut AnimationBridge, world: &World) {
     let stops = world
         .objects()
         .iter()
-        .filter(|object| object.animator.is_some())
+        .filter(|object| object.animator.as_ref().is_some_and(|a| !a.inherit_pose))
         .map(|object| AnimationRequest::Stop {
             object: object.handle,
         });
@@ -467,6 +469,25 @@ mod tests {
         assert_eq!(
             animator_fingerprint(&world_with(Some("speed = 1.0")), |_| 0),
             fingerprint
+        );
+    }
+
+    #[test]
+    fn fingerprint_follows_the_mesh_handle_after_a_neighbour_is_removed() {
+        let coat = r#"[[objects]]
+id = "coat"
+parent = "hero"
+[objects.mesh_renderer]
+model = "/models/hero.fbx"
+[objects.animator]
+inherit_pose = true"#;
+        let before = world_with(Some(&format!("[[objects]]\nid = 'empty'\n{coat}")));
+        let after = world_with(Some(coat));
+        assert_eq!(before.handle("hero"), after.handle("hero"));
+        assert_ne!(before.handle("coat"), after.handle("coat"));
+        assert_ne!(
+            animator_fingerprint(&before, |_| 0),
+            animator_fingerprint(&after, |_| 0)
         );
     }
 

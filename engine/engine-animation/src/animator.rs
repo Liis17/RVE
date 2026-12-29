@@ -194,6 +194,7 @@ pub struct Animator {
     playbacks: Vec<Playback>,
     parameters: HashMap<String, f32>,
     speed: f32,
+    matching_speed: f32,
     marker_min_weight: f32,
     marker_intersections: Vec<MarkerIntersection>,
     default_looping: bool,
@@ -286,6 +287,7 @@ impl Animator {
             playbacks: Vec::new(),
             parameters: HashMap::new(),
             speed: 1.0,
+            matching_speed: 1.0,
             marker_min_weight: 0.5,
             marker_intersections: Vec::new(),
             default_looping,
@@ -422,6 +424,15 @@ impl Animator {
         Ok(())
     }
 
+    /// Отдельный множитель для локомоции сохраняется и при возврате из разового клипа.
+    pub(crate) fn set_matching_speed(&mut self, speed: f32) -> Result<(), AnimatorError> {
+        if !speed.is_finite() || speed < 0.0 {
+            return Err(AnimatorError::InvalidValue("темп движения"));
+        }
+        self.matching_speed = speed;
+        Ok(())
+    }
+
     /// Задаёт цель motion matching: скорость персонажа в координатах модели и тег записей.
     /// Пустой тег не ограничивает поиск; смена тега запускает поиск в ближайшем `advance`.
     pub fn set_goal(&mut self, velocity: [f32; 3], tag: &str) -> Result<(), AnimatorError> {
@@ -498,6 +509,7 @@ impl Animator {
             playbacks,
             parameters,
             speed,
+            matching_speed,
             marker_min_weight,
             marker_intersections,
             goal,
@@ -515,7 +527,7 @@ impl Animator {
                 let state = playback
                     .matching
                     .get_or_insert_with(|| MatchState::start(database, goal));
-                state.advance(database, clips, goal, dt, *speed);
+                state.advance(database, clips, goal, dt, *speed * *matching_speed);
                 playback.time = state.time;
                 continue;
             }

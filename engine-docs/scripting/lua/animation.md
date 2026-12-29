@@ -8,7 +8,7 @@ Motion names select clips or blends. Parameters drive the animator, while goals 
 
 Each Lua block is a standalone lite script. Save one as `Assets/scripts/animation.lua` and [attach it](lifecycle.md) to an object with the component being exercised. Replace asset paths and configured names with your project values.
 
-The following object methods require an animator. Missing components, invalid names or nonfinite values raise errors. Commands stage changes for animation processing.
+The following object methods require an animator with its own playback. For a mesh that [inherits its pose](../../scenes/animation.md#switch-models-without-restarting-playback), call these methods on its direct parent. Missing components, invalid names or nonfinite values raise errors. Commands stage changes for animation processing.
 
 - `object:play_animation(motion,options?)` takes a motion string with optional `fade` (nonnegative seconds, default 0), `loop` (boolean override) and `["then"]` (next motion string). Unknown option keys fail. `object:stop_animation()` stops playback.
 - `object:set_animation_weight(motion,weight,fade=0)`, `object:set_animation_parameter(name,value)`, `object:set_animation_speed(speed)` set numeric weights, parameters and nonnegative playback multiplier.

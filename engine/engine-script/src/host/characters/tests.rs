@@ -88,6 +88,53 @@ fn input(keys: &[Key]) -> ScriptInput {
 }
 
 #[test]
+fn initial_pitch_is_applied_once_and_survives_view_changes() {
+    for (initial, expected) in [("", 7.0), ("initial_pitch_deg=-13.5", -13.5)] {
+        let mut world = scene(&PLAYER.replace(
+            "[objects.player_controller]",
+            &format!("[objects.player_controller]\n{initial}"),
+        ));
+        let mut host = ScriptHost::load(&world, "level", &BTreeMap::new(), None).unwrap();
+        attach(&mut host, &world);
+        let pitch = |w: &World| w.local_transform(w.active_camera()).unwrap().rotation_deg.x;
+        step(&mut host, &mut world, 0.02);
+        assert!((pitch(&world) - expected).abs() < 0.001);
+        let mut look = input(&[Key::V]);
+        look.set_mouse_button(MouseButton::Left, true);
+        look.add_mouse_delta(0.0, 100.0);
+        host.set_input(look);
+        step(&mut host, &mut world, 0.02);
+        let moved = pitch(&world);
+        assert!(moved < expected - 1.0);
+        host.set_input(ScriptInput::default());
+        step(&mut host, &mut world, 0.02);
+        assert!((pitch(&world) - moved).abs() < 0.001);
+    }
+}
+
+#[test]
+fn cinematic_rotation_turns_the_idle_body_without_turning_the_player_camera() {
+    let (mut host, mut world, h) = setup("");
+    let eyes = world.active_camera();
+    step(&mut host, &mut world, 0.02);
+    world
+        .set_active_camera(world.handle("other").unwrap())
+        .unwrap();
+    for _ in 0..12 {
+        let mut transform = *world.local_transform(h).unwrap();
+        transform.rotation_deg.y = 92.0;
+        world.set_local_transform(h, transform).unwrap();
+        step(&mut host, &mut world, 0.02);
+    }
+    assert!((world.local_transform(h).unwrap().rotation_deg.y - 92.0).abs() < 0.01);
+    world.set_active_camera(eyes).unwrap();
+    for _ in 0..12 {
+        step(&mut host, &mut world, 0.02);
+    }
+    assert!(world.local_transform(h).unwrap().rotation_deg.y.abs() < 0.01);
+}
+
+#[test]
 fn no_scripts_same_travel_at_different_fps_and_only_active_camera_owns_input() {
     for fps in [30, 60, 120, 144] {
         let (mut host, mut world, h) = setup("");
@@ -441,13 +488,12 @@ kind="dynamic"
     );
 }
 
-#[test]
-fn native_pose_is_ready_before_advance_with_a_full_script_queue() {
+fn player_with_skin() -> World {
     let with_model = PLAYER.replace(
         "camera=\"eyes\"",
         "camera=\"eyes\"\n[objects.player_controller.profile]\nmodel=\"skin\"",
     );
-    let mut world = scene(&format!(
+    scene(&format!(
         r#"
 [[assets]]
 path="/skin.fbx"
@@ -462,7 +508,39 @@ model="/skin.fbx"
 name="locomotion"
 clips=[{{clip="idle"}}]
 "#
-    ));
+    ))
+}
+
+#[test]
+fn a_first_person_cutaway_releases_the_head_from_the_inactive_camera() {
+    let mut world = player_with_skin();
+    let h = world.handle("player").unwrap();
+    let mut host = ScriptHost::load(&world, "level", &BTreeMap::new(), None).unwrap();
+    attach(&mut host, &world);
+    step(&mut host, &mut world, 0.02);
+    world
+        .set_active_camera(world.handle("other").unwrap())
+        .unwrap();
+    let mut head_yaw = None;
+    for _ in 0..70 {
+        let mut transform = *world.local_transform(h).unwrap();
+        transform.rotation_deg.y = 90.0;
+        world.set_local_transform(h, transform).unwrap();
+        step(&mut host, &mut world, 0.02);
+        for request in host.drain_animation_requests() {
+            if let AnimationRequest::BoneOffset { name, offset, .. } = request
+                && name == "Head"
+            {
+                head_yaw = Some(offset[1]);
+            }
+        }
+    }
+    assert!(head_yaw.unwrap().abs() < 0.01);
+}
+
+#[test]
+fn native_pose_is_ready_before_advance_with_a_full_script_queue() {
+    let mut world = player_with_skin();
     let skin = world.handle("skin").unwrap();
     let mut host = ScriptHost::load(&world, "level", &BTreeMap::new(), None).unwrap();
     attach(&mut host, &world);

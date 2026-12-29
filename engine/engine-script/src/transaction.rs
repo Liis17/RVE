@@ -1675,7 +1675,8 @@ impl ScriptTransaction {
 
     pub(crate) fn has_animator(&self, handle: ObjectHandle) -> bool {
         self.world()
-            .is_some_and(|world| world.animator(handle).is_some())
+            .and_then(|world| world.animator(handle))
+            .is_some_and(|animator| !animator.inherit_pose)
     }
 
     pub(crate) fn physics_raycast(

@@ -74,8 +74,9 @@ pub use audio_zone::{
     MAX_AUDIO_ZONE_RULES, audio_zone_problem,
 };
 pub use character::{
-    CharacterProfile, HearingComponent, LocomotionSettings, NpcControllerComponent,
-    PlayerCameraMode, PlayerControllerComponent, VisionComponent,
+    BoneSpring, CharacterProfile, DirectionalGait, HearingComponent, LegDimensions,
+    LocomotionSettings, NpcControllerComponent, PlayerCameraMode, PlayerControllerComponent,
+    VisionComponent,
 };
 pub use decal::{DecalComponent, DecalInstance};
 pub use fog::{

@@ -2,6 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// По одной паре [скорость в м/с, длина шага в м] на каждый режим движения.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectionalGait {
+    pub walk: [f32; 2],
+    pub run: [f32; 2],
+    pub crouch: [f32; 2],
+}
+
 /// Скорости по горизонтали, ускорение и торможение в м/с². Длина шага — от одной
 /// постановки стопы до следующей постановки противоположной стопы.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,6 +33,11 @@ pub struct LocomotionSettings {
     pub walk_step_length: f32,
     pub run_step_length: f32,
     pub crouch_step_length: f32,
+    /// При отсутствии отдельных замеров используются продольные значения.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagonal: Option<DirectionalGait>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sideways: Option<DirectionalGait>,
 }
 
 impl Default for LocomotionSettings {
@@ -45,8 +59,30 @@ impl Default for LocomotionSettings {
             walk_step_length: 1.05,
             run_step_length: 1.65,
             crouch_step_length: 0.55,
+            diagonal: None,
+            sideways: None,
         }
     }
+}
+
+/// Размеры ноги в метрах в позе стоя. Нужны ригам с отличными от эталона пропорциями.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegDimensions {
+    pub hip_height: f32,
+    pub ankle_height: f32,
+    /// Сумма длин бедра и голени по костям, без стопы.
+    pub length: f32,
+}
+
+/// Инерция дополнительной кости поверх авторских ключей в осях модели.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoneSpring {
+    pub bone: String,
+    pub frequency_hz: f32,
+    pub gain: f32,
+    pub limit_deg: f32,
 }
 
 /// Один скелет тела, лица и одежды. Суффиксы пар в порядке слева направо.
@@ -80,6 +116,10 @@ pub struct CharacterProfile {
     pub palms: [String; 2],
     pub hair: [String; 2],
     pub hem: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leg: Option<LegDimensions>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub springs: Vec<BoneSpring>,
 }
 
 impl CharacterProfile {
@@ -108,6 +148,8 @@ impl Default for CharacterProfile {
             palms: ["Palm.L".into(), "Palm.R".into()],
             hair: ["Locks".into(), "Ends".into()],
             hem: "Breeze".into(),
+            leg: None,
+            springs: Vec::new(),
         }
     }
 }
@@ -127,6 +169,8 @@ pub struct PlayerControllerComponent {
     pub camera: String,
     pub mode: PlayerCameraMode,
     pub sensitivity: f32,
+    /// Наклон при создании контроллера. Отрицательный угол направляет камеру вниз.
+    pub initial_pitch_deg: f32,
     /// Смещения от стоп стоящего персонажа при yaw = 0, вперёд по -Z.
     pub first_person_offset: [f32; 3],
     pub third_person_offset: [f32; 3],
@@ -137,12 +181,17 @@ pub struct PlayerControllerComponent {
     pub profile: CharacterProfile,
 }
 
+impl PlayerControllerComponent {
+    pub const PITCH_LIMITS: std::ops::RangeInclusive<f32> = -89.0..=80.0;
+}
+
 impl Default for PlayerControllerComponent {
     fn default() -> Self {
         Self {
             camera: "camera".into(),
             mode: PlayerCameraMode::FirstPerson,
             sensitivity: 0.115,
+            initial_pitch_deg: 7.0,
             first_person_offset: [0.0, 1.52, -0.135],
             third_person_offset: [0.0, 1.01, 0.0],
             third_person_distance: 2.45,
@@ -268,6 +317,7 @@ pub(crate) fn validate_fields(
         (Some(p), None) => {
             if p.camera.trim().is_empty()
                 || !positive(p.sensitivity)
+                || !PlayerControllerComponent::PITCH_LIMITS.contains(&p.initial_pitch_deg)
                 || !positive(p.third_person_distance)
                 || !positive(p.camera_radius)
                 || !positive(p.camera_return_speed)
@@ -278,7 +328,7 @@ pub(crate) fn validate_fields(
                     .all(f32::is_finite)
             {
                 return Err(
-                    "player_controller требует камеру, конечные смещения и положительные параметры обзора",
+                    "player_controller требует камеру, initial_pitch_deg от -89 до 80, конечные смещения и положительные параметры обзора",
                 );
             }
             (&p.locomotion, &p.profile)
@@ -310,6 +360,13 @@ pub(crate) fn validate_fields(
         l.crouch_step_length,
     ]
     .into_iter()
+    .chain(
+        [l.diagonal, l.sideways]
+            .into_iter()
+            .flatten()
+            .flat_map(|g| [g.walk, g.run, g.crouch])
+            .flatten(),
+    )
     .all(positive)
         || l.crouch_height_ratio > 1.0
         || !l.jump_windup.is_finite()
@@ -319,6 +376,15 @@ pub(crate) fn validate_fields(
             "locomotion требует положительные конечные значения, crouch_height_ratio <= 1 и jump_windup >= 0",
         );
     }
+    if (l.diagonal.is_some() || l.sideways.is_some())
+        && (l.run_speed <= l.walk_speed
+            || [l.diagonal, l.sideways]
+                .into_iter()
+                .flatten()
+                .any(|g| g.run[0] <= g.walk[0]))
+    {
+        return Err("locomotion с направлениями требует скорость бега выше ходьбы по каждой оси");
+    }
     if !positive(profile.rig_height) {
         return Err("profile.rig_height должен быть положительным и конечным");
     }
@@ -327,39 +393,61 @@ pub(crate) fn validate_fields(
     {
         return Err("profile.brace требует имя отдельного движения или пустую строку");
     }
+    if let Some(leg) = profile.leg
+        && (!positive(leg.ankle_height)
+            || !positive(leg.hip_height)
+            || !positive(leg.length)
+            || leg.hip_height > profile.rig_height
+            || leg.ankle_height >= leg.hip_height
+            || leg.length > profile.rig_height)
+    {
+        return Err(
+            "profile.leg требует положительные длину ноги и высоты лодыжки и бедра в пределах роста",
+        );
+    }
+    let required = [&profile.pelvis, &profile.spine, &profile.head]
+        .into_iter()
+        .chain(&profile.feet)
+        .chain(&profile.hands);
+    let optional = [&profile.jaw, &profile.hem]
+        .into_iter()
+        .chain(&profile.palms)
+        .chain(&profile.hair)
+        .chain(&profile.blink)
+        .chain(&profile.gaze)
+        .chain(&profile.brow)
+        .chain(&profile.smile);
     if !profile.yaw_offset_deg.is_finite()
         || profile
             .model
             .as_ref()
             .is_some_and(|id| id.trim().is_empty())
-        || [
-            &profile.motion,
-            &profile.pelvis,
-            &profile.spine,
-            &profile.head,
-            &profile.jaw,
-            &profile.hem,
-        ]
-        .into_iter()
-        .chain(
-            [
-                &profile.feet,
-                &profile.hands,
-                &profile.palms,
-                &profile.hair,
-                &profile.blink,
-                &profile.gaze,
-                &profile.brow,
-                &profile.smile,
-            ]
-            .into_iter()
-            .flatten(),
-        )
-        .any(|name| name.trim().is_empty())
+        || profile.motion.trim().is_empty()
+        || required.clone().any(|name| name.trim().is_empty())
+        || optional
+            .clone()
+            .any(|name| !name.is_empty() && name.trim().is_empty())
     {
         return Err(
-            "profile требует конечный yaw_offset_deg и непустые имена модели, движения и костей",
+            "profile требует конечный yaw_offset_deg и непустые имена модели, движения и основных костей",
         );
+    }
+    if !profile.springs.is_empty() {
+        // Два канала на одной кости перезаписывают поправки друг друга.
+        let mut assigned: std::collections::HashSet<_> = required.chain(optional).collect();
+        for spring in &profile.springs {
+            if spring.bone.trim().is_empty()
+                || !assigned.insert(&spring.bone)
+                || !(0.5..=10.0).contains(&spring.frequency_hz)
+                || !(0.0..=4.0).contains(&spring.gain)
+                || !positive(spring.limit_deg)
+                || spring.limit_deg > 90.0
+            {
+                return Err(
+                    "profile.springs требует отдельные кости, frequency_hz 0.5–10, gain 0–4 и limit_deg (0, 90]",
+                );
+            }
+        }
     }
     Ok(())
 }
