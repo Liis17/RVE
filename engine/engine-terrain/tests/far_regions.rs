@@ -356,14 +356,19 @@ fn builder_checks_source_errors_ids_and_full_resolution_halo_edges_and_corners()
         let d = desc(&[b, a]);
         let coverage = TerrainCoverage::new(&d).unwrap();
         let with_halo = |halo: TerrainChunk| {
-            coverage.build_region(HOME, |coord| {
+            let read = |coord| {
                 if coord == a {
                     flat(coord)
                 } else {
                     Ok((halo.clone(), 1000))
                 }
-            })
+            };
+            let result = coverage.build_region(HOME, read);
+            let checked = coverage.validate_region(HOME, read);
+            assert_eq!(result.as_ref().map(|_| ()), checked.as_ref().map(|_| ()));
+            result
         };
+        coverage.validate_region(HOME, flat).unwrap();
         assert_eq!(
             coverage.build_region(HOME, |coord| {
                 if coord == b {

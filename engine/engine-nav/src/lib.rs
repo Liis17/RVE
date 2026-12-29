@@ -18,7 +18,7 @@ pub use tiles::{
     NAV_FORMAT_VERSION, NavBakeSummary, NavFile, NavFormatError, NavHeader, NavMap, NavMapOptions,
     NavMapStats, NavPath, NavQueryError, NavRead, NavReadError, NavReader, TILE_CELLS, TileBlock,
     TileGeometry, TileSource, TryTileSource, bake_tiles, triangle_tiles, try_bake_tiles,
-    verify_nav_file,
+    verify_nav_file, verify_nav_revision,
 };
 
 /// Версия крейта, заданная в `Cargo.toml`.

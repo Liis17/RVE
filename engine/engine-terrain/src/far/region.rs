@@ -121,8 +121,39 @@ impl<'a> TerrainCoverage<'a> {
     pub fn build_region(
         &self,
         region: FarRegionCoord,
-        mut read: impl FnMut(ChunkCoord) -> Result<(TerrainChunk, u64), TerrainError>,
+        read: impl FnMut(ChunkCoord) -> Result<(TerrainChunk, u64), TerrainError>,
     ) -> Result<Vec<u8>, TerrainError> {
+        let mut chunks = Vec::with_capacity(self.region_chunks(region).len());
+        let borders = self.read_region(region, read, |chunk, file_len| {
+            let source = TerrainFarSource {
+                file_len,
+                content_hash: chunk.content_hash(),
+            };
+            chunks.push(far_interior(&self.desc, chunk, source));
+        })?;
+        for chunk in &mut chunks {
+            write_border_normals(&self.desc, chunk, |c, x, z| borders.get(&c)?.height_q(x, z));
+        }
+        let far = TerrainFar::from_records(self.desc.cell_size, self.desc.height_step, chunks)?;
+        encode(region, far)
+    }
+
+    /// Check the same inputs, including all halo seams, without constructing
+    /// or compressing any L0 pages (headless and read-only preparation).
+    pub fn validate_region(
+        &self,
+        region: FarRegionCoord,
+        read: impl FnMut(ChunkCoord) -> Result<(TerrainChunk, u64), TerrainError>,
+    ) -> Result<(), TerrainError> {
+        self.read_region(region, read, |_, _| {}).map(drop)
+    }
+
+    fn read_region(
+        &self,
+        region: FarRegionCoord,
+        mut read: impl FnMut(ChunkCoord) -> Result<(TerrainChunk, u64), TerrainError>,
+        mut member: impl FnMut(&TerrainChunk, u64),
+    ) -> Result<BTreeMap<ChunkCoord, ChunkBorder>, TerrainError> {
         let members = self.region_chunks(region);
         if members.is_empty() {
             return Err(TerrainError::InvalidRegion);
@@ -144,7 +175,6 @@ impl<'a> TerrainCoverage<'a> {
         required.dedup();
 
         let mut borders = BTreeMap::new();
-        let mut chunks = Vec::with_capacity(members.len());
         for coord in required {
             let (chunk, file_len) = read(coord)?;
             if chunk.coord() != coord {
@@ -159,19 +189,11 @@ impl<'a> TerrainCoverage<'a> {
             self.desc.validate_chunk(&chunk)?;
             borders.insert(coord, ChunkBorder::new(&chunk));
             if FarRegionCoord::of(coord) == region {
-                let source = TerrainFarSource {
-                    file_len,
-                    content_hash: chunk.content_hash(),
-                };
-                chunks.push(far_interior(&self.desc, &chunk, source));
+                member(&chunk, file_len);
             }
         }
         validate_borders(borders.iter().map(|(&c, b)| (c, b)), |c| borders.get(&c))?;
-        for chunk in &mut chunks {
-            write_border_normals(&self.desc, chunk, |c, x, z| borders.get(&c)?.height_q(x, z));
-        }
-        let far = TerrainFar::from_records(self.desc.cell_size, self.desc.height_step, chunks)?;
-        encode(region, far)
+        Ok(borders)
     }
 
     /// Bound a single metadata read using the expected membership, never a count from disk.
