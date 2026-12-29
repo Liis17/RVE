@@ -30,7 +30,11 @@ The builder uses the scalar Balanced encoder. Check and Explain can reuse the co
 
 The player checks support separately for each array. It can decode the same mip levels to RGBA8 or R8 when required. Each terrain has a separate 512 MiB limit for its three physical layer arrays, including every layer, default, repeated map and mip in the chosen formats. If fallback exceeds this limit, reduce texture dimensions or layer count.
 
-For every packaged terrain, the builder validates the source chunks and generates [far data](../scenes/terrain.md#derived-far-data) alongside them. For example, `/terrain/hill.rveterrain` uses `/terrain/hill.chunks/far.rvetfar`. Rebuild the game after editing chunks. A missing or corrupt far file prevents the archived scene from loading.
+Graphical builds regenerate [far data](../scenes/terrain.md#derived-far-data) from the saved chunks. A terrain usually gets one RVTF v2 file per occupied 16 × 16 region. A shared manifest gets one format across all scenes. A scene that exceeds the regional budgets or explicitly lists the legacy `<stem>.chunks/far.rvetfar` selects RVTF v1 for that manifest. Server-only builds omit far data unless the legacy file is explicitly required.
+
+Both `.rvetchunk` and `.rvetfar` already use Zstandard internally, so the archive stores their bytes uncompressed. A regional file uses 32 KiB archive blocks. Its header and index fit in the first block. Reading any part of a block verifies the entire block, including bytes outside the requested range. These storage settings follow the shared data when an identical file in another archive owns it. [Navigation meshes](../scenes/navigation.md#baking-in-builds) use the selected archive compression and support range reads.
+
+Keep the full archive set together. A missing or damaged required region at startup fails scene loading. Damage found later while streaming can leave part of the terrain unavailable. Rebuild the game from the saved sources to repair it.
 
 ### Game archive assignment
 

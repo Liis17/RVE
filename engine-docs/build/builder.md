@@ -40,7 +40,7 @@ printf "status=%s\n" "$?"
 
 `rve-build check PROJECT`
 
-Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check. Scenes with `[navigation]` have their collision models and terrain loaded, but the mesh is not baked.
+Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check. For scenes with `[navigation]`, Check validates collision models and terrain chunks and computes the mesh input hash. Check and Explain plan the same [terrain files](archives.md#terrain-data) as a graphical build without baking navigation, generating far files or updating caches.
 
 | Key | Type | Default | Meaning and constraints |
 |---|---|---|---|
@@ -324,9 +324,12 @@ echo "$?"  # 0
 
 ### Export options
 
+Save the project before exporting. Keep the scenes, prefabs, terrain chunks, collision models, external model buffers and baked files unchanged until the build finishes. If an input changes during preparation or packing, the builder can reject the export with exit code 2 even when the replacement has the same length. Finish or recover any interrupted terrain save in the editor before retrying. An operating system read or write failure returns code 1. Leave room on the project volume for temporary model, audio, texture and terrain data.
+
 - `--output DIR` is required by build and sdk. The destination must not already exist. Use a fresh name for each export.
 - `--debug` selects debug player or server and debug Rust scripts. The debug player includes the developer console. Both profiles use packaged assets. Omit for optimized distribution.
 - `--with-server` adds the dedicated server. `--server-only` emits a standalone headless layout and skips client Vulkan and acoustic baking. Navigation meshes are included. Choose at most one. Enable networking in the project before running a server.
+- Both server options check each scene against two limits. The server loads at most 1,024 chunks across distinct terrain manifests. Each active, colliding placement counts separately toward the 4,096 [terrain body limit](../physics/terrain-collision.md). A player-only build streams chunks and does not apply these scene-wide server checks.
 - `--compression` defaults to `zstd`. Use `lz4` for LZ4 blocks or `none` for uncompressed payloads. See [Archives](archives.md).
 - `--vulkan-sdk DIR` selects the Vulkan SDK for macOS packaging. Supply a complete installation including the loader, MoltenVK and ICD manifest. An invalid explicit path fails. Without it the builder can use the bundled runtime, `VULKAN_SDK` or a Homebrew installation.
 - `sdk` requires exactly one toolchain choice. `--rust-toolchain DIR` copies a Rust installation including Cargo and rustc. `--no-rust-toolchain` omits it. Rust projects still require a working toolchain.
