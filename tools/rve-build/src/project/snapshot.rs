@@ -1,8 +1,10 @@
 //! Revisions of bytes consumed by preparation. Keep only fingerprints, not a
 //! second copy of the project. Compare the archive's resolved blobs before publish.
 
-use super::{BuildError, VirtualPath, asset_file_error, require_asset_file};
-use engine_assets::ModelSource;
+use super::{
+    BuildError, ResourceHandle, VirtualPath, asset_file_error, require_asset_file, resource_error,
+};
+use engine_assets::{ModelSource, TextureData};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -81,6 +83,29 @@ impl Snapshot {
 
     pub fn check(&self, path: &VirtualPath, actual: Revision) -> Result<(), BuildError> {
         self.revision(path)?.check(path, actual)
+    }
+
+    /// The header, pixels and archive entry must refer to the same encoded PNG.
+    pub fn terrain_png(
+        &mut self,
+        handle: &ResourceHandle,
+        path: &VirtualPath,
+    ) -> Result<Vec<u8>, BuildError> {
+        let bytes = handle
+            .read_all(format!("/{path}"))
+            .and_then(|request| request.wait())
+            .map_err(|e| resource_error(&format!("PNG /{path}"), e))?;
+        self.record(path, Revision::of(&bytes))?;
+        Ok(bytes)
+    }
+
+    pub fn terrain_texture(
+        &mut self,
+        handle: &ResourceHandle,
+        path: &VirtualPath,
+    ) -> Result<TextureData, BuildError> {
+        engine_assets::decode_png(&self.terrain_png(handle, path)?)
+            .map_err(|e| BuildError::input(format!("PNG /{path}: {e}")))
     }
 
     pub fn model(&mut self, source: &ModelSource) -> Result<(), BuildError> {

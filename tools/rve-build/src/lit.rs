@@ -296,10 +296,9 @@ impl Cooker {
         Ok(())
     }
 
-    pub fn card(&mut self, assets: &Assets, path: &VirtualPath) -> Result<(), BuildError> {
+    pub fn card(&mut self, path: &VirtualPath, bytes: &[u8]) -> Result<(), BuildError> {
         if self.mode != ModelPreparationMode::Direct {
-            let [w, h] = assets
-                .texture_dimensions(&format!("/{path}"))
+            let [w, h] = engine_assets::png_dimensions(bytes)
                 .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
             LitTexture::validate_dimensions(w, h)
                 .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
@@ -311,22 +310,18 @@ impl Cooker {
         Ok(())
     }
 
-    pub fn layer_dimensions(
-        &self,
-        assets: &Assets,
-        path: &str,
-    ) -> Result<[u32; 2], engine_assets::AssetError> {
+    pub fn layer_dimensions(&self, bytes: &[u8]) -> Result<[u32; 2], String> {
         if self.mode == ModelPreparationMode::Direct {
-            let t = assets.load_texture(path)?;
+            let t = engine_assets::decode_png(bytes)?;
             Ok([t.width, t.height])
         } else {
-            assets.texture_dimensions(path)
+            engine_assets::png_dimensions(bytes)
         }
     }
 
     pub fn terrain(
         &mut self,
-        assets: &Assets,
+        mut load: impl FnMut(&VirtualPath) -> Result<TextureData, BuildError>,
         path: &VirtualPath,
         desc: &engine_terrain::TerrainDesc,
         size: [u32; 2],
@@ -334,16 +329,24 @@ impl Cooker {
         if self.mode == ModelPreparationMode::Direct || self.terrains.contains_key(path) {
             return Ok(());
         }
+        // The compression callbacks carry strings. Keep operational I/O errors typed.
+        let failure = std::cell::Cell::new(None);
+        let failed = |error: BuildError| {
+            failure.set(Some(error));
+            String::new()
+        };
         let meta = prepare(
             &desc.layers,
             size,
-            |p| assets.load_texture(p).map_err(|e| format!("{p}: {e}")),
-            |id, map, t| {
-                self.add(path, u32::from(id), map, t, false)
-                    .map_err(|e| e.to_string())
-            },
+            |p| load(&VirtualPath::parse(p).map_err(|e| e.to_string())?).map_err(failed),
+            |id, map, t| self.add(path, u32::from(id), map, t, false).map_err(failed),
         )
-        .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
+        .map_err(|e| {
+            failure
+                .take()
+                .unwrap_or_else(|| BuildError::input(e))
+                .context(format!("/{path}"))
+        })?;
         if !meta.bc5 {
             eprintln!("/{path}: negative Z, keeping original terrain normal array");
             self.tables
@@ -357,7 +360,7 @@ impl Cooker {
 
     pub fn finish(
         &mut self,
-        assets: &Assets,
+        mut load: impl FnMut(&VirtualPath) -> Result<TextureData, BuildError>,
         files: &mut BTreeMap<VirtualPath, PathBuf>,
         assignments: &mut BTreeMap<VirtualPath, String>,
         reasons: &mut BTreeMap<VirtualPath, ArchiveReason>,
@@ -376,9 +379,7 @@ impl Cooker {
             if !assignments.contains_key(&path) {
                 continue;
             }
-            let t = assets
-                .load_texture(&format!("/{path}"))
-                .map_err(|e| BuildError::input(e.to_string()))?;
+            let t = load(&path)?;
             for map in roles {
                 self.add(&path, 0, map, &t, false)?
             }
@@ -481,7 +482,7 @@ mod tests {
                     .map(|p| (p.clone(), ArchiveReason::NoScene))
                     .collect();
                 c.finish(
-                    &Assets::new("."),
+                    |_| unreachable!("no standalone maps in this fixture"),
                     &mut BTreeMap::new(),
                     &mut assignments,
                     &mut reasons,

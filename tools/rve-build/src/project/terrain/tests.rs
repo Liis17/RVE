@@ -625,6 +625,85 @@ fn rejected(build: &ProjectBuild, path: &str) {
 }
 
 #[test]
+fn lit_rejects_a_different_png_revision_even_when_pixels_and_length_match() {
+    let dir = project();
+    let root = dir.path();
+    let ground = vp("textures/ground.png");
+    let assets = root.join("Assets");
+    let mut bytes = fs::read(assets.join(ground.as_str())).unwrap();
+    // The decoder stops at the end of the image. Only the raw revision changes.
+    bytes.push(0);
+    put(root, ground.as_str(), &bytes);
+    let mut resources = engine_resources::ResourceSystem::start(engine_resources::ResourceConfig {
+        root: assets,
+        source_mode: engine_resources::SourceMode::Loose,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = resources.handle();
+    let mut snapshot = Snapshot::default();
+    let mut lit = crate::lit::Cooker::new(
+        root.to_owned(),
+        crate::models::ModelPreparationMode::ReadOnly,
+    );
+    let header = snapshot.terrain_png(&handle, &ground).unwrap();
+    let size = lit.layer_dimensions(&header).unwrap();
+    *bytes.last_mut().unwrap() = 1;
+    assert_eq!(
+        engine_assets::decode_png(&header).unwrap(),
+        engine_assets::decode_png(&bytes).unwrap()
+    );
+    put(root, ground.as_str(), &bytes);
+    let error = lit
+        .terrain(
+            |p| snapshot.terrain_texture(&handle, p),
+            &vp(MANIFEST),
+            &desc(1),
+            size,
+        )
+        .unwrap_err();
+    assert_eq!(error.exit_code(), 2);
+    assert!(
+        error.to_string().contains(ground.as_str()) && error.to_string().contains("изменился"),
+        "{error}"
+    );
+    assert!(!root.join(".rve").exists());
+    resources.shutdown().unwrap();
+}
+
+#[test]
+fn replaced_layer_or_foliage_png_prevents_server_and_player_publication() {
+    let dir = project();
+    let root = dir.path();
+    let ground = "textures/ground.png";
+    let aliases = [
+        "textures/normal.png",
+        "textures/height.png",
+        "textures/grass.png",
+    ];
+    let original = fs::read(root.join("Assets").join(ground)).unwrap();
+    for name in aliases {
+        put(root, name, &original);
+    }
+    let mut d = desc(1);
+    d.layers[0].normal = Some(format!("/{}", aliases[0]));
+    d.layers[0].height = Some(format!("/{}", aliases[1]));
+    let mut card = TerrainFoliageType::with_kind(0, "Grass", Some(TerrainFoliageKind::Card));
+    card.texture = Some(format!("/{}", aliases[2]));
+    d.foliage_types.push(card);
+    put(root, MANIFEST, d.to_toml().unwrap());
+    for prepare in [prepare_project_for_server_build, prepare_project_for_build] {
+        let build = prepare(root).unwrap();
+        for name in std::iter::once(ground).chain(aliases) {
+            let file = root.join("Assets").join(name);
+            changed(&file);
+            rejected(&build, name);
+            fs::write(file, &original).unwrap();
+        }
+    }
+}
+
+#[test]
 fn same_length_replacements_of_any_navigation_input_or_artifact_prevent_publication() {
     let dir = project();
     let root = dir.path();

@@ -659,6 +659,18 @@ fn prepare_with_resources(
     }
     preparers.snapshot.check_journals(&assets_dir)?;
 
+    // A terrain PNG may also supply a standalone Lit slot, icon or splash image.
+    let mut load_texture = |path: &VirtualPath, label: Option<&str>| {
+        if preparers.snapshot.contains(path) && extension_is(path.as_str(), "png") {
+            return preparers.snapshot.terrain_texture(&handle, path);
+        }
+        assets
+            .load_texture(&format!("/{path}"))
+            .map_err(|error| match label {
+                Some(label) => asset_error(&format!("{label} /{path}"), error),
+                None => BuildError::input(error.to_string()),
+            })
+    };
     let icon = bootstrap
         .app_icon
         .as_deref()
@@ -671,9 +683,7 @@ fn prepare_with_resources(
                 "AppIcon /{icon_path} должен иметь расширение .png"
             )));
         }
-        assets
-            .load_texture(&format!("/{icon_path}"))
-            .map_err(|error| asset_error(&format!("иконка /{icon_path}"), error))?;
+        load_texture(icon_path, Some("иконка"))?;
         require_asset_file(&assets_dir, icon_path)?;
         base_paths.insert(icon_path.clone());
     }
@@ -698,9 +708,7 @@ fn prepare_with_resources(
                 BuildError::input(format!("некорректный путь сплешскрина: {error}"))
             })?;
             if item.media() == Some(SplashMedia::Image) {
-                assets
-                    .load_texture(&format!("/{path}"))
-                    .map_err(|error| asset_error(&format!("сплешскрин /{path}"), error))?;
+                load_texture(&path, Some("сплешскрин"))?;
             }
             require_asset_file(&assets_dir, &path)?;
             if base_paths.insert(path.clone()) {
@@ -764,7 +772,7 @@ fn prepare_with_resources(
     let (mut assignments, mut reasons) =
         assign_archives(&enabled_scenes, &usages, &base_paths, &base_reasons)?;
     preparers.lit.finish(
-        &assets,
+        |path| load_texture(path, None),
         &mut files,
         &mut assignments,
         &mut reasons,
@@ -1585,19 +1593,21 @@ fn record_terrain_dependencies(
                 walk.preparers.lit.dependency(path, &dependency);
             }
             if extensions == ["png"] {
+                let bytes = walk
+                    .preparers
+                    .snapshot
+                    .terrain_png(sources.handle, &dependency)
+                    .map_err(|e| e.context(format!("растительность /{path}")))?;
                 if foliage.kind == Some(engine_terrain::TerrainFoliageKind::Card) {
                     walk.preparers.lit.dependency(path, &dependency);
                     walk.preparers
                         .lit
-                        .card(sources.assets, &dependency)
+                        .card(&dependency, &bytes)
                         .map_err(|e| e.context(format!("растительность /{path}")))?;
                 }
-                sources
-                    .assets
-                    .load_texture(&format!("/{dependency}"))
-                    .map_err(|error| {
-                        asset_error(&format!("растительность /{path}, PNG /{dependency}"), error)
-                    })?;
+                engine_assets::decode_png(&bytes).map_err(|e| {
+                    BuildError::input(format!("растительность /{path}, PNG /{dependency}: {e}"))
+                })?;
             }
             note_dependency(
                 walk.trace.as_deref_mut(),
@@ -1650,17 +1660,18 @@ fn record_terrain_dependencies(
 
     let mut size = [0; 2];
     for texture_path in layer_paths {
-        let texture_label = format!("/{texture_path}");
-        let [width, height] = walk
-            .preparers
-            .lit
-            .layer_dimensions(sources.assets, &texture_label)
-            .map_err(|error| {
-                asset_error(
-                    &format!("PNG карты слоя {texture_label} из манифеста /{path}"),
-                    error,
-                )
-            })?;
+        let [width, height] = {
+            let bytes = walk
+                .preparers
+                .snapshot
+                .terrain_png(sources.handle, &texture_path)
+                .map_err(|e| e.context(format!("карта слоя из манифеста /{path}")))?;
+            walk.preparers.lit.layer_dimensions(&bytes).map_err(|e| {
+                BuildError::input(format!(
+                    "PNG карты слоя /{texture_path} из манифеста /{path}: {e}"
+                ))
+            })?
+        };
         size = [size[0].max(width), size[1].max(height)];
         note_dependency(
             walk.trace.as_deref_mut(),
@@ -1680,7 +1691,16 @@ fn record_terrain_dependencies(
         )?;
     }
     walk.preparers.terrains.maps(path, size);
-    walk.preparers.lit.terrain(sources.assets, path, desc, size)
+    walk.preparers.lit.terrain(
+        |texture| {
+            walk.preparers
+                .snapshot
+                .terrain_texture(sources.handle, texture)
+        },
+        path,
+        desc,
+        size,
+    )
 }
 
 fn read_asset_text(
