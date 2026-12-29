@@ -519,3 +519,58 @@ fn failed_move_does_not_consume_the_jump_or_change_posture() {
         MotionState::Windup
     );
 }
+
+#[test]
+fn directional_clips_drive_speed_and_cadence_in_body_axes() {
+    let settings = LocomotionSettings {
+        walk_speed: 1.34,
+        walk_step_length: 0.67,
+        diagonal: Some(DirectionalGait {
+            walk: [1.33, 0.532],
+            run: [2.82, 0.846],
+            crouch: [0.8, 0.454],
+        }),
+        sideways: Some(DirectionalGait {
+            walk: [1.02, 0.34],
+            run: [2.04, 0.544],
+            crouch: [0.65, 0.325],
+        }),
+        ..Default::default()
+    };
+    for hz in [30, 60, 120, 144] {
+        for (angle, speed, length, run, crouch) in [
+            (0.0f32, 1.34, 0.67, false, false),
+            (45.0, 1.33, 0.532, false, false),
+            (-67.5, 1.175, 0.436, false, false),
+            (90.0, 1.02, 0.34, false, false),
+            (-90.0, 2.04, 0.544, true, false),
+            (135.0, 0.8, 0.454, false, true),
+        ] {
+            let mut actor = Locomotion::new(mika(), 35.0, true);
+            let mut rig = Rig::new([floor(0.0)]);
+            let intent = Intent {
+                direction: Quat::from_rotation_y((angle + 35.0).to_radians()) * Vec3::NEG_Z,
+                yaw_deg: 35.0,
+                run,
+                crouch,
+                ..Default::default()
+            };
+            for step in 0..hz {
+                let f = actor
+                    .tick(&settings, intent, 1.0 / hz as f32, &mut rig)
+                    .unwrap();
+                if step > hz / 2 {
+                    assert!((f.run_weight - if run { 1.0 } else { 0.0 }).abs() < 0.003);
+                    assert!(
+                        (f.velocity.with_y(0.0).length() - speed).abs() < 0.002,
+                        "{hz} {angle} {f:?}"
+                    );
+                    assert!(
+                        (f.rate - speed / (2.0 * length)).abs() < 0.003,
+                        "{hz} {angle} {f:?}"
+                    );
+                }
+            }
+        }
+    }
+}

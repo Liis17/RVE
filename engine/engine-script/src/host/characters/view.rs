@@ -15,10 +15,10 @@ pub(super) struct View {
 }
 
 impl View {
-    pub(super) fn new(yaw: f32) -> Self {
+    pub(super) fn new(yaw: f32, pitch: f32) -> Self {
         Self {
             yaw,
-            pitch: 7.0,
+            pitch,
             arm: None,
         }
     }
@@ -37,7 +37,8 @@ impl View {
         }
         let [dx, dy] = input.look_delta(dt, player.sensitivity, 180.0, fresh && cursor.locked);
         self.yaw = (self.yaw - dx).rem_euclid(360.0);
-        self.pitch = (self.pitch - dy).clamp(-89.0, 80.0);
+        let (min, max) = PlayerControllerComponent::PITCH_LIMITS.into_inner();
+        self.pitch = (self.pitch - dy).clamp(min, max);
         let [x, forward] = input.movement;
         Quat::from_rotation_y(self.yaw.to_radians()) * Vec3::new(x, 0.0, -forward)
     }
@@ -223,7 +224,10 @@ impl Characters {
                 .map(|p| p.local(origin) - eyes)
                 .unwrap_or_else(|| {
                     view.as_ref()
-                        .filter(|_| player.is_some_and(|p| p.mode == PlayerCameraMode::FirstPerson))
+                        .filter(|_| {
+                            self.controlled == Some(h)
+                                && player.is_some_and(|p| p.mode == PlayerCameraMode::FirstPerson)
+                        })
                         .map_or(Vec3::ZERO, |v| v.forward())
                 });
                 if let Some(previous) = body.pose_origin.replace(origin) {

@@ -430,7 +430,7 @@ impl Characters {
                 let view = self
                     .players
                     .entry(h)
-                    .or_insert_with(|| view::View::new(yaw));
+                    .or_insert_with(|| view::View::new(yaw, player.initial_pitch_deg));
                 let mut mode = player.mode;
                 if controlled == Some(h) && fresh {
                     if input.crouch_pressed {
@@ -459,7 +459,13 @@ impl Characters {
                     run = input.run;
                 }
                 direction = control.movement.take().unwrap_or(direction);
-                yaw = view.facing(mode, direction, yaw);
+                // Пока сценой управляет другая камера, сценарий может поворачивать
+                // стоящего игрока к предмету, не меняя направление его камеры.
+                yaw = if controlled != Some(h) && direction == Vec3::ZERO {
+                    object.transform.rotation_deg.y
+                } else {
+                    view.facing(mode, direction, yaw)
+                };
                 if mode != player.mode {
                     world.set_player_camera_mode(h, mode).expect("live player");
                 }

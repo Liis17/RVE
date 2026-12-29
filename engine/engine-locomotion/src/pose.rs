@@ -60,6 +60,7 @@ pub struct Pose {
     yaw: f32,
     velocity: Vec3,
     springs: [Spring; 3],
+    secondary: Vec<Spring>,
 }
 
 fn smooth(x: f32) -> f32 {
@@ -104,6 +105,8 @@ impl Pose {
         {
             self.clear(requests);
             self.active = Some((object, profile.clone()));
+            self.secondary
+                .resize(profile.springs.len(), Spring::default());
             self.yaw = yaw;
             self.velocity = velocity;
             self.seed = (object.index() as u32).wrapping_mul(0x9e3779b9) ^ object.generation();
@@ -151,7 +154,7 @@ impl Pose {
             1.0 / (2.4 - 0.4 * frame.crouch)
         };
         if rate != self.speed {
-            requests.push(AnimationRequest::SetSpeed {
+            requests.push(AnimationRequest::SetMatchingSpeed {
                 object,
                 speed: rate,
             });
@@ -205,7 +208,7 @@ impl Pose {
             ..Default::default()
         };
         self.face(&mut next, input.face, dt);
-        self.inertia(&mut next, velocity, turn, dt);
+        self.inertia(&mut next, velocity, turn, input, requests);
         self.velocity = velocity;
         self.yaw = yaw;
 
@@ -227,13 +230,22 @@ impl Pose {
     pub fn clear(&mut self, requests: &mut Vec<AnimationRequest>) {
         if let Some((object, profile)) = self.active.take() {
             Corrections::default().emit(&self.corrections, object, &profile, requests);
+            for (spring, config) in self.secondary.iter().zip(&profile.springs) {
+                if spring.angle != Vec3::ZERO {
+                    requests.push(AnimationRequest::BoneOffset {
+                        object,
+                        name: config.bone.clone(),
+                        offset: [0.0; 3],
+                    });
+                }
+            }
             requests.push(AnimationRequest::SetWeight {
                 object,
                 motion: profile.motion,
                 weight: 0.0,
                 fade: 0.0,
             });
-            requests.push(AnimationRequest::SetSpeed { object, speed: 1.0 });
+            requests.push(AnimationRequest::SetMatchingSpeed { object, speed: 1.0 });
             requests.push(AnimationRequest::MatchGoal {
                 object,
                 velocity: [0.0; 3],
@@ -271,7 +283,14 @@ impl Pose {
         out.jaw = Vec3::X * (0.12 * face.jaw.clamp(0.0, 1.0));
     }
 
-    fn inertia(&mut self, out: &mut Corrections, velocity: Vec3, turn: f32, dt: f32) {
+    fn inertia(
+        &mut self,
+        out: &mut Corrections,
+        velocity: Vec3,
+        turn: f32,
+        input: PoseInput<'_>,
+        requests: &mut Vec<AnimationRequest>,
+    ) {
         let delta = velocity - self.velocity;
         let impulse = Vec3::new(
             0.65 * delta.z + 0.19 * delta.y,
@@ -284,7 +303,7 @@ impl Pose {
         ends.speed += impulse;
         hem.speed += impulse * 0.5;
         // Подшаги ограничивают ошибку интегрирования, в том числе после паузы.
-        let time = dt.min(0.25);
+        let time = input.dt.min(0.25);
         let steps = (time * 120.0).ceil().max(1.0) as usize;
         for _ in 0..steps {
             let h = time / steps as f32;
@@ -294,6 +313,30 @@ impl Pose {
         }
         out.hair = [locks.angle, ends.angle].map(|v| v.with_y(-0.4 * v.z));
         out.hem = hem.angle;
+        // У дополнительных костей уже могут быть ключи в клипах. Реагируем на
+        // изменение скорости, без постоянного наклона во время ходьбы.
+        for (spring, config) in self.secondary.iter_mut().zip(&input.profile.springs) {
+            let before = spring.angle;
+            spring.speed += impulse * config.gain;
+            for _ in 0..steps {
+                spring.tick(
+                    time / steps as f32,
+                    TAU * config.frequency_hz,
+                    Vec3::ZERO,
+                    config.limit_deg.to_radians(),
+                );
+            }
+            if spring.angle.length_squared() < 1.0e-10 && spring.speed.length_squared() < 1.0e-8 {
+                *spring = Spring::default();
+            }
+            if spring.angle != before {
+                requests.push(AnimationRequest::BoneOffset {
+                    object: input.model,
+                    name: config.bone.clone(),
+                    offset: spring.angle.into(),
+                });
+            }
+        }
     }
 }
 

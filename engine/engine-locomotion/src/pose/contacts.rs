@@ -82,6 +82,15 @@ impl Contacts {
         // Опоры, скорость и лучи остаются в мире. Масштабируем только размеры
         // тела и пороги расстояний, сохраняя длительность шага и углы.
         let scale = input.profile.rig_height / CharacterProfile::DEFAULT_RIG_HEIGHT;
+        // Без явных размеров сохраняем прежние пропорции относительно роста.
+        let (hip_height, ankle_height, length) =
+            input.profile.leg.map_or((0.804, 0.10, 0.726), |leg| {
+                (
+                    leg.hip_height / scale,
+                    leg.ankle_height / scale,
+                    leg.length / scale,
+                )
+            });
         let yaw = (frame.yaw_deg + input.profile.yaw_offset_deg).to_radians();
         let stride = rotation * Quat::from_rotation_y(hip);
         let velocity = frame.velocity.with_y(0.0);
@@ -92,7 +101,13 @@ impl Contacts {
         } else {
             0.0
         };
-        let run = smooth((cycle_length - 2.1) / (3.3 - 2.1));
+        // Старые профили калиброваны по длине полного цикла Мики. На риге
+        // с измеренными ногами даже бег вбок может быть короче её прогулочного шага.
+        let run = if input.profile.leg.is_some() {
+            smooth(frame.run_weight)
+        } else {
+            smooth((cycle_length - 2.1) / (3.3 - 2.1))
+        };
         let lateral = (stride.conjugate() * velocity.normalize_or_zero()).x.abs();
         let width = 0.11 + 0.095 * lateral;
         let mut drop = 0.0f32;
@@ -118,18 +133,19 @@ impl Contacts {
                 continue;
             };
             // Досягаемость и просадку таза считаем в размерах эталонного рига.
-            let ankle = rotation.conjugate() * (foot.point - origin) / scale + Vec3::Y * 0.10;
+            let ankle =
+                rotation.conjugate() * (foot.point - origin) / scale + Vec3::Y * ankle_height;
             out.feet[i] = Ik {
                 target: ankle * scale,
                 yaw: angle(foot.yaw - yaw),
                 weight: 1.0,
             };
             // Длина бедра и голени ограничивает высоту таза на уступах.
-            let reach = (0.726f32.powi(2) - (ankle.x - side * 0.09).powi(2) - ankle.z.powi(2))
+            let reach = (length.powi(2) - (ankle.x - side * 0.09).powi(2) - ankle.z.powi(2))
                 .max(0.16)
                 .sqrt();
             let pelvis =
-                0.804 - 0.226 * frame.crouch - if walking { 0.033 + 0.047 * run } else { 0.0 };
+                hip_height - 0.226 * frame.crouch - if walking { 0.033 + 0.047 * run } else { 0.0 };
             drop = drop.max(pelvis - ankle.y - reach);
         }
         self.drop = drop

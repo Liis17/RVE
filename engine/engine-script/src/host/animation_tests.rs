@@ -95,6 +95,47 @@ return Script
 }
 
 #[test]
+fn inherited_mesh_visibility_switches_without_a_second_script_animator() {
+    let scene = format!(
+        r#"{SCENE}
+[[objects]]
+id = "coat"
+parent = "hero"
+[objects.mesh_renderer]
+model = "/models/hero.fbx"
+[objects.animator]
+inherit_pose = true
+"#
+    );
+    let mut world =
+        World::from_document(&SceneDocument::parse("test.rvescene", &scene).unwrap()).unwrap();
+    let script = r#"
+return { on_update = function()
+  local hero, coat = rve.find("hero"), rve.find("coat")
+  hero:set_visible(false)
+  coat:set_visible(true)
+  hero:play_animation("walk")
+  assert(not pcall(function() coat:play_animation("walk") end))
+end }
+"#;
+    let sources = BTreeMap::from([
+        ("hero.lua".to_owned(), script.to_owned()),
+        ("silent.lua".to_owned(), "return {}".to_owned()),
+    ]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    host.update(&mut world, 1. / 60., ScriptTime::default());
+    assert!(host.drain_events().is_empty());
+    let hero = world.handle("hero").unwrap();
+    let coat = world.handle("coat").unwrap();
+    assert!(matches!(host.drain_animation_requests().as_slice(),
+        [AnimationRequest::Play { object, .. }] if *object == hero));
+    assert_eq!(world.active_in_hierarchy(hero), Some(true));
+    let frame = world.build_frame().0;
+    assert!(!frame.meshes.iter().any(|mesh| mesh.object == hero));
+    assert!(frame.meshes.iter().any(|mesh| mesh.object == coat));
+}
+
+#[test]
 fn animation_calls_on_objects_without_an_animator_are_lua_errors() {
     let (mut world, mut host) = load_both(
         "return {}",

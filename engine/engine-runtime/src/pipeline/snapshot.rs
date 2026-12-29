@@ -274,7 +274,7 @@ pub(crate) fn make_snapshot(
     let mut draws = Vec::new();
     let mut joint_palettes = Vec::new();
     let mut spawned_skins = Vec::new();
-    let mut shadow_only = None;
+    let mut shadow_only = Vec::new();
     let first_person_head = engine_scene_render::character::first_person_head(world);
     let camera_position = scene.camera.position;
     let eye = ViewEye {
@@ -340,10 +340,16 @@ pub(crate) fn make_snapshot(
         // draw и уже переведённую палитру конкретного экземпляра.
         let plan = source.and_then(|model| model.skin.as_ref());
         let level = plan.and_then(|plan| plan.levels.get(usize::from(lod_level)));
-        if let Some(parts) =
-            level.and_then(|level| level.parts.shadow_only(instance.object, first_person_head))
+        if let (Some(head), Some(level)) = (first_person_head, level)
+            && let Some(object) = world.object(instance.object)
         {
-            shadow_only = Some((draw_start, parts));
+            level.parts.append_shadow_only(
+                object,
+                head,
+                || animation.remapped_subtree(instance.object, head.1, level.remap.as_deref()),
+                draw_start,
+                &mut shadow_only,
+            );
         }
         if !gpu_scene.skin_instances.contains_key(&instance.object)
             && let (Some(plan), Some(level)) = (plan, level)
@@ -468,7 +474,7 @@ pub(crate) fn make_snapshot(
         wind: engine_scene_render::scene_wind(world.wind()),
         joint_palettes,
         spawned_skins,
-        shadow_only,
+        shadow_only: (!shadow_only.is_empty()).then(|| (0, shadow_only.into())),
         ui: empty_paint(),
         ribbons: Arc::default(),
         object_motion,
@@ -549,8 +555,8 @@ pub(crate) fn drop_mismatched_skins(
         .iter()
         .filter(|(object, joints)| {
             animation
-                .palette(**object)
-                .is_some_and(|palette| palette.len() != **joints as usize)
+                .joint_count(**object)
+                .is_some_and(|count| count != **joints as usize)
         })
         .map(|(object, _)| *object)
         .collect();

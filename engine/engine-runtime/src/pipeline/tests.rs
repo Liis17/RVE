@@ -7228,6 +7228,19 @@ model = "/hero.fbx"
 looping = false
 [[objects.lite_scripts]]
 path = "/hero.lua"
+[[objects]]
+id = "other"
+[objects.mesh_renderer]
+model = "/hero.fbx"
+[objects.animator]
+play_on_start = false
+[[objects]]
+id = "coat"
+parent = "hero"
+[objects.mesh_renderer]
+model = "/hero.fbx"
+[objects.animator]
+inherit_pose = true
 "#;
     let mut world =
         World::from_document(&SceneDocument::parse("scene.rvescene", scene).unwrap()).unwrap();
@@ -7251,6 +7264,7 @@ function S:on_animation_marker(marker, motion, clip)
   assert(motion == "Walk" and clip == "Walk")
   rve.log_info(marker)
   if rve.time.frame == 2 then
+    assert(rve.find("coat"):set_parent(rve.find("other"), false))
     rve.send("hero", "reply", true)
     local hero = rve.find("hero")
     hero:play_animation("Walk", {loop=false})
@@ -7283,6 +7297,14 @@ return S
         |_| Ok(std::sync::Arc::new(model.clone())),
         |_| Ok(std::sync::Arc::new(Vec::new())),
     );
+    let hero = world.handle("hero").unwrap();
+    let other = world.handle("other").unwrap();
+    let coat = world.handle("coat").unwrap();
+    animation.apply([engine_scene::AnimationRequest::BoneOffset {
+        object: hero,
+        name: "bone".into(),
+        offset: [0.3, 0., 0.],
+    }]);
     for frame in 1..=4 {
         let time = engine_script::ScriptFrameTime::advance(
             0.25,
@@ -7311,6 +7333,14 @@ return S
             _ => vec!["update", "late"],
         };
         assert_eq!(messages, expected, "frame {frame}");
+        let parent = if frame == 1 { hero } else { other };
+        assert_eq!(world.object(coat).unwrap().parent, Some(parent));
+        assert_ne!(animation.palette(hero), animation.palette(other));
+        assert_eq!(
+            animation.palette(coat),
+            animation.palette(parent),
+            "frame {frame}"
+        );
     }
 }
 

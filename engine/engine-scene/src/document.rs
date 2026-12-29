@@ -525,6 +525,22 @@ impl SceneDocument {
             }
             if let Some(animator) = &object.animator {
                 validate_animator(source, object, &asset_paths, animator)?;
+                // A prefab root gets its parent on expansion or spawn.
+                if animator.inherit_pose
+                    && !local_only
+                    && (!self.is_prefab() || object.parent.is_some())
+                {
+                    let parent = object
+                        .parent
+                        .as_deref()
+                        .and_then(|id| self.objects[object_indices[id]].animator.as_ref());
+                    crate::animation::validate_pose_parent(
+                        source,
+                        &object.id,
+                        Some(animator),
+                        parent,
+                    )?;
+                }
             }
             if let Some(canvas) = &object.ui_canvas {
                 validate_ui_canvas(source, &object.id, &asset_paths, canvas)?;

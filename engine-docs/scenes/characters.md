@@ -46,6 +46,20 @@ Edit the root's **Movement**, **Jump and fall** and **Step length** groups. In a
 | `gravity`, `terminal_speed`, `heavy_landing_speed` | 12.5, 9, 6 | Downward acceleration in m/s², fall speed limit and heavy landing threshold in m/s |
 | `walk_step_length`, `run_step_length`, `crouch_step_length` | 1.05, 1.65, 0.55 | Metres from one footfall to the next. Actual travel drives step timing |
 
+You can measure separate diagonal and sideways clips on any replacement rig. Each pair contains speed in m/s followed by the distance in metres between opposite footfalls. Provide all three pairs for each table you add. Values must be finite and positive. When either table is present, running must be faster than walking in every direction, including straight travel. The controller interpolates in body space between 0°, 45° and 90°. Left and right share the same measurements, as do forward and backward. An omitted table uses the straight settings.
+
+```toml
+[objects.player_controller.locomotion.diagonal]
+walk = [1.33, 0.532]
+run = [2.82, 0.846]
+crouch = [0.80, 0.454]
+
+[objects.player_controller.locomotion.sideways]
+walk = [1.02, 0.34]
+run = [2.04, 0.544]
+crouch = [0.65, 0.325]
+```
+
 ### Player camera
 
 `camera` names a separate direct child with a [camera component](../rendering/cameras.md). The default ID is `camera` if the field is omitted. The generated camera starts with the pointer hidden and locked. **View** (`mode`) selects `first_person` (default) or `third_person` on that same camera. Only the active player's view takes local input. In third person you can orbit while standing still.
@@ -53,13 +67,18 @@ Edit the root's **Movement**, **Jump and fall** and **Step length** groups. In a
 | Inspector | Scene field | Default |
 |---|---|---|
 | Sensitivity | `sensitivity` | 0.115 degrees/pixel |
+| Initial pitch | `initial_pitch_deg` | 7 degrees. Use −89 to 80. Negative angles look down. The camera keeps subsequent input when changing views. |
 | First person | `first_person_offset` | [0, 1.52, -0.135] m |
 | Third person | `third_person_offset` | [0, 1.01, 0] m |
 | Distance | `third_person_distance` | 2.45 m |
 | Probe radius | `camera_radius` | 0.265 m |
 | Return speed | `camera_return_speed` | 9 per second |
 
-Offsets start at the standing feet, with −Z forward at zero yaw. Crouching lowers the view. The third-person camera sweeps a sphere from the pivot, moves inward immediately at an obstacle and returns smoothly when clear. Use finite offsets and positive values for the other controls.
+Offsets start at the standing feet, with −Z forward at zero yaw. Crouching lowers the view. The third-person camera sweeps a sphere from the pivot, moves inward immediately at an obstacle and returns smoothly when clear. Use finite offsets and positive values for distance, sensitivity, radius and return speed.
+
+During a cutaway with a different active camera you can turn a stationary player towards a prop by setting the root's Y rotation each update. The motor still respects `turn_speed_deg`. The original camera keeps its viewing direction when reactivated. The head follows the body during a cutaway unless you supply a look target.
+
+The controller adjusts the tempo of motion matching as you move. A one-shot clip such as picking up a cup retains its own speed even while the character slows to a stop. Chain it back to the profile's matching motion using `then`. The script's `set_animation_speed` multiplier applies to both.
 
 ### NPC navigation
 
@@ -106,9 +125,30 @@ Mika is a placeholder with one outfit, one skeleton and 29 clips. **Animation** 
 
 For one-second walk cycles, use `walk`, `run` or `crouch` followed by an underscore and `f`, `fr`, `r`, `br`, `b`, `bl`, `l` or `fl`. For example, `walk_fr` moves diagonally forward and right. These names let foot placement follow clip time. Other names use the step phase.
 
+### Measure replacement legs and add secondary motion
+
+For a rig with different proportions, measure the standing hip and ankle heights above the ground. Sum the thigh and shin bone lengths for `length`. All three values are positive finite metres within `rig_height`. The ankle must be below the hip. With these measurements the solver uses the actual walk-to-run blend to lift the feet, even on short sideways running cycles. Without them the original Mika proportions and cycle-length curve apply.
+
+```toml
+[objects.player_controller.profile.leg]
+hip_height = 0.877
+ankle_height = 0.082
+length = 0.800
+
+[[objects.player_controller.profile.springs]]
+bone = "Fringe"
+frequency_hz = 2.7
+gain = 0.35
+limit_deg = 6.0
+```
+
+Each optional spring adds a damped rotation to one bone as the character accelerates, turns or lands. Use a unique bone outside the other procedural channels. Set `frequency_hz` to 0.5–10, `gain` to 0–4 and `limit_deg` above 0 and at most 90. You can set individual names to `""` in `jaw`, `hem`, `palms`, `hair`, `blink`, `gaze`, `brow` and `smile` to omit those corrections. Keep the required pelvis, spine, head, foot and hand mappings. For NPCs replace `player_controller` with `npc_controller` in the examples.
+
+For multiple skinned meshes on one character, follow [pose inheritance](animation.md). Keep the matching motion on the source model.
+
 ### Pose and first-person limits
 
-Foot placement and one bracing hand use physics rays while grounded. The two-bone solver needs two parents above each foot or hand and clamps unreachable targets. Contact distances scale with rig height using Mika's proportions. Check reach, stairs and wall contacts on a different rig. Facial rotations use the parent bone's axes.
+Foot placement and one bracing hand use physics rays while grounded. The two-bone solver needs two parents above each foot or hand and clamps unreachable targets. Check reach, stairs and wall contacts on a different rig. Facial rotations use the parent bone's axes.
 
 Split the head and hair into separate skinned parts from the body. The active first-person camera hides a whole part only when **all** nonzero skin weights belong to `profile.head` or its descendants on that player's model. Mixed parts remain visible. Hidden parts still participate in shadow passes. The usual material rules apply, so `Blend` parts cast no shadow. Third person and other characters retain the head.
 

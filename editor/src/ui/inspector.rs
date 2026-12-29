@@ -2125,7 +2125,15 @@ fn show_animator(
         true,
         |ui| {
             let mut value = animator.clone();
-            let mut response = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
+            let mut response = ui.checkbox(&mut value.inherit_pose, "Inherit parent pose")
+                .on_hover_text("Requires a direct parent with its own animator. Leave playback settings at their defaults.");
+            if value.inherit_pose {
+                ui.label("Control playback and bone corrections on the parent.");
+                commit(state, id, "animator", &response, |object| {
+                    object.animator = Some(value.clone());
+                });
+                return;
+            }
             egui::Grid::new("animator").num_columns(2).show(ui, |ui| {
                 ui.label("Default motion");
                 let mut motion = value.default_motion.clone().unwrap_or_default();

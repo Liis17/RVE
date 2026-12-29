@@ -3507,8 +3507,8 @@ fn sync_animation_frame(
         .filter(|handle| {
             parts
                 .world
-                .object(*handle)
-                .is_some_and(|object| object.animator.is_some())
+                .animator(*handle)
+                .is_some_and(|animator| !animator.inherit_pose)
         });
     let mut warnings = Vec::new();
     let preview = object.map(|handle| (handle, &mut *parts.animation_preview));
@@ -3946,7 +3946,7 @@ fn render_scene_frame(
     } else {
         None
     };
-    let joint_palettes = scene.joint_palette_refs(parts.animation);
+    let joint_palettes = scene.joint_palette_refs(parts.world, parts.animation);
     let mut scene_view = scene_size.map(|[width, height]| {
         scene.frame(
             Panel::Scene,

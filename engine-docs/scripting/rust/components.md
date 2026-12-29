@@ -150,6 +150,8 @@ pub struct AnimationMarker {
 
 Animation operation failure in guest code.
 
+For a mesh with [`inherit_pose = true`](../../scenes/animation.md#switch-models-without-restarting-playback), call `play_animation`, `set_animation_weight`, `set_animation_parameter`, `set_animation_speed` and `stop_animation` on its direct parent. The host returns `AnimationError::Rejected` for playback commands sent to the child. Only the parent receives animation events.
+
 ```rust
 pub enum AnimationError {
     /// The host predates ABI v10 and provides no animation callbacks.

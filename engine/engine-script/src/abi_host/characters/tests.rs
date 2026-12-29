@@ -174,6 +174,7 @@ fn lua_and_rust_read_the_same_character_snapshot_and_stage_the_same_commands() {
             direction: Some(Direction::BackLeft),
             phase: 0.,
             rate: 0.,
+            run_weight: 0.,
             events: vec![],
         },
     );
