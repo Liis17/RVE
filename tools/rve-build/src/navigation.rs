@@ -486,6 +486,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.exit_code(), 1);
         assert_eq!(fs::read(file).unwrap(), original);
-        assert_eq!(cached_files(root.path()), std::slice::from_ref(file));
+        assert_eq!(cached_files(&build.project_dir), std::slice::from_ref(file));
     }
 }
