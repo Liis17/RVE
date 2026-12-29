@@ -4,6 +4,7 @@ use engine_physics::ModelMesh;
 use engine_scene::SceneDocument;
 use engine_terrain::{CHUNK_CELLS, ChunkCoord, TerrainDesc, TerrainLayer};
 use glam::Vec3;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const FLOOR: &str = "[[objects]]\nid='floor'\n[objects.transform]\nposition=[0,-0.5,0]\n\
      [objects.collider]\nshape='box'\nhalf_extents=[8,0.5,8]\n";
@@ -451,4 +452,186 @@ fn a_distant_centimetre_changes_the_hash_and_the_path_stays_exact() {
         let turn = far.fold(f64::NEG_INFINITY, f64::max);
         assert!((21.3..21.3 + 0.6).contains(&turn), "{turn}");
     }
+}
+
+fn sparse_ground() -> (World, Terrain) {
+    let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "/grass.png")]);
+    desc.chunks = vec![
+        ChunkCoord::new(0, 0),
+        ChunkCoord::new(-1, 0),
+        ChunkCoord::new(0, -1),
+    ];
+    let mut ground = Terrain::new(desc).unwrap();
+    for z in 0..=CHUNK_CELLS as i64 {
+        ground.set_height_q(-5, z, 1280).unwrap();
+    }
+    let mut objects = String::from(FLOOR);
+    for sector in [-9766, 9766] {
+        objects += &format!(
+            "[[objects]]\nid='ground{sector}'\nstatic=true\n[objects.transform]\n{}\n\
+             [objects.terrain]\nterrain='/ground.rveterrain'\n",
+            far_text(sector, 100.0)
+        );
+    }
+    (world("cell_size=1.0", &objects), ground)
+}
+
+#[test]
+fn streamed_bake_matches_editor_at_distant_shared_seams_with_a_hole_and_a_ridge() {
+    let (scene, ground) = sparse_ground();
+    let inputs = NavInputs {
+        world: &scene,
+        models: &[],
+        terrain: &|_| Some(&ground),
+    };
+    let expected = bake_bytes(inputs, &|| false).unwrap();
+    // Previous algorithm 4, including the complete header and index.
+    assert_eq!(
+        blake3::hash(&expected).to_hex().as_str(),
+        "a48a6fb2cad1511742e261833a62006f1924ffd4fb048eec5d1a9d8497c92f47"
+    );
+    let source = Fixture {
+        ground: &ground,
+        reads: AtomicUsize::new(0),
+        error: None,
+    };
+    let mut output = Cursor::new(Vec::new());
+    let hash = input_hash(inputs).unwrap();
+    bake_streamed(&scene, &[], &source, hash, &mut output, &|| false).unwrap();
+    assert_eq!(source.reads.load(Ordering::Relaxed), 3);
+    assert!(output.into_inner() == expected);
+}
+
+struct Fixture<'a> {
+    ground: &'a Terrain,
+    reads: AtomicUsize,
+    error: Option<TerrainReadError>,
+}
+
+impl TerrainSource for Fixture<'_> {
+    fn description(&self, path: &str) -> Option<&TerrainDesc> {
+        (path == "ground.rveterrain").then(|| self.ground.desc())
+    }
+
+    fn read(&self, path: &str, coord: ChunkCoord) -> Result<TerrainChunk, TerrainReadError> {
+        assert_eq!(path, "ground.rveterrain");
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        Ok(self.ground.chunk(coord).unwrap().clone())
+    }
+}
+
+#[test]
+fn streamed_error_retains_coord_and_io_kind_and_cancellation_stops_other_reads() {
+    let (scene, ground) = sparse_ground();
+    let mut source = Fixture {
+        ground: &ground,
+        reads: AtomicUsize::new(0),
+        error: None,
+    };
+    let mut output = Cursor::new(Vec::new());
+    for error in [
+        TerrainReadError::Input("changed".into()),
+        TerrainReadError::Io("read".into()),
+    ] {
+        source.error = Some(error.clone());
+        let result = bake_streamed(&scene, &[], &source, [0; 32], &mut output, &|| false);
+        assert!(
+            matches!(result,Err(NavSceneError::Terrain {path,coord,error:e})
+            if path=="ground.rveterrain" && ground.chunk(coord).is_some() && e==error)
+        );
+    }
+    source.error = None;
+    source.reads.store(0, Ordering::Relaxed);
+    let result = bake_streamed(&scene, &[], &source, [0; 32], &mut output, &|| {
+        source.reads.load(Ordering::Relaxed) != 0
+    });
+    assert_eq!(result, Err(NavSceneError::Bake(BakeError::Cancelled)));
+    assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn projected_window_loads_only_intersecting_full_heights_and_limits_each_block() {
+    use engine_nav::{TileBlock, TryTileSource};
+    use glam::DVec2;
+    let (_, ground) = sparse_ground();
+    let scene = world("cell_size=1.0", GROUND);
+    let source = Fixture {
+        ground: &ground,
+        reads: AtomicUsize::new(0),
+        error: None,
+    };
+    let geometry = SceneGeometry::collect(
+        inputs(&scene, &[]),
+        Some(&source),
+        scene.navigation().unwrap(),
+        NavConfig {
+            cell_size: 1.,
+            ..Default::default()
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+    let mut blocks = 0;
+    let mut triangles = 0;
+    geometry
+        .visit(
+            DVec2::splat(1.),
+            DVec2::splat(90.),
+            &|| false,
+            &mut |block| {
+                let TileBlock::Surfaces(values) = block else {
+                    panic!()
+                };
+                assert!(values.len() <= 2048);
+                blocks += 1;
+                triangles += values.len();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+    assert!(blocks > 1 && triangles > 2048);
+}
+
+#[test]
+fn quarter_metre_ground_in_a_ten_metre_nav_grid_stops_before_collecting_one_tile() {
+    struct Large {
+        desc: TerrainDesc,
+        reads: AtomicUsize,
+    }
+    impl TerrainSource for Large {
+        fn description(&self, _: &str) -> Option<&TerrainDesc> {
+            Some(&self.desc)
+        }
+        fn read(&self, _: &str, coord: ChunkCoord) -> Result<TerrainChunk, TerrainReadError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(TerrainChunk::new(coord, 0).unwrap())
+        }
+    }
+    let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "/grass.png")]);
+    desc.cell_size = 0.25;
+    // One 2560 m tile, 1024 unique chunks, over 134 million triangles.
+    desc.chunks = (1..=32)
+        .flat_map(|x| (1..=32).map(move |z| ChunkCoord::new(x, z)))
+        .collect();
+    let source = Large {
+        desc,
+        reads: AtomicUsize::new(0),
+    };
+    let scene = world("cell_size=10.0", GROUND);
+    let mut output = Cursor::new(Vec::new());
+    let result = bake_streamed(&scene, &[], &source, [0; 32], &mut output, &|| false);
+    assert_eq!(
+        result,
+        Err(NavSceneError::Bake(BakeError::SpanBudgetExceeded))
+    );
+    assert_eq!(
+        source.reads.load(Ordering::Relaxed),
+        engine_nav::MAX_SPANS / (2 * CHUNK_CELLS * CHUNK_CELLS) + 1
+    );
+    assert!(output.into_inner().len() < 1024);
 }

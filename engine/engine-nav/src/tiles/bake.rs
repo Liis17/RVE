@@ -3,7 +3,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::io::{Seek, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{DVec2, DVec3, Vec2};
 
@@ -13,7 +14,7 @@ use super::{
     ARRIVED, COST_SCALE, ComponentInfo, ENTRY_CELLS, Edge, EntryInfo, Link, NavIndex, NavTile,
     Poly, Portal, SIDE, TILE_CELLS, TileComponent, TileInfo, in_world, triangle_len,
 };
-use crate::heightfield::{CompactSpanRecord, Heightfield, SlopedTriangle};
+use crate::heightfield::{CompactSpanRecord, Heightfield, Rasterizer, SlopedTriangle};
 use crate::{BakeError, MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavConfig, Triangle};
 
 /// Наибольшее число плиток файла; память индекса ограничена отдельно.
@@ -59,6 +60,7 @@ pub struct NavBakeSummary {
     pub file_len: u64,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct BorderCell {
     cell: u16,
     entry: u32,
@@ -66,6 +68,7 @@ struct BorderCell {
     ceiling: f64,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct BakedTile {
     base_y: f64,
     tile: NavTile,
@@ -77,8 +80,33 @@ struct BakedTile {
     max_y: f32,
 }
 
-/// Запекает занятые плитки `source` и записывает файл в `output`. Память ограничена пачкой
-/// плиток, гранями предыдущего ряда и индексом. `cancelled` опрашивается во время работы.
+/// A block of surface triangles or one complete closed solid.
+#[derive(Clone, Copy)]
+pub enum TileBlock<'a> {
+    Surfaces(&'a [[DVec3; 3]]),
+    Solid(&'a [[DVec3; 3]]),
+}
+
+/// Repeatable geometry for an immutable snapshot. Emit surfaces in source order,
+/// then solids in source order. Return errors immediately, including sink failures.
+pub trait TryTileSource: Sync {
+    type Error: From<BakeError> + Send;
+    fn tiles(&self) -> Result<Vec<[i64; 2]>, Self::Error>;
+    fn visit(
+        &self,
+        min: DVec2,
+        max: DVec2,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(TileBlock<'_>) -> Result<(), BakeError>,
+    ) -> Result<(), Self::Error>;
+}
+
+enum Source<'a, E> {
+    Resident(&'a dyn TileSource),
+    Streamed(&'a dyn TryTileSource<Error = E>),
+}
+
+/// Запекает занятые плитки `source` и записывает файл в `output`.
 pub fn bake_tiles(
     source: &dyn TileSource,
     config: NavConfig,
@@ -86,32 +114,133 @@ pub fn bake_tiles(
     output: &mut (impl Write + Seek),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<NavBakeSummary, BakeError> {
+    bake_source(
+        Source::Resident(source),
+        config,
+        input_hash,
+        output,
+        cancelled,
+    )
+}
+
+/// A failed read or cancellation interrupts sibling workers before returning the first
+/// failure. The caller owns the output and must discard it on error.
+pub fn try_bake_tiles<E: From<BakeError> + Send>(
+    source: &dyn TryTileSource<Error = E>,
+    config: NavConfig,
+    input_hash: [u8; 32],
+    output: &mut (impl Write + Seek),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<NavBakeSummary, E> {
+    bake_source(
+        Source::Streamed(source),
+        config,
+        input_hash,
+        output,
+        cancelled,
+    )
+}
+
+fn bake_source<E: From<BakeError> + Send>(
+    source: Source<'_, E>,
+    config: NavConfig,
+    input_hash: [u8; 32],
+    output: &mut (impl Write + Seek),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<NavBakeSummary, E> {
     config.validate()?;
-    let mut tiles = source.tiles();
+    if (SIDE as usize + 2 * margin(config) as usize).saturating_pow(2) > crate::MAX_GRID_CELLS {
+        return Err(BakeError::GridTooLarge.into());
+    }
+    if cancelled() {
+        return Err(BakeError::Cancelled.into());
+    }
+    let mut tiles = match source {
+        Source::Resident(s) => s.tiles(),
+        Source::Streamed(s) => s.tiles()?,
+    };
     tiles.sort_unstable_by_key(|&[x, z]| (z, x));
     tiles.dedup();
     if tiles.is_empty() {
-        return Err(BakeError::EmptyGeometry);
+        return Err(BakeError::EmptyGeometry.into());
     }
     if !tiles.iter().copied().all(in_world) {
-        return Err(BakeError::InvalidGeometry);
+        return Err(BakeError::InvalidGeometry.into());
     }
     if tiles.len() > MAX_TILES {
-        return Err(BakeError::IndexTooLarge);
+        return Err(BakeError::IndexTooLarge.into());
     }
     let mut writer = NavWriter::new(output, config, input_hash)?;
     let mut stitcher = Stitcher::new(config);
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
-    for batch in tiles.chunks(threads * 4) {
-        for (&[x, z], layers) in batch
-            .iter()
-            .zip(bake_batch(source, batch, config, threads, cancelled))
-        {
-            for baked in layers? {
-                let sections = writer.tile(&baked.tile, &baked.detail)?;
-                stitcher.add(x, z, sections, baked)?;
+    // Each worker may own one rasterizer OR a completed layer. Rendezvous in
+    // column order so a slow tile cannot accumulate a backlog of large results.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(4)
+        .min(tiles.len());
+    let error = Mutex::new(None);
+    let stop = AtomicBool::new(false);
+    let fail = |e| {
+        error.lock().unwrap().get_or_insert(e);
+        stop.store(true, Ordering::Release);
+    };
+    let interrupted = || stop.load(Ordering::Acquire) || cancelled();
+    std::thread::scope(|scope| {
+        let mut readers = Vec::with_capacity(threads);
+        let work = |offset, send: std::sync::mpsc::SyncSender<Option<BakedTile>>| {
+            for &coord in tiles.iter().skip(offset).step_by(threads) {
+                if interrupted() {
+                    fail(BakeError::Cancelled.into());
+                    break;
+                }
+                let result = bake_column(&source, coord, config, &interrupted, |baked| {
+                    send.send(Some(baked)).map_err(|_| BakeError::Cancelled)
+                });
+                if let Err(error) = result {
+                    fail(error);
+                    break;
+                }
+                if send.send(None).is_err() {
+                    break;
+                }
+            }
+        };
+        for offset in 0..threads {
+            let (send, receive) = std::sync::mpsc::sync_channel(0);
+            readers.push(receive);
+            scope.spawn(move || work(offset, send));
+        }
+        'columns: for (i, &[x, z]) in tiles.iter().enumerate() {
+            let keep_front = tiles
+                .binary_search_by_key(&(z + 1, x), |&[x, z]| (z, x))
+                .is_ok();
+            let neighbors = stitcher.begin(x, z, keep_front);
+            loop {
+                let baked = match readers[i % threads].recv() {
+                    Ok(Some(tile)) => tile,
+                    Ok(None) => break,
+                    Err(_) => break 'columns,
+                };
+                if interrupted() {
+                    fail(BakeError::Cancelled.into());
+                    break 'columns;
+                }
+                if let Err(e) = writer
+                    .tile(&baked.tile, &baked.detail)
+                    .and_then(|sections| stitcher.add(x, z, sections, baked, &neighbors))
+                {
+                    fail(e.into());
+                    break 'columns;
+                }
             }
         }
+        // Drop every receiver before joining workers blocked in send.
+    });
+    if let Some(e) = error.into_inner().unwrap() {
+        return Err(e);
+    }
+    if cancelled() {
+        return Err(BakeError::Cancelled.into());
     }
     let index = stitcher.finish()?;
     let polygons = index.tiles.iter().map(|tile| tile.polys as usize).sum();
@@ -122,136 +251,182 @@ pub fn bake_tiles(
     })
 }
 
-fn bake_batch(
-    source: &dyn TileSource,
-    batch: &[[i64; 2]],
-    config: NavConfig,
-    threads: usize,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Vec<Result<Vec<BakedTile>, BakeError>> {
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(&tile) = batch.get(index) else {
-                return done;
-            };
-            done.push((index, bake_column(source, tile, config, cancelled)));
-        }
-    };
-    let mut results: Vec<_> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (1..threads.min(batch.len()))
-            .map(|_| scope.spawn(work))
-            .collect();
-        let mut results = work();
-        for worker in workers {
-            results.extend(worker.join().expect("navigation bake thread panicked"));
-        }
-        results
-    });
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
-}
-
 /// Клетки запаса вокруг ядра: эрозия, отбор уступов и препятствия соседей не должны зависеть от
 /// края окна.
 fn margin(config: NavConfig) -> i64 {
-    (f64::from(config.agent_radius) / f64::from(config.cell_size)).ceil() as i64 + 3
+    (f64::from(config.agent_radius) / f64::from(config.cell_size))
+        .ceil()
+        .min(crate::MAX_GRID_CELLS as f64) as i64
+        + 3
 }
 
-/// Запекает все слои высоты одной плитки снизу вверх.
-fn bake_column(
-    source: &dyn TileSource,
+/// One column is visited for its height intervals and then once per layer.
+/// No triangle soup or per-triangle range table is kept between visits.
+fn bake_column<E: From<BakeError> + Send>(
+    source: &Source<'_, E>,
     [x, z]: [i64; 2],
     config: NavConfig,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<BakedTile>, BakeError> {
-    if cancelled() {
-        return Err(BakeError::Cancelled);
-    }
+    mut submit: impl FnMut(BakedTile) -> Result<(), BakeError>,
+) -> Result<(), E> {
     let cell = f64::from(config.cell_size);
     let margin = margin(config);
     let corner = DVec2::new((x * TILE_CELLS) as f64, (z * TILE_CELLS) as f64) * cell;
     let min = corner - DVec2::splat((margin + 1) as f64 * cell);
     let max = corner + DVec2::splat((TILE_CELLS + margin + 1) as f64 * cell);
     let mut geometry = TileGeometry::default();
-    source.collect(min, max, &mut geometry);
-    let finite = |triangle: &[DVec3; 3]| triangle.iter().all(|point| point.is_finite());
-    if !geometry.surfaces.iter().all(finite) || !geometry.solids.iter().flatten().all(finite) {
-        return Err(BakeError::InvalidGeometry);
+    if let Source::Resident(source) = source {
+        source.collect(min, max, &mut geometry);
     }
-    let origin = DVec3::new(corner.x, 0.0, corner.y);
-    let mut result = Vec::new();
-    for (base_y, layer) in split_layers(geometry, f64::from(config.agent_height))? {
+    let visit = |emit: &mut dyn FnMut(TileBlock<'_>) -> Result<(), BakeError>| -> Result<(), E> {
+        if cancelled() {
+            return Err(BakeError::Cancelled.into());
+        }
+        if let Source::Streamed(source) = source {
+            return source.visit(min, max, cancelled, emit);
+        }
+        for triangles in geometry.surfaces.chunks(2048) {
+            emit(TileBlock::Surfaces(triangles))?;
+        }
+        for solid in &geometry.solids {
+            emit(TileBlock::Solid(solid))?;
+        }
+        Ok(())
+    };
+    let mut layers = Vec::new();
+    let size = TILE_CELLS as f64 * cell;
+    visit(&mut |block| {
+        if cancelled() {
+            return Err(BakeError::Cancelled);
+        }
+        match block {
+            TileBlock::Surfaces(triangles) => {
+                for triangle in triangles {
+                    // Unclipped triangles charge at least one candidate cell each.
+                    let inside = triangle.iter().all(|v| {
+                        let x = v.x - corner.x;
+                        let z = v.z - corner.y;
+                        let extent = -CLIP_DISTANCE..=size + CLIP_DISTANCE;
+                        extent.contains(&x) && extent.contains(&z)
+                    });
+                    add_interval(&mut layers, std::slice::from_ref(triangle), inside, config)?;
+                }
+            }
+            TileBlock::Solid(solid) => add_interval(&mut layers, solid, false, config)?,
+        }
+        Ok(())
+    })?;
+    let mut local = Vec::new();
+    for layer in layers {
+        let origin = DVec3::new(corner.x, layer.low.floor(), corner.y);
+        let start = Vec2::splat(-(margin as f32) * config.cell_size);
+        let mut raster = Rasterizer::window(start, SIDE as usize + 2 * margin as usize, config);
+        visit(&mut |block| {
+            if cancelled() {
+                return Err(BakeError::Cancelled);
+            }
+            local.clear();
+            let triangles = match block {
+                TileBlock::Surfaces(triangles) => triangles,
+                TileBlock::Solid(triangles) => {
+                    if !triangles.first().is_some_and(|t| layer.contains(t[0].y)) {
+                        return Ok(());
+                    }
+                    triangles
+                }
+            };
+            for triangle in triangles {
+                if layer.contains(triangle[0].y) {
+                    localize(triangle, origin, size, config, &mut local);
+                }
+            }
+            raster.check(&local)?;
+            match block {
+                TileBlock::Surfaces(_) => raster.surfaces(&local, cancelled),
+                TileBlock::Solid(_) => raster.solid(&local, cancelled),
+            }
+        })?;
         if let Some(tile) = bake_layer(
-            &layer,
-            origin + DVec3::Y * base_y,
+            raster.finish(),
+            origin.y,
             margin as usize,
             config,
             cancelled,
         )? {
-            result.push(tile);
+            submit(tile)?;
         }
     }
-    Ok(result)
+    Ok(())
 }
 
-/// Делит геометрию на группы с пустым промежутком больше [`LAYER_GAP`]. Основание группы — целое
-/// число метров.
-fn split_layers(
-    geometry: TileGeometry,
-    agent_height: f64,
-) -> Result<Vec<(f64, TileGeometry)>, BakeError> {
-    let range = |triangles: &[[DVec3; 3]]| {
-        triangles
-            .iter()
-            .flatten()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), point| {
-                (low.min(point.y), high.max(point.y))
-            })
-    };
-    let mut ranges: Vec<(f64, f64)> = geometry
-        .surfaces
-        .iter()
-        .map(|triangle| range(std::slice::from_ref(triangle)))
-        .chain(geometry.solids.iter().map(|solid| range(solid)))
-        .filter(|(low, _)| low.is_finite())
-        .collect();
-    ranges.sort_by(|left, right| left.0.total_cmp(&right.0));
-    let mut groups: Vec<(f64, f64)> = Vec::new();
-    for (low, high) in ranges {
-        match groups.last_mut() {
-            Some(group) if low <= group.1 + LAYER_GAP + agent_height => {
-                group.1 = group.1.max(high);
-            }
-            _ => groups.push((low, high)),
-        }
+struct Layer {
+    low: f64,
+    high: f64,
+    candidates: usize,
+}
+
+impl Layer {
+    fn contains(&self, y: f64) -> bool {
+        self.low <= y && y <= self.high
     }
-    if groups
-        .iter()
-        .any(|(low, high)| high - low > MAX_LAYER_HEIGHT)
-    {
+}
+
+/// Maintain the same disjoint height intervals as sorting every triangle by
+/// its lowest vertex. A closed solid is indivisible, even across a large gap.
+fn add_interval(
+    layers: &mut Vec<Layer>,
+    triangles: &[[DVec3; 3]],
+    uncut: bool,
+    config: NavConfig,
+) -> Result<(), BakeError> {
+    if triangles.is_empty() {
+        return Ok(());
+    }
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for point in triangles.iter().flatten() {
+        if !point.is_finite() {
+            return Err(BakeError::InvalidGeometry);
+        }
+        low = low.min(point.y);
+        high = high.max(point.y);
+    }
+    let limit = |y: f64| y + LAYER_GAP + f64::from(config.agent_height);
+    let first = layers.partition_point(|layer| limit(layer.high) < low);
+    let mut candidates = if uncut { triangles.len() } else { 0 };
+    let mut end = first;
+    while let Some(layer) = layers.get(end) {
+        if layer.low > limit(high) {
+            break;
+        }
+        low = low.min(layer.low);
+        high = high.max(layer.high);
+        candidates += layer.candidates;
+        end += 1;
+    }
+    if high - low > MAX_LAYER_HEIGHT {
         return Err(BakeError::TileTooComplex);
     }
-    let mut layers: Vec<_> = groups
-        .iter()
-        .map(|(low, _)| (low.floor(), TileGeometry::default()))
-        .collect();
-    let group_of = |low: f64| groups.partition_point(|group| group.0 <= low) - 1;
-    for triangle in geometry.surfaces {
-        let (low, _) = range(&[triangle]);
-        layers[group_of(low)].1.surfaces.push(triangle);
+    if candidates > crate::MAX_SPANS {
+        return Err(BakeError::SpanBudgetExceeded);
     }
-    for solid in geometry
-        .solids
-        .into_iter()
-        .filter(|solid| !solid.is_empty())
-    {
-        let (low, _) = range(&solid);
-        layers[group_of(low)].1.solids.push(solid);
+    let next = Layer {
+        low,
+        high,
+        candidates,
+    };
+    if end == first {
+        if layers.len() == MAX_TILES {
+            return Err(BakeError::IndexTooLarge);
+        }
+        layers.insert(first, next);
+    } else {
+        layers[first] = next;
+        if end > first + 1 {
+            layers.drain(first + 1..end);
+        }
     }
-    Ok(layers)
+    Ok(())
 }
 
 /// Переводит мировой треугольник в координаты плитки. Уклон определяется до обрезки, поэтому
@@ -325,43 +500,27 @@ struct Node {
 }
 
 fn bake_layer(
-    geometry: &TileGeometry,
-    origin: DVec3,
+    field: Heightfield,
+    base_y: f64,
     margin: usize,
     config: NavConfig,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<BakedTile>, BakeError> {
-    let size = TILE_CELLS as f64 * f64::from(config.cell_size);
-    let mut surfaces = Vec::with_capacity(geometry.surfaces.len());
-    for triangle in &geometry.surfaces {
-        localize(triangle, origin, size, config, &mut surfaces);
-    }
-    let solids: Vec<Vec<SlopedTriangle>> = geometry
-        .solids
-        .iter()
-        .map(|solid| {
-            let mut local = Vec::with_capacity(solid.len());
-            for triangle in solid {
-                localize(triangle, origin, size, config, &mut local);
-            }
-            local
-        })
-        .collect();
-    let corner = Vec2::splat(-(margin as f32) * config.cell_size);
-    let side = SIDE as usize + 2 * margin;
-    let field = Heightfield::rasterize_window(&surfaces, &solids, corner, side, config, cancelled)?;
-    let records = field.compact(&[], config)?.records();
+    let compact = field.compact(&[], config)?;
+    drop(field);
     if cancelled() {
         return Err(BakeError::Cancelled);
     }
-    if records.len() * 2 > MAX_DETAIL_TRIANGLES {
+    if compact.walkable_span_count() > MAX_DETAIL_TRIANGLES / 2 {
         return Err(BakeError::DetailTriangleBudgetExceeded);
     }
+    let records = compact.records();
+    drop(compact);
     let nodes = drop_small_islands(core_nodes(&records, margin, config), config);
     if nodes.is_empty() {
         return Ok(None);
     }
-    build_tile(&nodes, origin.y, config).map(Some)
+    build_tile(&nodes, base_y, config).map(Some)
 }
 
 /// Два соседних пола связаны, если ступень проходима и агент помещается в общий просвет.
@@ -865,13 +1024,19 @@ fn connect_entries(
     costs: &mut Vec<u16>,
 ) -> Result<(), BakeError> {
     let mut hops = 0;
+    let mut cost_count = 0;
     for component in &mut tile.components {
+        cost_count += triangle_len(component.entries);
+        if cost_count > MAX_INDEX_BYTES / size_of::<u16>() {
+            return Err(BakeError::IndexTooLarge);
+        }
         component.first_hop = hops as u32;
         hops += component.entries as usize * component.polys as usize;
         if hops > MAX_TILE_HOPS {
             return Err(BakeError::TileTooComplex);
         }
     }
+    costs.reserve_exact(cost_count);
     tile.hops = vec![ARRIVED; hops];
     let height = 1.0 / f64::from(config.cell_size);
     for component in tile.components.clone() {
@@ -1012,13 +1177,17 @@ impl DisjointSets {
     }
 }
 
-type Row = BTreeMap<i64, Vec<(u32, [Vec<BorderCell>; 4])>>;
+type Faces = Vec<(u32, Vec<BorderCell>)>;
+type Row = BTreeMap<i64, Faces>;
 
 /// Собирает индекс и связывает грани; хранит границы только двух последних рядов.
 struct Stitcher {
     config: NavConfig,
     index: NavIndex,
     row: i64,
+    column: i64,
+    right: Faces,
+    keep_front: bool,
     previous: Row,
     current: Row,
 }
@@ -1029,18 +1198,23 @@ impl Stitcher {
             config,
             index: NavIndex::default(),
             row: i64::MIN,
+            column: i64::MIN,
+            right: Faces::new(),
+            keep_front: false,
             previous: Row::new(),
             current: Row::new(),
         }
     }
 
-    fn add(
-        &mut self,
-        x: i64,
-        z: i64,
-        sections: [super::Section; 2],
-        baked: BakedTile,
-    ) -> Result<(), BakeError> {
+    /// Move the two adjacent faces out of the rolling frontier. Every
+    /// vertical layer in this column must see all layers in each neighbor.
+    fn begin(&mut self, x: i64, z: i64, keep_front: bool) -> [Faces; 2] {
+        self.keep_front = keep_front;
+        let mut left = std::mem::take(&mut self.right);
+        if z != self.row || self.column.checked_add(1) != Some(x) {
+            left.clear();
+        }
+        self.column = x;
         if z != self.row {
             let finished = std::mem::take(&mut self.current);
             self.previous = if self.row.checked_add(1) == Some(z) {
@@ -1049,6 +1223,31 @@ impl Stitcher {
                 Row::new()
             };
             self.row = z;
+        }
+        while self
+            .previous
+            .first_key_value()
+            .is_some_and(|(&key, _)| key < x)
+        {
+            self.previous.pop_first();
+        }
+        [left, self.previous.remove(&x).unwrap_or_default()]
+    }
+
+    fn add(
+        &mut self,
+        x: i64,
+        z: i64,
+        sections: [super::Section; 2],
+        baked: BakedTile,
+        neighbors: &[Faces; 2],
+    ) -> Result<(), BakeError> {
+        let extra = size_of::<TileInfo>()
+            + baked.tile.components.len() * size_of::<ComponentInfo>()
+            + baked.entries.len() * (size_of::<EntryInfo>() + size_of::<u32>())
+            + size_of_val(&baked.costs[..]);
+        if self.index.tiles.len() >= MAX_TILES || self.index.memory() + extra > MAX_INDEX_BYTES {
+            return Err(BakeError::IndexTooLarge);
         }
         let first_entry = self.index.entries.len() as u32;
         let first_component = self.index.components.len() as u32;
@@ -1096,29 +1295,27 @@ impl Stitcher {
                 component: entry.component + first_component,
                 ..*entry
             }));
-        let links = &mut self.index.links;
-        for (first, borders) in self.current.get(&(x - 1)).into_iter().flatten() {
-            stitch(
-                links,
-                [*first, first_entry],
-                &borders[1],
-                &baked.borders[0],
-                self.config,
-            );
+        let [left, right, back, front] = baked.borders;
+        for (faces, other) in neighbors.iter().zip([left, back]) {
+            for (first, border) in faces {
+                stitch(
+                    &mut self.index.links,
+                    [*first, first_entry],
+                    border,
+                    &other,
+                    self.config,
+                );
+            }
         }
-        for (first, borders) in self.previous.get(&x).into_iter().flatten() {
-            stitch(
-                links,
-                [*first, first_entry],
-                &borders[3],
-                &baked.borders[2],
-                self.config,
-            );
+        if !right.is_empty() {
+            self.right.push((first_entry, right));
         }
-        self.current
-            .entry(x)
-            .or_default()
-            .push((first_entry, baked.borders));
+        if self.keep_front && !front.is_empty() {
+            self.current
+                .entry(x)
+                .or_default()
+                .push((first_entry, front));
+        }
         if self.index.memory() > MAX_INDEX_BYTES {
             return Err(BakeError::IndexTooLarge);
         }
@@ -1223,3 +1420,5 @@ pub fn triangle_tiles(
     }
     Ok(tiles)
 }
+#[cfg(test)]
+mod tests;

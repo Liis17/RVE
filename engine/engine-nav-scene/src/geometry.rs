@@ -1,18 +1,19 @@
 //! Геометрия статических коллайдеров по плиткам: в памяти лежат ссылки на блоки исходных данных, а
 //! не их треугольники.
 
-use engine_nav::{BakeError, NavConfig, TILE_CELLS, TileGeometry, TileSource, triangle_tiles};
+use engine_nav::{BakeError, NavConfig, TILE_CELLS, TileBlock, TryTileSource, triangle_tiles};
 use engine_physics::{
     ExactPose, Hull, ModelMesh, PhysicsSceneError, object_world_transform, primitive_collider_shape,
 };
 use engine_scene::{ColliderShape, SceneNavigation, WorldObject};
-use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, TerrainChunk};
+use engine_terrain::{CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, TerrainChunk};
 use glam::{DVec2, DVec3, Mat3, Quat, Vec3};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use crate::{
-    ModelGeometry, NavInputs, NavSceneError, collider_error, find_model, find_terrain,
-    invalid_model, shapes, sources,
+    ModelGeometry, NavInputs, NavSceneError, TerrainReadError, TerrainSource, collider_error,
+    find_model, find_terrain, invalid_model, shapes, sources,
 };
 
 /// Наибольшее число пар «плитка — блок».
@@ -22,9 +23,79 @@ const MESH_BLOCK: usize = 64;
 /// Сторона блока тирейна в клетках.
 const TERRAIN_BLOCK: usize = 32;
 
+/// All workers of one bake share this budget. Only 257² offsets and the
+/// base survive a read. A pin is released before visiting the next chunk.
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+const OFFSET_BYTES: usize = CHUNK_VERTICES * CHUNK_VERTICES * size_of::<u16>();
+
+struct Heights {
+    base: i32,
+    offsets: Box<[u16]>,
+}
+
+struct HeightCache<'a> {
+    source: &'a dyn TerrainSource,
+    entries: Mutex<VecDeque<(&'a str, ChunkCoord, Arc<Heights>)>>,
+}
+
+impl<'a> HeightCache<'a> {
+    fn read(
+        &self,
+        path: &'a str,
+        coord: ChunkCoord,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<Heights>, NavSceneError> {
+        // Serialize misses to avoid keeping a full decoded chunk per worker
+        // or reading the same chunk twice at a tile boundary.
+        let mut entries = self.entries.lock().unwrap();
+        if cancelled() {
+            return Err(BakeError::Cancelled.into());
+        }
+        if let Some(i) = entries
+            .iter()
+            .position(|(p, c, _)| *p == path && *c == coord)
+        {
+            let entry = entries.remove(i).unwrap();
+            let heights = Arc::clone(&entry.2);
+            entries.push_back(entry);
+            return Ok(heights);
+        }
+        if entries.len() == CACHE_BYTES / OFFSET_BYTES {
+            let index = entries
+                .iter()
+                .position(|(_, _, data)| Arc::strong_count(data) == 1)
+                .expect("the height cache holds more chunks than there are workers");
+            entries.remove(index);
+        }
+        let fail = |error| NavSceneError::Terrain {
+            path: path.to_owned(),
+            coord,
+            error,
+        };
+        let chunk = self.source.read(path, coord).map_err(fail)?;
+        if chunk.coord() != coord {
+            return Err(fail(TerrainReadError::Input(format!(
+                "unexpected chunk {:?}",
+                chunk.coord()
+            ))));
+        }
+        let heights = Arc::new(Heights {
+            base: chunk.base(),
+            offsets: chunk.height_offsets().into(),
+        });
+        entries.push_back((path, coord, Arc::clone(&heights)));
+        Ok(heights)
+    }
+}
+
+enum Samples<'a> {
+    Resident(&'a TerrainChunk),
+    Projected(&'a str, ChunkCoord),
+}
+
 enum Item<'a> {
     Chunk {
-        chunk: &'a TerrainChunk,
+        samples: Samples<'a>,
         origin: DVec3,
         cell: f64,
         height_step: f64,
@@ -40,65 +111,21 @@ enum Item<'a> {
 impl Item<'_> {
     fn blocks(&self) -> usize {
         match self {
-            Self::Chunk { .. } => (CHUNK_CELLS / TERRAIN_BLOCK).pow(2),
             Self::Mesh { mesh, .. } => (mesh.indices.len() / 3).div_ceil(MESH_BLOCK),
-            Self::Solid(_) => 1,
+            Self::Chunk { .. } | Self::Solid(_) => 1,
         }
     }
 
-    /// Обходит треугольники, проекция которых занимает те же плитки, что и блок.
+    /// The whole chunk rectangle can be indexed without touching its heights.
     fn outline(&self, block: usize, visit: &mut dyn FnMut([DVec3; 3])) {
-        let Self::Chunk { origin, cell, .. } = self else {
-            return self.visit(block, DVec2::ZERO, DVec2::ZERO, visit);
-        };
-        // Блок рельефа закрывает весь свой прямоугольник.
-        let blocks = CHUNK_CELLS / TERRAIN_BLOCK;
-        let size = TERRAIN_BLOCK as f64 * cell;
-        let corner = |x: usize, z: usize| {
-            let (x, z) = (block % blocks + x, block / blocks + z);
-            *origin + DVec3::new(x as f64 * size, 0.0, z as f64 * size)
-        };
-        visit([corner(0, 0), corner(1, 1), corner(1, 0)]);
-        visit([corner(0, 0), corner(0, 1), corner(1, 1)]);
-    }
-
-    /// Обходит треугольники блока; `min..max` отсекает только клетки тирейна.
-    fn visit(&self, block: usize, min: DVec2, max: DVec2, visit: &mut dyn FnMut([DVec3; 3])) {
         match self {
-            Self::Chunk {
-                chunk,
-                origin,
-                cell,
-                height_step,
-            } => {
-                let blocks = CHUNK_CELLS / TERRAIN_BLOCK;
-                let cells = |block: usize, origin: f64, min: f64, max: f64| {
-                    let first = block * TERRAIN_BLOCK;
-                    let last = (first + TERRAIN_BLOCK) as f64;
-                    // Клетка запаса с каждой стороны: на краю решает точная проверка.
-                    let low = ((min - origin) / cell - 1.0).clamp(first as f64, last);
-                    let high = ((max - origin) / cell + 2.0).clamp(first as f64, last);
-                    low as usize..high as usize
+            Self::Chunk { origin, cell, .. } => {
+                let size = CHUNK_CELLS as f64 * cell;
+                let corner = |x: usize, z: usize| {
+                    *origin + DVec3::new(x as f64 * size, 0.0, z as f64 * size)
                 };
-                let vertex = |x: usize, z: usize| {
-                    let height = chunk
-                        .height_q(x, z)
-                        .expect("terrain blocks stay inside their chunk");
-                    *origin
-                        + DVec3::new(
-                            x as f64 * cell,
-                            height as f64 * height_step,
-                            z as f64 * cell,
-                        )
-                };
-                for z in cells(block / blocks, origin.z, min.y, max.y) {
-                    for x in cells(block % blocks, origin.x, min.x, max.x) {
-                        let corner = vertex(x, z);
-                        let opposite = vertex(x + 1, z + 1);
-                        visit([corner, opposite, vertex(x + 1, z)]);
-                        visit([corner, vertex(x, z + 1), opposite]);
-                    }
-                }
+                visit([corner(0, 0), corner(1, 1), corner(1, 0)]);
+                visit([corner(0, 0), corner(0, 1), corner(1, 1)]);
             }
             Self::Mesh { mesh, place, scale } => {
                 let (indices, _) = mesh.indices.as_chunks::<3>();
@@ -124,6 +151,7 @@ struct Block {
 /// Геометрия сцены, разложенная по занятым плиткам.
 pub(crate) struct SceneGeometry<'a> {
     items: Vec<Item<'a>>,
+    cache: Option<HeightCache<'a>>,
     /// По возрастанию плитки.
     blocks: Vec<Block>,
     tile_size: f64,
@@ -132,6 +160,7 @@ pub(crate) struct SceneGeometry<'a> {
 impl<'a> SceneGeometry<'a> {
     pub fn collect(
         inputs: NavInputs<'a>,
+        source: Option<&'a dyn TerrainSource>,
         settings: SceneNavigation,
         config: NavConfig,
         cancelled: &dyn Fn() -> bool,
@@ -139,12 +168,16 @@ impl<'a> SceneGeometry<'a> {
         let models = crate::model_index(inputs.models);
         let mut geometry = Self {
             items: Vec::new(),
+            cache: source.map(|source| HeightCache {
+                source,
+                entries: Mutex::default(),
+            }),
             blocks: Vec::new(),
             tile_size: TILE_CELLS as f64 * f64::from(config.cell_size),
         };
         for object in sources(inputs.world, settings) {
             let first = geometry.items.len();
-            add_object(inputs, &models, object, &mut geometry.items)?;
+            add_object(inputs, source, &models, object, &mut geometry.items)?;
             for item in first..geometry.items.len() {
                 if cancelled() {
                     return Err(NavSceneError::Bake(BakeError::Cancelled));
@@ -199,54 +232,143 @@ impl<'a> SceneGeometry<'a> {
     }
 }
 
-impl TileSource for SceneGeometry<'_> {
-    fn tiles(&self) -> Vec<[i64; 2]> {
-        let mut tiles: Vec<_> = self.blocks.iter().map(|block| block.tile).collect();
-        tiles.dedup();
-        tiles
+impl TryTileSource for SceneGeometry<'_> {
+    type Error = NavSceneError;
+
+    fn tiles(&self) -> Result<Vec<[i64; 2]>, NavSceneError> {
+        Ok(self
+            .blocks
+            .chunk_by(|a, b| a.tile == b.tile)
+            .map(|blocks| blocks[0].tile)
+            .collect())
     }
 
-    fn collect(&self, min: DVec2, max: DVec2, output: &mut TileGeometry) {
+    fn visit(
+        &self,
+        min: DVec2,
+        max: DVec2,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(TileBlock<'_>) -> Result<(), BakeError>,
+    ) -> Result<(), NavSceneError> {
         let range = |min: f64, max: f64| {
             (min / self.tile_size).floor() as i64..=(max / self.tile_size).floor() as i64
         };
-        let mut blocks = Vec::new();
+        // Merge the sorted slices for the tile and its margin in item/block
+        // order. A block intersecting several slices is emitted only once.
+        let mut slices = Vec::new();
         for x in range(min.x, max.x) {
             for z in range(min.y, max.y) {
                 let start = self.blocks.partition_point(|block| block.tile < [x, z]);
-                blocks.extend(
-                    self.blocks[start..]
-                        .iter()
-                        .take_while(|block| block.tile == [x, z])
-                        .map(|block| (block.item, block.block)),
-                );
-            }
-        }
-        blocks.sort_unstable();
-        blocks.dedup();
-        for (item, block) in blocks {
-            let item = &self.items[item as usize];
-            let mut near = Vec::new();
-            item.visit(block as usize, min, max, &mut |triangle| {
-                let low = triangle[0].min(triangle[1]).min(triangle[2]);
-                let high = triangle[0].max(triangle[1]).max(triangle[2]);
-                // Нечисловые координаты не отбрасываются: запекание сообщает о них.
-                let outside = low.x > max.x || high.x < min.x || low.z > max.y || high.z < min.y;
-                if !outside {
-                    near.push(triangle);
+                let end = self.blocks.partition_point(|block| block.tile <= [x, z]);
+                if start != end {
+                    slices.push(&self.blocks[start..end]);
                 }
-            });
-            if matches!(item, Item::Solid(_)) {
-                output.solids.push(near);
-            } else {
-                output.surfaces.append(&mut near);
             }
         }
+        let mut near = Vec::new();
+        let intersects = |triangle: &[DVec3; 3]| {
+            let low = triangle[0].min(triangle[1]).min(triangle[2]);
+            let high = triangle[0].max(triangle[1]).max(triangle[2]);
+            !(low.x > max.x || high.x < min.x || low.z > max.y || high.z < min.y)
+        };
+        for solids in [false, true] {
+            let mut pending = slices.clone();
+            let key = |b: &Block| (b.item, b.block);
+            while let Some((item, block)) = pending.iter().filter_map(|s| s.first().map(key)).min()
+            {
+                if cancelled() {
+                    return Err(BakeError::Cancelled.into());
+                }
+                for slice in &mut pending {
+                    if slice.first().map(key) == Some((item, block)) {
+                        *slice = &slice[1..];
+                    }
+                }
+                let item = &self.items[item as usize];
+                if matches!(item, Item::Solid(_)) != solids {
+                    continue;
+                }
+                let Item::Chunk {
+                    samples,
+                    origin,
+                    cell,
+                    height_step,
+                } = item
+                else {
+                    near.clear();
+                    item.outline(block as usize, &mut |triangle| {
+                        if intersects(&triangle) {
+                            near.push(triangle);
+                        }
+                    });
+                    emit(if solids {
+                        TileBlock::Solid(&near)
+                    } else {
+                        TileBlock::Surfaces(&near)
+                    })?;
+                    continue;
+                };
+                let size = CHUNK_CELLS as f64 * cell;
+                if origin.x > max.x
+                    || origin.x + size < min.x
+                    || origin.z > max.y
+                    || origin.z + size < min.y
+                {
+                    continue;
+                }
+                let pin;
+                let (base, offsets) = match samples {
+                    Samples::Resident(chunk) => (chunk.base(), chunk.height_offsets()),
+                    Samples::Projected(path, coord) => {
+                        pin = self.cache.as_ref().unwrap().read(path, *coord, cancelled)?;
+                        (pin.base, &*pin.offsets)
+                    }
+                };
+                let vertex = |x: usize, z: usize| {
+                    let height = i64::from(base) + i64::from(offsets[z * CHUNK_VERTICES + x]);
+                    *origin
+                        + DVec3::new(
+                            x as f64 * cell,
+                            height as f64 * height_step,
+                            z as f64 * cell,
+                        )
+                };
+                let cells = |block: usize, origin: f64, min: f64, max: f64| {
+                    let first = block * TERRAIN_BLOCK;
+                    let last = (first + TERRAIN_BLOCK) as f64;
+                    let low = ((min - origin) / cell - 1.0).clamp(first as f64, last);
+                    let high = ((max - origin) / cell + 2.0).clamp(first as f64, last);
+                    low as usize..high as usize
+                };
+                let blocks = CHUNK_CELLS / TERRAIN_BLOCK;
+                for block in 0..blocks * blocks {
+                    if cancelled() {
+                        return Err(BakeError::Cancelled.into());
+                    }
+                    near.clear();
+                    for z in cells(block / blocks, origin.z, min.y, max.y) {
+                        for x in cells(block % blocks, origin.x, min.x, max.x) {
+                            let corner = vertex(x, z);
+                            let opposite = vertex(x + 1, z + 1);
+                            if intersects(&[corner, corner, opposite]) {
+                                near.push([corner, opposite, vertex(x + 1, z)]);
+                                near.push([corner, vertex(x, z + 1), opposite]);
+                            }
+                        }
+                    }
+                    if !near.is_empty() {
+                        emit(TileBlock::Surfaces(&near))?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 fn add_object<'a>(
     inputs: NavInputs<'a>,
+    source: Option<&'a dyn TerrainSource>,
     models: &HashMap<&str, &'a ModelGeometry>,
     object: &'a WorldObject,
     items: &mut Vec<Item<'a>>,
@@ -254,8 +376,40 @@ fn add_object<'a>(
     let fail = |error: PhysicsSceneError| collider_error(object, error);
     let transform = object_world_transform(inputs.world, object.handle).map_err(fail)?;
     if let Some(component) = &object.terrain {
-        let terrain = find_terrain(inputs, object, component.terrain.as_str())?;
-        items.extend(chunks(terrain, transform.pose.position.to_meters()));
+        let path = component.terrain.as_str();
+        let position = transform.pose.position.to_meters();
+        let resident = if source.is_none() {
+            Some(find_terrain(inputs, object, path)?)
+        } else {
+            None
+        };
+        let desc = match source {
+            Some(source) => source
+                .description(path)
+                .ok_or_else(|| fail(PhysicsSceneError::MissingTerrain(path.to_owned())))?,
+            None => resident.unwrap().desc(),
+        };
+        let size = CHUNK_CELLS as f64 * desc.cell_size;
+        let mut coords = desc.chunks.clone();
+        coords.sort_unstable();
+        for coord in coords {
+            let samples = if let Some(terrain) = resident {
+                Samples::Resident(
+                    terrain
+                        .chunk(coord)
+                        .expect("a terrain owns its declared chunks"),
+                )
+            } else {
+                Samples::Projected(path, coord)
+            };
+            items.push(Item::Chunk {
+                samples,
+                origin: position
+                    + DVec3::new(f64::from(coord.x) * size, 0.0, f64::from(coord.z) * size),
+                cell: desc.cell_size,
+                height_step: desc.height_step,
+            });
+        }
         return Ok(());
     }
     let Some(collider) = &object.collider else {
@@ -302,19 +456,6 @@ fn add_object<'a>(
         }
     }
     Ok(())
-}
-
-fn chunks(terrain: &Terrain, position: DVec3) -> impl Iterator<Item = Item<'_>> {
-    let desc = terrain.desc();
-    let size = CHUNK_CELLS as f64 * desc.cell_size;
-    terrain
-        .chunks()
-        .map(move |(ChunkCoord { x, z }, chunk)| Item::Chunk {
-            chunk,
-            origin: position + DVec3::new(f64::from(*x) * size, 0.0, f64::from(*z) * size),
-            cell: desc.cell_size,
-            height_step: desc.height_step,
-        })
 }
 
 /// Перевод точек коллайдера в мир так же, как это делает физика: поворот и сдвиг тела поверх

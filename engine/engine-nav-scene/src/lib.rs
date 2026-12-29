@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 use engine_nav::{
     BakeError, NAV_FORMAT_VERSION, NavBakeSummary, NavConfig, NavFile, NavFormatError, NavGraph,
-    NavHeader, NavMap, NavMapOptions, NavReader, bake_tiles, verify_nav_file,
+    NavHeader, NavMap, NavMapOptions, NavReader, try_bake_tiles, verify_nav_file,
 };
 use engine_physics::{ModelGeometry, PhysicsSceneError};
 use engine_scene::{
     ColliderComponent, ColliderShape, RigidBodyKind, SceneNavigation, World, WorldObject,
 };
-use engine_terrain::{ChunkCoord, Terrain, TerrainFar};
+use engine_terrain::{ChunkCoord, Terrain, TerrainChunk, TerrainDesc, TerrainFar};
 use glam::DVec3;
 
 use geometry::SceneGeometry;
@@ -45,6 +45,20 @@ pub struct NavInputs<'a> {
     pub terrain: &'a dyn Fn(&str) -> Option<&'a Terrain>,
 }
 
+/// Full resolution chunks from the same snapshot as the navigation input hash.
+/// The source must reject changed files and invalid chunks, including on a cache miss.
+pub trait TerrainSource: Sync {
+    fn description(&self, path: &str) -> Option<&TerrainDesc>;
+    fn read(&self, path: &str, coord: ChunkCoord) -> Result<TerrainChunk, TerrainReadError>;
+}
+
+/// Preserve the distinction between invalid inputs and operational I/O failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerrainReadError {
+    Input(String),
+    Io(String),
+}
+
 /// Причина, по которой сетку не удалось запечь или загрузить.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NavSceneError {
@@ -54,6 +68,11 @@ pub enum NavSceneError {
     Collider {
         object: String,
         error: PhysicsSceneError,
+    },
+    Terrain {
+        path: String,
+        coord: ChunkCoord,
+        error: TerrainReadError,
     },
     Bake(BakeError),
     Format(NavFormatError),
@@ -66,6 +85,14 @@ impl fmt::Display for NavSceneError {
         match self {
             Self::Disabled => formatter.write_str("the scene has no [navigation] section"),
             Self::Collider { object, error } => write!(formatter, "object {object:?}: {error}"),
+            Self::Terrain { path, coord, error } => {
+                let (TerrainReadError::Input(message) | TerrainReadError::Io(message)) = error;
+                write!(
+                    formatter,
+                    "{path}, chunk ({}, {}): {message}",
+                    coord.x, coord.z
+                )
+            }
             Self::Bake(error) => error.fmt(formatter),
             Self::Format(error) => error.fmt(formatter),
             Self::Stale => {
@@ -76,6 +103,12 @@ impl fmt::Display for NavSceneError {
 }
 
 impl std::error::Error for NavSceneError {}
+
+impl From<BakeError> for NavSceneError {
+    fn from(error: BakeError) -> Self {
+        Self::Bake(error)
+    }
+}
 
 /// Путь `.rvenav` рядом со сценой `.rvescene`; `None` для других файлов.
 pub fn sidecar_path(scene_path: &Path) -> Option<PathBuf> {
@@ -227,8 +260,34 @@ pub fn bake(
     output: &mut (impl Write + Seek),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<NavBakeSummary, NavSceneError> {
+    bake_snapshot(inputs, None, input_hash(inputs)?, output, cancelled)
+}
+
+/// Bake against the verified snapshot used by [`input_hash_with_digests`].
+pub fn bake_streamed(
+    world: &World,
+    models: &[ModelGeometry],
+    terrain: &dyn TerrainSource,
+    hash: [u8; 32],
+    output: &mut (impl Write + Seek),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<NavBakeSummary, NavSceneError> {
+    let inputs = NavInputs {
+        world,
+        models,
+        terrain: &|_| None,
+    };
+    bake_snapshot(inputs, Some(terrain), hash, output, cancelled)
+}
+
+fn bake_snapshot<'a>(
+    inputs: NavInputs<'a>,
+    source: Option<&'a dyn TerrainSource>,
+    hash: [u8; 32],
+    output: &mut (impl Write + Seek),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<NavBakeSummary, NavSceneError> {
     let settings = inputs.world.navigation().ok_or(NavSceneError::Disabled)?;
-    let hash = input_hash(inputs)?;
     let config = NavConfig {
         cell_size: settings.cell_size,
         cell_height: settings.cell_height,
@@ -238,8 +297,8 @@ pub fn bake(
         max_slope: settings.max_slope,
         ..NavConfig::default()
     };
-    let geometry = SceneGeometry::collect(inputs, settings, config, cancelled)?;
-    bake_tiles(&geometry, config, hash, output, cancelled).map_err(NavSceneError::Bake)
+    let geometry = SceneGeometry::collect(inputs, source, settings, config, cancelled)?;
+    try_bake_tiles(&geometry, config, hash, output, cancelled)
 }
 
 /// Разбирает небольшой файл `.rvenav` в целую сетку с нулём координат в нуле мира. С

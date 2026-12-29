@@ -8,7 +8,10 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub use bake::{NavBakeSummary, TileGeometry, TileSource, bake_tiles, triangle_tiles};
+pub use bake::{
+    NavBakeSummary, TileBlock, TileGeometry, TileSource, TryTileSource, bake_tiles, triangle_tiles,
+    try_bake_tiles,
+};
 pub use format::{NAV_FORMAT_VERSION, NavFile, NavFormatError, NavHeader, verify_nav_file};
 pub use map::{
     NavMap, NavMapOptions, NavMapStats, NavQueryError, NavRead, NavReadError, NavReader,
