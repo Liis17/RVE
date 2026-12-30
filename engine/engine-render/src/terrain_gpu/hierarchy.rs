@@ -6,7 +6,6 @@ use terrain::TerrainSlotPool;
 use terrain::hierarchy::{Key, Page, Pages};
 const N: usize = 65 * 65;
 const PAGE_BYTES: usize = N * 18;
-const FULL_BYTES: usize = 257 * 257 * 12 + 256 * 256 * 2;
 const NORMAL: usize = N * 4;
 const COLOR: usize = (NORMAL + 2 * N).next_multiple_of(4);
 const SECOND: usize = COLOR + N * 4;
@@ -402,7 +401,11 @@ impl TerrainResource {
     }
 }
 
-fn scatter_bytes(parts: usize, billboards: bool, max: usize) -> Result<usize, RenderError> {
+pub(super) fn scatter_bytes(
+    parts: usize,
+    billboards: bool,
+    max: usize,
+) -> Result<usize, RenderError> {
     use terrain_foliage::scatter::*;
     if parts > u32::MAX as usize {
         return Err(invalid("too many foliage parts"));
@@ -545,10 +548,11 @@ impl TerrainHierarchyBudget {
         scatter: usize,
         maps: usize,
     ) -> Result<usize, RenderError> {
-        let bytes = self.check(full, max, scatter)?
-            + maps
-            + TERRAIN_LAYER_PARAMS_HEADER_SIZE
-            + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>();
+        let bytes = self
+            .check(full, max, scatter)?
+            .checked_add(maps)
+            .and_then(|n| n.checked_add(memory::PARAM_BYTES))
+            .ok_or_else(|| invalid("terrain layer arrays exceed hierarchy budget"))?;
         if bytes > self.gpu_bytes {
             return Err(invalid("terrain layer arrays exceed hierarchy budget"));
         }
@@ -651,81 +655,78 @@ impl TerrainHierarchyConfig {
     }
 }
 impl Renderer {
-    pub(super) fn hierarchy_memory(&self) -> usize {
-        let charged = |r: &TerrainResource| {
-            r.hierarchy
-                .as_ref()
-                .map_or(0, |h| h.usage.gpu_bytes)
-                .saturating_add(r.preview.as_ref().map_or(0, |p| p.hierarchy_bytes))
-        };
-        self.terrains
-            .resources
-            .iter()
-            .flatten()
-            .map(charged)
-            .chain(self.retired.iter().map(|r| match r {
-                RetiredResource::Terrain(_, r) => charged(r),
-                RetiredResource::TerrainPreview(p) => p.hierarchy_bytes,
-                _ => 0,
-            }))
-            .fold(0usize, usize::saturating_add)
+    /// Reserved instance/view pairs, including previous successful captures.
+    pub fn terrain_reserved_pairs(&self, id: TerrainId) -> Result<usize, RenderError> {
+        let r = self.terrain_resource(id)?;
+        Ok(r.hierarchy
+            .as_ref()
+            .map_or(r.legacy.pairs, |h| h.config.budget.instances))
     }
 
-    /// Validate the complete offscreen capture before increasing the
-    /// reservation of any path. Scene and Game never depend on this request.
+    /// Validate all requested views before increasing the reservation of any
+    /// path. A failed capture never reduces the capacity of Scene or Game.
     pub fn reserve_editor_terrain_views(
         &mut self,
         resources: &[(TerrainId, usize)],
         views: usize,
     ) -> Result<(), RenderError> {
-        let mut free = TerrainHierarchyBudget::default()
-            .gpu_bytes
-            .saturating_sub(self.hierarchy_memory());
+        let mut memory = self.terrain_memory();
         let mut updates = BTreeMap::new();
         for &(id, placements) in resources {
-            let h = self.terrain_resource(id)?.hierarchy()?;
+            let r = self.terrain_resource(id)?;
             let pairs = placements
                 .checked_mul(views)
                 .ok_or_else(|| invalid("terrain view count overflow"))?;
-            let extra = h.config.budget.extra_view_bytes(
-                pairs,
-                h.full_slots,
-                h.scatter_per_view,
-                h.usage.gpu_bytes,
-            )?;
-            free = free
-                .checked_sub(extra)
-                .ok_or_else(|| invalid("terrain capture exceeds remaining scene memory"))?;
+            let extra = if let Some(h) = &r.hierarchy {
+                let charged = h
+                    .usage
+                    .gpu_bytes
+                    .saturating_add(r.preview.as_ref().map_or(0, |p| p.gpu_bytes));
+                h.config.budget.extra_view_bytes(
+                    pairs,
+                    h.full_slots,
+                    h.scatter_per_view,
+                    charged,
+                )?
+            } else {
+                r.legacy.extra_views(pairs)?
+            };
+            let demand = if views > 2 {
+                memory::Memory::limited(extra)
+            } else {
+                memory::Memory::ordinary(extra)
+            };
+            memory.admit(demand)?;
+            memory = memory.plus(demand);
             if updates.insert(id.0, (pairs, extra)).is_some() {
                 return Err(invalid("duplicate terrain view reservation"));
             }
         }
         for (index, (pairs, extra)) in updates {
             // All entries were checked above under the same exclusive borrow.
-            let h = self.terrains.resources[index]
-                .as_mut()
-                .unwrap()
-                .hierarchy
-                .as_mut()
-                .unwrap();
-            h.config.budget.instances = h.config.budget.instances.max(pairs);
-            h.usage.gpu_bytes += extra;
+            let r = self.terrains.resources[index].as_mut().unwrap();
+            if let Some(h) = &mut r.hierarchy {
+                h.config.budget.instances = h.config.budget.instances.max(pairs);
+                h.usage.gpu_bytes += extra;
+            } else {
+                r.legacy.pairs = r.legacy.pairs.max(pairs);
+                r.legacy.charge.bytes += extra;
+            }
         }
         Ok(())
     }
 
     /// Material/layout changes may require another bounded resource. Include
-    /// every live or fence-retired hierarchy and compressed preview.
+    /// live and fence-retired hierarchies, ordinary terrain and both preview kinds.
     pub fn create_editor_terrain_hierarchy(
         &mut self,
         desc: &TerrainDesc<'_>,
         mut config: TerrainHierarchyConfig,
     ) -> Result<TerrainId, RenderError> {
-        config.budget.gpu_bytes = config.budget.gpu_bytes.min(
-            TerrainHierarchyBudget::default()
-                .gpu_bytes
-                .saturating_sub(self.hierarchy_memory()),
-        );
+        config.budget.gpu_bytes = config
+            .budget
+            .gpu_bytes
+            .min(self.terrain_memory().remaining());
         self.create_terrain_hierarchy(desc, config)
     }
 
@@ -734,7 +735,7 @@ impl Renderer {
         desc: &TerrainDesc<'_>,
         config: TerrainHierarchyConfig,
     ) -> Result<TerrainId, RenderError> {
-        self.create_terrain_resource(desc, Some(config))
+        self.create_terrain_resource(desc, Some(config), None)
     }
     pub(super) fn allocate_hierarchy(
         &self,
@@ -751,26 +752,9 @@ impl Renderer {
             .max_storage_buffer_range as usize;
         let layers = config.budget.slots;
         let full_slots = desc.chunk_capacity as usize;
-        let mut types = desc.foliage_types.clone();
-        let parts = terrain_foliage::mesh::resolve(self, &mut types);
-        let scatter = if types.iter().any(|t| t.kind.is_some() && t.density > 0.) {
-            scatter_bytes(parts.len(), terrain_foliage::has_billboards(&types), max)?
-        } else {
-            0
-        };
-        let (_, direct) = self.terrain_layer_formats(desc)?;
-        let maps =
-            engine_assets::lit::terrain_map_bytes(desc.layers[0].size, desc.layers.len(), direct)
-                .map_err(RenderError::InvalidTerrain)?;
-        let cards = desc
-            .foliage_types
-            .iter()
-            .filter_map(|ty| ty.texture.map(|t| t.0))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|id| self.textures.get(id)?.as_ref())
-            .map(|t| t.image.allocation_bytes as usize)
-            .fold(0usize, usize::saturating_add);
+        let scatter = self.terrain_scatter_bytes(desc, max)?;
+        let maps = self.terrain_maps_bytes(desc)?;
+        let cards = self.terrain_cards_bytes(desc);
         let gpu_bytes = config
             .budget
             .check_memory(full_slots, max, scatter, maps)?
@@ -882,7 +866,7 @@ impl Renderer {
                 p.prior_retired
             });
         Ok(TerrainHierarchyUsage {
-            gpu_bytes: h.usage.gpu_bytes + r.preview.as_ref().map_or(0, |p| p.hierarchy_bytes),
+            gpu_bytes: h.usage.gpu_bytes + r.preview.as_ref().map_or(0, |p| p.gpu_bytes),
             active_bytes: h.pages.len() * PAGE_BYTES + r.chunks.len() * FULL_BYTES,
             pending_bytes: h.usage.pending * PAGE_BYTES + h.usage.full_pending * FULL_BYTES,
             retired_bytes: retired * PAGE_BYTES + full_retired * FULL_BYTES,
@@ -1809,7 +1793,7 @@ pub(super) fn prepare_cuts(
                 && !r
                     .preview
                     .as_ref()
-                    .is_some_and(|p| p.ready && p.hierarchy_bytes > 0)
+                    .is_some_and(|p| p.ready && p.gpu_bytes > 0)
             {
                 return Err(invalid("hierarchy instance budget or unsupported preview"));
             }

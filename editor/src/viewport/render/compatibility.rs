@@ -27,7 +27,7 @@ pub(super) fn patch<Id>(
 ) -> Option<BTreeSet<ChunkCoord>> {
     let data = entry.pages()?;
     let old = visible?;
-    if old.placements.is_some()
+    if old.placements.streamed()
         || entry.manifest_render_dirty()
         || old.chunks.len() != data.desc().chunks.len()
         || entry.changed_chunks().is_empty()

@@ -757,7 +757,7 @@ impl State {
                 let displayed = packet.confirmed(actual)?;
                 let gpu = GpuTerrain {
                     id,
-                    placements: Some(resource.limits.placements),
+                    placements: PlacementBudget::Hierarchy(resource.limits.placements),
                     revision: entry.revision(),
                     target_revision: entry.revision(),
                     capacity: resource.limits.capacity(),
@@ -966,7 +966,9 @@ impl Streams {
                 state.guard = entry.begin_upload();
                 state.request = Some(request.clone());
                 let input = Input {
-                    replacing_legacy: resources.get(&key).is_some_and(|g| g.placements.is_none()),
+                    replacing_legacy: resources
+                        .get(&key)
+                        .is_some_and(|g| !g.placements.streamed()),
                     displayed: state.displayed.clone(),
                     data: entry.pages().unwrap().clone(),
                     means: r.means.clone(),
@@ -999,9 +1001,10 @@ impl Streams {
                 let _ = entry.sync_render::<(), _>(None, |_| Err(error));
             }
         }
-        if views.cameras.len() > 2 && !self.pending() {
+        if views.cameras.len() > 2 && !self.pending() && resources.uploads.is_empty() {
             let result = routes.check_capture(scene).and_then(|()| {
-                let targets = paths
+                let targets = routes
+                    .placements
                     .iter()
                     .map(|(&slot, &placements)| {
                         let gpu = resources

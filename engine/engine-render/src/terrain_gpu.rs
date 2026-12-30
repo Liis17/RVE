@@ -1,6 +1,7 @@
 //! GPU storage, upload publication and per-frame tables for terrain resources.
 
 mod hierarchy;
+mod memory;
 use crate::terrain::{
     MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_FAR_VERTICES,
     TERRAIN_PALETTE_SLOTS, TerrainOrigin, validate_terrain_desc,
@@ -10,6 +11,8 @@ pub use hierarchy::*;
 use std::collections::BTreeMap;
 
 const TERRAIN_CHUNK_EXTENT: u32 = 257;
+const FULL_BYTES: usize =
+    TERRAIN_CHUNK_EXTENT as usize * TERRAIN_CHUNK_EXTENT as usize * 12 + 256 * 256 * 2;
 const TERRAIN_CHUNK_TABLE_ENTRY_SIZE: usize = size_of::<terrain::TerrainChunkGpu>();
 const TERRAIN_PATCH_ENTRY_SIZE: usize = 32;
 const TERRAIN_LAYER_PARAMS_HEADER_SIZE: usize = 16;
@@ -469,7 +472,7 @@ struct LayerArrays {
 }
 
 pub(crate) struct TerrainPreview {
-    hierarchy_bytes: usize,
+    gpu_bytes: usize,
     _pool: OwnedDescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     arrays: LayerArrays,
@@ -505,6 +508,7 @@ pub(crate) struct TerrainResource {
     pub(crate) lod_base_distance: f32,
     format: Arc<TerrainChunkFormat>,
     hierarchy: Option<Box<Hierarchy>>,
+    legacy: memory::Legacy,
     far: Option<TerrainFar>,
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
     pub(crate) slots: terrain::TerrainSlotPool,
@@ -819,8 +823,8 @@ impl Renderer {
             };
             let active = active_views.remove(&index).unwrap_or_default();
             let mut actions = scatter_resource_actions(&resource.scatter, slot, active);
-            let hierarchy = resource.hierarchy.is_some();
-            if hierarchy {
+            let reserved = resource.hierarchy.is_some() || resource.legacy.pairs > 0;
+            if reserved {
                 actions.sort_by_key(|(_, a)| !matches!(a, ResourceAction::Retire));
             }
             for (view, action) in actions {
@@ -843,9 +847,9 @@ impl Renderer {
                             .scatter
                             .remove(&(slot, view))
                             .expect("existing scatter");
-                        // This frame slot's fence has completed. Hierarchies
-                        // release its old keys before allocating replacements.
-                        if !hierarchy {
+                        // This frame slot's fence has completed. Release its
+                        // reserved pairs before allocating replacements.
+                        if !reserved {
                             self.retired
                                 .retire(RetiredResource::Scatter(Box::new(buffers)), 0);
                         }
@@ -1485,15 +1489,32 @@ impl Renderer {
     }
 
     pub fn create_terrain(&mut self, desc: &TerrainDesc<'_>) -> Result<TerrainId, RenderError> {
-        self.create_terrain_resource(desc, None)
+        self.create_terrain_resource(desc, None, None)
+    }
+
+    /// Ordinary editor terrain, including generator previews. The editor
+    /// supplies the number of instance/view pairs sharing this resource.
+    pub fn create_editor_terrain(
+        &mut self,
+        desc: &TerrainDesc<'_>,
+        pairs: usize,
+        generator_preview: bool,
+    ) -> Result<TerrainId, RenderError> {
+        self.create_terrain_resource(desc, None, Some((pairs, generator_preview)))
     }
 
     fn create_terrain_resource(
         &mut self,
         desc: &TerrainDesc<'_>,
         hierarchy: Option<TerrainHierarchyConfig>,
+        editor: Option<(usize, bool)>,
     ) -> Result<TerrainId, RenderError> {
         validate_terrain_desc(desc)?;
+        let legacy = if hierarchy.is_none() {
+            self.legacy_allocation(desc, editor)?
+        } else {
+            memory::Legacy::default()
+        };
         let hierarchy = hierarchy
             .map(|config| self.allocate_hierarchy(desc, config))
             .transpose()?;
@@ -1777,6 +1798,7 @@ impl Renderer {
             lod_base_distance: desc.lod_base_distance,
             format,
             hierarchy,
+            legacy,
             far,
             chunks: BTreeMap::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
@@ -2091,38 +2113,7 @@ impl Renderer {
             p
         } else {
             let r = self.terrain_resource(id)?;
-            let hierarchy_bytes = if let Some(h) = &r.hierarchy {
-                let (_, direct) = self.terrain_layer_formats(desc)?;
-                let maps = engine_assets::lit::terrain_map_bytes(
-                    desc.layers[0].size,
-                    desc.layers.len(),
-                    direct,
-                )
-                .map_err(RenderError::InvalidTerrain)?;
-                let mut extra = maps
-                    + TERRAIN_LAYER_PARAMS_HEADER_SIZE
-                    + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>();
-                for (_, t) in cards {
-                    let (w, h) = (t.width(), t.height());
-                    let fallback = (0..mip_level_count(w, h))
-                        .map(|i| (w >> i).max(1) as usize * (h >> i).max(1) as usize * 4)
-                        .sum::<usize>();
-                    extra = extra.saturating_add(fallback.max(t.blocks().len()));
-                }
-                if extra > h.config.budget.gpu_bytes.saturating_sub(h.usage.gpu_bytes)
-                    || extra
-                        > TerrainHierarchyBudget::default()
-                            .gpu_bytes
-                            .saturating_sub(self.hierarchy_memory())
-                {
-                    return Err(RenderError::InvalidTerrain(
-                        "compressed preview exceeds terrain hierarchy budget".into(),
-                    ));
-                }
-                extra
-            } else {
-                0
-            };
+            let gpu_bytes = self.preview_bytes(r, desc, cards)?;
             let arrays = self.create_layer_arrays(desc)?;
             let (pool, sets) = self.layer_sets(
                 &arrays,
@@ -2139,7 +2130,7 @@ impl Renderer {
                 &r.patch_tables,
             )?;
             Box::new(TerrainPreview {
-                hierarchy_bytes,
+                gpu_bytes,
                 _pool: pool,
                 sets,
                 arrays,

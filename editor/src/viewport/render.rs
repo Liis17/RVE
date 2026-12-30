@@ -196,11 +196,51 @@ impl<Id> std::ops::DerefMut for TerrainResources<Id> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlacementBudget {
+    Hierarchy(usize),
+    Ordinary(Option<usize>),
+}
+impl PlacementBudget {
+    fn limit(self) -> Option<usize> {
+        match self {
+            Self::Hierarchy(n) => Some(n),
+            Self::Ordinary(limit) => limit,
+        }
+    }
+    fn streamed(self) -> bool {
+        matches!(self, Self::Hierarchy(_))
+    }
+
+    fn fit_ordinary(
+        &mut self,
+        requested: usize,
+        reserved: usize,
+        grow: impl FnOnce() -> Result<(), RenderError>,
+    ) -> Result<(), RenderError> {
+        let Self::Ordinary(limit) = self else {
+            return Ok(());
+        };
+        if requested > reserved
+            && let Err(error) = grow()
+        {
+            // Do not suppress device loss. A continuing capacity shortage
+            // needs just one console message while the old instances draw.
+            if limit.replace(reserved) != Some(reserved) || error.is_device_lost() {
+                return Err(error);
+            }
+            return Ok(());
+        }
+        *limit = None;
+        Ok(())
+    }
+}
+
 struct GpuTerrain<Id> {
     id: Id,
-    /// Keep the previous window within its original instance budget while
-    /// a newly added placement waits for a replacement resource.
-    placements: Option<usize>,
+    /// Keep the previous window within its reserved pair count while a new
+    /// placement waits for a replacement resource or additional buffers.
+    placements: PlacementBudget,
     chunks: BTreeSet<ChunkCoord>,
     revision: u64,
     capacity: u32,
@@ -265,7 +305,42 @@ impl FoliageGpuResources {
         Ok(())
     }
 }
+enum TerrainUsage<'a> {
+    Views(&'a streamed::Routes),
+    Generator(&'a EditorScene),
+    Release,
+}
+
+impl TerrainUsage<'_> {
+    fn pairs(&self, entry: &EditorTerrain) -> Result<(usize, bool), RenderError> {
+        match self {
+            Self::Views(routes) => routes
+                .placements
+                .get(&entry.slot())
+                .and_then(|n| n.checked_mul(2))
+                .map(|pairs| (pairs, false))
+                .ok_or_else(|| {
+                    RenderError::InvalidTerrain("invalid terrain placement count".into())
+                }),
+            Self::Generator(scene) => {
+                let count = scene
+                    .view()
+                    .objects
+                    .iter()
+                    .filter_map(|o| o.terrain.as_ref())
+                    .filter(|t| t.terrain.as_str() == entry.path())
+                    .count();
+                Ok((count.max(1), true))
+            }
+            Self::Release => Err(RenderError::InvalidState(
+                "terrain creation during retirement",
+            )),
+        }
+    }
+}
+
 struct RendererTerrainPublisher<'a> {
+    usage: TerrainUsage<'a>,
     cell_multiplier: u32,
     renderer: &'a mut Renderer,
     project: &'a OpenProject,
@@ -303,6 +378,12 @@ impl RendererTerrainPublisher<'_> {
             .map_err(RenderError::InvalidTerrain)?;
         render_desc.cell_size *= f64::from(self.cell_multiplier);
         render_desc.lod_base_distance *= self.cell_multiplier as f32;
+        if !render_desc.foliage_types.is_empty() {
+            self.renderer.preflight_editor_terrain_images(
+                &render_desc,
+                streaming.is_some() || matches!(self.usage, TerrainUsage::Generator(_)),
+            )?;
+        }
         let mut resources = FoliageGpuResources::default();
         // A layer PNG reload also replaces the GPU terrain backing the compression preview.
         resources
@@ -435,7 +516,9 @@ impl RendererTerrainPublisher<'_> {
                     engine_scene_render::terrain_hierarchy_config(&h, budget),
                 )
             } else {
-                self.renderer.create_terrain(&render_desc)
+                let (pairs, preview) = self.usage.pairs(entry)?;
+                self.renderer
+                    .create_editor_terrain(&render_desc, pairs, preview)
             }
         })();
         match result {
@@ -877,7 +960,10 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
         }
     });
     let paged = entry.pages().is_some();
-    if paged && compatibility::Reader::busy(&mut resources.reader, key) {
+    if paged
+        && !resources.uploads[&key].remaining.is_empty()
+        && compatibility::Reader::busy(&mut resources.reader, key)
+    {
         return Ok(TerrainPublication::Deferred);
     }
     if resources.uploads[&key].patch {
@@ -1006,7 +1092,7 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
         key,
         GpuTerrain {
             id,
-            placements: None,
+            placements: PlacementBudget::Ordinary(None),
             capacity,
             chunks: entry.desc().chunks.iter().copied().collect(),
             revision: entry.revision(),
@@ -1063,7 +1149,7 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
         }
         if entry.manifest_render_dirty()
             || (entry.pages().is_some() && !entry.changed_chunks().is_empty())
-            || resources.get(&key).is_some_and(|g| g.placements.is_some())
+            || resources.get(&key).is_some_and(|g| g.placements.streamed())
             || resources.uploads.contains_key(&key)
             || !resources.contains_key(&key)
         {
@@ -1135,7 +1221,7 @@ fn terrain_draws<'a, Id: Copy>(
     instances.iter().filter_map(move |instance| {
         let slot = terrains.slot_for_path(instance.path.as_str())?;
         let gpu = resources.get(&(terrains.registry_id, slot))?;
-        admit_placement(&mut used, slot, gpu.placements).then_some((gpu.id, instance))
+        admit_placement(&mut used, slot, gpu.placements.limit()).then_some((gpu.id, instance))
     })
 }
 
@@ -1166,7 +1252,7 @@ fn scene_terrain_draws<Id: Copy>(
             } else {
                 (real.get(&key)?, [0.0; 3])
             };
-            admit_placement(&mut used, key.1, gpu.placements).then_some((
+            admit_placement(&mut used, key.1, gpu.placements.limit()).then_some((
                 gpu.id,
                 instance.position.translated(offset.map(f64::from)),
                 instance.casts_shadow,
@@ -1495,7 +1581,9 @@ impl SceneRenderer {
         streamed::check_capture(scene)
     }
     pub(crate) fn terrain_views_pending(&self) -> bool {
-        self.streamed.pending() || self.streamed.capture_error.is_some()
+        self.streamed.pending()
+            || self.streamed.capture_error.is_some()
+            || !self.terrains.uploads.is_empty()
     }
     pub(crate) fn take_terrain_capture_error(&mut self) -> Option<String> {
         self.streamed.capture_error.take()
@@ -1945,6 +2033,7 @@ impl SceneRenderer {
         let source = manager.preview_source();
         let preview = manager.preview();
         let mut publisher = RendererTerrainPublisher {
+            usage: TerrainUsage::Generator(scene),
             cell_multiplier: preview.map_or(1, |p| p.cell_multiplier),
             renderer,
             project,
@@ -2045,6 +2134,9 @@ impl SceneRenderer {
                         gpu.capacity,
                     )?;
                 }
+                if error.is_device_lost() {
+                    return Err(error);
+                }
                 manager.preview_failed(error.to_string());
             }
         }
@@ -2125,6 +2217,7 @@ impl SceneRenderer {
         }
         sync_terrain_resources(
             &mut RendererTerrainPublisher {
+                usage: TerrainUsage::Views(&routes),
                 cell_multiplier: 1,
                 renderer,
                 project,
@@ -2140,6 +2233,7 @@ impl SceneRenderer {
         )?;
         self.streamed.sync(
             &mut RendererTerrainPublisher {
+                usage: TerrainUsage::Views(&routes),
                 cell_multiplier: 1,
                 renderer,
                 project,
@@ -2152,6 +2246,33 @@ impl SceneRenderer {
             views,
             log,
         )?;
+        // Changing placements does not change a legacy terrain revision. A
+        // generator preview has only the Scene view. Its source also serves
+        // Game, even while the preview is being replaced.
+        let registry = scene.terrains().registry_id;
+        for (&slot, &count) in &routes.placements {
+            let key = (registry, slot);
+            for (resources, views) in [(&mut self.terrains, 2), (&mut self.terrain_preview, 1)] {
+                let Some(gpu) = resources.get_mut(&key) else {
+                    continue;
+                };
+                if gpu.placements.streamed() {
+                    continue;
+                }
+                let id = gpu.id;
+                let reserved = renderer.terrain_reserved_pairs(id)? / views;
+                if let Err(error) = gpu.placements.fit_ordinary(count, reserved, || {
+                    renderer.reserve_editor_terrain_views(&[(id, count)], views)
+                }) {
+                    if error.is_device_lost() {
+                        return Err(error);
+                    }
+                    if let Some(entry) = scene.terrains().by_slot(slot) {
+                        log.error(format!("{}: {error}", entry.path()));
+                    }
+                }
+            }
+        }
         if !self.streamed.pending()
             && !self.terrains.awaits_creation()
             && !self.terrain_preview.awaits_creation()
@@ -2297,6 +2418,7 @@ impl SceneRenderer {
         let uploading: Vec<_> = self.terrains.uploads.keys().copied().collect();
         {
             let mut publisher = RendererTerrainPublisher {
+                usage: TerrainUsage::Release,
                 cell_multiplier: 1,
                 renderer,
                 project,
@@ -2323,6 +2445,7 @@ impl SceneRenderer {
             })
             .collect::<Vec<_>>();
         let mut publisher = RendererTerrainPublisher {
+            usage: TerrainUsage::Release,
             cell_multiplier: 1,
             renderer,
             project,
@@ -7890,10 +8013,47 @@ range = 10
     }
 
     #[test]
+    fn terrain_placement_growth_keeps_the_last_reservation_until_extra_buffers_fit() {
+        let mut budget = PlacementBudget::Ordinary(None);
+        let fail = || Err(RenderError::InvalidTerrain("no GPU memory".into()));
+        assert!(budget.fit_ordinary(9, 8, fail).is_err());
+        assert_eq!(budget.limit(), Some(8));
+        assert!(!budget.streamed());
+        budget.fit_ordinary(9, 8, fail).unwrap();
+        let mut seen = BTreeMap::new();
+        assert_eq!(
+            (0..9)
+                .filter(|_| admit_placement(&mut seen, 0, budget.limit()))
+                .count(),
+            8
+        );
+        budget.fit_ordinary(9, 8, || Ok(())).unwrap();
+        assert_eq!(budget.limit(), None);
+        budget
+            .fit_ordinary(8, 9, || panic!("no new buffers needed"))
+            .unwrap();
+        let mut streamed = PlacementBudget::Hierarchy(6);
+        streamed
+            .fit_ordinary(7, 6, || panic!("a hierarchy must use a replacement window"))
+            .unwrap();
+        assert_eq!(streamed.limit(), Some(6));
+    }
+
+    #[test]
     fn terrain_compatibility_renders_nine_placements_of_a_paged_legacy_scene_in_both_views() {
         use crate::terrain_edit::streaming_tests::{Files, grid};
         let files = Files::new(grid(9, 1));
         let mut scene = nine_placement_scene(&files);
+        let routes = streamed::Routes::new(&scene);
+        let terrain = scene.terrain_for_object("earth").unwrap();
+        assert_eq!(
+            TerrainUsage::Views(&routes).pairs(terrain).unwrap(),
+            (18, false)
+        );
+        assert_eq!(
+            TerrainUsage::Generator(&scene).pairs(terrain).unwrap(),
+            (9, true)
+        );
         let mut test = TerrainTest::default();
         test.publisher.budget_only = true;
         let data = scene
@@ -8201,7 +8361,7 @@ range = 10
         );
         // While an extra instance waits on its replacement, both ordinary
         // viewports respect the last published hierarchy's placement budget.
-        test.resources.get_mut(&key).unwrap().placements = Some(1);
+        test.resources.get_mut(&key).unwrap().placements = PlacementBudget::Hierarchy(1);
         assert_eq!(
             terrain_draws(&test.resources, &test.terrains, &instances).count(),
             1
