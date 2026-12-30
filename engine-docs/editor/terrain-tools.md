@@ -14,7 +14,9 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 ### Working with large terrain
 
-Opening a large terrain indexes its occupied coordinates. Full detail follows Scene, Game and the active tool. Distant areas use coarser pages. A brush, pick or outline waits for exact samples. A missing coordinate is a gap. A damaged listed file requires repair. Restore the named source and use **Retry**.
+Opening a large terrain indexes its occupied coordinates. Full detail follows Scene, Game and the active tool. Distant areas use coarser pages. If Scene and Game together need more terrain views or paths than the page budget permits, the editor can load an older terrain of up to 1024 chunks in small background batches. This does not change the files. Larger terrains require enough space for both views. Reduce simultaneous placements or terrain paths if the editor reports insufficient capacity. An optional capture can be refused independently.
+
+A brush, pick or outline waits for exact samples. A missing coordinate is a gap. A damaged listed file requires repair. Restore the named source and use **Retry**.
 
 One stroke makes one Undo entry. The editor keeps compressed versions under `.rve/editor/terrain-versions` in your project, outside Assets. Save preserves Undo and Redo. Removing a layer or foliage type updates the existing footprint in the background. Allow free space for the previous data and the proposed replacement.
 

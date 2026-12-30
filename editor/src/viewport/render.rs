@@ -1,5 +1,6 @@
 //! Подготовка кадра сцены: GPU-кэш ресурсов и команды отрисовки.
 
+mod compatibility;
 mod streamed;
 
 pub(crate) struct TerrainViews<'a> {
@@ -121,6 +122,7 @@ struct GpuSurfaceShader {
 
 type TerrainKey = (TerrainRegistryId, u64);
 struct TerrainUpload<Id> {
+    patch: bool,
     revision: u64,
     resource: Option<(Id, u32)>,
     remaining: BTreeSet<ChunkCoord>,
@@ -129,6 +131,7 @@ struct TerrainUpload<Id> {
     max_batch: Duration,
 }
 struct TerrainResources<Id> {
+    reader: Option<compatibility::Reader>,
     visible: HashMap<TerrainKey, GpuTerrain<Id>>,
     uploads: HashMap<TerrainKey, TerrainUpload<Id>>,
     retired: HashMap<TerrainKey, Vec<(Id, u32)>>,
@@ -139,6 +142,7 @@ struct TerrainResources<Id> {
 impl<Id> Default for TerrainResources<Id> {
     fn default() -> Self {
         Self {
+            reader: None,
             visible: HashMap::new(),
             uploads: HashMap::new(),
             retired: HashMap::new(),
@@ -167,13 +171,17 @@ impl<Id> TerrainResources<Id> {
     fn awaits_creation(&self) -> bool {
         self.uploads
             .values()
-            .any(|upload| upload.resource.is_none())
+            .any(|upload| !upload.patch && upload.resource.is_none())
     }
     /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
     fn upload_progress(&self, key: TerrainKey) -> Option<(usize, usize, bool)> {
-        self.uploads
-            .get(&key)
-            .map(|u| (u.total - u.remaining.len(), u.total, u.resource.is_none()))
+        self.uploads.get(&key).map(|u| {
+            (
+                u.total - u.remaining.len(),
+                u.total,
+                !u.patch && u.resource.is_none(),
+            )
+        })
     }
 }
 impl<Id> std::ops::Deref for TerrainResources<Id> {
@@ -764,6 +772,9 @@ fn cancel_terrain_upload<P: TerrainResourcePublisher>(
     resources: &mut TerrainResources<P::Id>,
     key: TerrainKey,
 ) -> Result<(), RenderError> {
+    if let Some(reader) = &mut resources.reader {
+        reader.cancel(key);
+    }
     if let Some(upload) = resources.uploads.remove(&key)
         && let Some((id, capacity)) = upload.resource
     {
@@ -782,6 +793,7 @@ fn restart_terrain_upload<P: TerrainResourcePublisher>(
     resources.uploads.insert(
         key,
         TerrainUpload {
+            patch: false,
             revision: u64::MAX,
             resource: None,
             remaining: BTreeSet::new(),
@@ -829,6 +841,10 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
     log: &mut ConsoleLog,
 ) -> Result<crate::terrain_edit::TerrainPublication<()>, RenderError> {
     use crate::terrain_edit::TerrainPublication;
+    let reload = resources
+        .uploads
+        .get(&key)
+        .is_some_and(|u| u.revision == u64::MAX);
     if resources
         .uploads
         .get(&key)
@@ -841,19 +857,51 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
         .entry(key)
         .or_default()
         .retain(|(id, _)| publisher.allocated(*id));
-    resources
-        .uploads
-        .entry(key)
-        .or_insert_with(|| TerrainUpload {
+    let visible = resources.visible.get(&key);
+    resources.uploads.entry(key).or_insert_with(|| {
+        let local = if reload {
+            None
+        } else {
+            compatibility::patch(entry, visible)
+        };
+        let patch = local.is_some();
+        let remaining = local.unwrap_or_else(|| entry.desc().chunks.iter().copied().collect());
+        TerrainUpload {
+            patch,
             revision: entry.revision(),
             resource: None,
-            remaining: entry.desc().chunks.iter().copied().collect(),
-            total: entry.desc().chunks.len(),
+            total: remaining.len(),
+            remaining,
             started: Instant::now(),
             max_batch: Duration::ZERO,
+        }
+    });
+    let paged = entry.pages().is_some();
+    if paged && compatibility::Reader::busy(&mut resources.reader, key) {
+        return Ok(TerrainPublication::Deferred);
+    }
+    if resources.uploads[&key].patch {
+        let id = resources[&key].id;
+        if let Err(error) = compatibility::advance(publisher, resources, key, entry, id) {
+            cancel_terrain_upload(publisher, resources, key)?;
+            return Err(error);
+        }
+        if !resources.uploads[&key].remaining.is_empty() {
+            return Ok(TerrainPublication::Deferred);
+        }
+        resources.uploads.remove(&key);
+        let gpu = resources.get_mut(&key).unwrap();
+        gpu.revision = entry.revision();
+        gpu.target_revision = entry.revision();
+        return Ok(TerrainPublication::Published {
+            resource: (),
+            complete: true,
         });
+    }
     let capacity = if resources.exact_capacity {
         resources.uploads[&key].total as u32
+    } else if paged {
+        (resources.uploads[&key].total + 16).min(LEGACY_GPU_SLOTS) as u32
     } else {
         terrain_capacity(resources.uploads[&key].total)
     };
@@ -878,12 +926,21 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
             }
         };
         resources.uploads.get_mut(&key).unwrap().resource = Some((id, capacity));
-        if large {
+        // The compatibility reader owns admission across all paths. Start
+        // it now, before a second path can allocate in the same frame.
+        if large && !paged {
             return Ok(TerrainPublication::Deferred);
         }
     }
     let upload = &resources.uploads[&key];
     let (id, capacity) = upload.resource.unwrap();
+    if paged && !upload.remaining.is_empty() {
+        if let Err(error) = compatibility::advance(publisher, resources, key, entry, id) {
+            cancel_terrain_upload(publisher, resources, key)?;
+            return Err(error);
+        }
+        return Ok(TerrainPublication::Deferred);
+    }
     if !upload.remaining.is_empty() {
         let frame_started = Instant::now();
         if large {
@@ -968,7 +1025,7 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
     publisher: &mut P,
     resources: &mut TerrainResources<P::Id>,
     terrains: &mut EditorTerrains,
-    referenced: &HashSet<u64>,
+    routes: &streamed::Routes,
     log: &mut ConsoleLog,
     active_stroke: Option<u64>,
     frame_time: Duration,
@@ -983,7 +1040,9 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
         .chain(resources.uploads.keys())
         .copied()
         .filter(|&(id, slot)| {
-            id != registry || terrains.by_slot(slot).is_none() || !referenced.contains(&slot)
+            id != registry
+                || terrains.by_slot(slot).is_none()
+                || !routes.placements.contains_key(&slot)
         })
         .collect::<HashSet<_>>();
     for key in stale {
@@ -993,7 +1052,9 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
         }
     }
     for entry in terrains.iter_mut() {
-        if entry.pages().is_some() || !referenced.contains(&entry.slot()) {
+        if routes.streaming.contains_key(&entry.slot())
+            || !routes.placements.contains_key(&entry.slot())
+        {
             continue;
         }
         let key = (registry, entry.slot());
@@ -1001,22 +1062,33 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
             continue;
         }
         if entry.manifest_render_dirty()
+            || (entry.pages().is_some() && !entry.changed_chunks().is_empty())
+            || resources.get(&key).is_some_and(|g| g.placements.is_some())
             || resources.uploads.contains_key(&key)
             || !resources.contains_key(&key)
         {
             if active_stroke == Some(entry.slot()) {
+                if entry.pages().is_some() {
+                    cancel_terrain_upload(publisher, resources, key)?;
+                }
                 continue;
             }
             let result = entry.sync_render(None, |entry| {
                 advance_terrain_upload(publisher, resources, key, entry, log)
             });
             if let Err(error) = result {
+                if error.is_device_lost() {
+                    return Err(error);
+                }
                 log.error(format!("{}: {error}", entry.path()));
             } else if !resources.uploads.contains_key(&key)
                 && let Some(gpu) = resources.get_mut(&key)
             {
                 gpu.last_publication = Some(frame_time);
             }
+            continue;
+        }
+        if entry.pages().is_some() {
             continue;
         }
         let previous = resources.get(&key);
@@ -1587,6 +1659,7 @@ impl SceneRenderer {
             renderer.destroy_texture(texture)?;
         }
         self.streamed.clear(renderer)?;
+        self.terrains.reader.take();
         for upload in self.terrains.uploads.drain().map(|(_, upload)| upload) {
             if let Some((id, _)) = upload.resource {
                 renderer.destroy_terrain(id)?;
@@ -2035,13 +2108,7 @@ impl SceneRenderer {
         let instances = views.instances;
         let active_stroke = scene.terrain_stroke_slot();
         let frame_time = self.screen_shader_started.elapsed();
-        let referenced: HashSet<u64> = scene
-            .view()
-            .objects
-            .iter()
-            .filter_map(|object| object.terrain.as_ref())
-            .filter_map(|terrain| scene.terrains().slot_for_path(terrain.terrain.as_str()))
-            .collect();
+        let routes = streamed::Routes::new(scene);
         self.terrains.external_capacity.clear();
         self.terrains.suspended = None;
         if let Some(entry) = &self.preview_entry {
@@ -2066,7 +2133,7 @@ impl SceneRenderer {
             },
             &mut self.terrains,
             scene.terrains_mut(),
-            &referenced,
+            &routes,
             log,
             active_stroke,
             frame_time,
@@ -2081,6 +2148,7 @@ impl SceneRenderer {
             },
             &mut self.terrains,
             scene,
+            &routes,
             views,
             log,
         )?;
@@ -7763,7 +7831,10 @@ range = 10
                 &mut self.publisher,
                 &mut self.resources,
                 &mut self.terrains,
-                referenced,
+                &streamed::Routes {
+                    placements: referenced.iter().map(|&s| (s, 1)).collect(),
+                    ..Default::default()
+                },
                 &mut ConsoleLog::default(),
                 stroke,
                 Duration::from_millis(millis),
@@ -7780,6 +7851,216 @@ range = 10
             self.terrains.apply_edit(&edit, false).unwrap();
             self.sync();
         }
+    }
+
+    fn nine_placement_scene(files: &crate::terrain_edit::streaming_tests::Files) -> EditorScene {
+        let mut text = crate::terrain_edit::streaming_tests::SCENE.to_owned();
+        for i in 1..9 {
+            text.push_str(&format!("[[objects]]\nid='copy{i}'\nstatic=true\n[objects.terrain]\nterrain='/land.rveterrain'\n"));
+        }
+        files.open_as(&text)
+    }
+
+    fn compatibility_frame(scene: &mut EditorScene, test: &mut TerrainTest) {
+        let previous = test.publisher.groups.len();
+        let routes = streamed::Routes::new(scene);
+        sync_terrain_resources(
+            &mut test.publisher,
+            &mut test.resources,
+            scene.terrains_mut(),
+            &routes,
+            &mut ConsoleLog::default(),
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(test.publisher.groups[previous..].iter().sum::<usize>() <= 16);
+    }
+
+    fn sync_compatibility(scene: &mut EditorScene, test: &mut TerrainTest) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            compatibility_frame(scene, test);
+            if test.resources.uploads.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "legacy upload stalled");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn terrain_compatibility_renders_nine_placements_of_a_paged_legacy_scene_in_both_views() {
+        use crate::terrain_edit::streaming_tests::{Files, grid};
+        let files = Files::new(grid(9, 1));
+        let mut scene = nine_placement_scene(&files);
+        let mut test = TerrainTest::default();
+        test.publisher.budget_only = true;
+        let data = scene
+            .terrain_for_object("earth")
+            .unwrap()
+            .pages()
+            .unwrap()
+            .clone();
+        assert_eq!(data.metrics().0, 0);
+        sync_compatibility(&mut scene, &mut test);
+        assert_eq!(test.publisher.groups.iter().sum::<usize>(), 81);
+        assert_eq!(test.publisher.capacities.len(), 1);
+        assert_eq!(data.metrics().0, 81);
+        assert!(data.metrics().2 <= crate::terrain_edit::pages::CACHE_PAGES as u64);
+        let instances = (1..=9)
+            .map(|object| TerrainInstance {
+                layer: 31,
+                object: ObjectHandle::from_abi(object).unwrap(),
+                path: VirtualPath::parse("land.rveterrain").unwrap(),
+                position: WorldPoint::from_meters([object as f32, 0., 0.]),
+                origin: [object as f32, 0., 0.],
+                casts_shadow: true,
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..2 {
+            assert_eq!(
+                terrain_draws(&test.resources, scene.terrains(), &instances).count(),
+                9
+            );
+        }
+        streamed::check_capture(&scene).unwrap();
+        let initial = data.lookups();
+        sync_compatibility(&mut scene, &mut test);
+        assert_eq!(data.lookups(), initial);
+        assert_eq!(test.publisher.groups.iter().sum::<usize>(), 81);
+
+        use crate::terrain_brush::{Tool, tests::brush};
+        test.publisher.budget_only = false;
+        let groups = test.publisher.groups.len();
+        scene
+            .apply_terrain_brush_path(0, brush(Tool::Raise), [[0., 0.]])
+            .unwrap();
+        sync_compatibility(&mut scene, &mut test);
+        assert_eq!(&test.publisher.groups[groups..], &[16]);
+        assert_eq!(test.publisher.capacities.len(), 1);
+        for c in [[-1, -1], [0, -1], [-1, 0], [0, 0]] {
+            assert!(test.publisher.uploaded[&c].heights_q.iter().any(|q| *q > 0));
+        }
+        // Free the previous sixteen slots at the simulated frame fence.
+        test.publisher.free = 16;
+        assert!(scene.undo());
+        sync_compatibility(&mut scene, &mut test);
+        assert_eq!(&test.publisher.groups[groups..], &[16, 16]);
+        assert!(
+            test.publisher
+                .uploaded
+                .values()
+                .all(|c| c.heights_q.iter().all(|q| *q == 0))
+        );
+    }
+
+    #[test]
+    fn terrain_compatibility_cancels_a_partial_resource_and_waits_for_retry_on_upload_error() {
+        use crate::terrain_brush::{Tool, tests::brush};
+        use crate::terrain_edit::streaming_tests::{Files, grid};
+        let files = Files::new(grid(9, 1));
+        let mut scene = nine_placement_scene(&files);
+        let mut test = TerrainTest::default();
+        test.publisher.not_ready = true;
+        compatibility_frame(&mut scene, &mut test);
+        assert!(test.resources.awaits_creation() && test.publisher.capacities.is_empty());
+        test.publisher.not_ready = false;
+        compatibility_frame(&mut scene, &mut test);
+        compatibility_frame(&mut scene, &mut test);
+        assert!(test.resources.reader.is_some());
+        assert!(test.resources.visible.is_empty());
+        scene
+            .apply_terrain_brush_path(0, brush(Tool::Raise), [[0., 0.]])
+            .unwrap();
+        test.publisher.fail_publish = Some(2);
+        sync_compatibility(&mut scene, &mut test);
+        assert_eq!(test.publisher.destroyed, [1, 2]);
+        assert!(test.resources.visible.is_empty());
+        assert!(
+            scene
+                .terrain_for_object("earth")
+                .unwrap()
+                .render_error()
+                .unwrap()
+                .contains("publish failed")
+        );
+        compatibility_frame(&mut scene, &mut test);
+        assert_eq!(test.publisher.capacities.len(), 2);
+        test.publisher.budget_only = true;
+        scene
+            .terrains_mut()
+            .iter_mut()
+            .next()
+            .unwrap()
+            .retry_render();
+        sync_compatibility(&mut scene, &mut test);
+        let visible = test.resources.values().next().unwrap();
+        assert_eq!(visible.id, 3);
+        assert_eq!(
+            visible.revision,
+            scene.terrain_for_object("earth").unwrap().revision()
+        );
+    }
+
+    #[test]
+    fn terrain_compatibility_admits_one_path_at_a_time_and_releases_the_queue() {
+        use crate::terrain_edit::streaming_tests::{Files, SCENE, grid};
+        let files = Files::new(grid(9, 17));
+        let assets = &files.assets;
+        std::fs::copy(
+            assets.join("land.rveterrain"),
+            assets.join("ridge.rveterrain"),
+        )
+        .unwrap();
+        std::fs::create_dir(assets.join("ridge.chunks")).unwrap();
+        for entry in std::fs::read_dir(assets.join("land.chunks")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(
+                entry.path(),
+                assets.join("ridge.chunks").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        let mut text = format!("[[assets]]\npath='/ridge.rveterrain'\n{SCENE}");
+        for (path, first) in [("land", 1), ("ridge", 0)] {
+            for i in first..9 {
+                text.push_str(&format!("[[objects]]\nid='{path}{i}'\nstatic=true\n[objects.terrain]\nterrain='/{path}.rveterrain'\n"));
+            }
+        }
+        let mut scene = files.open_as(&text);
+        let mut test = TerrainTest::default();
+        test.publisher.budget_only = true;
+        compatibility_frame(&mut scene, &mut test);
+        assert_eq!(test.resources.uploads.len(), 2);
+        assert_eq!(test.publisher.live.len(), 1);
+        assert!(test.resources.reader.is_some());
+        sync_compatibility(&mut scene, &mut test);
+        assert_eq!(test.resources.visible.len(), 2);
+        assert_eq!(test.publisher.groups.iter().sum::<usize>(), 162);
+        assert!(test.resources.reader.is_none());
+    }
+
+    #[test]
+    fn terrain_compatibility_reports_a_bad_halo_and_never_publishes_partial_data() {
+        use crate::terrain_edit::streaming_tests::{Files, grid};
+        let files = Files::new(grid(9, 1));
+        let mut scene = nine_placement_scene(&files);
+        let bad = files.chunk(ChunkCoord::new(-3, -3));
+        std::fs::write(&bad, b"damaged").unwrap();
+        let mut test = TerrainTest::default();
+        sync_compatibility(&mut scene, &mut test);
+        let error = scene
+            .terrain_for_object("earth")
+            .unwrap()
+            .render_error()
+            .unwrap();
+        assert!(
+            error.contains(bad.file_name().unwrap().to_str().unwrap()),
+            "{error}"
+        );
+        assert!(test.resources.is_empty() && test.publisher.live.is_empty());
+        assert!(test.publisher.groups.is_empty());
     }
 
     #[test]
@@ -7864,6 +8145,7 @@ range = 10
             test.resources.uploads.insert(
                 key,
                 TerrainUpload {
+                    patch: false,
                     revision: entry.revision(),
                     resource: None,
                     remaining: entry.desc().chunks.iter().copied().collect(),
@@ -8108,6 +8390,7 @@ active = true
         resources.uploads.insert(
             (terrains.registry_id, 0),
             TerrainUpload {
+                patch: false,
                 revision: 0,
                 resource: None,
                 remaining: BTreeSet::from([ChunkCoord::new(0, 0)]),

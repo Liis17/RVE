@@ -68,38 +68,108 @@ impl Limits {
     }
 }
 
-fn counts(scene: &EditorScene) -> BTreeMap<u64, usize> {
-    let mut counts = BTreeMap::new();
-    for object in &scene.view().objects {
-        if let Some(t) = &object.terrain
-            && let Some(slot) = scene.terrains().slot_for_path(t.terrain.as_str())
-            && scene
-                .terrains()
-                .by_slot(slot)
-                .is_some_and(|e| e.pages().is_some())
-        {
-            *counts.entry(slot).or_default() += 1;
+/// Select a route once for the normal views. An extra capture can be
+/// refused, but must never change Scene/Game resources or start fallback.
+#[derive(Default)]
+pub(super) struct Routes {
+    pub placements: BTreeMap<u64, usize>,
+    pub streaming: BTreeMap<u64, usize>,
+}
+
+impl Routes {
+    pub fn new(scene: &EditorScene) -> Self {
+        let mut placements = BTreeMap::new();
+        for object in &scene.view().objects {
+            if let Some(t) = &object.terrain
+                && let Some(slot) = scene.terrains().slot_for_path(t.terrain.as_str())
+            {
+                *placements.entry(slot).or_default() += 1;
+            }
+        }
+        let paged = placements
+            .iter()
+            .filter_map(|(&slot, &instances)| {
+                let e = scene.terrains().by_slot(slot)?;
+                e.pages()
+                    .map(|_| (slot, (instances, e.desc().chunks.len())))
+            })
+            .collect();
+        Self {
+            placements,
+            streaming: Self::select(&paged),
         }
     }
-    counts
+
+    fn select(paged: &BTreeMap<u64, (usize, usize)>) -> BTreeMap<u64, usize> {
+        let required = paged
+            .values()
+            .filter(|(_, n)| *n > LEGACY_GPU_SLOTS)
+            .count();
+        let fits = |count| {
+            let mut available = 0;
+            for &(instances, chunks) in paged.values() {
+                if Limits::for_path(count, instances, chunks).is_ok() {
+                    available += 1;
+                } else if chunks > LEGACY_GPU_SLOTS {
+                    return false;
+                }
+            }
+            available >= count
+        };
+        // Increasing the number of paths can only shrink each allotment.
+        // Keep all v2-only paths and as many eligible old ones as will fit.
+        let mut count = required;
+        let mut upper = paged.len().min(Budget::default().slots as usize);
+        if fits(paged.len()) {
+            count = paged.len();
+        }
+        while count < upper {
+            let mid = count + (upper - count).div_ceil(2);
+            if fits(mid) {
+                count = mid;
+            } else {
+                upper = mid - 1;
+            }
+        }
+        let mut optional = count - required;
+        paged
+            .iter()
+            .filter_map(|(&slot, &(instances, chunks))| {
+                if chunks <= LEGACY_GPU_SLOTS {
+                    if optional == 0 || Limits::for_path(count, instances, chunks).is_err() {
+                        return None;
+                    }
+                    optional -= 1;
+                }
+                Some((slot, instances))
+            })
+            .collect()
+    }
+
+    fn check_capture(&self, scene: &EditorScene) -> Result<(), String> {
+        for (&slot, &placements) in &self.placements {
+            let Some(e) = scene.terrains().by_slot(slot) else {
+                continue;
+            };
+            if self.streaming.contains_key(&slot) {
+                Limits {
+                    paths: self.streaming.len(),
+                    placements,
+                    views: 3,
+                }
+                .check(e.desc().chunks.len())
+                .map_err(|e| format!("capture_view requires a third terrain view: {e}"))?;
+            }
+            if let Some(error) = e.render_error() {
+                return Err(format!("capture_view: {}: {error}", e.path()));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn check_capture(scene: &EditorScene) -> Result<(), String> {
-    let paths = counts(scene);
-    for (&slot, &placements) in &paths {
-        let e = scene.terrains().by_slot(slot).unwrap();
-        Limits {
-            paths: paths.len(),
-            placements,
-            views: 3,
-        }
-        .check(e.desc().chunks.len())
-        .map_err(|e| format!("capture_view requires a third terrain view: {e}"))?;
-        if let Some(error) = e.render_error() {
-            return Err(format!("capture_view: {}: {error}", e.path()));
-        }
-    }
-    Ok(())
+    Routes::new(scene).check_capture(scene)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +242,7 @@ struct Displayed {
 }
 
 struct Input {
+    replacing_legacy: bool,
     displayed: Option<Arc<Displayed>>,
     data: Arc<Pages>,
     means: Vec<[f32; 3]>,
@@ -320,7 +391,13 @@ impl Builder {
         // Replacing a snapshot must not briefly drop visible distant roots.
         // Preserve the intersection even for affected roots. Their complete
         // recomputation joins the same atomic packet as the near pages.
-        if let Some(shown) = displayed {
+        if input.replacing_legacy {
+            roots.extend(
+                desired
+                    .iter()
+                    .filter_map(|&(k, _)| (k.level == 4).then_some(k)),
+            );
+        } else if let Some(shown) = displayed {
             roots.extend(desired.iter().filter_map(|&(k, full)| {
                 (k.level == 4 && shown.pages.contains(&(k, full))).then_some(k)
             }));
@@ -820,19 +897,20 @@ impl Streams {
         publisher: &mut RendererTerrainPublisher<'_>,
         resources: &mut TerrainResources<TerrainId>,
         scene: &mut EditorScene,
+        routes: &Routes,
         mut views: TerrainViews<'_>,
         log: &mut ConsoleLog,
     ) -> Result<(), RenderError> {
         self.poll();
         self.capture_error = None;
         if views.cameras.len() > 2
-            && let Err(error) = check_capture(scene)
+            && let Err(error) = routes.check_capture(scene)
         {
             self.capture_error = Some(error);
             views.cameras = &views.cameras[..2];
         }
         let registry = scene.terrains().registry_id;
-        let paths = counts(scene);
+        let paths = &routes.streaming;
         let stale: Vec<_> = self
             .states
             .keys()
@@ -859,7 +937,8 @@ impl Streams {
             }
             let result = (|| {
                 let limits =
-                    Limits::for_path(paths.len(), paths[&entry.slot()], entry.desc().chunks.len())?;
+                    Limits::for_path(paths.len(), paths[&entry.slot()], entry.desc().chunks.len())
+                        .map_err(|error|invalid(format!("RVTF v2 cannot fit both editor views. Reduce terrain placements or paths: {error}")))?;
                 if !state.guard.current() {
                     state.cancel();
                 }
@@ -887,6 +966,7 @@ impl Streams {
                 state.guard = entry.begin_upload();
                 state.request = Some(request.clone());
                 let input = Input {
+                    replacing_legacy: resources.get(&key).is_some_and(|g| g.placements.is_none()),
                     displayed: state.displayed.clone(),
                     data: entry.pages().unwrap().clone(),
                     means: r.means.clone(),
@@ -920,7 +1000,7 @@ impl Streams {
             }
         }
         if views.cameras.len() > 2 && !self.pending() {
-            let result = check_capture(scene).and_then(|()| {
+            let result = routes.check_capture(scene).and_then(|()| {
                 let targets = paths
                     .iter()
                     .map(|(&slot, &placements)| {
@@ -970,6 +1050,7 @@ mod tests {
             terrain_render_desc(data.desc(), &maps, limits.capacity(), &mut descs).unwrap();
         let format = Arc::new(TerrainChunkFormat::for_hierarchy(&render));
         Input {
+            replacing_legacy: false,
             displayed: None,
             data,
             means: engine_scene_render::terrain_material_means(&maps).unwrap(),
@@ -1238,6 +1319,42 @@ mod tests {
     }
 
     #[test]
+    fn terrain_view_compatibility_is_only_for_static_normal_view_pressure_on_legacy_worlds() {
+        for n in [81, 1024, 1025, 4096] {
+            let paths = Routes::select(&BTreeMap::from([(0, (9, n))]));
+            assert_eq!(paths.is_empty(), n <= LEGACY_GPU_SLOTS);
+            assert!(Limits::for_path(1, 9, n).is_err());
+            assert_eq!(
+                Routes::select(&BTreeMap::from([(0, (6, n))])),
+                BTreeMap::from([(0, 6)])
+            );
+        }
+        let mut mixed: BTreeMap<_, _> = (0..40).map(|slot| (slot, (1, 81))).collect();
+        mixed.insert(99, (1, 4096));
+        let selected = Routes::select(&mixed);
+        assert!(selected.contains_key(&99) && selected.len() < mixed.len() && selected.len() > 1);
+        for (&slot, &instances) in &selected {
+            let n = mixed[&slot].1;
+            assert!(Limits::for_path(selected.len(), instances, n).is_ok());
+            assert!(Limits::for_path(selected.len() + 1, instances, n).is_err());
+        }
+    }
+
+    #[test]
+    fn terrain_view_replacing_legacy_restores_the_complete_planned_area_in_one_cut() {
+        let files = Files::new(grid(9, 17));
+        let mut scene = files.open();
+        let mut i = input(&mut scene, &[[8., 8.]]);
+        i.request.far = 80. * 256.;
+        i.replacing_legacy = true;
+        let expected = i.desired(&BTreeSet::new());
+        let packet = Builder::default().build(&i).unwrap();
+        assert!(!packet.more);
+        assert_eq!(packet.desired, expected);
+        assert!(confirmed_roots(&packet).len() > 1);
+    }
+
+    #[test]
     fn terrain_view_capture_refuses_only_the_third_view_of_six_instances() {
         let files = Files::new(grid(9, 17));
         let mut text = SCENE.to_owned();
@@ -1245,7 +1362,7 @@ mod tests {
             text.push_str(&format!("[[objects]]\nid='copy{i}'\nstatic=true\n[objects.terrain]\nterrain='/land.rveterrain'\n"));
         }
         let scene = files.open_as(&text);
-        assert_eq!(counts(&scene), BTreeMap::from([(0, 6)]));
+        assert_eq!(Routes::new(&scene).streaming, BTreeMap::from([(0, 6)]));
         assert_eq!(Limits::for_path(1, 6, 81).unwrap().views, 2);
         assert!(
             check_capture(&scene)
