@@ -941,16 +941,29 @@ impl PhysicsSceneSync {
             .filter(|coord| loaded.remove(coord).is_some())
             .copied()
             .collect();
+        self.remove_matching_bindings(|terrain, c, _| terrain.path == path && removed.contains(&c))
+    }
+
+    /// Release individual streamed copies without discarding the shared field.
+    /// The caller can fill these bindings again with replace_terrain_chunks.
+    pub fn remove_terrain_bindings(
+        &mut self,
+        handles: &std::collections::BTreeSet<BodyHandle>,
+    ) -> Vec<BodyChange> {
+        self.remove_matching_bindings(|_, _, body| handles.contains(&body))
+    }
+
+    fn remove_matching_bindings(
+        &mut self,
+        remove: impl Fn(&StreamedTerrainObject, ChunkCoord, BodyHandle) -> bool,
+    ) -> Vec<BodyChange> {
         let mut changes = Vec::new();
         for (object, terrain) in &self.streamed_objects {
             let Some(bindings) = self.terrain_bindings.get_mut(object) else {
                 continue;
             };
-            if terrain.path != path {
-                continue;
-            }
             bindings.retain(|(coord, body)| {
-                let keep = !removed.contains(coord);
+                let keep = !remove(terrain, *coord, *body);
                 if !keep {
                     self.terrain_objects.remove(body);
                     self.removed_bodies.insert(*body, *object);

@@ -1,5 +1,7 @@
 use super::*;
-use engine_physics::{PhysicsSceneSync, WorldBounds, query::TerrainMotion};
+use engine_physics::{
+    BodyChange, BodyHandle, PhysicsSceneSync, WorldBounds, query::TerrainBodyDemand,
+};
 use engine_terrain::{CHUNK_CELLS, SurfacePoint};
 use glam::DVec3;
 
@@ -51,6 +53,7 @@ pub(super) fn near(
 #[derive(Default)]
 pub(super) struct Plan {
     pub shapes: BTreeSet<Key>,
+    pub trim: BTreeSet<BodyHandle>,
     pub partial: BTreeSet<Key>,
     pub complete: BTreeSet<Key>,
     cached: BTreeSet<Key>,
@@ -87,11 +90,13 @@ impl Plan {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan(
     sources: &[Arc<Source>],
     sync: &PhysicsSceneSync,
     world: &World,
-    moving: &[TerrainMotion],
+    changes: &[BodyChange],
+    moving: &[TerrainBodyDemand],
     observers: &[(u32, engine_scene::WorldPosition)],
     resident: &BTreeSet<Key>,
     failed: &BTreeSet<Key>,
@@ -100,6 +105,24 @@ pub(super) fn plan(
         free: capacity(sync.bindings().len()),
         ..Default::default()
     };
+    // Script startup and update may both stage inserts before this step.
+    // Only rank live bindings (at most 4096), and only if the final ordinary
+    // count has reduced the available capacity below their combined cost.
+    let excess = sync
+        .terrain_bindings()
+        .values()
+        .map(Vec::len)
+        .sum::<usize>()
+        .saturating_sub(plan.free);
+    let mut candidates = Vec::new();
+    let mut added = BTreeSet::new();
+    if excess > 0 {
+        for change in changes {
+            if let BodyChange::Insert { handle, .. } = change {
+                added.insert(*handle);
+            }
+        }
+    }
     let mut instances = vec![BTreeMap::new(); sources.len()];
     let mut copies = vec![0usize; sources.len()];
     let mut installed = BTreeMap::<Key, usize>::new();
@@ -118,8 +141,23 @@ pub(super) fn plan(
         if let Some(chunks) = sync.terrain_bindings().get(&o.handle) {
             copies[i] += 1;
             layer = 1u32 << o.layer;
-            for &(c, _) in chunks {
+            for &(c, body) in chunks {
                 *installed.entry((i, c)).or_default() += 1;
+                if excess > 0 {
+                    let bounds = sources[i].revisions[&c]
+                        .field
+                        .bounds
+                        .translated(origin.into());
+                    let needed = moving
+                        .iter()
+                        .any(|d| d.motion.mask & layer != 0 && bounds.overlaps(d.motion.bounds));
+                    candidates.push((
+                        !added.contains(&body),
+                        needed,
+                        std::cmp::Reverse(body),
+                        (i, c),
+                    ));
+                }
             }
         }
         // Count every binding but query coincident placements just once.
@@ -128,6 +166,17 @@ pub(super) fn plan(
             .entry((sector, offset.map(f32::to_bits)))
             .or_insert((ExactPosition::from(origin), 0u32))
             .1 |= layer;
+    }
+
+    if excess > 0 {
+        // Undo new bindings first, then idle copies, then the newest live
+        // support if unavoidable. Keep the shared field for remaining copies.
+        candidates.sort_unstable();
+        for (_, _, std::cmp::Reverse(body), key) in candidates.into_iter().take(excess) {
+            plan.trim.insert(body);
+            *installed.get_mut(&key).unwrap() -= 1;
+        }
+        installed.retain(|_, count| *count != 0);
     }
 
     // Protect installed supports before admitting new sweeps. Counting
@@ -140,7 +189,11 @@ pub(super) fn plan(
         let limit = capacity(sync.bindings().len()) / copies[i];
         let mut local = BTreeSet::new();
         'placements: for &(origin, layer) in instances[i].values() {
-            for m in moving.iter().filter(|m| m.mask & layer != 0) {
+            for m in moving
+                .iter()
+                .map(|d| &d.motion)
+                .filter(|m| m.mask & layer != 0)
+            {
                 if source.index.visit(origin, m.bounds, |c, _| {
                     if !failed.contains(&(i, c)) {
                         local.insert(c);
@@ -167,7 +220,7 @@ pub(super) fn plan(
                         let b = source.revisions[&c].field.bounds.translated(origin);
                         moving
                             .iter()
-                            .any(|m| m.mask & layer != 0 && b.overlaps(m.bounds))
+                            .any(|d| d.motion.mask & layer != 0 && b.overlaps(d.motion.bounds))
                     }));
             if live && count <= plan.free {
                 plan.free -= count;
@@ -238,7 +291,7 @@ pub(super) fn plan(
                 collect(peer, DVec3::from_array(p.to_meters()));
             }
             for m in moving {
-                collect(0, m.bounds.center());
+                collect(0, m.current.center());
             }
         }
     }
@@ -250,18 +303,20 @@ pub(super) fn plan(
                 continue;
             }
             'placements: for &(origin, layer) in instances[i].values() {
-                for m in moving.iter().filter(|m| m.mask & layer != 0) {
+                for m in moving.iter().filter(|m| m.motion.mask & layer != 0) {
                     if plan.free < copies[i] {
                         break 'placements;
                     }
-                    source
-                        .index
-                        .visit(origin, m.bounds.swept(m.velocity).expanded(32.), |c, _| {
+                    source.index.visit(
+                        origin,
+                        m.current.swept(m.motion.velocity).expanded(32.),
+                        |c, _| {
                             if !failed.contains(&(i, c)) {
                                 plan.shape((i, c), copies[i]);
                             }
                             plan.free < copies[i]
-                        });
+                        },
+                    );
                 }
             }
         }

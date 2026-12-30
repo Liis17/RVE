@@ -2,7 +2,6 @@ use super::*;
 use crate::pipeline::GpuSceneTable;
 use engine_physics::{
     BodyChange, BodyHandle, PhysicsCommand, PhysicsSceneSync, QuerySnapshot, WorldBounds,
-    query::TerrainMotion,
 };
 use std::collections::HashMap;
 use std::sync::{
@@ -65,7 +64,7 @@ pub(crate) struct Stream {
     thread: Option<thread::JoinHandle<()>>,
     pending: BTreeMap<Key, Arc<AtomicBool>>,
     pub(super) failed: BTreeSet<Key>,
-    controllers: BTreeMap<BodyHandle, (WorldBounds, u32)>,
+    controllers: BTreeMap<BodyHandle, WorldBounds>,
     overloaded: bool,
 }
 
@@ -136,12 +135,8 @@ impl Stream {
         observers: &[(u32, engine_scene::WorldPosition)],
     ) -> Result<(), String> {
         let mut moving = snapshot
-            .terrain_demand_after_with_controllers(changes.iter(), commands, sync.bindings())
+            .terrain_demand_by_body(changes.iter(), commands, sync.bindings())
             .map_err(|e| e.to_string())?;
-        self.controllers.retain(|body, (bounds, mask)| {
-            requests.contains_key(body)
-                && snapshot.pending_regions().overlaps_layers(*bounds, *mask)
-        });
         for cmd in commands.iter() {
             if let PhysicsCommand::Teleport { body, .. }
             | PhysicsCommand::SetColliderEnabled {
@@ -149,29 +144,29 @@ impl Stream {
                 enabled: false,
             } = cmd
             {
-                self.controllers.remove(body);
                 requests.remove(body);
             }
         }
-        for (body, request) in requests {
-            if let Some((bounds, mask)) = request {
-                self.controllers
-                    .entry(body)
-                    .and_modify(|v| {
-                        v.0 = v.0.union(bounds);
-                        v.1 = mask;
-                    })
-                    .or_insert((bounds, mask));
+        // A controller can change layer after move(), or on a later
+        // tick. Both sweeps use the final mask, never the one at call time.
+        let previous = std::mem::take(&mut self.controllers);
+        for demand in &mut moving {
+            let Some(request) = requests.get(&demand.body) else {
+                continue;
+            };
+            let motion = &mut demand.motion;
+            let old = previous
+                .get(&demand.body)
+                .copied()
+                .filter(|&b| snapshot.pending_regions().overlaps_layers(b, motion.mask));
+            let pending = match *request {
+                Some((bounds, _)) => Some(old.map_or(bounds, |b| b.union(bounds))),
+                None => old,
+            };
+            if let Some(bounds) = pending {
+                self.controllers.insert(demand.body, bounds);
+                motion.bounds = motion.bounds.union(bounds);
             }
-        }
-        for &(bounds, mask) in self.controllers.values() {
-            moving.push(TerrainMotion {
-                bounds,
-                mask,
-                velocity: glam::Vec3::ZERO,
-                dynamic: false,
-                held: true,
-            });
         }
         let sources = &table.server_terrains;
         let mut resident = BTreeSet::new();
@@ -184,6 +179,7 @@ impl Stream {
             sources,
             sync,
             world,
+            changes,
             &moving,
             observers,
             &resident,
@@ -355,8 +351,11 @@ pub(super) fn publish(
     }
     let mut pending = None;
     let mut delta = Vec::new();
-    if !remove.is_empty() || !add.is_empty() {
+    if !remove.is_empty() || !add.is_empty() || !plan.trim.is_empty() {
         let mut trial = sync.clone();
+        if !plan.trim.is_empty() {
+            delta.extend(trial.remove_terrain_bindings(&plan.trim));
+        }
         for (path, coords) in remove {
             delta.extend(trial.remove_terrain_chunks(path, &coords));
         }
@@ -390,8 +389,20 @@ pub(super) fn publish(
             })
             .collect::<BTreeSet<_>>();
         if !removed.is_empty() {
-            changes
-                .retain(|c| !matches!(c,BodyChange::Insert{handle,..} if removed.contains(handle)));
+            let mut cancelled = BTreeSet::new();
+            changes.retain(|change| {
+                if let BodyChange::Insert { handle, .. } = change
+                    && removed.contains(handle)
+                {
+                    cancelled.insert(*handle);
+                    return false;
+                }
+                true
+            });
+            // The worker never saw these staged handles.
+            changes.retain(
+                |c| !matches!(c, BodyChange::Remove { handle } if cancelled.contains(handle)),
+            );
             changes.sort_by_key(|c| !matches!(c, BodyChange::Remove { .. }));
         }
         changes.push(BodyChange::PendingRegions(regions));

@@ -1,6 +1,8 @@
 //! Predict support needs against a single snapshot, before submitting a step.
 //! Handles belong to the physics worker, including across scene replacements.
-use super::{QueryCollider, QuerySnapshot, TerrainMotion, collider_bounds, collision_mask};
+use super::{
+    QueryCollider, QuerySnapshot, TerrainBodyDemand, TerrainMotion, collider_bounds, collision_mask,
+};
 use crate::{
     BodyChange, BodyDesc, BodyHandle, BodyKind, ExactPose, GeometryError, PhysicsCommand, Shape,
 };
@@ -111,6 +113,21 @@ impl QuerySnapshot {
         commands: &[PhysicsCommand],
         bindings: &[crate::PhysicsSceneBinding],
     ) -> Result<Vec<TerrainMotion>, GeometryError> {
+        Ok(self
+            .terrain_demand_by_body(changes, commands, bindings)?
+            .into_iter()
+            .map(|d| d.motion)
+            .collect())
+    }
+
+    /// Keep the current collider separate from the required sweep. Stable
+    /// handle order prevents no-op commands from changing a bounded window.
+    pub fn terrain_demand_by_body<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a BodyChange>,
+        commands: &[PhysicsCommand],
+        bindings: &[crate::PhysicsSceneBinding],
+    ) -> Result<Vec<TerrainBodyDemand>, GeometryError> {
         let mut targets = BTreeMap::<BodyHandle, Option<Target>>::new();
         for change in changes {
             match change {
@@ -148,12 +165,16 @@ impl QuerySnapshot {
                 let bounds = controller
                     .terrain_reach(t.pose.position, Vec3::ZERO)
                     .map_err(|_| GeometryError::NonFiniteInput)?;
-                moving.push(TerrainMotion {
-                    bounds,
-                    velocity: t.velocity,
-                    mask: collision_mask(&self.collision_matrix, t.layer),
-                    dynamic: false,
-                    held: false,
+                moving.push(TerrainBodyDemand {
+                    body: binding.body,
+                    current: collider_bounds(&t.shape, t.pose.offset(t.offset))?,
+                    motion: TerrainMotion {
+                        bounds,
+                        velocity: t.velocity,
+                        mask: collision_mask(&self.collision_matrix, t.layer),
+                        dynamic: false,
+                        held: false,
+                    },
                 });
                 *target = None;
             }
@@ -161,29 +182,37 @@ impl QuerySnapshot {
         for &index in &self.dynamic_slots {
             let c = &self.colliders[index];
             if c.enabled && !targets.contains_key(&c.body) {
-                moving.push(TerrainMotion {
-                    bounds: c.held_bounds.unwrap_or(c.bounds),
-                    velocity: c.body_velocity,
-                    mask: collision_mask(&self.collision_matrix, c.layer),
-                    dynamic: c.body_kind == BodyKind::Dynamic,
-                    held: c.held_bounds.is_some(),
-                });
-            }
-        }
-        for target in targets.into_values().flatten() {
-            if target.enabled && target.kind != BodyKind::Static {
-                moving.push(TerrainMotion {
-                    bounds: match target.held {
-                        Some(bounds) => bounds,
-                        None => collider_bounds(&target.shape, target.pose.offset(target.offset))?,
+                moving.push(TerrainBodyDemand {
+                    body: c.body,
+                    current: c.bounds,
+                    motion: TerrainMotion {
+                        bounds: c.held_bounds.unwrap_or(c.bounds),
+                        velocity: c.body_velocity,
+                        mask: collision_mask(&self.collision_matrix, c.layer),
+                        dynamic: c.body_kind == BodyKind::Dynamic,
+                        held: c.held_bounds.is_some(),
                     },
-                    velocity: target.velocity,
-                    mask: collision_mask(&self.collision_matrix, target.layer),
-                    dynamic: target.kind == BodyKind::Dynamic,
-                    held: target.held.is_some(),
                 });
             }
         }
+        for (body, target) in targets {
+            let Some(target) = target else { continue };
+            if target.enabled && target.kind != BodyKind::Static {
+                let current = collider_bounds(&target.shape, target.pose.offset(target.offset))?;
+                moving.push(TerrainBodyDemand {
+                    body,
+                    current,
+                    motion: TerrainMotion {
+                        bounds: target.held.unwrap_or(current),
+                        velocity: target.velocity,
+                        mask: collision_mask(&self.collision_matrix, target.layer),
+                        dynamic: target.kind == BodyKind::Dynamic,
+                        held: target.held.is_some(),
+                    },
+                });
+            }
+        }
+        moving.sort_unstable_by_key(|d| d.body);
         Ok(moving)
     }
 }

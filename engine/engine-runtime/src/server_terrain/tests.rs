@@ -430,6 +430,16 @@ fn server_terrain_corner_revisions_and_file_size_are_checked_before_ready() {
     assert_eq!(before, h.stats().bytes);
 }
 
+fn body_demand(
+    motion: engine_physics::query::TerrainMotion,
+) -> engine_physics::query::TerrainBodyDemand {
+    engine_physics::query::TerrainBodyDemand {
+        body: engine_physics::BodyHandle(1),
+        current: motion.bounds,
+        motion,
+    }
+}
+
 #[test]
 fn server_terrain_overload_protects_a_live_support_then_recovers() {
     use engine_physics::{WorldBounds, query::TerrainMotion};
@@ -455,11 +465,13 @@ fn server_terrain_overload_protects_a_live_support_then_recovers() {
         held: true,
     };
     let plan = |moving: &[TerrainMotion]| {
+        let moving = moving.iter().copied().map(body_demand).collect::<Vec<_>>();
         demand::plan(
             &rig.table.server_terrains,
             &rig.sync,
             &rig.world,
-            moving,
+            &[],
+            &moving,
             &[],
             &Default::default(),
             &Default::default(),
@@ -630,6 +642,7 @@ fn server_terrain_sample_window_limits_all_observers_and_uses_the_seam_owner() {
         &rig.sync,
         &rig.world,
         &[],
+        &[],
         &peers,
         &Default::default(),
         &Default::default(),
@@ -641,6 +654,7 @@ fn server_terrain_sample_window_limits_all_observers_and_uses_the_seam_owner() {
         &rig.table.server_terrains,
         &rig.sync,
         &rig.world,
+        &[],
         &[],
         &[(1, point(256., 256.))],
         &Default::default(),
@@ -726,12 +740,14 @@ fn server_terrain_centers_precede_neighbors_for_every_body_and_owned_replica() {
                 held: false,
             }
         })
+        .map(body_demand)
         .collect::<Vec<_>>();
     for (bodies, observers) in [(&moving[..], &[][..]), (&[][..], &peers[..])] {
         let plan = demand::plan(
             &rig.table.server_terrains,
             &rig.sync,
             &rig.world,
+            &[],
             bodies,
             observers,
             &Default::default(),
@@ -999,6 +1015,106 @@ fn server_terrain_activation_leaves_old_copies_until_an_ordinary_slot_is_release
     assert_eq!(sync.bindings().len(), 12289);
     assert!(sync.terrain_bindings()[&last].is_empty());
     assert!(driver.world().query_snapshot().is_ok());
+
+    // Two apply_world_changes calls can enqueue independent batches for one step.
+    let mut step = |driver: &mut StepDriver,
+                    sync: &mut PhysicsSceneSync,
+                    mut changes: Vec<BodyChange>,
+                    mut commands: Vec<engine_physics::PhysicsCommand>| {
+        let snapshot = driver.world().query_snapshot().unwrap();
+        stream
+            .tick(
+                &mut table,
+                &world,
+                sync,
+                &snapshot,
+                &mut changes,
+                &mut commands,
+                Default::default(),
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            changes.last(),
+            Some(BodyChange::PendingRegions(_))
+        ));
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|c| matches!(c, BodyChange::PendingRegions(_)))
+                .count(),
+            1
+        );
+        for change in &changes {
+            if let BodyChange::Remove { handle } = change {
+                assert!(
+                    snapshot.body_state(*handle).is_some(),
+                    "removal of an unpublished binding"
+                );
+            }
+        }
+        driver
+            .advance_step_with_changes(0., changes, commands)
+            .unwrap();
+        driver.world().query_snapshot().unwrap()
+    };
+    let changes = sync.remove_objects(&[last, spare]);
+    step(&mut driver, &mut sync, changes, vec![]);
+    assert_eq!(sync.bindings().len(), 12288);
+    let mut changes = sync
+        .insert_objects(&world, &[last], &[], &mut cache)
+        .unwrap();
+    assert_eq!(sync.terrain_bindings()[&last].len(), 1);
+    changes.extend(
+        sync.insert_objects(&world, &[spare], &[], &mut cache)
+            .unwrap(),
+    );
+    let snap = step(&mut driver, &mut sync, changes, vec![]);
+    assert!(
+        original
+            .iter()
+            .all(|(o, b)| sync.terrain_bindings()[o] == *b)
+    );
+    assert!(sync.terrain_bindings()[&last].is_empty());
+    assert_eq!(snap.pending_regions().regions().len(), 1);
+
+    let changes = sync.remove_objects(&[spare]);
+    let snap = step(&mut driver, &mut sync, changes, vec![]);
+    assert!(snap.pending_regions().is_empty());
+    let newest = sync.terrain_bindings()[&last].clone();
+    assert_eq!(newest.len(), 1);
+    // Shrink an already full set. The newest copy now supports the body,
+    // so an unused installed copy must yield its slot instead.
+    let changes = sync
+        .insert_objects(&world, &[spare], &[], &mut cache)
+        .unwrap();
+    let teleport = engine_physics::PhysicsCommand::Teleport {
+        body: sync.bindings()[0].body,
+        pose: ExactPose::new(
+            glam::Vec3::new(4095. * 512. + 10., 0., 10.),
+            glam::Quat::IDENTITY,
+        )
+        .unwrap(),
+    };
+    let snap = step(&mut driver, &mut sync, changes, vec![teleport]);
+    assert_eq!(sync.terrain_bindings()[&last], newest);
+    assert_eq!(
+        sync.terrain_bindings()
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        4095
+    );
+    assert_eq!(snap.pending_regions().regions().len(), 1);
+    assert!(
+        !snap.pending_regions().regions()[0].overlaps(engine_physics::WorldBounds {
+            min: glam::DVec3::new(4095. * 512., -1., 0.),
+            max: glam::DVec3::new(4095. * 512. + 256., 1., 256.)
+        })
+    );
+    let changes = sync.remove_objects(&[spare]);
+    let snap = step(&mut driver, &mut sync, changes, vec![]);
+    assert!(snap.pending_regions().is_empty());
 }
 
 #[test]
@@ -1080,6 +1196,154 @@ fn server_terrain_script_commit_and_rollback_control_sweeps_and_layers() {
         }
         check_layer(&rig, 4382.);
         assert_eq!(rig.driver.world().body_pose(body).unwrap(), old);
+    }
+}
+
+#[test]
+fn server_terrain_repeated_velocity_keeps_the_same_128_samples() {
+    let (files, mut desc) = Files::new(12, 3, false);
+    desc.chunks.truncate(SAMPLES + 1);
+    let system = files.open(false);
+    let h = system.handle();
+    let mut doc = format!(
+        "[[assets]]\npath='/{PATH}'\n[[objects]]\nid='cam'\n[objects.camera]\nactive=true\n[[objects]]\nid='ground'\nstatic=true\n[objects.terrain]\nterrain='/{PATH}'\ncollides=false\n"
+    );
+    for (i, c) in desc.chunks.iter().enumerate() {
+        doc += &format!(
+            "[[objects]]\nid='b{i}'\n[objects.transform]\nposition=[{},0,{}]\n[objects.collider]\n[objects.rigid_body]\nkind='dynamic'\n",
+            c.x * 256 + 10,
+            c.z * 256 + 10
+        );
+    }
+    let mut world =
+        World::from_document(&SceneDocument::parse("stationary.rvescene", &doc).unwrap()).unwrap();
+    world.recalculate_world_matrices();
+    let initial = prepare(&world, &h, desc);
+    let mut rig = Rig::new(world, *initial);
+    rig.settle(&[], |r| r.sample_count() == SAMPLES);
+    let reads = h.stats().completed;
+    let command = engine_physics::PhysicsCommand::SetVelocity {
+        body: rig.sync.bindings()[0].body,
+        velocity: glam::Vec3::ZERO,
+    };
+    for _ in 0..4 {
+        rig.tick_with(&[], Default::default(), &[command]);
+        assert_eq!(rig.sample_count(), SAMPLES);
+        rig.tick(&[]);
+        assert_eq!(rig.sample_count(), SAMPLES);
+    }
+    assert_eq!(h.stats().completed, reads);
+}
+
+// The two coordinates are 384 m apart. Only one fits with 2049 copies.
+fn sparse_supports(system: &ResourceSystem, mut desc: TerrainDesc, extra: &str) -> Rig {
+    desc.cell_size = 0.25;
+    desc.chunks.retain(|c| c.z == 0);
+    let mut doc = format!(
+        "[[assets]]\npath='/{PATH}'\n[[objects]]\nid='cam'\n[objects.camera]\nactive=true\n{extra}"
+    );
+    for i in 0..2049 {
+        doc += &format!(
+            "[[objects]]\nid='ground{i}'\nstatic=true\n[objects.transform]\nposition=[{},0,0]\n[objects.terrain]\nterrain='/{PATH}'\n",
+            i * 1024
+        );
+    }
+    let mut world =
+        World::from_document(&SceneDocument::parse("sparse.rvescene", &doc).unwrap()).unwrap();
+    world.recalculate_world_matrices();
+    let initial = prepare(&world, &system.handle(), desc);
+    assert_eq!(initial.shapes.len(), 1);
+    Rig::new(world, *initial)
+}
+
+#[test]
+fn server_terrain_held_body_samples_its_position_instead_of_the_gap() {
+    let (files, desc) = Files::new(2, 6, false);
+    let system = files.open(false);
+    let mut rig = sparse_supports(
+        &system,
+        desc,
+        "[[objects]]\nid='body'\n[objects.transform]\nposition=[10,0.5,10]\n[objects.collider]\nshape='sphere'\nradius=0.5\n[objects.rigid_body]\nkind='dynamic'\n",
+    );
+    let body = rig.sync.bindings()[0].body;
+    rig.driver
+        .advance_step(
+            1. / 60.,
+            [engine_physics::PhysicsCommand::SetVelocity {
+                body,
+                velocity: glam::Vec3::X * 384. * 60.,
+            }],
+        )
+        .unwrap();
+    assert_eq!(rig.driver.world().body_is_held(body), Some(true));
+    let snap = rig.driver.world().query_snapshot().unwrap();
+    let repeat = engine_physics::PhysicsCommand::SetVelocity {
+        body,
+        velocity: rig.driver.world().body_velocity(body).unwrap(),
+    };
+    for commands in [&[][..], &[repeat][..]] {
+        let demand = snap
+            .terrain_demand_by_body([], commands, rig.sync.bindings())
+            .unwrap()[0];
+        assert!((demand.motion.bounds.center().x - 202.).abs() < 0.001);
+        assert!((demand.current.center().x - 10.).abs() < 0.001);
+        rig.tick_with(&[], Default::default(), commands);
+        assert!(rig.loaded(ChunkCoord::new(0, 0)));
+        assert!(rig.table.full_terrains[PATH].is_loaded_exact([0.; 3], 10., 10.));
+    }
+}
+
+#[test]
+fn server_terrain_controller_layer_filters_saved_and_new_sweeps() {
+    use engine_physics::{ExactPose, PhysicsCommand, WorldBounds};
+    let (files, desc) = Files::new(2, 6, false);
+    let system = files.open(false);
+    for saved in [true, false] {
+        let mut rig = sparse_supports(
+            &system,
+            desc.clone(),
+            "[[objects]]\nid='actor'\n[objects.transform]\nposition=[10,0.5,10]\n[objects.character_controller]\nradius=0.3\nheight=1.0\n[[objects]]\nid='crate'\n[objects.transform]\nposition=[394,100,10]\n[objects.collider]\n[objects.rigid_body]\nkind='dynamic'\n",
+        );
+        let mut masks = [u32::MAX; 32];
+        masks[0] &= !(1 << 3);
+        rig.driver.world_mut().set_collision_matrix(masks);
+        let actor = rig.sync.bindings()[0].body;
+        let other = rig.sync.bindings()[1].body;
+        let pose = rig.driver.world().body_pose(actor).unwrap();
+        let sweep = Some((
+            WorldBounds {
+                min: glam::DVec3::ZERO,
+                max: glam::DVec3::new(395., 1., 11.),
+            },
+            u32::MAX,
+        ));
+        if saved {
+            rig.tick_with(&[], [(actor, sweep)].into(), &[]);
+        }
+        let commands = [
+            PhysicsCommand::SetLayer {
+                body: actor,
+                layer: 3,
+            },
+            PhysicsCommand::Teleport {
+                body: other,
+                pose: ExactPose::new(glam::Vec3::new(394., 0.5, 10.), glam::Quat::IDENTITY)
+                    .unwrap(),
+            },
+        ];
+        rig.tick_with(
+            &[],
+            [(actor, if saved { None } else { sweep })].into(),
+            &commands,
+        );
+        assert!(!rig.loaded(ChunkCoord::new(0, 0)), "saved={saved}");
+        let start = Instant::now();
+        while !rig.loaded(ChunkCoord::new(6, 0)) {
+            rig.tick_with(&[], [(actor, None)].into(), &[]);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert_eq!(rig.driver.world().body_pose(actor).unwrap(), pose);
     }
 }
 
