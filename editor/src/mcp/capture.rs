@@ -412,7 +412,9 @@ pub(crate) fn poll(app: &mut EditorApp, server_running: bool) -> bool {
         return false;
     };
     if job.wants_offscreen_frame()
-        && let Err(error) = check_terrain_capture(app.mcp_state_mut())
+        && let Some(error) = check_terrain_capture(app.mcp_state_mut())
+            .err()
+            .or_else(|| app.mcp_capture_gpu()?.1.take_terrain_capture_error())
     {
         abort(app, &mut job, &error);
         return true;
@@ -638,6 +640,8 @@ fn prepare(
             )
         }
         Mode::Offscreen => {
+            // A failure of a previous, abandoned ticket must not affect this one.
+            scene.take_terrain_capture_error();
             let max_side = MAX_CAPTURE_SIDE.min(renderer.max_texture_size());
             let size = resolve_size(request.width, request.height, last_size, max_side)?;
             let offscreen = Offscreen {

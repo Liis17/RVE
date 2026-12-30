@@ -967,3 +967,25 @@ fn terrain_capture_charges_all_placements_in_addition_to_scene_and_game() {
             .is_err()
     );
 }
+
+#[test]
+fn terrain_capture_charges_only_additional_pairs_and_preserves_the_two_view_budget_on_failure() {
+    let mut budget = TerrainHierarchyBudget::for_scene(1, 8);
+    let scatter = scatter_bytes(terrain_foliage::cull::TYPE_COUNT, false, usize::MAX).unwrap();
+    let bytes = budget.check_memory(98, usize::MAX, scatter, 4096).unwrap();
+    let extra = 4 * FRAMES_IN_FLIGHT * scatter;
+    budget.gpu_bytes = bytes + extra - 1;
+    assert!(budget.extra_view_bytes(12, 98, scatter, bytes).is_err());
+    assert_eq!(budget.extra_view_bytes(8, 98, scatter, bytes).unwrap(), 0);
+    assert!(budget.check_views(4, 2).is_ok());
+    assert!(budget.check_views(4, 3).is_err());
+    budget.gpu_bytes += 1;
+    assert_eq!(
+        budget.extra_view_bytes(12, 98, scatter, bytes).unwrap(),
+        extra
+    );
+    assert!(budget.extra_view_bytes(18, 98, 0, bytes).is_err());
+    budget.scratch_bytes = budget.fixed_scratch(98);
+    assert!(budget.extra_view_bytes(12, 98, 0, bytes).is_err());
+    assert!(budget.extra_view_bytes(9, 98, usize::MAX, bytes).is_err());
+}

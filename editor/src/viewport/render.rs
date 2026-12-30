@@ -66,7 +66,7 @@ use engine_scene_render::{
 };
 use engine_terrain::{ChunkCoord, Terrain};
 use glam::{Mat3, Mat4, Vec3};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -190,6 +190,9 @@ impl<Id> std::ops::DerefMut for TerrainResources<Id> {
 
 struct GpuTerrain<Id> {
     id: Id,
+    /// Keep the previous window within its original instance budget while
+    /// a newly added placement waits for a replacement resource.
+    placements: Option<usize>,
     chunks: BTreeSet<ChunkCoord>,
     revision: u64,
     capacity: u32,
@@ -719,6 +722,7 @@ fn publish_terrain<P: TerrainResourcePublisher>(
             return Ok(TerrainPublication::Published {
                 resource: GpuTerrain {
                     id: old.id,
+                    placements: old.placements,
                     chunks: published_chunks,
                     revision: if complete { revision } else { old.revision },
                     capacity: old.capacity,
@@ -945,6 +949,7 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
         key,
         GpuTerrain {
             id,
+            placements: None,
             capacity,
             chunks: entry.desc().chunks.iter().copied().collect(),
             revision: entry.revision(),
@@ -1054,12 +1059,19 @@ fn terrain_draws<'a, Id: Copy>(
     terrains: &'a EditorTerrains,
     instances: &'a [TerrainInstance],
 ) -> impl Iterator<Item = (Id, &'a TerrainInstance)> {
-    instances.iter().filter_map(|instance| {
+    let mut used = BTreeMap::new();
+    instances.iter().filter_map(move |instance| {
         let slot = terrains.slot_for_path(instance.path.as_str())?;
-        resources
-            .get(&(terrains.registry_id, slot))
-            .map(|gpu| (gpu.id, instance))
+        let gpu = resources.get(&(terrains.registry_id, slot))?;
+        admit_placement(&mut used, slot, gpu.placements).then_some((gpu.id, instance))
     })
+}
+
+fn admit_placement(used: &mut BTreeMap<u64, usize>, slot: u64, limit: Option<usize>) -> bool {
+    let Some(limit) = limit else { return true };
+    let count = used.entry(slot).or_default();
+    *count += 1;
+    *count <= limit
 }
 
 fn scene_terrain_draws<Id: Copy>(
@@ -1069,6 +1081,7 @@ fn scene_terrain_draws<Id: Copy>(
     instances: &[TerrainInstance],
     origin: [f32; 3],
 ) -> Vec<(Id, WorldPoint, bool, u8)> {
+    let mut used = BTreeMap::new();
     instances
         .iter()
         .filter_map(|instance| {
@@ -1081,7 +1094,7 @@ fn scene_terrain_draws<Id: Copy>(
             } else {
                 (real.get(&key)?, [0.0; 3])
             };
-            Some((
+            admit_placement(&mut used, key.1, gpu.placements).then_some((
                 gpu.id,
                 instance.position.translated(offset.map(f64::from)),
                 instance.casts_shadow,
@@ -1410,7 +1423,10 @@ impl SceneRenderer {
         streamed::check_capture(scene)
     }
     pub(crate) fn terrain_views_pending(&self) -> bool {
-        self.streamed.pending()
+        self.streamed.pending() || self.streamed.capture_error.is_some()
+    }
+    pub(crate) fn take_terrain_capture_error(&mut self) -> Option<String> {
+        self.streamed.capture_error.take()
     }
     /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
     pub fn terrain_upload_progress(
@@ -7901,6 +7917,22 @@ range = 10
                 (99, WorldPoint::from_meters([226.0, 5.0, -412.0]), true, 31)
             ]
         );
+        // While an extra instance waits on its replacement, both ordinary
+        // viewports respect the last published hierarchy's placement budget.
+        test.resources.get_mut(&key).unwrap().placements = Some(1);
+        assert_eq!(
+            terrain_draws(&test.resources, &test.terrains, &instances).count(),
+            1
+        );
+        let old = scene_terrain_draws(
+            &test.resources,
+            &TerrainResources::default(),
+            &test.terrains,
+            &instances,
+            [0.; 3],
+        );
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].1, instances[0].position);
     }
 
     #[test]

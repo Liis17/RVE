@@ -14,10 +14,7 @@ use engine_scene_render::{
     terrain_stream::{PageInput, PlanInput, base, children, key, occupied},
 };
 use engine_terrain::{FarHierarchy, FarTile, FarTileKey, TerrainDesc, TerrainError};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    thread::JoinHandle,
-};
+use std::{collections::VecDeque, thread::JoinHandle};
 
 fn invalid(e: impl ToString) -> RenderError {
     RenderError::InvalidTerrain(e.to_string())
@@ -32,16 +29,12 @@ struct Limits {
 }
 impl Limits {
     fn for_path(paths: usize, placements: usize, chunks: usize) -> Result<Self, RenderError> {
-        let mut limits = Self {
+        let limits = Self {
             paths,
             placements,
             views: 2,
         };
         limits.check(chunks)?;
-        let capture = Self { views: 3, ..limits };
-        if capture.check(chunks).is_ok() {
-            limits = capture;
-        }
         Ok(limits)
     }
     fn budget(self) -> Budget {
@@ -52,7 +45,11 @@ impl Limits {
         budget.check_views(self.placements, self.views)?;
         budget.check_window(chunks)?;
         let chains = self.placements.saturating_mul(self.views).min(chunks);
-        if self.pages() < (17 * chains).min(chunks.saturating_mul(5)) || self.full() < chains {
+        // An optional third view must fit disjoint replacements. The
+        // ordinary views can share chains and always keep all nearest roots.
+        if self.full() < chains
+            || (self.views > 2 && self.pages() < (17 * chains).min(chunks.saturating_mul(5)))
+        {
             return Err(invalid(
                 "insufficient terrain slots for the views and their replacement",
             ));
@@ -213,18 +210,37 @@ impl Input {
                 break;
             }
         }
-        p.area.pages(
+        let capacity = self.limits.pages();
+        // Reserve a root per eye if all worst-case disjoint chains would
+        // exceed a replaceable window. Sparse or overlapping chains can
+        // still reach full detail in that same window.
+        let reserve = if nearest * 17 > capacity {
+            nearest.saturating_sub(1)
+        } else {
+            0
+        };
+        let mut desired = p.area.pages(
             &p.coverage,
             PageInput {
                 cameras: eyes,
                 far: self.request.far,
                 full: &full,
                 initial: false,
-                capacity: self.limits.pages(),
+                capacity: capacity - reserve,
                 failed: &BTreeSet::new(),
                 bad_full: &BTreeSet::new(),
             },
-        )
+        );
+        if reserve > 0 {
+            for c in full.iter().take(nearest) {
+                let root = (key(*c, 4), false);
+                if !desired.contains(&root) {
+                    desired.push(root);
+                }
+            }
+        }
+        debug_assert!(desired.len() <= capacity);
+        desired
     }
 }
 
@@ -626,6 +642,7 @@ impl State {
                 }
                 let gpu = GpuTerrain {
                     id,
+                    placements: Some(resource.limits.placements),
                     revision: entry.revision(),
                     target_revision: entry.revision(),
                     capacity: resource.limits.capacity(),
@@ -675,6 +692,7 @@ pub(super) struct Streams {
     states: HashMap<TerrainKey, State>,
     worker: Option<Worker>,
     last: Option<u64>,
+    pub(super) capture_error: Option<String>,
 }
 impl Drop for Streams {
     fn drop(&mut self) {
@@ -761,10 +779,17 @@ impl Streams {
         publisher: &mut RendererTerrainPublisher<'_>,
         resources: &mut TerrainResources<TerrainId>,
         scene: &mut EditorScene,
-        views: TerrainViews<'_>,
+        mut views: TerrainViews<'_>,
         log: &mut ConsoleLog,
     ) -> Result<(), RenderError> {
         self.poll();
+        self.capture_error = None;
+        if views.cameras.len() > 2
+            && let Err(error) = check_capture(scene)
+        {
+            self.capture_error = Some(error);
+            views.cameras = &views.cameras[..2];
+        }
         let registry = scene.terrains().registry_id;
         let paths = counts(scene);
         let stale: Vec<_> = self
@@ -794,9 +819,6 @@ impl Streams {
             let result = (|| {
                 let limits =
                     Limits::for_path(paths.len(), paths[&entry.slot()], entry.desc().chunks.len())?;
-                limits
-                    .budget()
-                    .check_views(limits.placements, views.cameras.len())?;
                 if !state.guard.current() {
                     state.cancel();
                 }
@@ -854,6 +876,24 @@ impl Streams {
                 log.error(format!("{}: {error}", entry.path()));
                 let _ = entry.sync_render::<(), _>(None, |_| Err(error));
             }
+        }
+        if views.cameras.len() > 2 && !self.pending() {
+            let result = check_capture(scene).and_then(|()| {
+                let targets = paths
+                    .iter()
+                    .map(|(&slot, &placements)| {
+                        let gpu = resources
+                            .get(&(registry, slot))
+                            .ok_or_else(|| "capture_view: terrain is not ready".to_owned())?;
+                        Ok((gpu.id, placements))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                publisher
+                    .renderer
+                    .reserve_editor_terrain_views(&targets, views.cameras.len())
+                    .map_err(|e| format!("capture_view: {e}"))
+            });
+            self.capture_error = result.err();
         }
         Ok(())
     }
@@ -1036,6 +1076,45 @@ mod tests {
             0
         );
     }
+    #[test]
+    fn terrain_view_two_sets_of_eight_placements_keep_all_roots_within_replaceable_slots() {
+        let files = Files::new(grid(9, 17));
+        let mut scene = files.open();
+        let mut i = input(&mut scene, &[]);
+        let mut desc = i.data.desc().clone();
+        // Occupied siblings on every level make a disjoint chain cost 17.
+        desc.chunks.clear();
+        let step = 256. * desc.cell_size;
+        for x in -8..8 {
+            let c = x * 16;
+            i.request.cameras.push([f64::from(c) * step + 1., 1.]);
+            desc.chunks.push(ChunkCoord::new(c, 0));
+            for d in [1, 2, 4, 8] {
+                for (u, v) in [(d, 0), (d, d), (0, d)] {
+                    desc.chunks.push(ChunkCoord::new(c + u, v));
+                }
+            }
+        }
+        desc.chunks.sort_unstable();
+        i.data = Arc::new(i.data.with_desc(desc).unwrap());
+        i.limits = Limits::for_path(1, 8, i.data.desc().chunks.len()).unwrap();
+        let desired = i.desired(&BTreeSet::new());
+        for x in -8..8 {
+            assert!(desired.contains(&(key(ChunkCoord::new(x * 16, 0), 4), false)));
+        }
+        assert!(desired.iter().any(|(_, f)| *f));
+        assert!(desired.len() <= i.limits.pages());
+        assert_eq!(i.data.metrics().0, 0);
+        assert!(
+            Limits {
+                views: 3,
+                ..i.limits
+            }
+            .check(i.data.desc().chunks.len())
+            .is_err()
+        );
+    }
+
     #[test]
     #[ignore = "explicit large-world editor movement, CPU hierarchy and physical loose I/O"]
     fn terrain_editor_move_16384() {

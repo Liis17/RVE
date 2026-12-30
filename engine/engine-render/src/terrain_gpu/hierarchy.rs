@@ -283,6 +283,7 @@ pub(super) struct Hierarchy {
     pub(super) pages: Pages,
     signatures: Signatures,
     pub(super) full_slots: usize,
+    scatter_per_view: usize,
     slots: TerrainSlotPool<Key>,
     pending: Option<Publication>,
     lost: bool,
@@ -445,6 +446,36 @@ impl TerrainHierarchyBudget {
         } else {
             Ok(())
         }
+    }
+
+    /// Additional storage required by an optional editor view. Once charged
+    /// it remains part of this resource until retirement, including fences.
+    fn extra_view_bytes(
+        self,
+        pairs: usize,
+        full: usize,
+        scatter: usize,
+        charged: usize,
+    ) -> Result<usize, RenderError> {
+        if !(1..=16).contains(&pairs) {
+            return Err(invalid("terrain instance/view budget exceeded"));
+        }
+        if pairs <= self.instances {
+            return Ok(0);
+        }
+        let expanded = Self {
+            instances: pairs,
+            ..self
+        };
+        if self.scratch_bytes < expanded.fixed_scratch(full) {
+            return Err(invalid("terrain capture exceeds hierarchy scratch budget"));
+        }
+        let extra = (pairs - self.instances)
+            .checked_mul(scatter)
+            .and_then(|bytes| bytes.checked_mul(FRAMES_IN_FLIGHT))
+            .filter(|&bytes| bytes <= self.gpu_bytes.saturating_sub(charged))
+            .ok_or_else(|| invalid("terrain capture exceeds hierarchy GPU budget"))?;
+        Ok(extra)
     }
 
     /// One full chunk per four page slots (128 in total), excluding replacement slots.
@@ -636,6 +667,49 @@ impl Renderer {
             .fold(0usize, usize::saturating_add)
     }
 
+    /// Validate the complete offscreen capture before increasing the
+    /// reservation of any path. Scene and Game never depend on this request.
+    pub fn reserve_editor_terrain_views(
+        &mut self,
+        resources: &[(TerrainId, usize)],
+        views: usize,
+    ) -> Result<(), RenderError> {
+        let mut free = TerrainHierarchyBudget::default()
+            .gpu_bytes
+            .saturating_sub(self.hierarchy_memory());
+        let mut updates = BTreeMap::new();
+        for &(id, placements) in resources {
+            let h = self.terrain_resource(id)?.hierarchy()?;
+            let pairs = placements
+                .checked_mul(views)
+                .ok_or_else(|| invalid("terrain view count overflow"))?;
+            let extra = h.config.budget.extra_view_bytes(
+                pairs,
+                h.full_slots,
+                h.scatter_per_view,
+                h.usage.gpu_bytes,
+            )?;
+            free = free
+                .checked_sub(extra)
+                .ok_or_else(|| invalid("terrain capture exceeds remaining scene memory"))?;
+            if updates.insert(id.0, (pairs, extra)).is_some() {
+                return Err(invalid("duplicate terrain view reservation"));
+            }
+        }
+        for (index, (pairs, extra)) in updates {
+            // All entries were checked above under the same exclusive borrow.
+            let h = self.terrains.resources[index]
+                .as_mut()
+                .unwrap()
+                .hierarchy
+                .as_mut()
+                .unwrap();
+            h.config.budget.instances = h.config.budget.instances.max(pairs);
+            h.usage.gpu_bytes += extra;
+        }
+        Ok(())
+    }
+
     /// Material/layout changes may require another bounded resource. Include
     /// every live or fence-retired hierarchy and compressed preview.
     pub fn create_editor_terrain_hierarchy(
@@ -776,6 +850,7 @@ impl Renderer {
             color,
             config,
             full_slots,
+            scatter_per_view: scatter,
             pages: Pages::new(),
             signatures: Signatures::new(),
             slots: TerrainSlotPool::new(layers),
