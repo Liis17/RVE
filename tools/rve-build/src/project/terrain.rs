@@ -29,6 +29,7 @@ struct Plan {
     coverage: TerrainCoverage<'static>,
     owners: BTreeSet<(Owner, Option<String>)>,
     legacy: bool,
+    server_streamed: bool,
     size: [u32; 2],
     digest: [u8; 32],
 }
@@ -82,6 +83,7 @@ impl Terrains {
                     coverage: TerrainCoverage::owned(desc).map_err(|e| input(path, e))?,
                     owners: BTreeSet::new(),
                     legacy: false,
+                    server_streamed: false,
                     size: [0; 2],
                     digest: [0; 32],
                 },
@@ -133,9 +135,10 @@ impl Terrains {
             }
         }
         if eager > MAX_FAR_CHUNKS || bodies > MAX_TERRAIN_BODIES {
-            return Err(BuildError::input(format!(
-                "сервер, сцена /{scene}: {eager} чанков по уникальным манифестам (максимум {MAX_FAR_CHUNKS}), {bodies} физических тел тирейна (максимум {MAX_TERRAIN_BODIES})"
-            )));
+            // The strictest consumer wins even if an eager scene was seen first.
+            for path in counts.keys() {
+                self.plans.get_mut(*path).unwrap().server_streamed = true;
+            }
         }
         if graphical {
             let resources = counts.len();
@@ -269,6 +272,7 @@ impl Terrains {
                 path,
                 heights: &mut heights,
                 snapshot,
+                streamed: graphical || plan.server_streamed,
                 graphical,
             };
             if v1 {
@@ -376,6 +380,7 @@ struct ChunkReader<'a> {
     path: &'a VirtualPath,
     heights: &'a mut BTreeMap<ChunkCoord, [u8; 32]>,
     snapshot: &'a mut Snapshot,
+    streamed: bool,
     graphical: bool,
 }
 
@@ -389,7 +394,7 @@ impl ChunkReader<'_> {
         let bytes = read_file(
             self.handle,
             &path,
-            self.graphical.then_some(MAX_STREAMED_CHUNK_BYTES),
+            self.streamed.then_some(MAX_STREAMED_CHUNK_BYTES),
         )?;
         self.snapshot.record(&path, Revision::of(&bytes))?;
         let chunk = decode(&path, coord, &bytes)?;
