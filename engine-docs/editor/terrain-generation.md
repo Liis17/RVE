@@ -49,7 +49,7 @@ All ranges below are inclusive unless stated otherwise. Heights are terrain-loca
 | layers | [] | Up to eight ordered rules, unique layer IDs |
 | foliage | [] | Up to 255 ordered rules; repeated type IDs allowed |
 
-`[grid]`: `origin = [x,z]` (required signed 32-bit integers, chunk coordinates); `size = [width,depth]` (required integers, each 1–64, product at most 1024). The inclusive last coordinate must fit signed 32-bit. Each chunk spans 256 × Cell Size metres. Generate All fills this entire rectangle, including gaps, and removes everything outside it. Partial applications ignore the requested footprint and operate on existing chunks.
+`[grid]`: `origin = [x,z]` (required signed 32-bit integers, chunk coordinates); `size = [width,depth]` (required positive integers). The inclusive last coordinate must fit signed 32-bit. Each chunk spans 256 × Cell Size metres. Generate All fills this entire rectangle, including gaps, and removes everything outside it. Partial applications ignore the requested footprint and operate on existing chunks.
 
 `[base]` selects `kind = "noise"`, `"heightmap"` or `"geo"`. When a base table is supplied, kind is required.
 

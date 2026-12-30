@@ -219,10 +219,16 @@ impl Plan {
         step: i64,
         parent: Option<&Field>,
         threads: usize,
+        cancel: &AtomicBool,
     ) -> Field {
-        let mut f = Field::new(lo, hi, step);
+        let enabled = self.iterations()[0] != 0;
+        let mut f = Field::allocate(lo, hi, step, enabled);
+        let parent = parent.filter(|p| !p.a.is_empty());
         let width = f.size[0];
         rows(&mut f.h, width, threads, |i| {
+            if cancel.load(Ordering::Relaxed) {
+                return 0.;
+            }
             let gx = lo[0] + (i % width) as i64 * step;
             let gz = lo[1] + (i / width) as i64 * step;
             self.base(gx, gz) + parent.map_or(0.0, |p| p.sample(gx, gz, |j| p.a[j]))
@@ -242,7 +248,9 @@ impl Plan {
             check(cancel)?;
             if f.step > 1 {
                 if i % 4 == 0 {
-                    drainage = Some(drainage::route(f));
+                    // Drop the old graph before allocating the flood queue for its replacement.
+                    drop(drainage.take());
+                    drainage = Some(drainage::route_checked(f, cancel)?);
                 }
                 drainage::erode(
                     f,
@@ -257,6 +265,7 @@ impl Plan {
             }
             progress((i + 1) as f32 / k as f32);
         }
+        drop(drainage);
         check(cancel)?;
         if f.h
             .iter()
@@ -266,13 +275,21 @@ impl Plan {
         {
             return Err("erosion: non-finite field".into());
         }
-        for i in 0..f.h.len() {
-            let (x, z) = f.position(i);
-            f.a[i] = f.h[i] - self.base(x, z);
+        // The local window has no finer successor. Cached global fields need
+        // only heights and their spline deltas after the final iteration.
+        if f.step > 1 && k > 0 {
+            for i in 0..f.h.len() {
+                if i.is_multiple_of(65536) {
+                    check(cancel)?;
+                }
+                let (x, z) = f.position(i);
+                f.a[i] = f.h[i] - self.base(x, z);
+            }
+            if f.step == 4 {
+                f.smooth_delta();
+            }
         }
-        if f.step == 4 {
-            f.smooth_delta();
-        }
+        f.b = Vec::new();
         Ok(())
     }
     pub fn coarse(
@@ -293,7 +310,11 @@ impl Plan {
     ) -> Result<Draft, Error> {
         check(cancel)?;
         let (lo, hi) = self.bounds();
-        let mut field = self.initialize(lo, hi, 16, None, threads);
+        let [x, z] = self.grid.size.map(u128::from);
+        crate::budget::memory(
+            (x * 16 + 1) * (z * 16 + 1) * if self.iterations()[0] == 0 { 4 } else { 72 },
+        )?;
+        let mut field = self.initialize(lo, hi, 16, None, threads, cancel);
         self.run(
             &mut field,
             self.iterations()[0],
@@ -323,7 +344,8 @@ impl Plan {
     ) -> Result<Coarse, Error> {
         check(cancel)?;
         let (lo, hi) = self.bounds();
-        let mut field = self.initialize(lo, hi, 4, Some(&draft.field), threads);
+        self.settings.estimate(threads)?.check_memory()?;
+        let mut field = self.initialize(lo, hi, 4, Some(&draft.field), threads, cancel);
 
         self.run(
             &mut field,
@@ -380,6 +402,7 @@ impl Plan {
         }
         let origin = [lo[0] - 1, lo[1] - 1];
         let size = [(hi[0] - lo[0] + 3) as usize, (hi[1] - lo[1] + 3) as usize];
+        crate::budget::memory(size[0] as u128 * size[1] as u128 * 12)?;
         let mut result = Relief {
             origin,
             size,
@@ -398,7 +421,7 @@ impl Plan {
                     (end_x + HALO).min(bound_hi[0]),
                     (end_z + HALO).min(bound_hi[1]),
                 ];
-                let mut f = self.initialize(a, b, 1, Some(&coarse.field), threads);
+                let mut f = self.initialize(a, b, 1, Some(&coarse.field), threads, cancel);
                 self.run(&mut f, self.iterations()[2], threads, &mut |_| {}, cancel)?;
                 for gz in z - 1..=end_z + 1 {
                     for gx in x - 1..=end_x + 1 {
@@ -459,22 +482,29 @@ struct Field {
     b: Vec<f32>,
 }
 impl Field {
+    #[cfg(test)]
     fn new(lo: [i64; 2], hi: [i64; 2], step: i64) -> Self {
+        Self::allocate(lo, hi, step, true)
+    }
+
+    fn allocate(lo: [i64; 2], hi: [i64; 2], step: i64, enabled: bool) -> Self {
         let size = [
             ((hi[0] - lo[0]) / step + 1) as usize,
             ((hi[1] - lo[1]) / step + 1) as usize,
         ];
         let n = size[0] * size[1];
+        let local = if enabled && step == 1 { n } else { 0 };
+        let scratch = if enabled { n } else { 0 };
         Self {
             origin: lo,
             size,
             step,
             h: vec![0.0; n],
-            water: vec![0.0; n],
-            sediment: vec![0.0; n],
-            flow: std::array::from_fn(|_| vec![0.0; n]),
-            a: vec![0.0; n],
-            b: vec![0.0; n],
+            water: vec![0.0; local],
+            sediment: vec![0.0; local],
+            flow: std::array::from_fn(|_| vec![0.0; local]),
+            a: vec![0.0; scratch],
+            b: vec![0.0; scratch],
         }
     }
     fn position(&self, i: usize) -> (i64, i64) {
@@ -650,7 +680,7 @@ impl Field {
 }
 fn rows(out: &mut [f32], width: usize, threads: usize, f: impl Fn(usize) -> f32 + Sync) {
     let count = out.len() / width;
-    let stripe = count.div_ceil(threads.max(1).min(count)) * width;
+    let stripe = count.div_ceil(threads.clamp(1, 64).min(count)) * width;
     std::thread::scope(|scope| {
         for (part, chunk) in out.chunks_mut(stripe).enumerate() {
             let f = &f;

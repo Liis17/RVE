@@ -43,36 +43,48 @@ fn hash(mut x: u64) -> u64 {
     x.wrapping_mul(0x94d049bb133111eb) ^ (x >> 31)
 }
 pub(super) fn route(f: &Field) -> Drainage {
+    route_checked(f, &super::AtomicBool::new(false)).expect("uncancellable")
+}
+
+pub(super) fn route_checked(f: &Field, cancel: &super::AtomicBool) -> Result<Drainage, String> {
+    super::check(cancel)?;
     let n = f.h.len();
     let w = f.size[0];
     let mut d = Drainage {
         receiver: (0..n).collect(),
         order: Vec::with_capacity(n),
-        area: vec![1.0; n],
+        area: Vec::new(),
         filled: f.h.clone(),
     };
-    let mut seen = vec![false; n];
-    let mut rank = vec![0; n];
+    // MAX = unseen, n = queued, [0,n) = topological rank.
+    let mut rank = vec![usize::MAX; n];
     let mut heap = BinaryHeap::new();
-    for (i, seen) in seen.iter_mut().enumerate() {
+    for (i, rank) in rank.iter_mut().enumerate() {
         if i < w || i + w >= n || i % w == 0 || i % w + 1 == w {
-            *seen = true;
+            *rank = n;
             heap.push(Reverse((key(f.h[i]), key(f.h[i]), i)));
         }
     }
     while let Some(Reverse((_, _, i))) = heap.pop() {
+        if d.order.len().is_multiple_of(65536) {
+            super::check(cancel)?;
+        }
         rank[i] = d.order.len();
         d.order.push(i);
         neighbors(i, f.size, |j, _| {
-            if !seen[j] {
-                seen[j] = true;
+            if rank[j] == usize::MAX {
+                rank[j] = n;
                 d.receiver[j] = i;
                 d.filled[j] = f.h[j].max(d.filled[i]);
                 heap.push(Reverse((key(d.filled[j]), key(f.h[j]), j)));
             }
         });
     }
-    for &i in &d.order {
+    drop(heap);
+    for (index, &i) in d.order.iter().enumerate() {
+        if index.is_multiple_of(65536) {
+            super::check(cancel)?;
+        }
         if d.receiver[i] == i {
             continue;
         }
@@ -90,13 +102,15 @@ pub(super) fn route(f: &Field) -> Drainage {
             }
         });
     }
+    drop(rank);
+    d.area = vec![1.0; n];
     for &i in d.order.iter().rev() {
         let j = d.receiver[i];
         if i != j {
             d.area[j] += d.area[i];
         }
     }
-    d
+    Ok(d)
 }
 pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32, d: &Drainage) -> [f64; 2] {
     let distance = cell * f.step as f32;
@@ -126,6 +140,7 @@ pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32, d: &Drainage)
         removed[i] = (f.h[i] - cut).max(0.0);
         target[i] = cut;
     }
+    drop(target);
     // A normalized footprint widens incision with sqrt(catchment area).
     // Scatter is deliberately serial: accumulation order is independent of threads.
     let mut cuts: Vec<f32> = removed.iter().map(|v| v * 0.8).collect();
@@ -163,12 +178,13 @@ pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32, d: &Drainage)
             }
         }
     }
-    let mut sediment = cuts.clone();
+    drop(removed);
     let mut budget = [0.0_f64; 2];
     for (h, &cut) in f.h.iter_mut().zip(&cuts) {
         budget[0] += cut as f64;
         *h -= cut;
     }
+    let mut sediment = cuts;
     for &i in d.order.iter().rev() {
         let j = d.receiver[i];
         if i == j {

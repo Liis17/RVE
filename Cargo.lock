@@ -1514,12 +1514,13 @@ dependencies = [
 
 [[package]]
 name = "engine-terrain-gen"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "engine-files",
  "engine-terrain",
  "png",
  "serde",
+ "sysinfo",
  "toml",
  "zstd",
 ]

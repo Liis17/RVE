@@ -108,6 +108,8 @@ impl<'a> Areas<'a> {
             .chain(foliage.flat_map(|r| r.areas.iter().chain(&r.exclude_areas)))
             .collect();
         let falloff = layers.map(|r| r.area_falloff).fold(0.0, f64::max) / cell;
+        // A draft chunk spans many z rows and uses the full run list.
+        // Exact and partial jobs supply only their current bounded window.
         let mut areas = Self {
             offset: geo.offset,
             scale: geo.scale / cell,
@@ -155,7 +157,8 @@ impl<'a> Areas<'a> {
             if outside {
                 areas.runs.truncate(first);
             }
-            for (i, r) in areas.runs.iter().enumerate().skip(first) {
+            for (offset, r) in areas.runs[first..].iter().enumerate() {
+                let i = first + offset;
                 let from = ((r.min[1] - reach) / 256.0).floor() as i32;
                 let to = ((r.max[1] + reach) / 256.0).floor() as i32;
                 for (_, band) in areas.bands.range_mut(from.saturating_sub(1)..=to) {

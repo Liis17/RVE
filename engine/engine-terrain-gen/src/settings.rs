@@ -125,17 +125,42 @@ pub struct Grid {
 impl Grid {
     pub fn validate(&self) -> Result<(), Error> {
         for axis in 0..2 {
-            if !(1..=64).contains(&self.size[axis]) {
-                return Err("grid.size: expected 1..=64".into());
+            if self.size[axis] == 0 {
+                return Err("grid.size: each side must be positive".into());
             }
             if i64::from(self.origin[axis]) + i64::from(self.size[axis]) - 1 > i64::from(i32::MAX) {
                 return Err("grid.origin: coordinate overflow".into());
             }
         }
-        if self.size[0] * self.size[1] > 1024 {
-            return Err("grid.size: area exceeds 1024".into());
+        // Check in a wider type before using any axis, grid product or field stride as usize.
+        let [x, z] = self.size.map(u128::from);
+        if (64 * x + 1) * (64 * z + 1) * 16 > isize::MAX as u128 {
+            return Err("grid.size: drainage field exceeds addressable storage".into());
         }
         Ok(())
+    }
+
+    pub fn chunk_count(self) -> Result<usize, Error> {
+        self.validate()?;
+        Ok(self.size[0] as usize * self.size[1] as usize)
+    }
+
+    pub fn contains(self, coord: engine_terrain::ChunkCoord) -> bool {
+        [coord.x, coord.z].into_iter().enumerate().all(|(axis, v)| {
+            v >= self.origin[axis] && v.abs_diff(self.origin[axis]) < self.size[axis]
+        })
+    }
+
+    pub fn coordinates(self) -> Result<impl Iterator<Item = engine_terrain::ChunkCoord>, Error> {
+        self.validate()?;
+        Ok((0..self.size[1]).flat_map(move |z| {
+            (0..self.size[0]).map(move |x| {
+                engine_terrain::ChunkCoord::new(
+                    self.origin[0].wrapping_add_unsigned(x),
+                    self.origin[1].wrapping_add_unsigned(z),
+                )
+            })
+        }))
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,13 +534,37 @@ mod tests {
         );
     }
     #[test]
+    fn large_grid_roundtrip_uses_coordinate_and_storage_bounds() {
+        for size in [
+            [65, 1],
+            [64, 64],
+            [128, 128],
+            [1025, 1],
+            [1, 65],
+            [1072, 1072],
+        ] {
+            let settings = GeneratorSettings {
+                grid: Some(Grid {
+                    origin: [-32, -20],
+                    size,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                GeneratorSettings::from_toml(&settings.to_toml().unwrap()).unwrap(),
+                settings
+            );
+        }
+    }
+
+    #[test]
     fn invalid_settings() {
         for text in [
             "version=2",
             "unknown=1",
             "[base]\nkind='noise'\namplitude=nan",
             "[base]\nkind='noise'\namplitude=inf",
-            "[grid]\norigin=[0,0]\nsize=[64,64]",
+            "[grid]\norigin=[-2147483648,-2147483648]\nsize=[4294967295,4294967295]",
             "[grid]\norigin=[2147483647,0]\nsize=[2,1]",
             "[grid]\norigin=[0,0]\nsize=[0,1]",
         ] {
@@ -716,7 +765,7 @@ mod field_boundary_tests {
             "seed=-1",
             "seed=4294967296",
             "version=-1",
-            "[grid]\norigin=[0,0]\nsize=[65,1]",
+            "[grid]\norigin=[0,0]\nsize=[4294967296,1]",
             "[grid]\norigin=[-2147483649,0]\nsize=[1,1]",
         ] {
             assert!(GeneratorSettings::from_toml(text).is_err(), "{text}");

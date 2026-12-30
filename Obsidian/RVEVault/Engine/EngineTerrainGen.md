@@ -2,15 +2,15 @@
 
 Parent: [[Index]]
 
-`engine/engine-terrain-gen` 0.2.1 — CPU-вычисления без сцены, GPU и окна. Потребители — rve-editor и [[Engine/EngineGeoImport]]; эрозия, применение правил и сборка Terrain реализованы.
-Зависимости: engine-terrain, engine-files, serde, toml, png, zstd. Версия доступна как `VERSION`.
+`engine/engine-terrain-gen` 0.3.0 — CPU-вычисления без сцены, GPU и окна. Потребители — rve-editor и [[Engine/EngineGeoImport]]; эрозия, применение правил и сборка Terrain реализованы.
+Зависимости: engine-terrain, engine-files, serde, toml, png, zstd, sysinfo. Версия доступна как `VERSION`.
 
 ## Контракты
 
 `GeneratorSettings::from_toml` / `to_toml` читают и пишут настройки версии 1, запрещают неизвестные поля, проверяют диапазоны и конечность чисел. Значения по умолчанию опускаются. `validate_rules` отдельно проверяет id в `TerrainDesc`.
 Отсутствующая grid остаётся None: выбор охватывающего прямоугольника выполняет вызывающая сторона.
 Правила по умолчанию охватывают высоты от -1000000 до 1000000 м и уклоны 0..90°, falloff и noise равны 0, strength и coverage — 1, density — 1, patch_size — 1 м.
-Пределы grid — сторона 1..64, площадь до 1024; включительная крайняя координата должна помещаться в i32.
+Каждая сторона grid положительна, включительная крайняя координата помещается в i32. Размеры полей, очередь обхода, рабочее окно 8×8 с рамкой и байты версии рассчитываются до выделения в расширенной арифметике (`GeneratorSettings::estimate` в `engine/engine-terrain-gen/src/budget.rs`). Для крупных выделений проверяется доступная память. Слишком большой расчёт завершается ошибкой без изменения шага или границ. Лимиты исходной карты высот и участка местности независимы.
 
 `Noise::new` проверяет настройки и cell_size 0.25..4 м. `height(x,z)` принимает глобальные индексы вершин i64 и возвращает высоту в метрах f64. Можно выбирать вершины с шагом 16, 4 и 1. Градиентный шум использует целочисленный хеш, арифметику f64 и sqrt, без трансцендентных функций и mul_add.
 
@@ -93,7 +93,11 @@ Cubic B-spline level transitions add the previous height delta to the new base. 
 
 ## Rules and assembly
 
-`Plan::generate(threads, progress, cancel)` returns a validated Terrain declaring the prepared grid. `Progress` reports draft, coarse and chunks with a monotonic fraction. `generate_with_chunks(ready, coarse: Option<&Coarse>, threads, progress, cancel)` consumes exact preview chunks from the same plan paired with their counts from `Tile::steep` and returns `Generated` with the terrain and the total count: cached windows skip fine generation, cached chunks skip assembly inside partially cached windows. A supplied Coarse skips draft/coarse computation; a complete set of ready chunks skips all height stages. Grid membership uses a tree set. Callers invalidate ready chunks when any inputs change; Coarse is invalidated when height inputs change, while rule and road changes may reuse it. Generation keeps one eight-by-eight fine window with its exact and quantized heights at a time, not a second full-resolution height grid.
+`Plan::generate_streamed` выводит чанки по одному из окна 8×8, сохраняет порядок Z/X окон и чанков и учитывает готовые куски Exact. Общие поля шагов 16 и 4, сток и профиль дорог рассчитываются на весь прямоугольник. Глобальные поля не выделяют воду, осадок и четыре массива локальных потоков. Старый граф освобождается до построения следующего. Сохранённое поле содержит высоты и, при эрозии, дельту для следующего уровня.
+
+`apply_streamed` обрабатывает только фактическое покрытие из `TerrainCoverage`. Партия до восьми чанков читает существующих соседей, включая диагонали. Разреженная карта не требует выделения поля по границам. Обе операции проверяют выходные швы через `TerrainSeams`. Результаты приёмника предварительные до успешного завершения, отмена и ошибка приёмника прерывают работу.
+
+`Plan::generate(threads, progress, cancel)` returns a validated Terrain declaring the prepared grid. `Progress` reports draft, coarse and chunks with a monotonic fraction. `generate_with_chunks(ready, coarse: Option<&Coarse>, threads, progress, cancel)` consumes exact preview chunks from the same plan paired with their counts from `Tile::steep` and returns `Generated` with the terrain and the total count: cached windows skip fine generation, cached chunks skip assembly inside partially cached windows. A supplied Coarse skips draft/coarse computation; a complete set of ready chunks skips all height stages. Grid membership uses signed coordinate bounds. Callers invalidate ready chunks when any inputs change; Coarse is invalidated when height inputs change, while rule and road changes may reuse it. Generation keeps one eight-by-eight fine window with its exact and quantized heights at a time, not a second full-resolution height grid.
 
 `Plan::chunks(coarse, rect, threads, progress, cancel)` produces an exact full-resolution preview with layers and foliage. Assembly uses scoped threads in deterministic coordinate order. `draft_chunks` and `draft_chunks_rect` return step-sixteen chunks in a local reduced coordinate grid starting at zero; position them at the source rectangle origin with sixteen times the source cell spacing. Padding continues the actual terrain edge; foliage is empty. Reduced cell spacing exceeds the regular manifest limit, so these previews return chunk vectors rather than Terrain.
 
