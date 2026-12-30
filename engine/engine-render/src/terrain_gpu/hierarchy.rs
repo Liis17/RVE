@@ -338,7 +338,11 @@ fn initial_publication<T>(
 impl Publication {
     // Called at the last possible point, including the common frame flush
     // which can submit a previously failed transfer after the user undid it.
-    fn accept(&self, slots: &mut TerrainSlotPool<Key>, full: &mut TerrainSlotPool) -> bool {
+    fn install_slots(
+        &mut self,
+        slots: &mut TerrainSlotPool<Key>,
+        full: &mut TerrainSlotPool,
+    ) -> bool {
         if self
             .replacement
             .as_ref()
@@ -348,6 +352,8 @@ impl Publication {
             full.discard_submission(&self.full_slots, self.serial);
             return false;
         }
+        std::mem::swap(slots, &mut self.slots);
+        std::mem::swap(full, &mut self.full_slots);
         true
     }
     fn confirm(pending: &mut Option<Self>, serial: u64) -> Option<Self> {
@@ -372,11 +378,11 @@ impl TerrainResource {
             h.history = std::mem::take(&mut h.prepared);
         }
     }
-    fn install(&mut self, p: Publication) {
+    fn install(&mut self, mut p: Publication) {
         let h = self.hierarchy.as_mut().unwrap();
         h.usage.pending = 0;
         h.usage.full_pending = 0;
-        if !p.accept(&mut h.slots, &mut self.slots) {
+        if !p.install_slots(&mut h.slots, &mut self.slots) {
             return;
         }
         if let Some(version) = p.replacement
@@ -388,11 +394,9 @@ impl TerrainResource {
         }
         h.signatures = p.signatures;
         self.chunks
-            .retain(|&c, _| p.full_slots.active_slot(c).is_some());
+            .retain(|&c, _| self.slots.active_slot(c).is_some());
         self.chunks.extend(p.new_full);
-        self.slots = p.full_slots;
         h.pages = p.pages;
-        h.slots = p.slots;
         h.usage.refused = p.refused;
         h.usage.dropped_roots = p.dropped_roots;
     }

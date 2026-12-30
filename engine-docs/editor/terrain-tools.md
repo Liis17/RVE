@@ -156,7 +156,7 @@ Each stroke is limited to 64 intersected chunks. A dab's grid is limited to 4,09
 
 A chunk whose height span would exceed 65,535 Height Step quanta, or whose eight-slot layer palette is full, is skipped together with its shared vertices. A warning appears in Terrain Tools and the log; other eligible chunks can still change. Reduce the height range or free a palette slot before retrying. Invalid numbers, unknown layer/type IDs and budget violations reject the operation. Play disables editing and uses unsaved terrain edits when started.
 
-An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. Small terrains publish up to 16 chunks per update with at least 33 ms between updates during an active stroke. Releasing the stroke removes that delay. Large terrains update a complete set of visible pages together when ready. If preparation fails, the last successful view stays visible. Repair the source and select **Retry**.
+An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. Small terrains publish up to 16 chunks per update with at least 33 ms between updates during an active stroke. Releasing the stroke removes that delay. Large terrains update a complete set of visible pages together when ready. A material change keeps the previous view until the replacement covers the distant areas still in view. If preparation fails, the last successful view stays visible. Repair the source and select **Retry**.
 
 ## See also
 

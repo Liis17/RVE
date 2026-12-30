@@ -162,11 +162,17 @@ struct Builder {
     tree: Option<Tree>,
     tiles: BTreeMap<Key, Arc<FarTile>>,
     recent: VecDeque<Key>,
-    last: Vec<TerrainDemand>,
-    /// Set only after the renderer acknowledges the complete submission.
-    installed: bool,
 }
+
+/// A completed worker packet is only a proposal. Keep the actual visible
+/// window alive independently of worker cancellation and format changes.
+struct Displayed {
+    version: Arc<()>,
+    pages: BTreeSet<TerrainDemand>,
+}
+
 struct Input {
+    displayed: Option<Arc<Displayed>>,
     data: Arc<Pages>,
     means: Vec<[f32; 3]>,
     format: Arc<TerrainChunkFormat>,
@@ -252,6 +258,19 @@ struct Packet {
     more: bool,
 }
 
+impl Packet {
+    fn confirmed(&self, actual: Vec<TerrainDemand>) -> Result<Arc<Displayed>, RenderError> {
+        let pages = BTreeSet::from_iter(actual.iter().copied());
+        if actual.len() != self.desired.len() || pages != self.desired.iter().copied().collect() {
+            return Err(invalid("terrain snapshot submission was not installed"));
+        }
+        Ok(Arc::new(Displayed {
+            version: self.version.clone(),
+            pages,
+        }))
+    }
+}
+
 impl Builder {
     fn build(&mut self, input: &Input) -> Result<Packet, String> {
         input.check()?;
@@ -269,20 +288,20 @@ impl Builder {
             None
         };
         let version = self.tree.as_ref().unwrap().hierarchy.revision().clone();
-        let loaded = self
-            .last
-            .iter()
+        let displayed = input.displayed.as_deref();
+        let loaded = displayed
+            .into_iter()
+            .flat_map(|d| &d.pages)
             .filter_map(|&(k, v)| v.then_some(base(k)))
             .collect();
         let mut desired = input.desired(&loaded);
-        // Camera quantisation can change the ordering without changing a
-        // single page. Reuse is safe only for a confirmed, identical version.
-        if self.installed
-            && !new_revision
-            && desired.len() == self.last.len()
-            && desired.iter().copied().collect::<BTreeSet<_>>()
-                == self.last.iter().copied().collect()
-        {
+        // An identical proposal may still need uploading after a failed
+        // submission. Only a matching acknowledgement permits skipping it.
+        if displayed.is_some_and(|d| {
+            Arc::ptr_eq(&d.version, &version)
+                && d.pages.len() == desired.len()
+                && d.pages == desired.iter().copied().collect()
+        }) {
             return Ok(Packet {
                 version,
                 desired,
@@ -291,7 +310,6 @@ impl Builder {
                 more: false,
             });
         }
-        self.installed = false;
         let all = desired.len();
         // Start with the full-detail chains. Extend far coverage two cold roots
         // at a time. Never publish an orphan or a partially prepared root.
@@ -302,17 +320,10 @@ impl Builder {
         // Replacing a snapshot must not briefly drop visible distant roots.
         // Preserve the intersection even for affected roots. Their complete
         // recomputation joins the same atomic packet as the near pages.
-        if previous.is_some() {
-            let shown: BTreeSet<_> = self
-                .last
-                .iter()
-                .filter_map(|&(k, _)| (k.level == 4).then_some(k))
-                .collect();
-            roots.extend(
-                desired
-                    .iter()
-                    .filter_map(|&(k, _)| shown.contains(&k).then_some(k)),
-            );
+        if let Some(shown) = displayed {
+            roots.extend(desired.iter().filter_map(|&(k, full)| {
+                (k.level == 4 && shown.pages.contains(&(k, full))).then_some(k)
+            }));
         }
         let mut extra = if roots.is_empty() { 2 } else { 0 };
         for &(k, _) in &desired {
@@ -387,7 +398,6 @@ impl Builder {
                 .ok_or("terrain window exceeds worker budget")?;
             updates.push(page.for_snapshot());
         }
-        self.last = desired.clone();
         Ok(Packet {
             version,
             desired,
@@ -539,6 +549,7 @@ struct Resource {
 }
 #[derive(Default)]
 struct State {
+    displayed: Option<Arc<Displayed>>,
     resource: Option<Resource>,
     // A candidate owns its allocation until visible takes ownership.
     candidate: bool,
@@ -642,7 +653,7 @@ impl State {
         let resource = self.resource.as_ref().unwrap();
         let id = resource.id;
         if packet.unchanged {
-            debug_assert!(!self.candidate && self.builder.installed);
+            debug_assert!(!self.candidate && self.displayed.is_some());
             self.pending = false;
             self.retries = 0;
             return Ok(());
@@ -666,12 +677,7 @@ impl State {
                     self.cancel();
                     return Ok(());
                 }
-                if actual.len() != packet.desired.len()
-                    || actual.into_iter().collect::<BTreeSet<_>>()
-                        != packet.desired.iter().copied().collect()
-                {
-                    return Err(invalid("terrain snapshot submission was not installed"));
-                }
+                let displayed = packet.confirmed(actual)?;
                 let gpu = GpuTerrain {
                     id,
                     placements: Some(resource.limits.placements),
@@ -687,6 +693,7 @@ impl State {
                     pending: BTreeSet::new(),
                 };
                 let previous = resources.insert(key, gpu);
+                self.displayed = Some(displayed);
                 self.candidate = false;
                 if let Some(old) = previous
                     && old.id != id
@@ -699,12 +706,14 @@ impl State {
                         complete: true,
                     })
                 })?;
-                self.builder.installed = true;
                 self.pending = packet.more;
                 self.retries = 0;
                 return Ok(());
             }
         }
+        self.defer(packet)
+    }
+    fn defer(&mut self, packet: Packet) -> Result<(), RenderError> {
         // Transient fence pressure is retried by the next frame, without
         // waiting here. A persistently failing submission needs explicit Retry.
         self.retries += 1;
@@ -878,6 +887,7 @@ impl Streams {
                 state.guard = entry.begin_upload();
                 state.request = Some(request.clone());
                 let input = Input {
+                    displayed: state.displayed.clone(),
                     data: entry.pages().unwrap().clone(),
                     means: r.means.clone(),
                     format: r.format.clone(),
@@ -960,6 +970,7 @@ mod tests {
             terrain_render_desc(data.desc(), &maps, limits.capacity(), &mut descs).unwrap();
         let format = Arc::new(TerrainChunkFormat::for_hierarchy(&render));
         Input {
+            displayed: None,
             data,
             means: engine_scene_render::terrain_material_means(&maps).unwrap(),
             format,
@@ -975,6 +986,37 @@ mod tests {
     }
 
     #[test]
+    fn terrain_view_retry_restarts_after_stalled_publication_without_forgetting_the_visible_cut() {
+        let mut state = State::default();
+        let root = (key(ChunkCoord::new(0, 0), 4), false);
+        let mut packet = Packet {
+            version: Arc::new(()),
+            desired: vec![root],
+            updates: None,
+            unchanged: false,
+            more: false,
+        };
+        state.displayed = Some(packet.confirmed(vec![root]).unwrap());
+        packet.version = Arc::new(());
+        for _ in 0..120 {
+            state.defer(packet).unwrap();
+            assert!(state.pending);
+            packet = state.result.take().unwrap().unwrap();
+        }
+        assert!(
+            state
+                .defer(packet)
+                .unwrap_err()
+                .to_string()
+                .contains("Retry")
+        );
+        state.cancel();
+        assert!(!state.pending && state.result.is_none() && !state.guard.current());
+        assert_eq!(state.retries, 0);
+        assert!(state.displayed.unwrap().pages.contains(&root));
+    }
+
+    #[test]
     fn terrain_view_skips_packing_only_after_a_confirmed_matching_publication() {
         let files = Files::new(grid(9, 17));
         let mut scene = files.open();
@@ -984,7 +1026,8 @@ mod tests {
         assert!(!initial.more && !initial.unchanged);
         // An identical retry following a failed submission must still pack.
         assert!(builder.build(&i).unwrap().updates.is_some());
-        builder.installed = true;
+        assert!(initial.confirmed(Vec::new()).is_err());
+        i.displayed = Some(initial.confirmed(initial.desired.clone()).unwrap());
         i.request.cameras[0] = [24., 24.];
         assert!(builder.build(&i).unwrap().unchanged);
         scene
@@ -992,6 +1035,68 @@ mod tests {
             .unwrap();
         i = input(&mut scene, &[[24., 24.]]);
         assert!(!builder.build(&i).unwrap().unchanged);
+    }
+
+    fn confirmed_roots(packet: &Packet) -> BTreeSet<Key> {
+        packet
+            .desired
+            .iter()
+            .filter_map(|&(k, _)| (k.level == 4).then_some(k))
+            .collect()
+    }
+    #[test]
+    fn terrain_view_recreated_material_keeps_the_last_visible_roots() {
+        let files = Files::new(grid(9, 17));
+        let mut scene = files.open();
+        let mut i = input(&mut scene, &[[8., 8.]]);
+        i.request.far = 80. * 256.;
+        let mut builder = Builder::default();
+        let first = builder.build(&i).unwrap();
+        i.displayed = Some(first.confirmed(first.desired.clone()).unwrap());
+        let shown = builder.build(&i).unwrap();
+        let displayed = Some(shown.confirmed(shown.desired.clone()).unwrap());
+        assert!(confirmed_roots(&shown).len() > confirmed_roots(&first).len());
+        // A new material has its own format and starts with empty CPU tiles.
+        let mut replacement = input(&mut scene, &[[8., 8.]]);
+        replacement.displayed = displayed;
+        replacement.request.far = i.request.far;
+        replacement.means[0][0] = 0.5;
+        let rebuilt = Builder::default().build(&replacement).unwrap();
+        assert!(!Arc::ptr_eq(&shown.version, &rebuilt.version));
+        assert!(confirmed_roots(&shown).is_subset(&confirmed_roots(&rebuilt)));
+    }
+
+    #[test]
+    fn terrain_view_cancelled_packet_cannot_replace_the_last_visible_roots() {
+        let files = Files::new(grid(9, 17));
+        let mut scene = files.open();
+        let mut i = input(&mut scene, &[[8., 8.]]);
+        i.request.far = 80. * 256.;
+        let mut state = State::default();
+        let first = state.builder.build(&i).unwrap();
+        i.displayed = Some(first.confirmed(first.desired.clone()).unwrap());
+        let shown = state.builder.build(&i).unwrap();
+        state.displayed = Some(shown.confirmed(shown.desired.clone()).unwrap());
+        i.displayed = state.displayed.clone();
+        assert!(confirmed_roots(&shown).len() > confirmed_roots(&first).len());
+        // The CPU finishes a disjoint cut. Undo invalidates its token before
+        // acknowledgement. The next revision still owes the displayed roots.
+        i.request.cameras = vec![[68. * 256. + 8., 68. * 256. + 8.]];
+        i.request.far = 256.;
+        let late = state.builder.build(&i).unwrap();
+        assert!(confirmed_roots(&late).is_disjoint(&confirmed_roots(&shown)));
+        state.guard = i.guard.clone();
+        state.cancel();
+        assert!(!i.guard.current());
+        scene
+            .apply_terrain_brush_path(0, brush(Tool::Raise), [[8., 8.]])
+            .unwrap();
+        assert!(scene.undo());
+        let mut next = input(&mut scene, &[[8., 8.]]);
+        next.displayed = state.displayed.clone();
+        next.request.far = 80. * 256.;
+        let updated = state.builder.build(&next).unwrap();
+        assert!(confirmed_roots(&shown).is_subset(&confirmed_roots(&updated)));
     }
 
     #[test]
@@ -1004,9 +1109,9 @@ mod tests {
         // Include an already visible second batch, beyond the near chain.
         let first = builder.build(&i).unwrap();
         assert!(first.more);
-        builder.installed = true;
+        i.displayed = Some(first.confirmed(first.desired.clone()).unwrap());
         let shown = builder.build(&i).unwrap();
-        builder.installed = true;
+        i.displayed = Some(shown.confirmed(shown.desired.clone()).unwrap());
         let distant = shown
             .desired
             .iter()
@@ -1028,6 +1133,7 @@ mod tests {
             .apply_terrain_brush_path(0, brush(Tool::Raise), [[8., 8.]])
             .unwrap();
         let mut next = input(&mut scene, &[[8., 8.]]);
+        next.displayed = i.displayed.clone();
         next.request.far = i.request.far;
         let updated = builder.build(&next).unwrap();
         assert!(!Arc::ptr_eq(&updated.version, &shown.version));
@@ -1223,6 +1329,7 @@ mod tests {
                 ];
                 for batch in 0..=i.limits.pages() {
                     let packet = builder.build(&i).unwrap();
+                    i.displayed = Some(packet.confirmed(packet.desired.clone()).unwrap());
                     let current = [
                         packet.desired.len(),
                         packet.desired.iter().filter(|(_, f)| *f).count(),
