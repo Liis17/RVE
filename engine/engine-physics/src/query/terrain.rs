@@ -91,6 +91,17 @@ impl QuerySnapshot {
         changes: impl IntoIterator<Item = &'a BodyChange>,
         commands: &[PhysicsCommand],
     ) -> Result<Vec<TerrainMotion>, GeometryError> {
+        self.terrain_demand_after_with_controllers(changes, commands, &[])
+    }
+
+    /// Include the controller's ground probe and step clearance at the
+    /// final pose, even on ticks with no explicit move request.
+    pub fn terrain_demand_after_with_controllers<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a BodyChange>,
+        commands: &[PhysicsCommand],
+        bindings: &[crate::PhysicsSceneBinding],
+    ) -> Result<Vec<TerrainMotion>, GeometryError> {
         let mut targets = BTreeMap::<BodyHandle, Option<Target>>::new();
         for change in changes {
             match change {
@@ -115,6 +126,29 @@ impl QuerySnapshot {
             }
         }
         let mut moving = Vec::with_capacity(self.dynamic_slots.len());
+        for binding in bindings {
+            let Some(controller) = binding.character_controller else {
+                continue;
+            };
+            let target = targets.entry(binding.body).or_insert_with(|| {
+                self.body_index
+                    .get(&binding.body)
+                    .map(|&i| Target::existing(&self.colliders[i]))
+            });
+            if let Some(t) = target.as_ref().filter(|t| t.enabled) {
+                let bounds = controller
+                    .terrain_reach(t.pose.position, Vec3::ZERO)
+                    .map_err(|_| GeometryError::NonFiniteInput)?;
+                moving.push(TerrainMotion {
+                    bounds,
+                    velocity: t.velocity,
+                    mask: collision_mask(&self.collision_matrix, t.layer),
+                    dynamic: false,
+                    held: false,
+                });
+                *target = None;
+            }
+        }
         for &index in &self.dynamic_slots {
             let c = &self.colliders[index];
             if c.enabled && !targets.contains_key(&c.body) {

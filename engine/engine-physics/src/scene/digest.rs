@@ -103,7 +103,9 @@ pub(super) fn compute(
         let mut last = None;
         let mut left = count;
         ids.clear();
-        ids.reserve((block * 2).min(count as usize));
+        // Geometric Vec growth between differently sized hash groups
+        // could otherwise exceed two blocks even if len stays below the cap.
+        ids.reserve_exact((block * 2).min(count as usize));
         while left != 0 {
             ids.clear();
             // Keep the next block in one scan. The ordinal disambiguates
@@ -126,7 +128,7 @@ pub(super) fn compute(
                 ids.truncate(block);
             }
             check()?;
-            ids.sort_unstable_by_key(|&i| key(i));
+            sort_block(&mut ids, &key, &check)?;
             for (i, &id) in ids.iter().enumerate() {
                 if i % 4096 == 0 {
                     check()?;
@@ -142,4 +144,22 @@ pub(super) fn compute(
         }
     }
     Ok(Some(*hasher.finalize().as_bytes()))
+}
+
+// Partition large blocks before sorting their halves. This gives quit
+// checkpoints between partitions without allocating a second sort buffer.
+fn sort_block(
+    ids: &mut [u64],
+    key: &impl Fn(u64) -> (Record, u64),
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    check()?;
+    if ids.len() <= 32768 {
+        ids.sort_unstable_by_key(|&id| key(id));
+    } else {
+        let (left, _, right) = ids.select_nth_unstable_by_key(ids.len() / 2, |&id| key(id));
+        sort_block(left, key, check)?;
+        sort_block(right, key, check)?;
+    }
+    Ok(())
 }

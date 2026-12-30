@@ -2875,6 +2875,38 @@ mod tests {
     }
 
     #[test]
+    fn terrain_controller_clearance_tracks_the_command_target_and_activation() {
+        let (scene, sync, driver) = controller_scene();
+        let binding = sync.bindings()[0];
+        let snapshot = driver.world().query_snapshot().unwrap();
+        let start = desc(&scene, &[])
+            .terrain_demand_for_layer(None)
+            .next()
+            .unwrap();
+        let ask = |commands: &[PhysicsCommand]| {
+            snapshot
+                .terrain_demand_after_with_controllers([], commands, sync.bindings())
+                .unwrap()
+        };
+        let still = ask(&[]);
+        assert_eq!(still.len(), 1);
+        assert_eq!(still[0].bounds, start.bounds);
+        let pose = crate::ExactPose::new(Vec3::new(512., 1., 0.), Quat::IDENTITY).unwrap();
+        let mut commands = vec![PhysicsCommand::KinematicTarget {
+            body: binding.body,
+            pose,
+        }];
+        let moved = ask(&commands);
+        assert_eq!(moved[0].bounds.min.y, start.bounds.min.y);
+        assert!(moved[0].bounds.min.x > 511.);
+        commands.push(PhysicsCommand::SetColliderEnabled {
+            body: binding.body,
+            enabled: false,
+        });
+        assert!(ask(&commands).is_empty());
+    }
+
+    #[test]
     fn pitched_character_object_keeps_an_upright_solver_capsule() {
         // Контроллер двигает вертикальную капсулу; solver-коллайдер, с которым сталкиваются
         // dynamic-тела и другие персонажи, не должен наклоняться вместе со взглядом объекта.

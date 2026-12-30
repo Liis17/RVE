@@ -85,10 +85,20 @@ impl TerrainIndex {
         &self,
         origin: crate::ExactPosition,
         bounds: WorldBounds,
+        visit: impl FnMut(ChunkCoord, WorldBounds) -> bool,
+    ) -> bool {
+        self.traverse(origin, bounds, visit, || {})
+    }
+    fn traverse(
+        &self,
+        origin: crate::ExactPosition,
+        bounds: WorldBounds,
         mut visit: impl FnMut(ChunkCoord, WorldBounds) -> bool,
+        mut on_node: impl FnMut(),
     ) -> bool {
         let mut i = 0;
         while let Some(node) = self.nodes.get(i) {
+            on_node();
             if !node.bounds.translated(origin).overlaps(bounds) {
                 i = node.skip;
                 continue;
@@ -239,7 +249,14 @@ mod tests {
         assert_eq!(hits, [8000]);
         search.min.y = 44.;
         search.max.y = 45.;
-        assert!(!index.visit(origin, search, |_, _| panic!("above coverage")));
+        let mut visited = 0;
+        assert!(!index.traverse(
+            origin,
+            search,
+            |_, _| panic!("above coverage"),
+            || visited += 1
+        ));
+        assert_eq!(visited, 1);
         let seam = origin.to_meters() + glam::DVec3::X * 256.;
         hits.clear();
         index.visit(
