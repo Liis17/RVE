@@ -1409,7 +1409,7 @@ pub struct TerrainChunkShape {
 impl TerrainChunkShape {
     pub fn from_chunk(chunk: &TerrainChunk, desc: &TerrainDesc) -> Result<Self, PhysicsSceneError> {
         let coord = chunk.coord();
-        let [x, z] = chunk_origin(coord, desc.cell_size);
+        let [x, z] = chunk_corner(coord, desc.cell_size, 0);
         Ok(Self {
             coord,
             offset: DVec3::new(x, f64::from(chunk.base()) * desc.height_step, z),
@@ -1422,8 +1422,10 @@ impl TerrainChunkShape {
     }
 }
 
-fn chunk_origin(coord: ChunkCoord, cell_size: f64) -> [f64; 2] {
-    [coord.x, coord.z].map(|axis| f64::from(axis) * (CHUNK_CELLS as f64) * cell_size)
+fn chunk_corner(coord: ChunkCoord, cell_size: f64, offset: u8) -> [f64; 2] {
+    // The far edge of i32::MAX is a valid boundary, not another ChunkCoord.
+    [coord.x, coord.z]
+        .map(|axis| (f64::from(axis) + f64::from(offset)) * CHUNK_CELLS as f64 * cell_size)
 }
 
 #[derive(Clone, Debug)]
@@ -1509,8 +1511,8 @@ impl ShapeCache {
             .chunks
             .iter()
             .map(|&c| {
-                let [x, z] = chunk_origin(c, desc.cell_size);
-                let [u, v] = chunk_origin(ChunkCoord::new(c.x + 1, c.z + 1), desc.cell_size);
+                let [x, z] = chunk_corner(c, desc.cell_size, 0);
+                let [u, v] = chunk_corner(c, desc.cell_size, 1);
                 (
                     c,
                     WorldBounds {
@@ -1534,9 +1536,8 @@ impl ShapeCache {
             .chunks()
             .iter()
             .map(|chunk| {
-                let [x, z] = chunk_origin(chunk.coord(), far.cell_size());
-                let next = ChunkCoord::new(chunk.coord().x + 1, chunk.coord().z + 1);
-                let [next_x, next_z] = chunk_origin(next, far.cell_size());
+                let [x, z] = chunk_corner(chunk.coord(), far.cell_size(), 0);
+                let [next_x, next_z] = chunk_corner(chunk.coord(), far.cell_size(), 1);
                 let [low, high] = chunk.height_range_q();
                 let height = |value: i32| f64::from(value) * far.height_step();
                 let region = WorldBounds {
@@ -3378,6 +3379,34 @@ mod tests {
         match changes.last() {
             Some(BodyChange::PendingRegions(regions)) => regions.clone(),
             _ => panic!("pending regions must be the last change"),
+        }
+    }
+
+    #[test]
+    fn streamed_terrain_boundaries_include_the_last_cell_at_i32_extremes() {
+        let mut desc = terrain_fixture(0).desc().clone();
+        desc.cell_size = 0.75;
+        desc.chunks = vec![
+            ChunkCoord::new(i32::MAX, i32::MIN),
+            ChunkCoord::new(i32::MIN, i32::MAX),
+        ];
+        let mut cache = ShapeCache::default();
+        cache.insert_regional_terrain(GROUND, &desc);
+        let terrain = Terrain::new(desc).unwrap();
+        for cache in [cache, streamed_cache(&terrain)] {
+            let super::CachedTerrain::Streamed(regions) = &cache.terrains[GROUND] else {
+                panic!("expected streamed bounds")
+            };
+            assert_eq!(regions.len(), 2);
+            for (coord, bounds) in regions.iter() {
+                for (axis, min, max) in [
+                    (coord.x, bounds.min.x, bounds.max.x),
+                    (coord.z, bounds.min.z, bounds.max.z),
+                ] {
+                    assert_eq!(min, f64::from(axis) * 192.);
+                    assert_eq!(max, (f64::from(axis) + 1.) * 192.);
+                }
+            }
         }
     }
 

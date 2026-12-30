@@ -674,7 +674,10 @@ fn far_hierarchy_preserves_sparse_nested_nodes_and_signed_limits() {
         assert_eq!((tile.key().x, tile.key().z), (region.x, region.z));
     }
     for x in [i32::MIN, -32768, 32768, i32::MAX] {
-        assert!(FarTileKey::of(c(x, 0), 4).is_err());
+        let error = FarTileKey::of(c(x, 0), 4).unwrap_err().to_string();
+        assert!(error.contains("GPU") && error.contains("32767"), "{error}");
+        let coverage = TerrainCoverage::owned(desc(&[c(x, x)])).unwrap();
+        assert!(FarHierarchy::begin_snapshot(&coverage, &[[0.; 3]; 2]).is_err());
     }
 }
 

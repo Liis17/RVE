@@ -220,7 +220,7 @@ impl Input {
         Ok(cost)
     }
     pub fn requirements(&self, kind: Kind) -> Result<(u64, u64), String> {
-        let estimate = self.estimate(Some(kind), worker_count(), false)?;
+        let estimate = self.estimate_with_sources(Some(kind), worker_count(), false)?;
         let input = if self.pages.is_some() {
             (self.manifest().chunks.len() as u64).saturating_mul(819200)
         } else {
@@ -234,6 +234,44 @@ impl Input {
             .saturating_add(cost.version_bytes.saturating_mul(2))
             .saturating_add((cost.chunks as u64).saturating_mul(65536))
     }
+    fn estimate_with_sources(
+        &self,
+        kind: Option<Kind>,
+        threads: usize,
+        retained: bool,
+    ) -> Result<engine_terrain_gen::GenerationEstimate, String> {
+        let mut cost = self.estimate(kind, threads, retained)?;
+        let partial = kind.is_some_and(|k| k != Kind::Generate);
+        if let Some(g) = &self.settings.geo {
+            let path = self.root.join(g.path.as_str().trim_start_matches('/'));
+            if let Ok(meta) = std::fs::metadata(path) {
+                cost.working_bytes = cost
+                    .working_bytes
+                    .saturating_add(meta.len().saturating_mul(2));
+            }
+        }
+        if !partial && let BaseSettings::Heightmap(h) = &self.settings.base {
+            let path = self.root.join(h.path.as_str().trim_start_matches('/'));
+            let error = |e: std::io::Error| format!("heightmap {}: {e}", h.path);
+            let file = std::fs::File::open(&path).map_err(error)?;
+            let len = file.metadata().map_err(error)?.len();
+            let decoded = if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+            {
+                Heightmap::png_working_bytes(std::io::BufReader::new(file))
+                    .map_err(|e| format!("heightmap {}: {e}", h.path))?
+            } else {
+                len
+            };
+            cost.working_bytes = cost
+                .working_bytes
+                .checked_add(len)
+                .and_then(|n| n.checked_add(decoded))
+                .ok_or("heightmap: input memory estimate overflow")?;
+        }
+        Ok(cost)
+    }
     fn preflight(
         &self,
         kind: Option<Kind>,
@@ -241,27 +279,7 @@ impl Input {
         retained: bool,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        let mut cost = self.estimate(kind, threads, retained)?;
-        let partial = kind.is_some_and(|k| k != Kind::Generate);
-        for path in self
-            .settings
-            .geo
-            .as_ref()
-            .map(|g| &g.path)
-            .into_iter()
-            .chain(match &self.settings.base {
-                BaseSettings::Heightmap(h) if !partial => Some(&h.path),
-                _ => None,
-            })
-        {
-            if let Ok(meta) =
-                std::fs::metadata(self.root.join(path.as_str().trim_start_matches('/')))
-            {
-                cost.working_bytes = cost
-                    .working_bytes
-                    .saturating_add(meta.len().saturating_mul(2));
-            }
-        }
+        let cost = self.estimate_with_sources(kind, threads, retained)?;
         cost.check_memory()?;
         if kind.is_some() && (self.pages.is_some() || cost.chunks > pages::EAGER) {
             let previous = match &self.pages {
@@ -454,6 +472,7 @@ struct Pending {
 pub struct TerrainGenerateManager {
     window: Option<u64>,
     pub confirmation: Option<Kind>,
+    pub confirmation_cost: Option<Result<(u64, u64), String>>,
     pub modal_slot: Option<u64>,
     pub last_apply_id: u64,
     pub last_apply_slot: Option<u64>,
@@ -488,6 +507,7 @@ impl Default for TerrainGenerateManager {
         Self {
             window: None,
             confirmation: None,
+            confirmation_cost: None,
             modal_slot: None,
             last_apply_id: 0,
             last_apply_slot: None,
@@ -606,6 +626,7 @@ impl TerrainGenerateManager {
         }
         self.cancel();
         self.confirmation = None;
+        self.confirmation_cost = None;
         self.modal_slot = None;
         self.window = None;
         self.window_settings = None;
@@ -705,6 +726,7 @@ impl TerrainGenerateManager {
     }
     /// Terrain/settings changes are validated in poll; only the current source needs file invalidation.
     pub fn assets_changed(&mut self, changes: &crate::asset_watch::AssetChanges) {
+        self.confirmation_cost = None;
         let input = self
             .queued
             .as_ref()
@@ -2385,6 +2407,44 @@ mod tests {
         finish(&mut m, &mut scene, Duration::ZERO);
         assert!(matches!(m.status(), Status::Done(_)));
     }
+    #[test]
+    fn png_preflight_accounts_for_decoded_samples_before_reading_the_frame() {
+        let files = crate::terrain_edit::streaming_tests::Files::new(vec![ChunkCoord::new(0, 0)]);
+        let (_, mut input) = fixture();
+        input.root = files.assets.clone();
+        input.settings.base = BaseSettings::Heightmap(engine_terrain_gen::HeightmapSettings {
+            path: engine_files::VirtualPath::parse("/height.PNG").unwrap(),
+            min_height: 0.0,
+            max_height: 10.0,
+            detail: 0.0,
+            raw_size: None,
+            raw_endian: Default::default(),
+        });
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 16384, 16384);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        drop(encoder.write_header().unwrap());
+        assert!(bytes.len() < 128);
+        std::fs::write(files.assets.join("height.PNG"), bytes).unwrap();
+        for kind in [None, Some(Kind::Generate), Some(Kind::Layers)] {
+            let base = input.estimate(kind, 1, false).unwrap().working_bytes;
+            let total = input
+                .estimate_with_sources(kind, 1, false)
+                .unwrap()
+                .working_bytes;
+            if kind == Some(Kind::Layers) {
+                assert_eq!(total, base);
+            } else {
+                assert!(
+                    total - base >= 1 << 30,
+                    "accounted for only {} bytes",
+                    total - base
+                );
+            }
+        }
+    }
+
     #[test]
     fn missing_heightmap_is_read_on_worker_and_fails_without_mutation() {
         let (mut scene, mut input) = fixture();

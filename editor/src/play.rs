@@ -635,7 +635,11 @@ pub(crate) fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeom
     let model = assets
         .load_model(path)
         .map_err(|error| format!("{path}: {error}"))?;
-    Ok(ModelGeometry {
+    Ok(geometry_from_model(path, &model))
+}
+
+pub(crate) fn geometry_from_model(path: &str, model: &engine_assets::Model) -> ModelGeometry {
+    ModelGeometry {
         path: path.to_owned(),
         meshes: model
             .meshes
@@ -650,7 +654,7 @@ pub(crate) fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeom
                 indices: mesh.indices.clone(),
             })
             .collect(),
-    })
+    }
 }
 
 /// Имя потока, который готовит тяжёлый префаб для Play.

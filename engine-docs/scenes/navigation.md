@@ -53,7 +53,7 @@ Clear the selection to show **Scene → Navigation** in Inspector.
 | **Bake Navigation** | Bake in the background and write the file next to the scene |
 | **Cancel** | Stop the running bake; the previous file stays |
 
-The bake uses the scene as it is in the editor, including unsaved edits. The scene needs a saved path. Baking is manual: bake again after changing static geometry. Starting a bake is blocked during Play. Opening another scene cancels it. Agents use the [navigation tools of the MCP server](../editor/mcp-tools.md#bake_navigation).
+The bake uses the scene as it is in the editor, including unsaved edits. The scene needs a saved path. Baking is manual: bake again after changing static geometry. Starting a bake is blocked during Play. Opening another scene cancels it. Before replacing the mesh, the editor checks the files read to load each collision model, including external glTF buffers. If one changed during baking, the previous mesh stays in place. Bake again with the updated files. Agents use the [navigation tools of the MCP server](../editor/mcp-tools.md#bake_navigation).
 
 ### Baking in builds
 

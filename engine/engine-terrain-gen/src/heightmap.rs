@@ -1,5 +1,8 @@
 use crate::{Error, Grid, RawEndian, image_size};
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Seek};
+
+const DECODER_BYTES: usize = 16 << 20;
+
 /// Normalized samples. Source row zero is minimum global Z.
 pub struct Heightmap {
     size: [u32; 2],
@@ -22,18 +25,31 @@ impl Heightmap {
             .collect();
         Ok(Self { size, samples })
     }
-    pub fn from_png(bytes: &[u8]) -> Result<Self, Error> {
+    /// Peak additional storage for decoder metadata, its frame and the
+    /// normalized u16 samples. Only the PNG header is needed for preflight.
+    pub fn png_working_bytes(input: impl BufRead + Seek) -> Result<u64, Error> {
+        let mut decoder = Self::decoder(input);
+        Self::png_header(&mut decoder).map(|(_, _, bytes)| bytes)
+    }
+
+    fn decoder<R: BufRead + Seek>(input: R) -> png::Decoder<R> {
         let mut decoder = png::Decoder::new_with_limits(
-            Cursor::new(bytes),
+            input,
             png::Limits {
-                bytes: 16 * 1024 * 1024,
+                bytes: DECODER_BYTES,
             },
         );
         decoder.set_ignore_text_chunk(true);
         decoder.set_ignore_iccp_chunk(true);
+        decoder
+    }
+
+    fn png_header(
+        decoder: &mut png::Decoder<impl BufRead + Seek>,
+    ) -> Result<([u32; 2], png::BitDepth, u64), Error> {
         let info = decoder.read_header_info().map_err(|e| e.to_string())?;
         let size = [info.width, info.height];
-        image_size(size)?;
+        let pixels = image_size(size)? as u64;
         if info.color_type != png::ColorType::Grayscale
             || !matches!(
                 info.bit_depth,
@@ -43,6 +59,23 @@ impl Heightmap {
             return Err("heightmap: expected 8/16 bit grayscale PNG".into());
         }
         let depth = info.bit_depth;
+        let frame_bytes = if depth == png::BitDepth::Sixteen {
+            2
+        } else {
+            1
+        };
+        let working = pixels
+            .checked_mul(frame_bytes + 2)
+            .and_then(|n| n.checked_add(DECODER_BYTES as u64))
+            .ok_or("heightmap: decoded PNG size overflow")?;
+        Ok((size, depth, working))
+    }
+
+    pub fn from_png(bytes: &[u8]) -> Result<Self, Error> {
+        let mut decoder = Self::decoder(Cursor::new(bytes));
+        let (size, depth, working) = Self::png_header(&mut decoder)?;
+        // A source can change between preflight and loading.
+        crate::budget::memory(working.into())?;
         let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
         let mut data = vec![
             0;
@@ -144,6 +177,11 @@ mod tests {
                 };
                 w.write_image_data(&data).unwrap();
             }
+            let bytes_per_pixel = if depth == png::BitDepth::Eight { 3 } else { 4 };
+            assert_eq!(
+                Heightmap::png_working_bytes(Cursor::new(&bytes)).unwrap(),
+                DECODER_BYTES as u64 + 4 * bytes_per_pixel
+            );
             let h = Heightmap::from_png(&bytes).unwrap();
             let grid = Grid {
                 origin: [0, 0],

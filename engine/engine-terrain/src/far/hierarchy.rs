@@ -13,7 +13,9 @@ pub struct FarTileKey {
 impl FarTileKey {
     pub fn of(c: ChunkCoord, level: u8) -> Result<Self, TerrainError> {
         if level > 4 || c.x.unsigned_abs().max(c.z.unsigned_abs()) > 32767 {
-            return Err(invalid("far hierarchy coordinate outside rendering limits"));
+            return Err(invalid(
+                "terrain GPU requires local chunk coordinates in -32767..=32767 and levels L0..L4",
+            ));
         }
         Ok(Self {
             level,
@@ -144,7 +146,9 @@ impl<'a> FarHierarchy<'a> {
         means: &[[f32; 3]],
     ) -> Result<Self, TerrainError> {
         if !coverage.renderable {
-            return Err(invalid("far hierarchy coordinate outside rendering limits"));
+            return Err(invalid(
+                "terrain GPU requires local chunk coordinates in -32767..=32767 and levels L0..L4",
+            ));
         }
         let desc = coverage.description();
         if means.len() != desc.layers.len()

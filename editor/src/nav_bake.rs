@@ -257,6 +257,8 @@ struct Prepared {
     file: PathBuf,
     temp: PathBuf,
     version: Version,
+    assets_root: PathBuf,
+    model_sources: BTreeMap<String, blake3::Hash>,
     polygons: usize,
 }
 impl Drop for Prepared {
@@ -271,22 +273,54 @@ impl Prepared {
         if scene.is_none_or(|s| Version::capture(s) != self.version) {
             return Err("scene changed during navigation bake".into());
         }
+        // Watcher events may still be in flight. Check the actual files
+        // read by collider models, including external glTF buffers.
+        for (source, expected) in &self.model_sources {
+            let path = crate::assets_fs::checked_target(
+                &self.assets_root,
+                source.trim_start_matches('/'),
+            )?;
+            let mut hash = blake3::Hasher::new();
+            let file = std::fs::File::open(path).map_err(|e| format!("{source}: {e}"))?;
+            hash.update_reader(file)
+                .map_err(|e| format!("{source}: {e}"))?;
+            if hash.finalize() != *expected {
+                return Err(format!(
+                    "{source}: collider input changed during navigation bake"
+                ));
+            }
+        }
         std::fs::rename(&self.temp, &self.file)
             .map_err(|e| format!("{}: {e}", self.file.display()))?;
         self.temp.clear();
         Ok(self.polygons)
     }
 }
-fn run(request: &Request, cancelled: &AtomicBool) -> Result<Prepared, String> {
+fn run(request: &Request, cancel: &AtomicBool) -> Result<Prepared, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let cancelled = || cancelled.load(Ordering::Relaxed);
+    let cancelled = || cancel.load(Ordering::Relaxed);
     if cancelled() {
         return Err("cancelled".into());
     }
-    let models = engine_nav_scene::collider_models(&request.world)
-        .iter()
-        .map(|path| crate::play::collider_geometry(&request.assets, path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut models = Vec::new();
+    let mut model_sources = BTreeMap::new();
+    for path in engine_nav_scene::collider_models(&request.world) {
+        let (model, hashes) = request
+            .assets
+            .load_model_with_hashes(&path, cancel)
+            .map_err(|e| format!("{path}: {e}"))?;
+        for (source, hash) in hashes {
+            if model_sources
+                .insert(source.clone(), hash)
+                .is_some_and(|old| old != hash)
+            {
+                return Err(format!(
+                    "{source}: collider input changed during navigation bake"
+                ));
+            }
+        }
+        models.push(crate::play::geometry_from_model(&path, &model));
+    }
     let hash = input_hash(
         &request.world,
         &models,
@@ -304,6 +338,8 @@ fn run(request: &Request, cancelled: &AtomicBool) -> Result<Prepared, String> {
         file: request.file.clone(),
         temp,
         version: request.version.clone(),
+        assets_root: request.assets.root().to_owned(),
+        model_sources,
         polygons: 0,
     };
     let mut output = BufWriter::new(file);
@@ -500,6 +536,71 @@ mod tests {
         }
         drop(state);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn navigation_rechecks_only_collider_model_inputs_including_external_buffers() {
+        let scene = r#"
+[navigation]
+[[assets]]
+path = "/floor.gltf"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "floor"
+static = true
+[objects.mesh_renderer]
+model = "/floor.gltf"
+[objects.collider]
+shape = "triangle_mesh"
+"#;
+        let (root, state) = state(scene);
+        let assets = root.join("Assets");
+        let path = assets.join("floor.bin");
+        let model = assets.join("floor.gltf");
+        let geometry = r#"{
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "buffers":[{"uri":"floor.bin","byteLength":72}],
+            "bufferViews":[{"buffer":0,"byteLength":72,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":6,"type":"VEC3",
+              "min":[-4,0,-4],"max":[4,0,4]}]
+        }"#;
+        let vertices = [
+            -4f32, 0., -4., -4., 0., 4., 4., 0., 4., -4., 0., -4., 4., 0., 4., 4., 0., -4.,
+        ];
+        let mut bytes = vertices
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        std::fs::write(&model, geometry).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let request = prepare(&state).unwrap();
+        let prepare_bake = || run(&request, &AtomicBool::new(false)).unwrap();
+        let valid = prepare_bake();
+        std::fs::write(assets.join("unrelated.gltf"), b"changed").unwrap();
+        assert!(valid.publish(state.scene.as_ref()).unwrap() > 0);
+        let stale = prepare_bake();
+        let temp = stale.temp.clone();
+        // Replace only a vertex in the external buffer without changing length.
+        bytes[4..8].copy_from_slice(&1f32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&request.file, b"previous mesh").unwrap();
+        let error = stale.publish(state.scene.as_ref()).unwrap_err();
+        assert!(error.contains("floor.bin"), "{error}");
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&request.file).unwrap(), b"previous mesh");
+        let stale = prepare_bake();
+        std::fs::write(model, b"broken").unwrap();
+        assert!(
+            stale
+                .publish(state.scene.as_ref())
+                .unwrap_err()
+                .contains("floor.gltf")
+        );
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -753,6 +753,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     state.terrain_generate.window_settings = Some(settings);
     if let Some(kind) = apply {
         state.terrain_generate.confirmation = Some(kind);
+        state.terrain_generate.confirmation_cost = None;
     }
     if import {
         let scene = state.scene.as_ref().unwrap();
@@ -989,6 +990,16 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                     kind,
                 )
             });
+        // Read the PNG header once per confirmation. The worker repeats the
+        // preflight before applying, including when inputs changed meanwhile.
+        let cost = input.as_ref().ok().map(|input| {
+            state
+                .terrain_generate
+                .confirmation_cost
+                .get_or_insert_with(|| input.requirements(kind))
+                .clone()
+        });
+        let ready = matches!(cost, Some(Ok(_)));
         let mut confirm = false;
         let mut cancel = false;
         egui::Modal::new(egui::Id::new("terrain_confirm")).show(ctx, |ui| {
@@ -1013,7 +1024,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                             summary.overwritten
                         ));
                     }
-                    match input.requirements(kind) {
+                    match cost.expect("valid generator input has an estimate") {
                         Ok((working, staging)) => {
                             ui.label(format!(
                                 "Estimated working memory {} MiB. Allow up to {} MiB of free space for snapshots and Save.",
@@ -1037,7 +1048,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                     Kind::RemoveLayer(_) | Kind::RemoveFoliage(_) => "Remove",
                 };
                 confirm = ui
-                    .add_enabled(input.is_ok(), egui::Button::new(label))
+                    .add_enabled(ready, egui::Button::new(label))
                     .clicked();
                 cancel = ui.button("Cancel").clicked();
             });

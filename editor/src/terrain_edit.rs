@@ -6,6 +6,7 @@ mod save;
 #[cfg(test)]
 pub(crate) mod streaming_tests;
 use crate::asset_watch::AssetChanges;
+use crate::assets_fs::checked_target;
 use engine_files::VirtualPath;
 use engine_scene::SceneDocument;
 use engine_terrain::{
@@ -1838,31 +1839,6 @@ impl FileOps {
     }
 }
 
-fn checked_target(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let path = Path::new(relative);
-    if relative.is_empty()
-        || relative.contains(['\\', ':'])
-        || path
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-    {
-        return Err(format!("unsafe terrain Save path {relative:?}"));
-    }
-    let mut target = root.to_owned();
-    for component in path.components() {
-        target.push(component);
-        match fs::symlink_metadata(&target) {
-            Ok(meta) if crate::project_cache::is_link(&meta) => {
-                return Err(format!("unsafe terrain link {}", target.display()));
-            }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("{}: {e}", target.display()));
-            }
-            _ => {}
-        }
-    }
-    Ok(target)
-}
 fn validate_journal(root: &Path, journal: &Journal) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for entry in &journal.entries {
