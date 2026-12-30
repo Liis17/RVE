@@ -10,7 +10,15 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 ### New Terrain and Terrain Chunks
 
-**GameObject → Terrain** opens a naming dialog. Confirm a fresh asset name to create a root terrain with an initial chunk at `(0, 0)` and a default layer. Select the object and find **Terrain Chunks** in Inspector. X and Z are integer chunk coordinates. Click **+** to add the coordinate, select a row to copy its coordinates to the controls, or click **×** on that row to remove it. The editor allows up to 1,024 chunks per terrain. Stop Play before editing. Project → Create → Terrain also offers a named terrain asset. Save terrain changes before moving or deleting its manifest, chunk folder or textures.
+**GameObject → Terrain** opens a naming dialog. Confirm a fresh asset name to create a root terrain with an initial chunk at `(0, 0)` and a default layer. Select the object and find **Terrain Chunks** in Inspector. X and Z are integer chunk coordinates. Click **+** to add the coordinate, select a row to copy its coordinates to the controls, or click **×** on that row to remove it. The list displays the visible rows of the manifest. A distant chunk remains part of the terrain even after its decoded data leaves memory. Stop Play before editing. Project → Create → Terrain also offers a named terrain asset. Save terrain changes before moving or deleting its manifest, chunk folder or textures.
+
+### Working with large terrain
+
+Opening a large terrain indexes its occupied coordinates. Full detail follows Scene, Game and the active tool. Distant areas use coarser pages. A brush, pick or outline waits for exact samples. A missing coordinate is a gap. A damaged listed file requires repair. Restore the named source and use **Retry**.
+
+One stroke makes one Undo entry. The editor keeps compressed versions under `.rve/editor/terrain-versions` in your project, outside Assets. Save preserves Undo and Redo. Removing a layer or foliage type updates the existing footprint in the background. Allow free space for the previous data and the proposed replacement.
+
+**Save Terrain** and scene Save prepare changes in the background. You can cancel before the commit begins. Save writes changed chunks and updates the [derived far data](../scenes/terrain.md#derived-far-data) including affected neighboring regions. An unchanged directory rescan keeps history. When a source changes outside the editor while you have unsaved edits, resolve the conflict before saving. Autosave covers the scene document only.
 
 ### Scene texture preview
 
@@ -144,11 +152,11 @@ Assets/Island.chunks/c_1_0.rvetchunk
 
 ## Pitfalls
 
-Each stroke is limited to 64 intersected chunks. A dab's grid is limited to 4,096 samples on either axis and 1,048,576 samples total; a path segment cannot exceed 4,096 dab intervals. No chunks are created by painting outside the footprint. Height and layer brushes are disabled above 1,008 chunks because the renderer needs spare upload slots; foliage and Edit Chunks remain available.
+Each stroke is limited to 64 intersected chunks. A dab's grid is limited to 4,096 samples on either axis and 1,048,576 samples total; a path segment cannot exceed 4,096 dab intervals. No chunks are created by painting outside the footprint. The same stroke limits apply on large terrain. Height, layer and foliage brushes operate on local full-resolution data and the required neighboring chunks.
 
 A chunk whose height span would exceed 65,535 Height Step quanta, or whose eight-slot layer palette is full, is skipped together with its shared vertices. A warning appears in Terrain Tools and the log; other eligible chunks can still change. Reduce the height range or free a palette slot before retrying. Invalid numbers, unknown layer/type IDs and budget violations reject the operation. Play disables editing and uses unsaved terrain edits when started.
 
-An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. During an active brush stroke, terrain GPU updates are published at most once every 33 ms. Releasing the stroke publishes pending changes on the next frame without that delay. Undo, Redo, Inspector edits and chunk edits outside a stroke publish once per frame. Updates contain at most 16 chunks; larger updates continue in following frames.
+An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. Small terrains publish up to 16 chunks per update with at least 33 ms between updates during an active stroke. Releasing the stroke removes that delay. Large terrains update a complete set of visible pages together when ready. If preparation fails, the last successful view stays visible. Repair the source and select **Retry**.
 
 ## See also
 

@@ -6,7 +6,7 @@ Read the height, slope and material mix under a world-space X/Z point on one [te
 
 Use the object's handle, even if two objects share a manifest. Each object's translation applies independently on all three axes. A tick sees one CPU snapshot. Query from `on_start` onwards. Old `on_destroy` callbacks see the old scene, and replacement callbacks start with the new snapshot. A failed replacement keeps the original view.
 
-The player, packed games and separate-process Play stream verified full chunks, including neighbors. An exact result takes priority even when approximation is allowed. GPU uploads and collision bodies have independent lifetimes. Dedicated servers and embedded Play use complete resources. Embedded Play includes unsaved editor changes and works with collision disabled.
+The player, packed games and separate-process Play stream verified full chunks, including neighbors. An exact result takes priority even when approximation is allowed. GPU uploads and collision bodies have independent lifetimes. Dedicated servers and small embedded Play terrains have complete resources. Embedded Play waits for terrain Save and can query surfaces with collision disabled. On large maps it serves exact resident chunks and returns `not_loaded` for covered but unavailable samples, even when approximation is allowed.
 
 In a regional RVTF v2 build, `sample(..., true)` can approximate only from resident L0 pages (up to 64 per terrain snapshot). A distant point inside coverage can still return `nil, "not_loaded"`. Sampling never starts a load. To keep far samples across the whole terrain, explicitly list its `<stem>.chunks/far.rvetfar` in the scene assets. The builder then regenerates RVTF v1 for every scene sharing that terrain.
 

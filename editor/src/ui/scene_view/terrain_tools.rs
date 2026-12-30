@@ -1,7 +1,18 @@
 use super::*;
 use crate::terrain_brush::{Brush, Tool};
 
+#[derive(Clone, Copy)]
+struct Press {
+    owner: (crate::terrain_edit::TerrainRegistryId, u64, u64, usize),
+    origin: DVec3,
+    direction: DVec3,
+    modifiers: egui::Modifiers,
+    pressed: bool,
+}
+
 pub(crate) struct Settings {
+    pending: Option<Press>,
+    pub(crate) hover: Option<(u64, ChunkCoord)>,
     pub tool: usize,
     brush: Brush,
     height: f64,
@@ -15,6 +26,8 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            pending: None,
+            hover: None,
             tool: 0,
             brush: Brush {
                 tool: Tool::Raise,
@@ -39,6 +52,8 @@ pub(crate) fn hide(state: &mut EditorState) {
     if let Some(scene) = &mut state.scene {
         scene.commit_terrain_stroke();
     }
+    state.terrain_tools.pending = None;
+    state.terrain_tools.hover = None;
     state.terrain_tools.tool = 0;
     state.terrain_tools.active = None;
     state.terrain_chunk_editing = false;
@@ -63,13 +78,14 @@ pub(super) fn show(
     vp: Mat4,
     rect: Rect,
 ) -> bool {
+    state.terrain_tools.hover = None;
     let selected = state.scene.as_ref().and_then(|s| {
         let id = s.selection()?;
         let entry = s.terrain_for_object(id)?;
         Some((
             id.to_owned(),
             entry.slot(),
-            entry.terrain().desc().clone(),
+            crate::terrain_edit::pages::header(entry.desc()),
             entry.supports_surface_brushes(),
         ))
     });
@@ -129,7 +145,7 @@ pub(super) fn show(
                     );
                     if !enabled {
                         r.clone().on_hover_text(
-                            "Terrain has insufficient GPU chunk capacity for surface brushes",
+                            "Surface brushes require a terrain chunk and a closed generator",
                         );
                     }
                     if r.clicked() {
@@ -209,7 +225,20 @@ pub(super) fn show(
     let over_scene = pointer.is_some_and(|p| rect.contains(p) && !panel.contains(p))
         && !super::asset_drag_blocked(ui.ctx(), state);
     let down = ui.input(|i| i.pointer.primary_down());
-    if !down || !over_scene || !ui.input(|i| i.focused) {
+    let doc = state.scene.as_ref().unwrap();
+    let owner = (
+        doc.terrains().registry_id,
+        doc.revision(),
+        slot,
+        state.terrain_tools.tool,
+    );
+    let focused = ui.input(|i| i.focused);
+    let delayed = state
+        .terrain_tools
+        .pending
+        .take()
+        .filter(|p| p.owner == owner && over_scene && focused);
+    if (!down && delayed.is_none()) || !over_scene || !focused {
         commit(state);
     }
     if !down {
@@ -229,53 +258,72 @@ pub(super) fn show(
         && let Some(marker) = markers.iter().find(|m| m.id == id)
         && let Some(ray) = pointer.and_then(|p| pointer_ray(vp, rect, p))
     {
-        let inverse = marker.world.inverse();
-        let hit = state
+        let entry = state
             .scene
             .as_ref()
-            .and_then(|s| s.terrain_for_object(&id))
-            .and_then(|e| {
-                e.terrain().raycast(
-                    inverse.transform_point3(ray.origin).as_dvec3(),
-                    inverse.transform_vector3(ray.direction).as_dvec3(),
-                    100000.0,
-                )
-            });
-        if let Some((_, hit)) = hit {
-            let terrain = state
-                .scene
-                .as_ref()
-                .unwrap()
-                .terrain_for_object(&id)
-                .unwrap()
-                .terrain();
-            let points: Vec<_> = (0..=64)
-                .filter_map(|n| {
-                    let angle = n as f64 * std::f64::consts::TAU / 64.0;
-                    let x = hit.x + angle.cos() * state.terrain_tools.brush.radius;
-                    let z = hit.z + angle.sin() * state.terrain_tools.brush.radius;
-                    let y = terrain.height_at(x, z)?;
+            .unwrap()
+            .terrain_for_object(&id)
+            .unwrap();
+        let press = delayed.unwrap_or_else(|| Press {
+            owner,
+            origin: ray.origin.as_dvec3() - marker.terrain_origin,
+            direction: ray.direction.as_dvec3(),
+            modifiers: ui.input(|i| i.modifiers),
+            pressed: ui.input(|i| i.pointer.primary_pressed()),
+        });
+        let hit = match entry.raycast(press.origin, press.direction, 100000.) {
+            Poll::Ready(Ok(hit)) => hit,
+            Poll::Pending => {
+                if (press.pressed || state.terrain_tools.active.is_some())
+                    && focused
+                    && !press.modifiers.alt
+                    && !state.scene_camera_flying
+                {
+                    state.terrain_tools.pending = Some(press);
+                }
+                ui.ctx().request_repaint();
+                return true;
+            }
+            Poll::Ready(Err(e)) => {
+                state.scene.as_mut().unwrap().cancel_terrain_stroke();
+                state.terrain_tools.active = None;
+                warn(state, e);
+                return true;
+            }
+        };
+        if let Some(hit) = hit {
+            state.terrain_tools.hover = Some((slot, hit.coord));
+            let hit = hit.point;
+            let mut previous = None;
+            for n in 0..=64 {
+                let angle = n as f64 * std::f64::consts::TAU / 64.;
+                let x = hit.x + angle.cos() * state.terrain_tools.brush.radius;
+                let z = hit.z + angle.sin() * state.terrain_tools.brush.radius;
+                let point = entry.local_height(x, z).ok().flatten().and_then(|y| {
                     to_screen(
                         vp,
                         rect,
-                        marker
-                            .world
-                            .transform_point3(Vec3::new(x as f32, y as f32, z as f32)),
+                        (marker.terrain_origin + DVec3::new(x, y, z)).as_vec3(),
                     )
-                })
-                .collect();
-            ui.painter_at(rect)
-                .add(egui::Shape::line(points, Stroke::new(2.0, Color32::YELLOW)));
-            let modifiers = ui.input(|i| i.modifiers);
-            if down && !modifiers.alt && !state.scene_camera_flying && !state.terrain_tools.blocked
+                });
+                if let (Some(a), Some(b)) = (previous, point) {
+                    ui.painter_at(rect)
+                        .line_segment([a, b], Stroke::new(2., Color32::YELLOW));
+                }
+                previous = point;
+            }
+            let modifiers = press.modifiers;
+            if (down || delayed.is_some() || press.pressed)
+                && focused
+                && !modifiers.alt
+                && !state.scene_camera_flying
+                && !state.terrain_tools.blocked
             {
                 if modifiers.ctrl && state.terrain_tools.tool == 4 {
                     commit(state);
                     state.terrain_tools.height = hit.y;
                 } else {
-                    if state.terrain_tools.active.is_none()
-                        && ui.input(|i| i.pointer.primary_pressed())
-                    {
+                    if state.terrain_tools.active.is_none() && press.pressed {
                         state.terrain_tools.warning = None;
                         state.terrain_tools.path = Default::default();
                         if let Err(e) = state.scene.as_mut().unwrap().begin_terrain_stroke(slot) {
@@ -322,7 +370,8 @@ pub(super) fn show(
                             }
                             Err(e) => {
                                 warn(state, e);
-                                commit(state);
+                                state.scene.as_mut().unwrap().cancel_terrain_stroke();
+                                state.terrain_tools.active = None;
                                 state.terrain_tools.blocked = true;
                             }
                         }
@@ -330,6 +379,9 @@ pub(super) fn show(
                 }
             }
         }
+    }
+    if !down && state.terrain_tools.active.is_some() {
+        commit(state);
     }
     active
         || state.terrain_chunk_editing

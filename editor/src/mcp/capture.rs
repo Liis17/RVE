@@ -411,6 +411,12 @@ pub(crate) fn poll(app: &mut EditorApp, server_running: bool) -> bool {
     let Some(mut job) = app.mcp_state_mut().mcp_capture.take() else {
         return false;
     };
+    if job.wants_offscreen_frame()
+        && let Err(error) = check_terrain_capture(app.mcp_state_mut())
+    {
+        abort(app, &mut job, &error);
+        return true;
+    }
     let env = Environment {
         generation: app.mcp_state_mut().mcp_generation,
         now: Instant::now(),
@@ -614,6 +620,9 @@ fn prepare(
         CaptureView::Game => (state.game_view.visible, state.game_view.size),
     };
     let mode = choose_mode(panel_visible, &request);
+    if mode == Mode::Offscreen {
+        check_terrain_capture(state)?;
+    }
     let Some((renderer, scene)) = app.mcp_capture_gpu() else {
         return Err("renderer is not available".to_owned());
     };
@@ -722,6 +731,13 @@ fn side(name: &str, value: Option<u64>, fallback: u32, max_side: u32) -> Result<
             .filter(|side| (1..=max_side).contains(side))
             .ok_or_else(|| format!("{name} must be between 1 and {max_side}")),
     }
+}
+
+fn check_terrain_capture(state: &mut EditorState) -> Result<(), String> {
+    let parts = state
+        .frame_parts()
+        .ok_or_else(|| "scene is not open".to_string())?;
+    crate::viewport::render::SceneRenderer::check_terrain_capture(parts.scene)
 }
 
 /// Проверяет, что у задачи есть сцена и, для объекта, камера. Ошибка не меняет состояние.

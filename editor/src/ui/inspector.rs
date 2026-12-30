@@ -571,16 +571,12 @@ fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &s
         .scene
         .as_ref()
         .and_then(|scene| scene.terrain_for_object(object_id))
-        .map(|terrain| {
-            (
-                terrain.path().to_owned(),
-                terrain.terrain().desc().chunks.clone(),
-            )
-        });
-    let Some((path, chunks)) = terrain else {
+        .map(|terrain| (terrain.path().to_owned(), terrain.data().clone()));
+    let Some((path, data)) = terrain else {
         ui.colored_label(ui.visuals().error_fg_color, "Terrain asset is not loaded");
         return;
     };
+    let chunks = &data.desc().chunks;
     ui.separator();
     ui.horizontal(|ui| {
         if let Some(texture) = component_icon(state, ComponentKind::Terrain) {
@@ -598,7 +594,7 @@ fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &s
         let coord = ChunkCoord::new(state.terrain_chunk_coord[0], state.terrain_chunk_coord[1]);
         if ui
             .add_enabled(
-                !state.is_playing() && chunks.len() < crate::terrain_edit::MAX_TERRAIN_CHUNKS,
+                !state.is_playing() && !data.contains(coord),
                 egui::Button::new("+").small(),
             )
             .clicked()
@@ -606,27 +602,35 @@ fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &s
             state.edit_scene(|scene| scene.add_terrain_chunk(object_id, coord));
         }
     });
-    for coord in chunks {
-        ui.horizontal(|ui| {
-            let selected = state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord));
-            if ui
-                .selectable_label(selected, format!("({}, {})", coord.x, coord.z))
-                .clicked()
-            {
-                state.selected_terrain_chunk = Some((path.clone(), coord));
-                state.terrain_chunk_coord = [coord.x, coord.z];
+    egui::ScrollArea::vertical().max_height(300.).show_rows(
+        ui,
+        ui.spacing().interact_size.y,
+        chunks.len(),
+        |ui, range| {
+            for &coord in &chunks[range] {
+                ui.horizontal(|ui| {
+                    let selected =
+                        state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord));
+                    if ui
+                        .selectable_label(selected, format!("({}, {})", coord.x, coord.z))
+                        .clicked()
+                    {
+                        state.selected_terrain_chunk = Some((path.clone(), coord));
+                        state.terrain_chunk_coord = [coord.x, coord.z];
+                    }
+                    if ui
+                        .add_enabled(!state.is_playing(), egui::Button::new("×").small())
+                        .clicked()
+                    {
+                        state.edit_scene(|scene| scene.remove_terrain_chunk(object_id, coord));
+                        if state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord)) {
+                            state.selected_terrain_chunk = None;
+                        }
+                    }
+                });
             }
-            if ui
-                .add_enabled(!state.is_playing(), egui::Button::new("×").small())
-                .clicked()
-            {
-                state.edit_scene(|scene| scene.remove_terrain_chunk(object_id, coord));
-                if state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord)) {
-                    state.selected_terrain_chunk = None;
-                }
-            }
-        });
-    }
+        },
+    );
 }
 
 #[derive(Clone, Copy, Default)]

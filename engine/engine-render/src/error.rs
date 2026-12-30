@@ -21,6 +21,14 @@ pub enum RenderError {
     ScreenShader(ScreenShaderError),
 }
 
+impl RenderError {
+    /// Device loss invalidates the renderer. Asset and transient upload
+    /// failures can instead keep the previous snapshot on screen.
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, Self::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+    }
+}
+
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -63,4 +71,16 @@ impl From<vk::Result> for RenderError {
     fn from(error: vk::Result) -> Self {
         Self::Vulkan(error)
     }
+}
+
+#[test]
+fn terrain_upload_device_loss_is_distinct_from_temporary_allocation_failure() {
+    assert!(RenderError::Vulkan(vk::Result::ERROR_DEVICE_LOST).is_device_lost());
+    for error in [
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    ] {
+        assert!(!RenderError::Vulkan(error).is_device_lost());
+    }
+    assert!(!RenderError::InvalidTerrain("retry".into()).is_device_lost());
 }

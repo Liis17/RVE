@@ -1,5 +1,11 @@
 //! CPU-only background terrain generation. All document mutations happen in poll.
-use crate::{scene_edit::EditorScene, terrain_edit::TerrainSnapshot};
+use crate::{
+    scene_edit::EditorScene,
+    terrain_edit::{
+        GeneratorState, TerrainData, TerrainSnapshot,
+        pages::{self, Pages, VersionWriter},
+    },
+};
 use engine_terrain::{ChunkCoord, Terrain, TerrainChunk, TerrainDesc};
 use engine_terrain_gen::{
     BaseSettings, Coarse, Draft, GeneratorSettings, GeoArea, Grid, Heightmap, Invalidated, Plan,
@@ -20,6 +26,13 @@ pub enum Kind {
     Generate,
     Layers,
     Foliage,
+    RemoveLayer(u8),
+    RemoveFoliage(u8),
+}
+impl Kind {
+    fn removal(self) -> bool {
+        matches!(self, Self::RemoveLayer(_) | Self::RemoveFoliage(_))
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -54,7 +67,7 @@ pub enum Status {
 #[derive(Clone)]
 pub struct Input {
     settings: GeneratorSettings,
-    captured_settings: GeneratorSettings,
+    captured_settings: GeneratorState,
     desc: TerrainDesc,
     root: PathBuf,
     slot: u64,
@@ -63,31 +76,39 @@ pub struct Input {
     scene_revision: u64,
     path: String,
     scene_path: Option<String>,
-    coords: Vec<ChunkCoord>,
+    pages: Option<Arc<Pages>>,
     #[cfg(test)]
     panic_worker: bool,
 }
 impl Input {
     pub fn capture(scene: &EditorScene, slot: u64, root: PathBuf) -> Result<Self, String> {
+        Self::for_action(scene, slot, root, Kind::Generate)
+    }
+    pub fn for_action(
+        scene: &EditorScene,
+        slot: u64,
+        root: PathBuf,
+        kind: Kind,
+    ) -> Result<Self, String> {
         let entry = scene
             .terrains()
             .by_slot(slot)
             .ok_or("terrain slot is not loaded")?;
-        let mut settings = entry.generator().settings()?;
-        let captured_settings = settings.clone();
-        let coords: Vec<_> = entry.terrain().chunks().map(|(c, _)| *c).collect();
-        if settings.grid.is_none() {
-            if coords.is_empty() {
-                return Err("empty terrain requires an explicit grid".into());
-            }
-            let min = [
-                coords.iter().map(|c| c.x).min().unwrap(),
-                coords.iter().map(|c| c.z).min().unwrap(),
-            ];
-            let max = [
-                coords.iter().map(|c| c.x).max().unwrap(),
-                coords.iter().map(|c| c.z).max().unwrap(),
-            ];
+        let captured_settings = entry.generator().clone();
+        // Removing a type is a manifest edit, independent of a generator
+        // sidecar (which may itself need repair).
+        let mut settings = if kind.removal() {
+            GeneratorSettings::default()
+        } else {
+            captured_settings.settings()?
+        };
+        if kind == Kind::Generate && settings.grid.is_none() {
+            let (lo, hi) = entry
+                .data()
+                .bounds()
+                .ok_or("empty terrain requires an explicit grid")?;
+            let min = [lo.x, lo.z];
+            let max = [hi.x, hi.z];
             settings.grid = Some(Grid {
                 origin: min,
                 size: [
@@ -99,11 +120,15 @@ impl Input {
             });
         }
         settings.validate()?;
-        settings.validate_rules(entry.terrain().desc())?;
+        settings.validate_rules(entry.desc())?;
         Ok(Self {
             settings,
             captured_settings,
-            desc: entry.terrain().desc().clone(),
+            desc: if entry.pages().is_some() {
+                pages::header(entry.desc())
+            } else {
+                entry.desc().clone()
+            },
             root,
             slot,
             registry: scene.terrains().registry_id,
@@ -111,7 +136,7 @@ impl Input {
             scene_revision: scene.revision(),
             path: entry.path().into(),
             scene_path: scene.path().map(ToString::to_string),
-            coords,
+            pages: entry.pages().cloned(),
             #[cfg(test)]
             panic_worker: false,
         })
@@ -124,12 +149,14 @@ impl Input {
     fn preview_current(&self, scene: &EditorScene) -> bool {
         self.registry == scene.terrains().registry_id
             && scene.terrains().by_slot(self.slot).is_some_and(|e| {
-                e.generator()
-                    .settings()
-                    .is_ok_and(|settings| settings == self.captured_settings)
+                e.generator() == &self.captured_settings
                     && e.revision() == self.revision
                     && e.path() == self.path
-                    && e.terrain().desc() == &self.desc
+                    && match (&self.pages, e.pages()) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => e.desc() == &self.desc,
+                        _ => false,
+                    }
             })
     }
     /// Whether the heightmap or the geo area may have changed on disk.
@@ -157,22 +184,128 @@ impl Input {
     pub fn grid(&self) -> Grid {
         self.settings.grid.unwrap()
     }
+    fn manifest(&self) -> &TerrainDesc {
+        self.pages.as_deref().map_or(&self.desc, Pages::desc)
+    }
+    fn manual_preview(&self) -> bool {
+        let count = self.grid().chunk_count().unwrap_or(usize::MAX);
+        count > pages::EAGER
+            || (!matches!(&self.captured_settings, GeneratorState::Loaded(s) if s.grid.is_some())
+                && count > self.manifest().chunks.len())
+    }
+    fn estimate(
+        &self,
+        kind: Option<Kind>,
+        threads: usize,
+        retained: bool,
+    ) -> Result<engine_terrain_gen::GenerationEstimate, String> {
+        let occupied = self.manifest().chunks.len() as u64;
+        let partial = kind.is_some_and(|k| k != Kind::Generate);
+        let mut cost = if partial {
+            engine_terrain_gen::GenerationEstimate {
+                chunks: occupied as usize,
+                working_bytes: (128 << 20) + occupied.saturating_mul(1024),
+                version_bytes: occupied.saturating_mul(819200),
+            }
+        } else {
+            self.settings.estimate(threads)?
+        };
+        if (!partial && retained) || kind.is_none() {
+            let rect = preview_rect(self.grid(), self.grid().origin);
+            // Exact relief, resampled tile and encoded worker inputs can coexist.
+            cost.working_bytes = cost
+                .working_bytes
+                .saturating_add((rect.chunk_count()? as u64).saturating_mul(3 << 20));
+        }
+        Ok(cost)
+    }
+    pub fn requirements(&self, kind: Kind) -> Result<(u64, u64), String> {
+        let estimate = self.estimate(Some(kind), worker_count(), false)?;
+        let input = if self.pages.is_some() {
+            (self.manifest().chunks.len() as u64).saturating_mul(819200)
+        } else {
+            0
+        };
+        Ok((estimate.working_bytes, Self::staging_bytes(estimate, input)))
+    }
+    fn staging_bytes(cost: engine_terrain_gen::GenerationEstimate, previous: u64) -> u64 {
+        // Unpinned sources, provisional output, Save staging and the derived grids.
+        previous
+            .saturating_add(cost.version_bytes.saturating_mul(2))
+            .saturating_add((cost.chunks as u64).saturating_mul(65536))
+    }
+    fn preflight(
+        &self,
+        kind: Option<Kind>,
+        threads: usize,
+        retained: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut cost = self.estimate(kind, threads, retained)?;
+        let partial = kind.is_some_and(|k| k != Kind::Generate);
+        for path in self
+            .settings
+            .geo
+            .as_ref()
+            .map(|g| &g.path)
+            .into_iter()
+            .chain(match &self.settings.base {
+                BaseSettings::Heightmap(h) if !partial => Some(&h.path),
+                _ => None,
+            })
+        {
+            if let Ok(meta) =
+                std::fs::metadata(self.root.join(path.as_str().trim_start_matches('/')))
+            {
+                cost.working_bytes = cost
+                    .working_bytes
+                    .saturating_add(meta.len().saturating_mul(2));
+            }
+        }
+        cost.check_memory()?;
+        if kind.is_some() && (self.pages.is_some() || cost.chunks > pages::EAGER) {
+            let previous = match &self.pages {
+                Some(p) => p.storage_to_pin(&|| cancel.load(Ordering::Acquire))?,
+                None => 0,
+            };
+            pages::ensure_space(&self.root, Self::staging_bytes(cost, previous))?;
+        }
+        Ok(())
+    }
     pub fn summary(&self, kind: Kind) -> Summary {
         if kind != Kind::Generate {
             return Summary {
-                overwritten: self.coords.len(),
-                estimated_bytes: self.coords.len() * 80 * 1024,
+                overwritten: self.manifest().chunks.len(),
+                estimated_bytes: self.manifest().chunks.len().saturating_mul(80 * 1024),
                 ..Default::default()
             };
         }
         let grid = self.settings.grid.unwrap();
-        let overwritten = self.coords.iter().filter(|c| contains(grid, **c)).count();
-        let count = (grid.size[0] * grid.size[1]) as usize;
+        let overwritten = if let Some(pages) = &self.pages {
+            if grid.validate().is_err() {
+                return Summary {
+                    estimated_bytes: usize::MAX,
+                    ..Default::default()
+                };
+            }
+            let last = |i: usize| (i64::from(grid.origin[i]) + i64::from(grid.size[i]) - 1) as i32;
+            pages.area.count_in(
+                ChunkCoord::new(grid.origin[0], grid.origin[1]),
+                ChunkCoord::new(last(0), last(1)),
+            )
+        } else {
+            self.manifest()
+                .chunks
+                .iter()
+                .filter(|c| contains(grid, **c))
+                .count()
+        };
+        let count = grid.chunk_count().unwrap_or(usize::MAX);
         Summary {
             overwritten,
             created: count - overwritten,
-            removed: self.coords.len() - overwritten,
-            estimated_bytes: count * 80 * 1024,
+            removed: self.manifest().chunks.len() - overwritten,
+            estimated_bytes: count.saturating_mul(80 * 1024),
             ..Default::default()
         }
     }
@@ -300,7 +433,7 @@ impl Cache {
 }
 struct Applied {
     steep_vertices: u64,
-    terrain: Arc<Terrain>,
+    terrain: TerrainData,
     before: Arc<TerrainSnapshot>,
     after: Arc<TerrainSnapshot>,
 }
@@ -331,6 +464,7 @@ pub struct TerrainGenerateManager {
     pub window_settings: Option<crate::ui::terrain_generator::Settings>,
     session: Option<u64>,
     session_input: Option<Input>,
+    explicit_preview: bool,
     tile: [i32; 2],
     default_tile: bool,
     tile_changed: bool,
@@ -364,6 +498,7 @@ impl Default for TerrainGenerateManager {
             window_settings: None,
             session: None,
             session_input: None,
+            explicit_preview: false,
             tile: [0, 0],
             default_tile: true,
             tile_changed: false,
@@ -431,6 +566,7 @@ impl TerrainGenerateManager {
         self.window_settings = settings;
     }
     pub fn start_preview(&mut self) {
+        self.explicit_preview = true;
         self.session = self.window;
         self.refresh();
     }
@@ -475,6 +611,7 @@ impl TerrainGenerateManager {
         self.window_settings = None;
         self.session = None;
         self.session_input = None;
+        self.explicit_preview = false;
         self.tile_changed = false;
         self.preview = None;
         self.preview_input = None;
@@ -518,7 +655,15 @@ impl TerrainGenerateManager {
                 Ok(input) => {
                     self.tile_changed = false;
                     self.session_input = Some(input.clone());
-                    self.request_preview(input, self.tile, now);
+                    let requested = std::mem::take(&mut self.explicit_preview);
+                    if input.manual_preview() && !requested {
+                        self.cancel();
+                        self.preview = None;
+                        self.preview_input = None;
+                        self.status = Status::Idle;
+                    } else {
+                        self.request_preview(input, self.tile, now);
+                    }
                 }
                 Err(error) => {
                     self.cancel();
@@ -652,7 +797,7 @@ impl TerrainGenerateManager {
         if self.worker.is_some() && self.active.as_ref().is_some_and(|(_, k)| k.is_some()) {
             return Err("terrain generation is already running".into());
         }
-        if kind != Kind::Generate && input.coords.is_empty() {
+        if matches!(kind, Kind::Layers | Kind::Foliage) && input.manifest().chunks.is_empty() {
             return Err("Apply Layers/Foliage requires existing terrain chunks".into());
         }
         self.cancel_preview();
@@ -680,12 +825,7 @@ impl TerrainGenerateManager {
         }
         Ok(summary)
     }
-    fn launch(
-        &mut self,
-        input: Input,
-        preview: Option<(Grid, bool)>,
-        apply: Option<(Kind, Arc<Terrain>, Option<Arc<TerrainSnapshot>>)>,
-    ) {
+    fn launch(&mut self, input: Input, preview: Option<(Grid, bool)>, apply: Option<ApplyInput>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -819,7 +959,7 @@ impl TerrainGenerateManager {
                                 input.slot,
                                 &input.path,
                                 input.revision,
-                                input.desc,
+                                input.manifest().clone(),
                                 a.terrain,
                                 a.before,
                                 a.after,
@@ -890,7 +1030,10 @@ pub fn steep_warning(vertices: u64) -> String {
          increase geo.roads.reach or slope"
     )
 }
-type ApplyInput = (Kind, Arc<Terrain>, Option<Arc<TerrainSnapshot>>);
+type ApplyInput = (Kind, TerrainData, Option<Arc<TerrainSnapshot>>);
+fn worker_count() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1))
+}
 fn compute_cached(
     input: &Input,
     preview: Option<(Grid, bool)>,
@@ -901,16 +1044,76 @@ fn compute_cached(
 ) -> Result<Output, String> {
     #[cfg(test)]
     assert!(!input.panic_worker, "injected worker panic");
-    let threads =
-        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1));
+    let threads = worker_count();
+    input.preflight(
+        apply.as_ref().map(|a| a.0),
+        threads,
+        cache.as_ref().is_some_and(|c| c.tile.is_some()),
+        cancel,
+    )?;
     if let Some((kind, old, before)) = apply {
+        let cancelled = || cancel.load(Ordering::Acquire);
+        let before = match before {
+            Some(b) => b,
+            None => TerrainSnapshot::capture_data(&old, &cancelled)?,
+        };
+        if kind.removal() {
+            let pages = old
+                .pages()
+                .ok_or("terrain removal requires a paged source")?;
+            let rewrite = pages.rewrite_with_progress(
+                &input.path,
+                |t| match kind {
+                    Kind::RemoveLayer(id) => t.remove_layer(id),
+                    Kind::RemoveFoliage(id) => t.remove_foliage_type(id),
+                    _ => unreachable!(),
+                },
+                |fraction| {
+                    if cancelled() {
+                        return Err("terrain edit cancelled".into());
+                    }
+                    progress("Updating terrain chunks", fraction);
+                    Ok(())
+                },
+            )?;
+            let terrain = TerrainData::Paged(Arc::new(rewrite));
+            let after = TerrainSnapshot::capture_data(&terrain, &cancelled)?;
+            return Ok(Output::Applied(Applied {
+                terrain,
+                before,
+                after,
+                steep_vertices: 0,
+            }));
+        }
+        let mut desc = pages::header(old.desc());
+        desc.chunks = match kind {
+            Kind::Generate => input.grid().coordinates()?.collect(),
+            _ => old.desc().chunks.clone(),
+        };
+        let mut writer = if desc.chunks.len() > pages::EAGER {
+            let mut output = VersionWriter::new(&input.root, &input.path, desc.clone())?;
+            if let Some(previous) = old.pages() {
+                output.share_cache(previous);
+            }
+            Some(output)
+        } else {
+            None
+        };
+        let mut small = Vec::new();
+        let output = |chunk: TerrainChunk| match writer.as_mut() {
+            Some(w) => w.push(&chunk),
+            None => {
+                small.push(chunk);
+                Ok(())
+            }
+        };
         let area = match kind {
             Kind::Generate => None,
             _ => load_area(input, cache.as_deref())?,
         };
         let area = area.as_ref().map(|(_, area)| area.as_ref());
         let mut steep_vertices = 0;
-        let new = match kind {
+        match kind {
             Kind::Generate => {
                 load_cache_retained(input, cache)?;
                 let cache = cache.as_mut().unwrap();
@@ -941,48 +1144,53 @@ fn compute_cached(
                         .collect(),
                     _ => Vec::new(),
                 };
-                let generated = cache.plan.generate_with_chunks(
+                steep_vertices = cache.plan.generate_streamed(
                     ready,
                     cache.coarse.as_ref(),
                     threads,
                     |p| progress(p.stage, p.fraction),
                     cancel,
+                    output,
                 )?;
-                steep_vertices = generated.steep;
-                generated.terrain
             }
-            Kind::Layers => engine_terrain_gen::apply_layers(
-                &old,
-                &input.settings,
-                area,
-                threads,
-                |p| progress(p.stage, p.fraction),
-                cancel,
-            )?,
-            Kind::Foliage => engine_terrain_gen::apply_foliage(
-                &old,
-                &input.settings,
-                area,
-                threads,
-                |p| progress(p.stage, p.fraction),
-                cancel,
-            )?,
-        };
-        if cancel.load(Ordering::Acquire) {
+            Kind::RemoveLayer(_) | Kind::RemoveFoliage(_) => unreachable!(),
+            Kind::Layers | Kind::Foliage => {
+                let coverage =
+                    engine_terrain::TerrainCoverage::new(old.desc()).map_err(|e| e.to_string())?;
+                let target = if kind == Kind::Layers {
+                    engine_terrain_gen::RuleTarget::Layers
+                } else {
+                    engine_terrain_gen::RuleTarget::Foliage
+                };
+                engine_terrain_gen::apply_streamed(
+                    &coverage,
+                    &input.settings,
+                    area,
+                    target,
+                    threads,
+                    |p| progress(p.stage, p.fraction),
+                    cancel,
+                    |c| old.read(c),
+                    output,
+                )?;
+            }
+        }
+        if cancelled() {
             return Err("terrain generation cancelled".into());
         }
-        progress("snapshots", 1.0);
-        let before = match before {
-            Some(b) => b,
-            None => TerrainSnapshot::capture(&old)?,
+        progress("snapshots", 1.);
+        let new = match writer {
+            Some(w) => TerrainData::Paged(Arc::new(w.finish()?)),
+            None => Terrain::from_parts(desc, small)
+                .map_err(|e| e.to_string())?
+                .into(),
         };
-        drop(old);
-        let after = TerrainSnapshot::capture(&new)?;
+        let after = TerrainSnapshot::capture_data(&new, &cancelled)?;
         if cancel.load(Ordering::Acquire) {
             return Err("terrain generation cancelled".into());
         }
         return Ok(Output::Applied(Applied {
-            terrain: Arc::new(new),
+            terrain: new,
             before,
             after,
             steep_vertices,
@@ -1451,7 +1659,7 @@ mod tests {
     #[test]
     fn confirmation_counts_grow_shrink_and_overlap() {
         let (_, mut input) = fixture();
-        input.coords = vec![ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        input.desc.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
         for (grid, expected) in [
             (
                 Grid {
@@ -1827,7 +2035,7 @@ mod tests {
     #[test]
     fn summary_counts_removed_and_created_chunks() {
         let (_, mut input) = fixture();
-        input.coords = vec![ChunkCoord::new(0, 0), ChunkCoord::new(-1, 0)];
+        input.desc.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(-1, 0)];
         input.settings.grid = Some(Grid {
             origin: [0, 0],
             size: [2, 1],
@@ -1996,7 +2204,7 @@ mod tests {
         .unwrap() else {
             panic!()
         };
-        assert_eq!(applied.terrain, fresh.terrain);
+        assert_eq!(applied.terrain.full(), fresh.terrain.full());
     }
     #[test]
     fn cancelled_apply_returns_completed_coarse() {
@@ -2362,7 +2570,7 @@ mod reuse_tests {
             panic!()
         };
         assert!(!cached_stages.contains(&"coarse"));
-        assert_eq!(cached.terrain, fresh.terrain);
+        assert_eq!(cached.terrain.full(), fresh.terrain.full());
     }
     #[test]
     fn cancellation_at_progress_stages_does_not_publish() {
@@ -2386,7 +2594,7 @@ mod reuse_tests {
             assert!(result.is_err(), "stage {target}");
             assert_eq!(
                 scene.terrains().by_slot(input.slot).unwrap().terrain(),
-                original.as_ref()
+                original.full().unwrap().as_ref()
             );
             assert!(!scene.undo());
         }
@@ -2705,7 +2913,7 @@ mod geo_tests {
             matches!(manager.status(), Status::Done(s) if s.steep_vertices == warm.steep_vertices)
         );
         assert_eq!(manager.last_apply_steep, warm.steep_vertices);
-        assert_eq!(p.terrain(), *warm.terrain);
+        assert_eq!(p.terrain(), **warm.terrain.full().unwrap());
     }
     #[test]
     fn only_height_inputs_rebuild_height_stages() {

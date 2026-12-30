@@ -68,6 +68,7 @@ pub enum Action {
     AcousticMaterialSaved(String),
     /// Сохранить в явно заданный путь без системного диалога.
     SaveAsAt(String),
+    SaveTerrain,
     Exit,
     Play,
     Stop,
@@ -486,6 +487,7 @@ pub struct EditorState {
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
     pub compression: crate::terrain_compression::Preview,
+    pub terrain_saving: Option<std::sync::Arc<crate::terrain_edit::SaveControl>>,
     pub terrain_generate: crate::terrain_generate::TerrainGenerateManager,
     pub terrain_geo_import: crate::terrain_geo_import::GeoImport,
     /// Background bake of the open scene's navigation mesh.
@@ -674,6 +676,7 @@ impl EditorState {
             },
             compression: Default::default(),
             terrain_generate: Default::default(),
+            terrain_saving: None,
             terrain_geo_import: Default::default(),
             nav_bake: Default::default(),
             terrain_chunk_editing: false,
@@ -1245,7 +1248,9 @@ impl EditorState {
     }
 
     pub fn build_or_terrain_modal_open(&self) -> bool {
-        self.player_build_modal_open() || self.terrain_generate.modal_open()
+        self.player_build_modal_open()
+            || self.terrain_generate.modal_open()
+            || self.terrain_saving.is_some()
     }
 
     pub fn editor_modal_open(&self) -> bool {
@@ -1302,6 +1307,9 @@ impl EditorState {
             return None;
         }
         let scene = self.scene.as_mut()?;
+        if let Some(project) = &self.project {
+            scene.terrains_mut().bind_root(project.assets_dir.root());
+        }
         match change(scene) {
             Ok(value) => Some(value),
             Err(error) => {
@@ -1394,24 +1402,12 @@ impl EditorState {
                 self.log.error(format!("{path}: некорректный путь ресурса"));
                 return;
             };
-            let terrain = self
-                .scene
+            let Some(assets_root) = self
+                .project
                 .as_ref()
-                .and_then(|scene| scene.terrains().by_path(virtual_path.as_str()))
-                .map(|terrain| terrain.terrain().clone())
-                .or_else(|| {
-                    let assets_root = self.project.as_ref()?.assets_dir.root().to_owned();
-                    let mut terrains = crate::terrain_edit::EditorTerrains::default();
-                    let slot = terrains
-                        .load_path(&assets_root, virtual_path.as_str())
-                        .ok()?;
-                    terrains
-                        .by_slot(slot)
-                        .map(|terrain| terrain.terrain().clone())
-                });
-            let Some(terrain) = terrain else {
-                self.log
-                    .error(format!("{path}: тирейн не удалось загрузить"));
+                .map(|p| p.assets_dir.root().to_owned())
+            else {
+                self.log.error("Откройте проект для добавления тирейна");
                 return;
             };
             let object_name = TerrainDesc::manifest_stem(&virtual_path)
@@ -1420,6 +1416,8 @@ impl EditorState {
                 .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
                 .to_owned();
             self.pending_frame = self.edit_scene(|scene| {
+                let slot = scene.load_terrain_path(&assets_root, virtual_path.as_str())?;
+                let terrain = scene.terrains().by_slot(slot).unwrap().data().clone();
                 scene.create_terrain_from_asset(virtual_path, terrain, position, &object_name)
             });
             return;

@@ -6491,7 +6491,7 @@ fn terrain_generator_invalid_source_is_read_only() {
         &mut h,
         &[(
             "Terrain.rveterraingen",
-            "[grid]\nsize=[64,64]\norigin=[0,0]",
+            "[grid]\nsize=[64,64]\norigin=[2147483647,0]",
         )],
     );
     let root = h
@@ -6530,7 +6530,7 @@ fn terrain_generator_invalid_source_is_read_only() {
     );
     assert_eq!(
         std::fs::read_to_string(root.join("Terrain.rveterraingen")).unwrap(),
-        "[grid]\nsize=[64,64]\norigin=[0,0]"
+        "[grid]\nsize=[64,64]\norigin=[2147483647,0]"
     );
     drop(fixture);
 }
@@ -6638,13 +6638,10 @@ fn terrain_generator_edits_geo_settings_with_one_undo_each() {
     assert_eq!(rule.exclude_areas, [GeoClass::Forest, GeoClass::Water]);
     assert!(rule.areas.is_empty());
     let labels = h.labels(Vec::new(), panel);
-    for label in [
-        "Except: Forest, Water",
-        "Inside: everywhere",
-        "Area falloff (m)",
-    ] {
+    for label in ["Except: Forest, Water", "Inside: everywhere"] {
         assert!(labels.iter().any(|(text, _)| text == label), "{label}");
     }
+    scroll_to(&mut h, "Area falloff (m)", panel);
     assert!(h.scene_mut().undo());
     assert!(h.scene_mut().undo());
     assert_eq!(settings(&h), before);

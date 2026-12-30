@@ -362,7 +362,7 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
 }
 
 fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
-    use crate::terrain_brush::{Brush, Tool, prepare_path};
+    use crate::terrain_brush::{Brush, Tool};
     scene_mut(state)?.commit_terrain_stroke();
     let number = |name: &str, default: Option<f64>| -> Result<f64, String> {
         let value = match arguments.get(name) {
@@ -423,11 +423,6 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
     let entry = scene
         .terrain_for_object(id)
         .ok_or("object has no loaded terrain")?;
-    if !matches!(tool, Tool::PaintFoliage(_) | Tool::EraseFoliage)
-        && !entry.supports_surface_brushes()
-    {
-        return Err("Terrain has insufficient GPU chunk capacity for surface brushes".into());
-    }
     // Terrain components are static roots with translation only.
     let position = scene
         .object(id)
@@ -439,7 +434,7 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         point[0] -= position[0];
         point[1] -= position[2];
     }
-    let dabs = prepare_path(entry.terrain(), brush, &points)?;
+    let dabs = crate::terrain_brush::prepare_data_path(entry.data(), brush, &points)?;
     let slot = entry.slot();
     let changes = scene.apply_terrain_brush_path(slot, brush, dabs)?;
     Ok(json!({"changed_chunks":changes.coords().len(),"warnings":changes.warnings}))
@@ -799,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn terrain_brush_rejects_surface_tools_above_capacity_limit() {
+    fn terrain_brush_pins_only_the_local_window_above_legacy_capacity() {
         let mut fixture = TempProject::new();
         let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
             0, "Default", "a.png",
@@ -807,29 +802,45 @@ mod tests {
         desc.chunks = (0..1009)
             .map(|x| engine_terrain::ChunkCoord::new(x, 0))
             .collect();
-        let id = fixture
+        let root = fixture
             .state
-            .scene
-            .as_mut()
+            .project
+            .as_ref()
             .unwrap()
-            .create_terrain_from_asset(
-                VirtualPath::parse("large.rveterrain").unwrap(),
-                engine_terrain::Terrain::new(desc).unwrap(),
-                [0.0; 3],
-                "Ground",
-            )
-            .unwrap();
-        assert_eq!(
-            call("terrain_brush", &brush_args(&id), &mut fixture.state).unwrap_err(),
-            "Terrain has insufficient GPU chunk capacity for surface brushes"
-        );
-        assert!(
-            !fixture
-                .state
-                .scene
-                .as_ref()
+            .assets_dir
+            .root()
+            .to_owned();
+        let path = VirtualPath::parse("large.rveterrain").unwrap();
+        std::fs::write(root.join("large.rveterrain"), desc.to_toml().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("large.chunks")).unwrap();
+        for &c in &desc.chunks[..2] {
+            let p = engine_terrain::TerrainDesc::chunk_path(&path, c).unwrap();
+            let bytes = engine_terrain::TerrainChunk::new(c, 0)
                 .unwrap()
-                .terrain_stroke_active()
+                .encode()
+                .unwrap();
+            std::fs::write(root.join(p.as_str().trim_start_matches('/')), bytes).unwrap();
+        }
+        let scene = fixture.state.scene.as_mut().unwrap();
+        let slot = scene.load_terrain_path(&root, path.as_str()).unwrap();
+        let data = scene.terrains().by_slot(slot).unwrap().data().clone();
+        let id = scene
+            .create_terrain_from_asset(path, data, [0.; 3], "Ground")
+            .unwrap();
+        let result = call("terrain_brush", &brush_args(&id), &mut fixture.state).unwrap();
+        assert_eq!(result["changed_chunks"], 1);
+        let scene = fixture.state.scene.as_ref().unwrap();
+        assert!(!scene.terrain_stroke_active());
+        assert_eq!(
+            scene
+                .terrains()
+                .by_slot(slot)
+                .unwrap()
+                .pages()
+                .unwrap()
+                .metrics()
+                .0,
+            2
         );
     }
 
@@ -1100,7 +1111,10 @@ mod tests {
             .terrain()
             .clone();
         let brush = crate::terrain_brush::tests::brush(Tool::Raise);
-        for point in prepare_path(&expected, brush, &[[10.0, 10.0], [12.0, 10.0]]).unwrap() {
+        for point in
+            crate::terrain_brush::prepare_path(&expected, brush, &[[10.0, 10.0], [12.0, 10.0]])
+                .unwrap()
+        {
             dab(&mut expected, brush, point).unwrap();
         }
         let result = call("terrain_brush", &brush_args(&id), &mut fixture.state).unwrap();

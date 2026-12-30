@@ -8,7 +8,7 @@ An active terrain object with `collides = true` creates one static body per load
 
 ### Pending collision
 
-The player loads collision around the camera and along the next second of motion of dynamic and kinematic bodies, with a 32 m margin. A distant crate can rest on terrain even when only the coarse surface is visible. The server and embedded Play keep every collision chunk ready.
+The player loads collision around the camera and along the next second of motion of dynamic and kinematic bodies, with a 32 m margin. A distant crate can rest on terrain even when only the coarse surface is visible. Embedded Play loads required collision chunks before the simulation step on large maps. Small terrains and dedicated servers keep all their collision chunks ready.
 
 A disabled collider neither requests terrain nor holds its body in place. Re-enabling it restores both checks on the next physics step. A dynamic body whose swept bounds intersect a pending chunk and its height range stays in place until collision arrives. It acts as a static obstacle, stays fixed when a joint moves the other body, and resumes with its saved velocity. Velocity changes and impulses update that velocity. Forces applied during the hold are discarded. Teleports, including network corrections, and collider changes still apply. Bodies entirely above or below the range can move.
 

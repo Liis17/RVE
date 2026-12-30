@@ -23,8 +23,10 @@ use engine_files::VirtualPath;
 use engine_scene::camera::Camera;
 use engine_scene::world::ObjectHandle;
 use engine_scene::{ViewEye, ViewOrigin, World, WorldPoint, WorldPosition};
-use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, global_cell_location};
+use engine_terrain::{CHUNK_CELLS, ChunkCoord};
+use glam::DVec3;
 use glam::{Mat4, Quat, Vec3};
+use std::task::Poll;
 
 pub(super) const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(230, 70, 70),
@@ -83,21 +85,6 @@ fn pointer_ray(view_projection: Mat4, rect: Rect, pointer: Pos2) -> Option<Ray> 
         local.x / rect.width().max(1.0),
         local.y / rect.height().max(1.0),
     )
-}
-
-fn raycast_terrain(
-    ray: Ray,
-    world: Mat4,
-    terrain: &Terrain,
-    max_t: f64,
-) -> Option<(f32, ChunkCoord)> {
-    let local_origin = ray.origin.as_dvec3() - world.w_axis.truncate().as_dvec3();
-    let (distance, point) = terrain.raycast(local_origin, ray.direction.as_dvec3(), max_t)?;
-    let cell_x = (point.x / terrain.desc().cell_size).floor() as i64;
-    let cell_z = (point.z / terrain.desc().cell_size).floor() as i64;
-    let (chunk_x, _) = global_cell_location(cell_x)?;
-    let (chunk_z, _) = global_cell_location(cell_z)?;
-    Some((distance as f32, ChunkCoord::new(chunk_x, chunk_z)))
 }
 
 fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -423,7 +410,19 @@ fn scene_asset_drag(
         return true;
     }
     let (origin, camera) = state.camera.view();
-    let hit = nearest_geometry(state, markers, ray, camera.far, |_, _, _| true);
+    let hit = match nearest_geometry(state, markers, ray, camera.far, |_, _, _| true) {
+        Poll::Ready(Ok(hit)) => hit,
+        Poll::Pending => {
+            ui.ctx().request_repaint();
+            return true;
+        }
+        Poll::Ready(Err(e)) => {
+            if released {
+                state.log.error(e);
+            }
+            return true;
+        }
+    };
     if released && response.dnd_release_payload::<AssetDrag>().is_none() {
         return true;
     }
@@ -659,6 +658,7 @@ struct Marker {
     id: String,
     /// Матрица объекта в координатах вида, для которого собран список.
     world: Mat4,
+    terrain_origin: DVec3,
     label: Option<&'static str>,
     model: Option<String>,
     terrain: Option<String>,
@@ -709,6 +709,9 @@ fn collect_markers(
                     handle: object.handle,
                     id: object.id.clone(),
                     world: matrix,
+                    terrain_origin: DVec3::from_array(
+                        world.world_point(object.handle)?.relative_to(origin)?,
+                    ),
                     label,
                     model: object.mesh_renderer.as_ref().and_then(|mesh| {
                         if object.renders_mesh_particles() {
@@ -819,13 +822,27 @@ fn collect_chunk_markers(
     let Some(marker) = markers.iter().find(|marker| marker.id == object_id) else {
         return Vec::new();
     };
-    let terrain = entry.terrain();
-    let desc = terrain.desc();
-    let allow_add = desc.chunks.len() < crate::terrain_edit::MAX_TERRAIN_CHUNKS;
-    let coordinates = chunk_marker_coordinates(desc.chunks.iter().copied(), allow_add);
+    let desc = entry.desc();
+    let mut visible = Vec::new();
+    if entry.pages().is_some() {
+        let eye = state.camera.eye().as_dvec3() - marker.terrain_origin;
+        let reach = desc.cell_size * CHUNK_CELLS as f64 * 3.;
+        entry.data().query(
+            [eye.x - reach, eye.z - reach],
+            [eye.x + reach, eye.z + reach],
+            32,
+            |c| visible.push(c),
+        );
+    } else {
+        visible.extend_from_slice(&desc.chunks);
+    }
+    if visible.is_empty() && !desc.chunks.is_empty() {
+        return Vec::new();
+    }
+    let coordinates = chunk_marker_coordinates(visible.iter().copied(), true);
     let mut neighbor_heights = std::collections::BTreeMap::<ChunkCoord, (f64, usize)>::new();
-    if allow_add {
-        for source in &desc.chunks {
+    {
+        for source in &visible {
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let Some(x) = source.x.checked_add(dx) else {
                     continue;
@@ -834,7 +851,7 @@ fn collect_chunk_markers(
                     continue;
                 };
                 let candidate = ChunkCoord::new(x, z);
-                if terrain.chunk(candidate).is_some() {
+                if entry.data().contains(candidate) {
                     continue;
                 }
                 let (local_x, local_z) = match (dx, dz) {
@@ -844,9 +861,11 @@ fn collect_chunk_markers(
                     (0, -1) => (CHUNK_CELLS / 2, 0),
                     _ => continue,
                 };
-                let Some(height) = terrain
-                    .chunk(*source)
-                    .and_then(|chunk| chunk.height_q(local_x, local_z))
+                let Some(height) = entry
+                    .sample(*source, |chunk| chunk.height_q(local_x, local_z))
+                    .ok()
+                    .flatten()
+                    .flatten()
                     .map(|height| height as f64 * desc.height_step)
                 else {
                     continue;
@@ -865,18 +884,19 @@ fn collect_chunk_markers(
             let center_z = (f64::from(coord.z) * CHUNK_CELLS as f64 + CHUNK_CELLS as f64 * 0.5)
                 * desc.cell_size;
             let height = if add {
-                neighbor_heights
-                    .get(&coord)
-                    .map(|(sum, count)| sum / *count as f64)
-                    .unwrap_or(0.0)
+                if entry.data().contains(coord) {
+                    return None;
+                }
+                if desc.chunks.is_empty() {
+                    0.
+                } else {
+                    let (sum, count) = neighbor_heights.get(&coord)?;
+                    sum / *count as f64
+                }
             } else {
-                terrain.height_at(center_x, center_z).unwrap_or(0.0)
+                entry.local_height(center_x, center_z).ok()??
             };
-            let world = marker.world.transform_point3(Vec3::new(
-                center_x as f32,
-                height as f32,
-                center_z as f32,
-            ));
+            let world = (marker.terrain_origin + DVec3::new(center_x, height, center_z)).as_vec3();
             Some(ChunkMarker {
                 object_id: object_id.to_owned(),
                 path: entry.path().to_owned(),
@@ -1278,6 +1298,7 @@ fn draw_selection_bounds(
 /// Щелчок по картинке Scene. Камера, точка отсчёта, уровни LOD и части с маской берутся у
 /// последнего отправленного кадра: по нему щёлкнул пользователь и его глубину вернёт GPU.
 pub(crate) struct ScenePick {
+    version: Option<(crate::terrain_edit::TerrainRegistryId, u64)>,
     markers: Vec<Marker>,
     masks: std::collections::HashSet<(ObjectHandle, usize)>,
     view_projection: Mat4,
@@ -1313,6 +1334,10 @@ impl ScenePick {
             }
         };
         Some(Self {
+            version: state
+                .scene
+                .as_ref()
+                .map(|s| (s.terrains().registry_id, s.revision())),
             markers: collect_markers(state, origin, camera)?,
             masks,
             view_projection: camera.view_projection(width, height),
@@ -1324,7 +1349,16 @@ impl ScenePick {
     }
 
     pub(crate) fn apply(self, state: &mut EditorState, mut gpu: Option<DepthSample<'_>>) {
+        if self.version
+            != state
+                .scene
+                .as_ref()
+                .map(|s| (s.terrains().registry_id, s.revision()))
+        {
+            return;
+        }
         let Self {
+            version,
             markers,
             masks,
             view_projection,
@@ -1346,6 +1380,8 @@ impl ScenePick {
         let ray = pointer_ray(view_projection, rect, pointer);
         let mut chunk_hit = None;
         let mut mesh_hit = None;
+        let mut pending = false;
+        let mut failed = false;
         let selected = marker_selected.or_else(|| {
             let ray = ray?;
             let local = (pointer - rect.min) / rect.size();
@@ -1372,11 +1408,38 @@ impl ScenePick {
             if let Some(message) = error {
                 state.log.error(message);
             }
-            let hit = hit?;
+            let hit = match hit {
+                Poll::Pending => {
+                    pending = true;
+                    return None;
+                }
+                Poll::Ready(Err(e)) => {
+                    state.log.error(e);
+                    failed = true;
+                    return None;
+                }
+                Poll::Ready(Ok(hit)) => hit?,
+            };
             mesh_hit = hit.part;
             chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
             Some(hit.marker.id.clone())
         });
+        if pending {
+            state.pending_pick = Some(Self {
+                version,
+                markers,
+                masks,
+                view_projection,
+                far,
+                rect,
+                pointer,
+                modifiers,
+            });
+            return;
+        }
+        if failed {
+            return;
+        }
         if state.asset_preview()
             && let Some(viewer) = &mut state.viewer
         {
@@ -1413,7 +1476,7 @@ fn nearest_geometry<'a>(
     ray: Ray,
     max_t: f32,
     mut visible: impl FnMut(&Marker, usize, f32) -> bool,
-) -> Option<GeometryHit<'a>> {
+) -> Poll<Result<Option<GeometryHit<'a>>, String>> {
     let models = &state.models;
     let pick_cache = &mut state.pick_cache;
     let terrains = state.scene.as_ref().map(|scene| scene.terrains());
@@ -1445,18 +1508,25 @@ fn nearest_geometry<'a>(
         }
         if let (Some(path), Some(terrains)) = (marker.terrain.as_deref(), terrains)
             && let Some(entry) = terrains.by_path(path)
-            && let Some((distance, coord)) =
-                raycast_terrain(ray, marker.world, entry.terrain(), f64::from(max_t))
         {
-            consider(GeometryHit {
-                marker,
-                distance,
-                part: None,
-                terrain: Some((path, coord)),
-            });
+            match entry.raycast(
+                ray.origin.as_dvec3() - marker.terrain_origin,
+                ray.direction.as_dvec3(),
+                f64::from(max_t),
+            ) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(None)) => {}
+                Poll::Ready(Ok(Some(hit))) => consider(GeometryHit {
+                    marker,
+                    distance: hit.distance as f32,
+                    part: None,
+                    terrain: Some((path, hit.coord)),
+                }),
+            }
         }
     }
-    closest
+    Poll::Ready(Ok(closest))
 }
 
 /// Щелчок по объекту: Ctrl/Cmd переключает его в выделении, Shift добавляет,
@@ -1849,17 +1919,37 @@ mod tests {
             "default.png",
         )]);
         desc.chunks.push(ChunkCoord::new(-1, 0));
-        let terrain = Terrain::new(desc).unwrap();
-        let world = Mat4::from_translation(Vec3::new(10.0, 0.0, 3.0));
-        let ray = Ray {
-            origin: Vec3::new(8.5, 10.0, 4.5),
-            direction: Vec3::NEG_Y,
-        };
-
-        assert_eq!(
-            raycast_terrain(ray, world, &terrain, 100.0),
-            Some((10.0, ChunkCoord::new(-1, 0)))
-        );
+        let mut registry = crate::terrain_edit::EditorTerrains::default();
+        registry
+            .add_loaded(
+                "a.rveterrain".into(),
+                engine_terrain::Terrain::new(desc).unwrap(),
+            )
+            .unwrap();
+        let entry = registry.by_slot(0).unwrap();
+        for m in [10.0, -10_000_000., 10_000_000.] {
+            let center = WorldPosition::from_meters([m + 0.03125, 0., 3.]).unwrap();
+            let origin = ViewOrigin::around(center);
+            let translation =
+                DVec3::from_array(WorldPoint::Exact(center).relative_to(origin).unwrap());
+            let ray = Ray {
+                origin: (translation + DVec3::new(-0.125, 10., 1.5)).as_vec3(),
+                direction: Vec3::NEG_Y,
+            };
+            let Poll::Ready(Ok(Some(hit))) = entry.raycast(
+                ray.origin.as_dvec3() - translation,
+                ray.direction.as_dvec3(),
+                100.,
+            ) else {
+                panic!("missing terrain hit")
+            };
+            assert_eq!((hit.distance, hit.coord), (10., ChunkCoord::new(-1, 0)));
+            assert!((hit.point.x + 0.125).abs() < 0.0001);
+            assert_eq!(
+                entry.local_height(hit.point.x, hit.point.z).unwrap(),
+                Some(0.)
+            );
+        }
     }
 
     #[test]

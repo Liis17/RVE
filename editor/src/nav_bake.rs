@@ -1,15 +1,16 @@
 //! Background bake of the open scene's navigation mesh and its loading for embedded Play.
 
 use crate::console::LogLevel;
+use crate::scene_edit::EditorScene;
 use crate::state::EditorState;
-use crate::terrain_edit::EditorTerrains;
+use crate::terrain_edit::{EditorTerrains, TerrainData, TerrainRegistryId};
 use engine_assets::Assets;
 use engine_nav::NavMap;
 use engine_nav_scene::NavInputs;
 use engine_physics::ModelGeometry;
 use engine_resources::ResourceHandle;
 use engine_scene::World;
-use engine_terrain::Terrain;
+use engine_terrain::{ChunkCoord, TerrainChunk, TerrainDesc};
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -33,12 +34,13 @@ struct Request {
     file: PathBuf,
     world: World,
     assets: Assets,
-    terrains: BTreeMap<String, Arc<Terrain>>,
+    terrains: Snapshot,
+    version: Version,
 }
 
 struct Worker {
     cancelled: Arc<AtomicBool>,
-    receiver: Receiver<Result<usize, String>>,
+    receiver: Receiver<Result<Prepared, String>>,
 }
 
 impl Drop for Worker {
@@ -75,14 +77,14 @@ impl NavBake {
     }
 
     /// Takes the result of a finished bake; returns a message for the console.
-    pub fn poll(&mut self) -> Option<(LogLevel, String)> {
+    pub fn poll(&mut self, scene: Option<&EditorScene>) -> Option<(LogLevel, String)> {
         let result = match self.worker.as_ref()?.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the bake worker panicked".to_owned()),
         };
         self.worker = None;
-        Some(match result {
+        Some(match result.and_then(|prepared| prepared.publish(scene)) {
             Ok(polygons) => {
                 self.status = NavBakeStatus::Succeeded(polygons);
                 (
@@ -158,7 +160,8 @@ fn prepare(state: &EditorState) -> Result<Request, String> {
                 .terrains()
                 .by_path(&path)
                 .ok_or_else(|| format!("terrain {path:?} is not loaded in the editor"))?
-                .terrain_arc();
+                .data()
+                .clone();
             Ok((path, terrain))
         })
         .collect::<Result<_, String>>()?;
@@ -166,31 +169,165 @@ fn prepare(state: &EditorState) -> Result<Request, String> {
         file,
         world,
         assets: project.assets.clone(),
-        terrains,
+        terrains: Snapshot(terrains),
+        version: Version::capture(scene),
     })
 }
 
-fn run(request: &Request, cancelled: &AtomicBool) -> Result<usize, String> {
+#[derive(PartialEq, Eq, Debug, Clone)]
+struct Version(TerrainRegistryId, u64, Option<String>, Vec<(u64, u64)>);
+impl Version {
+    fn capture(scene: &EditorScene) -> Self {
+        Self(
+            scene.terrains().registry_id,
+            scene.revision(),
+            scene.path().map(|p| p.as_str().to_owned()),
+            scene
+                .terrains()
+                .iter()
+                .map(|t| (t.slot(), t.revision()))
+                .collect(),
+        )
+    }
+}
+struct Snapshot(BTreeMap<String, TerrainData>);
+impl engine_nav_scene::TerrainSource for Snapshot {
+    fn description(&self, path: &str) -> Option<&TerrainDesc> {
+        Some(self.0.get(path)?.desc())
+    }
+    fn read(
+        &self,
+        path: &str,
+        coord: ChunkCoord,
+    ) -> Result<TerrainChunk, engine_nav_scene::TerrainReadError> {
+        use engine_nav_scene::TerrainReadError;
+        let data = self
+            .0
+            .get(path)
+            .ok_or_else(|| TerrainReadError::Input(path.to_owned()))?;
+        data.read(coord)
+            .map(Arc::unwrap_or_clone)
+            .map_err(TerrainReadError::Io)
+    }
+}
+
+fn input_hash<'a>(
+    world: &World,
+    models: &[ModelGeometry],
+    data: impl Fn(&str) -> Option<&'a TerrainData>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<[u8; 32], String> {
+    let mut digests = BTreeMap::new();
+    for path in engine_nav_scene::collider_terrains(world) {
+        let t =
+            data(&path).ok_or_else(|| format!("terrain {path:?} is not loaded in the editor"))?;
+        if let Some(p) = t.pages() {
+            let mut hashes = Vec::with_capacity(p.desc().chunks.len());
+            for &c in &p.desc().chunks {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                hashes.push((c, p.heights_hash(c)?));
+            }
+            hashes.sort_unstable_by_key(|(c, _)| *c);
+            digests.insert(
+                path,
+                engine_nav_scene::terrain_hash(
+                    p.desc().cell_size,
+                    p.desc().height_step,
+                    hashes.into_iter(),
+                ),
+            );
+        }
+    }
+    engine_nav_scene::input_hash_with_digests(
+        NavInputs {
+            world,
+            models,
+            terrain: &|path| Some(data(path)?.full()?.as_ref()),
+        },
+        &|path| digests.get(path).copied(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+// Only the main thread may publish, after comparing the edited document again.
+#[derive(Debug)]
+struct Prepared {
+    file: PathBuf,
+    temp: PathBuf,
+    version: Version,
+    polygons: usize,
+}
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.temp.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+impl Prepared {
+    fn publish(mut self, scene: Option<&EditorScene>) -> Result<usize, String> {
+        if scene.is_none_or(|s| Version::capture(s) != self.version) {
+            return Err("scene changed during navigation bake".into());
+        }
+        std::fs::rename(&self.temp, &self.file)
+            .map_err(|e| format!("{}: {e}", self.file.display()))?;
+        self.temp.clear();
+        Ok(self.polygons)
+    }
+}
+fn run(request: &Request, cancelled: &AtomicBool) -> Result<Prepared, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let cancelled = || cancelled.load(Ordering::Relaxed);
+    if cancelled() {
+        return Err("cancelled".into());
+    }
     let models = engine_nav_scene::collider_models(&request.world)
         .iter()
         .map(|path| crate::play::collider_geometry(&request.assets, path))
         .collect::<Result<Vec<_>, _>>()?;
-    let inputs = NavInputs {
-        world: &request.world,
-        models: &models,
-        terrain: &|path| request.terrains.get(path).map(Arc::as_ref),
+    let hash = input_hash(
+        &request.world,
+        &models,
+        |p| request.terrains.0.get(p),
+        &cancelled,
+    )?;
+    let temp = request.file.with_file_name(format!(
+        ".nav-{}-{}{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        crate::scene_edit::ATOMIC_TEMP_SUFFIX
+    ));
+    let file = std::fs::File::create_new(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let mut prepared = Prepared {
+        file: request.file.clone(),
+        temp,
+        version: request.version.clone(),
+        polygons: 0,
     };
-    let cancelled = || cancelled.load(Ordering::Relaxed);
-    crate::scene_edit::write_atomic_with(&request.file, |file| {
-        let mut output = BufWriter::new(file);
-        let summary = engine_nav_scene::bake(inputs, &mut output, &cancelled)
-            .map_err(|error| error.to_string())?;
-        output.flush().map_err(|error| error.to_string())?;
-        if cancelled() {
-            return Err("cancelled".to_owned());
-        }
-        Ok(summary.polygons)
-    })
+    let mut output = BufWriter::new(file);
+    let summary = engine_nav_scene::bake_streamed(
+        &request.world,
+        &models,
+        &request.terrains,
+        hash,
+        &mut output,
+        &cancelled,
+    )
+    .map_err(|error| match error {
+        engine_nav_scene::NavSceneError::Bake(engine_nav::BakeError::IndexTooLarge) => format!(
+            "{error} (navigation index limit: 64 MiB, cell_size={} m)",
+            request.world.navigation().unwrap().cell_size
+        ),
+        _ => error.to_string(),
+    })?;
+    output.flush().map_err(|e| e.to_string())?;
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    prepared.polygons = summary.polygons;
+    Ok(prepared)
 }
 
 /// Loads the mesh next to the scene for embedded Play. `Err` is a warning: Play runs without
@@ -209,12 +346,12 @@ pub fn load_for_play(
         let scene = scene_path.ok_or("the scene is not saved")?;
         let file = engine_nav_scene::sidecar_path(Path::new(scene.trim_start_matches('/')))
             .ok_or("not a .rvescene file")?;
-        let hash = engine_nav_scene::input_hash(NavInputs {
+        let hash = input_hash(
             world,
             models,
-            terrain: &|path| Some(terrains.by_path(path)?.terrain()),
-        })
-        .map_err(|error| error.to_string())?;
+            |p| Some(terrains.by_path(p)?.data()),
+            &|| false,
+        )?;
         engine_nav_scene::open_resource(resources, &file.to_string_lossy(), Some(hash))
             .map_err(|error| error.to_string())
     };
@@ -278,7 +415,13 @@ mod tests {
         assert!(missing.contains("bake navigation"), "{missing}");
 
         let request = prepare(&state).unwrap();
-        assert!(run(&request, &AtomicBool::new(false)).unwrap() > 0);
+        assert!(
+            run(&request, &AtomicBool::new(false))
+                .unwrap()
+                .publish(state.scene.as_ref())
+                .unwrap()
+                > 0
+        );
         let map = play_map(&state).unwrap().unwrap();
         assert!(
             map.find_path([-2.0, 0.5, 0.0].into(), [2.0, 0.5, 0.0].into())
@@ -329,9 +472,16 @@ mod tests {
 
     #[test]
     fn a_finished_worker_reports_its_result_once() {
+        let (root, state) = state(SCENE);
         let mut bake = NavBake::default();
         for (result, status) in [
-            (Ok(3), NavBakeStatus::Succeeded(3)),
+            (
+                run(&prepare(&state).unwrap(), &AtomicBool::new(false)).map(|mut p| {
+                    p.polygons = 3;
+                    p
+                }),
+                NavBakeStatus::Succeeded(3),
+            ),
             (
                 Err("too large".to_owned()),
                 NavBakeStatus::Failed("too large".to_owned()),
@@ -342,12 +492,42 @@ mod tests {
                 cancelled: Arc::default(),
                 receiver,
             });
-            assert!(bake.poll().is_none());
+            assert!(bake.poll(state.scene.as_ref()).is_none());
             sender.send(result).unwrap();
-            assert!(bake.poll().is_some());
+            assert!(bake.poll(state.scene.as_ref()).is_some());
             assert_eq!(bake.status(), &status);
-            assert!(bake.poll().is_none());
+            assert!(bake.poll(state.scene.as_ref()).is_none());
         }
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terrain_bake_rejects_an_outdated_worker_before_publication() {
+        let (root, mut state) = state(SCENE);
+        let request = prepare(&state).unwrap();
+        std::fs::write(&request.file, b"previous").unwrap();
+        let product = run(&request, &AtomicBool::new(false)).unwrap();
+        let temp = product.temp.clone();
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .edit_object("floor", None, |obj| {
+                obj.transform.position = [2., 0., 0.].into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            product
+                .publish(state.scene.as_ref())
+                .unwrap_err()
+                .contains("changed")
+        );
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&request.file).unwrap(), b"previous");
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -360,5 +540,81 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(root);
+    }
+    fn terrain_state(
+        side: i32,
+        cell: f32,
+    ) -> (crate::terrain_edit::streaming_tests::Files, EditorState) {
+        use crate::terrain_edit::streaming_tests::{Files, SCENE as TERRAIN, grid};
+        let files = Files::new(grid(side, 1));
+        let root = files.assets.parent().unwrap();
+        let text = format!("[navigation]\ncell_size={cell:?}\n{TERRAIN}");
+        std::fs::write(files.assets.join("main.rvescene"), &text).unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id='game'\nname='Game'\nversion='1'\n[[scenes]]\npath='/main.rvescene'\n",
+        )
+        .unwrap();
+        let mut state = EditorState::new(None);
+        state.project = Some(OpenProject::open(root).unwrap());
+        state.scene = Some(files.open_as(&text));
+        (files, state)
+    }
+
+    fn complete_bake(state: &mut EditorState) -> Result<usize, String> {
+        start(state)?;
+        // Wait for the actual worker result, without a wall-clock sleep.
+        let w = state.nav_bake.worker.take().unwrap();
+        w.receiver.recv().unwrap()?.publish(state.scene.as_ref())
+    }
+
+    #[test]
+    fn terrain_bake_loads_dirty_versions_and_rejects_a_subsequent_undo() {
+        use crate::terrain_brush::{Tool, tests::brush};
+        let (_files, mut state) = terrain_state(9, 1.);
+        let scene = state.scene.as_mut().unwrap();
+        scene
+            .apply_terrain_brush_path(0, brush(Tool::Raise), [[0., 0.]])
+            .unwrap();
+        assert!(complete_bake(&mut state).unwrap() > 0);
+        assert!(play_map(&state).unwrap().is_some());
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert!(play_map(&state).is_err());
+    }
+
+    #[test]
+    #[ignore = "explicit flat 4096 editor navigation bake at 1 metre"]
+    fn terrain_editor_nav_4096_one_metre() {
+        measure_bake(1.);
+    }
+    #[test]
+    #[ignore = "explicit flat 4096 editor navigation index rejection at 0.2 metres"]
+    fn terrain_editor_nav_4096_default() {
+        measure_bake(0.2);
+    }
+    fn measure_bake(cell: f32) {
+        use crate::terrain_edit::{pages::version_io, streaming_tests::peak_rss};
+        let (_files, mut state) = terrain_state(64, cell);
+        let started = std::time::Instant::now();
+        let result = complete_bake(&mut state);
+        let scene = state.scene.as_ref().unwrap();
+        let pages = scene.terrain_for_object("earth").unwrap().pages().unwrap();
+        let file = prepare(&state).unwrap().file;
+        let bytes = file.metadata().map_or(0, |m| m.len());
+        eprintln!(
+            "editor nav 4096 {cell}m {:?} result={result:?} bytes={bytes} peak_rss={} source_read_calls_bytes_cache_peak={:?} cumulative_version_io={:?}",
+            started.elapsed(),
+            peak_rss(),
+            pages.metrics(),
+            version_io()
+        );
+        if cell == 1. {
+            assert!(result.unwrap() > 0 && bytes > 0);
+            assert!(play_map(&state).unwrap().is_some());
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("64 MiB") && error.contains("0.2"), "{error}");
+            assert!(!file.exists());
+        }
     }
 }

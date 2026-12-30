@@ -20,7 +20,7 @@ The headless server validates each distinct layer PNG once per scene and keeps i
 
 ### Chunk streaming
 
-The player and separate-process Play load full chunks around the active camera. Far data starts with a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Regional builds can combine these pages into coarser levels at a distance. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor, embedded Play and dedicated server keep the whole terrain loaded.
+The player and separate-process Play load full chunks around the active camera. Far data starts with a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Regional builds can combine these pages into coarser levels at a distance. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor and embedded Play use a bounded set of full chunks for large terrain. The dedicated server keeps the whole terrain loaded within its [scene limits](../physics/terrain-collision.md).
 
 The default radius is the larger of eight times the resolved `lod_base_distance` and the longest `max_distance` among drawable foliage types. On a one-metre grid with default LOD settings and 300 m foliage, the radius is 480 m. A tree visible for 2 km can therefore increase memory use substantially. To limit the radius, enable **Custom Stream Distance** in the Terrain Inspector and set **Stream Distance** (initially 500 m, minimum 1 m in the Inspector). Foliage beyond the loaded chunks disappears even when its own draw distance is greater.
 
@@ -30,7 +30,7 @@ Distance is measured horizontally to the nearest point on each chunk. Loading ad
 
 ### Derived far data
 
-Keep the manifest and every listed source chunk. The editor saves `Assets/terrain/hill.chunks/far.rvetfar` (RVTF v1) for `Assets/terrain/hill.rveterrain`. You may omit this derived file from source control. A [graphical export](../build/archives.md#terrain-data) builds its own far data from source chunks and checks shared edges and corners, including diagonal neighbors.
+Keep the manifest and every listed source chunk. For `Assets/terrain/hill.rveterrain` the editor saves `Assets/terrain/hill.chunks/far.rvetfar` (RVTF v1) through 1,024 chunks. Above that threshold it writes only occupied regional files (RVTF v2). Save removes files from the previous layout in the same journaled transaction. Opening a manifest alone never changes its layout. Keep valid regions for large loose projects that you want to run directly. If a region is missing or stale, reopen the project and use **Save Terrain** to rebuild from the source chunks. A [graphical export](../build/archives.md#terrain-data) builds its own far data from source chunks and checks shared edges and corners, including diagonal neighbors.
 
 #### Regional exports
 

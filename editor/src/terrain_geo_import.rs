@@ -78,7 +78,7 @@ fn terrain_size_km(scene: &EditorScene, slot: u64) -> Result<f64, String> {
             origin: [0, 0],
             size: [1, 1],
         });
-    let cell_size = entry.terrain().desc().cell_size;
+    let cell_size = entry.desc().cell_size;
     Ok(default_size_km(&settings, grid, cell_size))
 }
 
@@ -791,7 +791,7 @@ mod tests {
         });
         let slot = f.slot;
         let entry = f.scene().terrains().by_slot(slot).unwrap();
-        let desc = entry.terrain().desc().clone();
+        let desc = entry.desc().clone();
         engine_terrain_gen::prepare(settings, desc, None, Some(area.into()))
             .unwrap()
             .draft(1, |_| {}, &AtomicBool::new(false))

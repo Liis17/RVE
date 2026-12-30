@@ -173,8 +173,9 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     };
     let path = entry.path().to_owned();
     let published = entry.generator().clone();
-    let desc = entry.terrain().desc().clone();
-    let coords: Vec<_> = entry.terrain().chunks().map(|(c, _)| *c).collect();
+    let desc = crate::terrain_edit::pages::header(entry.desc());
+    let occupied = entry.desc().chunks.len();
+    let bounds = entry.data().bounds();
     let mut settings = state
         .terrain_generate
         .window_settings
@@ -224,28 +225,10 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
 
         ui.heading("Grid");
 
-        let mut grid = settings.draft.grid.unwrap_or_else(|| {
-            let origin = [
-                coords.iter().map(|c| c.x).min().unwrap_or(0),
-                coords.iter().map(|c| c.z).min().unwrap_or(0),
-            ];
-            Grid {
-                origin,
-                size: [
-                    coords
-                        .iter()
-                        .map(|c| i64::from(c.x) - i64::from(origin[0]) + 1)
-                        .max()
-                        .unwrap_or(1) as u32,
-                    coords
-                        .iter()
-                        .map(|c| i64::from(c.z) - i64::from(origin[1]) + 1)
-                        .max()
-                        .unwrap_or(1) as u32,
-                ],
-            }
+        let mut grid=settings.draft.grid.unwrap_or_else(||match bounds{
+            Some((lo,hi))=>Grid{origin:[lo.x,lo.z],size:[hi.x.abs_diff(lo.x).saturating_add(1),hi.z.abs_diff(lo.z).saturating_add(1)]},
+            None=>Grid{origin:[0;2],size:[1;2]},
         });
-
         let previous = grid;
         for (a, axis) in ["X", "Z"].iter().enumerate() {
             number(
@@ -260,7 +243,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                 ui,
                 &format!("Size {axis}"),
                 &mut grid.size[a],
-                1..=64,
+                1..=u32::MAX,
                 1.0,
                 &mut edit,
             );
@@ -276,6 +259,14 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
             grid.size[0] as f64 * 256.0 * desc.cell_size,
             grid.size[1] as f64 * 256.0 * desc.cell_size
         ));
+        let mut resolved=settings.draft.clone();
+        resolved.grid=Some(grid);
+        if let Ok(cost)=resolved.estimate(std::thread::available_parallelism().map_or(1,usize::from)){
+            ui.label(format!("Working memory ≈ {} MiB · version up to {} MiB",cost.working_bytes.div_ceil(1<<20),cost.version_bytes.div_ceil(1<<20)));
+            if settings.draft.grid.is_none() && cost.chunks>occupied{
+                ui.colored_label(ui.visuals().warn_fg_color,format!("Generate All fills {} gaps and removes 0 chunks. Preview requires an explicit click.",cost.chunks-occupied));
+            }
+        }
         if let Err(e) = grid.validate() {
             error(ui, e);
         }
@@ -693,7 +684,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
         let valid = !matches!(published, GeneratorState::Invalid(_))
             && settings.draft.validate().is_ok() && settings.draft.validate_rules(&desc).is_ok();
         ui.horizontal(|ui| {
-            for (kind, label, useful) in [(Kind::Generate, "Generate All", true), (Kind::Layers, "Apply Layers", !coords.is_empty() && !settings.draft.layers.is_empty()), (Kind::Foliage, "Apply Foliage", !coords.is_empty() && !settings.draft.foliage.is_empty())] {
+            for (kind, label, useful) in [(Kind::Generate, "Generate All", true), (Kind::Layers, "Apply Layers", occupied>0 && !settings.draft.layers.is_empty()), (Kind::Foliage, "Apply Foliage", occupied>0 && !settings.draft.foliage.is_empty())] {
                 if ui.add_enabled(valid && useful && !importing, egui::Button::new(label)).on_disabled_hover_text(if importing { "Wait for the real-world import to finish." } else { "Valid settings and at least one rule are required for partial application." }).clicked() { apply = Some(kind); }
             }
         });
@@ -949,7 +940,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
             .window_slot()
             .ok_or_else(|| "Terrain window closed".to_owned())
             .and_then(|slot| {
-                Input::capture(
+                Input::for_action(
                     state.scene.as_ref().ok_or("No scene")?,
                     slot,
                     state
@@ -959,6 +950,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                         .assets_dir
                         .root()
                         .to_owned(),
+                    kind,
                 )
             });
         let mut confirm = false;
@@ -985,10 +977,10 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                             summary.overwritten
                         ));
                     }
-                    ui.label(format!(
-                        "Approximate disk size: {:.1} MiB (about 80 KiB per chunk).",
-                        summary.estimated_bytes as f64 / 1048576.0
-                    ));
+                    match input.requirements(kind){
+                        Ok((working,staging))=>{ui.label(format!("Estimated working memory {} MiB. Allow up to {} MiB of free space for snapshots and Save.",working.div_ceil(1<<20),staging.div_ceil(1<<20)));},
+                        Err(message)=>error(ui,message),
+                    }
                     ui.label(
                         "Brush edits in the replaced data will be overwritten. Undo restores them.",
                     );
@@ -1000,6 +992,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                     Kind::Generate => "Generate",
                     Kind::Layers => "Apply Layers",
                     Kind::Foliage => "Apply Foliage",
+                    Kind::RemoveLayer(_) | Kind::RemoveFoliage(_) =>"Remove",
                 };
                 confirm = ui
                     .add_enabled(input.is_ok(), egui::Button::new(label))
@@ -1027,7 +1020,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
         let mut cancel = false;
         egui::Modal::new(egui::Id::new("terrain_progress")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Terrain generation");
+            ui.heading("Updating terrain");
             match state.terrain_generate.status() {
                 Status::Done(_) => {
                     ui.label("Uploading");
@@ -1170,6 +1163,9 @@ mod tests {
             origin: [0, 0],
             size: [64, 64],
         });
+        settings.draft.validate().unwrap();
+        assert!(settings.draft.to_toml().is_ok());
+        settings.draft.grid.as_mut().unwrap().origin[0] = i32::MAX;
         assert!(settings.draft.validate().is_err());
         assert!(settings.draft.to_toml().is_err());
         assert_eq!(settings.published, GeneratorState::Missing);

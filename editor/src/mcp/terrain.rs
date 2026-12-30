@@ -318,7 +318,7 @@ pub(super) fn call(
                     )
                 })?;
             settings.validate()?;
-            settings.validate_rules(entry.terrain().desc())?;
+            settings.validate_rules(entry.desc())?;
             scene.set_terrain_generator_by_path(
                 &path,
                 GeneratorState::Loaded(settings.clone()),
@@ -342,10 +342,11 @@ pub(super) fn call(
             if kind == Kind::Foliage && settings.foliage.is_empty() {
                 return Err("foliage: at least one rule is required".into());
             }
-            let input = Input::capture(scene, slot, root)?;
+            let input = Input::for_action(scene, slot, root, kind)?;
+            let (working_bytes, staging_bytes) = input.requirements(kind)?;
             let summary = state.terrain_generate.start(scene, input, kind)?;
             Ok(
-                json!({"job_id":state.terrain_generate.last_apply_id,"overwritten":summary.overwritten,"created":summary.created,"removed":summary.removed,"estimated_bytes":summary.estimated_bytes}),
+                json!({"job_id":state.terrain_generate.last_apply_id,"overwritten":summary.overwritten,"created":summary.created,"removed":summary.removed,"estimated_bytes":summary.estimated_bytes,"working_bytes":working_bytes,"staging_bytes":staging_bytes}),
             )
         }
         _ => Err("action must be set, apply, apply_layers or apply_foliage".into()),
