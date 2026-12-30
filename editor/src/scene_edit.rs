@@ -1068,7 +1068,27 @@ impl EditorScene {
             .terrains
             .by_path(path)
             .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
-        let before = terrain.desc().clone();
+        if after.chunks != terrain.desc().chunks {
+            return Err("terrain topology must be edited through Add or Remove Chunk".into());
+        }
+        self.set_terrain_settings_by_path(
+            path,
+            crate::terrain_edit::pages::header(&after),
+            coalesce,
+        )
+    }
+
+    pub(crate) fn set_terrain_settings_by_path(
+        &mut self,
+        path: &str,
+        after: TerrainDesc,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or("terrain asset is not loaded")?;
+        let before = crate::terrain_edit::pages::header(terrain.desc());
         if before == after {
             return Ok(());
         }
@@ -1091,21 +1111,15 @@ impl EditorScene {
             .terrains
             .by_path(path)
             .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
-        let slot = terrain.slot();
-        let before = terrain.desc().clone();
-        if before.layers.len() >= engine_terrain::MAX_TERRAIN_LAYERS {
+        if terrain.desc().layers.len() >= engine_terrain::MAX_TERRAIN_LAYERS {
             return Err(format!(
                 "terrain already has {} layers",
                 engine_terrain::MAX_TERRAIN_LAYERS
             ));
         }
-        let mut after = before.clone();
+        let mut after = terrain.desc().clone();
         after.layers.push(layer);
-        self.apply_terrain_edit(TerrainEdit::SetManifest {
-            slot,
-            before,
-            after,
-        })
+        self.set_terrain_manifest_by_path(path, after, None)
     }
 
     pub fn remove_terrain_layer_by_path(&mut self, path: &str, layer_id: u8) -> Result<(), String> {

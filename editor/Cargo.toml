@@ -55,6 +55,7 @@ image.workspace = true
 exr.workspace = true
 flume.workspace = true
 getrandom.workspace = true
+imbl = "=7.1.0"
 
 [dev-dependencies]
 base64.workspace = true

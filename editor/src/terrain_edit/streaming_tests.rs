@@ -136,11 +136,13 @@ fn paged_manifest_additions_undo_across_eviction_and_save() {
     let files = Files::new(grid(9, 1));
     let mut scene = files.open();
     let path = pages(&scene).desc().clone();
+    let topology = pages(&scene).area.clone();
     raise(&mut scene);
     let raised = corner(&scene);
     scene
         .add_terrain_layer_by_path(PATH, TerrainLayer::new(3, "Clay", "clay.png"))
         .unwrap();
+    assert!(Arc::ptr_eq(&topology, &pages(&scene).area));
     let mut with_grass = pages(&scene).desc().clone();
     with_grass
         .foliage_types
@@ -167,6 +169,68 @@ fn paged_manifest_additions_undo_across_eviction_and_save() {
     }
     assert_eq!(pages(&scene).desc(), &with_grass);
     assert_eq!(corner(&scene), raised);
+}
+
+#[test]
+fn terrain_warm_save_is_local_and_preserves_the_original_manifest() {
+    let files = Files::new(grid(33, 4));
+    let manifest = files.assets.join(PATH);
+    let original = format!(
+        "# Keep this comment\n{}",
+        fs::read_to_string(&manifest).unwrap()
+    );
+    fs::write(&manifest, &original).unwrap();
+    let mut scene = files.open();
+    scene.terrains_mut().save_dirty(&files.assets).unwrap();
+    let c = ChunkCoord::new(0, 0);
+    let old = pages(&scene).clone();
+    let hash = digest(&scene, c);
+    for pass in 1..=2 {
+        scene
+            .apply_terrain_brush_path(0, brush(Tool::Raise), [[47., 59.]])
+            .unwrap();
+        let hash_after = digest(&scene, c);
+        let previous = scene.terrains().expected_writes.clone();
+        assert_eq!(pages(&scene).unsaved_edits(), 1);
+        let count = old.lookups();
+        let source = old.metrics().0;
+        let start = std::time::Instant::now();
+        // Same worker snapshot and acceptance as a normal document Save.
+        let mut snapshot = scene.terrains().clone();
+        snapshot.save_dirty(&files.assets).unwrap();
+        scene.terrains_mut().accept_save(snapshot).unwrap();
+        let elapsed = start.elapsed();
+        let lookups = old.lookups() - count;
+        let reads = old.metrics().0 - source;
+        let writes = &scene.terrains().expected_writes;
+        let payloads = writes
+            .iter()
+            .filter(|(p, fp)| fp.is_some() && previous.get(*p) != Some(*fp))
+            .collect::<Vec<_>>();
+        let bytes = payloads
+            .iter()
+            .map(|(_, fp)| fp.as_ref().unwrap().len)
+            .sum::<usize>();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(pages(&scene).unsaved_edits(), 0);
+        eprintln!(
+            "warm Save {pass}: {elapsed:?}, pages={lookups}, source reads={reads}, expected bytes={bytes}"
+        );
+        assert!(
+            lookups <= 40,
+            "a 16-member region must not visit all 1089 records, got {lookups}"
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
+        assert!(!writes.contains_key(PATH));
+        assert_eq!(digest(&scene, c), hash_after);
+        assert_eq!(old.read(c).unwrap().content_hash(), hash);
+    }
+    assert!(scene.undo());
+    assert!(scene.undo());
+    assert_eq!(digest(&scene, c), hash);
+    assert!(scene.redo());
+    assert_ne!(digest(&scene, c), hash);
 }
 
 #[test]

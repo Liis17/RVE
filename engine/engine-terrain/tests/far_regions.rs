@@ -53,6 +53,29 @@ fn decode(idx: &FarRegionIndex, bytes: &[u8], coord: ChunkCoord) -> TerrainFarCh
 }
 
 #[test]
+fn terrain_coverage_shares_the_sorted_index_but_never_accepts_topology_in_settings() {
+    let coords = [c(6, 2), c(-1, 3), c(3, 6)];
+    let coverage = TerrainCoverage::owned(desc(&coords)).unwrap();
+    let mut settings = desc(&[]);
+    settings.height_step *= 2.;
+    let updated = coverage.with_settings(settings).unwrap();
+    assert_eq!(updated.description().chunks, coords);
+    assert_ne!(
+        coverage.description().height_step,
+        updated.description().height_step
+    );
+    let r = FarRegionCoord::of(coords[0]);
+    assert!(std::ptr::eq(
+        updated.region_chunks(r),
+        coverage.region_chunks(r)
+    ));
+    assert!(coverage.with_settings(desc(&[c(0, 0)])).is_err());
+    let mut bad = desc(&[]);
+    bad.height_step = 0.;
+    assert!(coverage.with_settings(bad).is_err());
+}
+
+#[test]
 fn sparse_coverage_handles_empty_regions_holes_and_signed_extremes() {
     let empty = desc(&[]);
     let coverage = TerrainCoverage::new(&empty).unwrap();

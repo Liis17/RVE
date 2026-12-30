@@ -133,6 +133,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
 #[derive(Clone)]
 struct TerrainManifestDraft {
     revision: u64,
+    pending: bool,
     desc: TerrainDesc,
     paths: BTreeMap<u8, TerrainLayerPathDraft>,
 }
@@ -162,6 +163,7 @@ impl TerrainManifestDraft {
             .collect();
         Self {
             revision,
+            pending: false,
             desc,
             paths,
         }
@@ -573,18 +575,25 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
     if let Err(error) = draft.desc.validate() {
         ui.colored_label(ui.visuals().error_fg_color, error.to_string());
     }
-    if changed {
+    // The draft is settings-only. On a paged asset keep intermediate
+    // slider values here and commit once when the gesture ends.
+    draft.pending |= changed;
+    let editing = !finished
+        && !discrete_changed
+        && (ui.input(|i| i.pointer.primary_down()) || ui.ctx().egui_wants_keyboard_input())
+        && state
+            .scene
+            .as_ref()
+            .unwrap()
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .pages()
+            .is_some();
+    if draft.pending && !editing {
+        draft.pending = false;
         let committed = state.edit_scene(|scene| {
-            let mut desc = draft.desc.clone();
-            desc.chunks.clone_from(
-                &scene
-                    .terrains()
-                    .by_path(path)
-                    .ok_or("terrain asset is not loaded")?
-                    .desc()
-                    .chunks,
-            );
-            scene.set_terrain_manifest_by_path(path, desc, Some(&key))
+            scene.set_terrain_settings_by_path(path, draft.desc.clone(), Some(&key))
         });
         if committed.is_some()
             && let Some(revision) = state

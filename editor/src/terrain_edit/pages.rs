@@ -32,7 +32,7 @@ pub(crate) fn version_io() -> (u64, u64) {
         VERSION_WRITES.load(Ordering::Relaxed),
     )
 }
-type Records = BTreeMap<ChunkCoord, Arc<Record>>;
+type Records = imbl::OrdMap<ChunkCoord, Arc<Record>>;
 
 pub(crate) fn header(desc: &TerrainDesc) -> TerrainDesc {
     TerrainDesc {
@@ -228,6 +228,8 @@ struct Sources {
 #[derive(Debug, Default)]
 struct Cache {
     live: Mutex<VecDeque<(Weak<Record>, Arc<TerrainChunk>)>>,
+    #[cfg(test)]
+    lookups: AtomicU64,
     reads: AtomicU64,
     bytes: AtomicU64,
     high: AtomicU64,
@@ -260,18 +262,27 @@ pub(crate) struct Pages {
     pub area: Arc<StreamArea>,
     assets: Arc<PathBuf>,
     sources: Arc<Sources>,
-    edits: Arc<Records>,
+    // Persistent tree. Snapshots share unchanged branches, including the
+    // initial source table after Save. A deletion shadows its pinned source.
+    edits: imbl::OrdMap<ChunkCoord, Option<Arc<Record>>>,
     cache: Arc<Cache>,
     pub(super) queries: Arc<Mutex<super::picking::Queries>>,
     pub(super) queue: Arc<super::picking::Queue>,
 }
 
+fn radius(desc: &TerrainDesc) -> f32 {
+    stream_radius(
+        desc,
+        desc.foliage_types.iter().map(|t| t.max_distance),
+        None,
+    )
+    .expect("automatic radius")
+}
+
 fn index(desc: TerrainDesc) -> Result<(TerrainCoverage<'static>, Arc<StreamArea>), String> {
     let coverage = TerrainCoverage::owned(desc).map_err(|e| e.to_string())?;
     let d = coverage.description();
-    let radius = stream_radius(d, d.foliage_types.iter().map(|t| t.max_distance), None)
-        .expect("automatic radius");
-    let area = Arc::new(StreamArea::new(d, radius));
+    let area = Arc::new(StreamArea::new(d, radius(d)));
     Ok((coverage, area))
 }
 
@@ -287,7 +298,7 @@ impl Pages {
                 records: Mutex::default(),
                 file: OnceLock::new(),
             }),
-            edits: Arc::default(),
+            edits: Default::default(),
             cache: Arc::default(),
             queries: Arc::default(),
             queue: Arc::default(),
@@ -298,6 +309,43 @@ impl Pages {
     }
     pub fn assets(&self) -> &Path {
         &self.assets
+    }
+    pub(super) fn with_settings(
+        &self,
+        settings: TerrainDesc,
+        restoring: bool,
+    ) -> Result<Self, String> {
+        let current = self.desc();
+        if !restoring
+            && (current
+                .layers
+                .iter()
+                .any(|l| settings.layer(l.id).is_none())
+                || current
+                    .foliage_types
+                    .iter()
+                    .any(|t| settings.foliage_type(t.id).is_none()))
+        {
+            return Err(
+                "remove terrain layers or foliage types through their dedicated operation".into(),
+            );
+        }
+        let coverage = self
+            .coverage
+            .with_settings(settings)
+            .map_err(|e| e.to_string())?;
+        let d = coverage.description();
+        let area = if d.cell_size == current.cell_size && radius(d) == radius(current) {
+            self.area.clone()
+        } else {
+            Arc::new(StreamArea::new(d, radius(d)))
+        };
+        Ok(Self {
+            coverage,
+            area,
+            queries: Arc::default(),
+            ..self.clone()
+        })
     }
     pub fn with_desc(&self, desc: TerrainDesc) -> Result<Self, String> {
         let (coverage, area) = index(desc)?;
@@ -315,7 +363,7 @@ impl Pages {
         self.edits
             .get(&c)
             .cloned()
-            .or_else(|| self.sources.records.lock().ok()?.get(&c).cloned())
+            .unwrap_or_else(|| self.sources.records.lock().ok()?.get(&c).cloned())
     }
     pub fn relocated(&self, manifest: &VirtualPath) {
         // Only unresolved entries follow an acknowledged internal move. The
@@ -364,7 +412,11 @@ impl Pages {
             return Ok(current.clone());
         }
         for n in self.area.neighbors(c) {
-            if let Some(other) = self.edits.get(&n).or_else(|| records.get(&n)) {
+            if let Some(other) = self
+                .edits
+                .get(&n)
+                .map_or_else(|| records.get(&n), Option::as_ref)
+            {
                 record
                     .seams
                     .validate(&other.seams)
@@ -376,7 +428,17 @@ impl Pages {
         self.cache.put(record.clone(), chunk);
         Ok(record)
     }
+    #[cfg(test)]
+    pub fn unsaved_edits(&self) -> usize {
+        self.edits.len()
+    }
+    #[cfg(test)]
+    pub fn lookups(&self) -> u64 {
+        self.cache.lookups.load(Ordering::Relaxed)
+    }
     pub(super) fn record(&self, c: ChunkCoord) -> Result<Arc<Record>, String> {
+        #[cfg(test)]
+        self.cache.lookups.fetch_add(1, Ordering::Relaxed);
         if !self.contains(c) {
             return Err(format!("terrain chunk {c} is outside coverage"));
         }
@@ -473,7 +535,7 @@ impl Pages {
         &self,
         chunks: impl IntoIterator<Item = &'a TerrainChunk>,
     ) -> Result<Self, String> {
-        let mut staged = Records::new();
+        let mut staged = BTreeMap::new();
         let file = VersionFile::create(&self.assets)?;
         for chunk in chunks {
             let c = chunk.coord();
@@ -501,7 +563,9 @@ impl Pages {
         file.seal()?;
         let mut result = self.clone();
         result.queries = Arc::default();
-        Arc::make_mut(&mut result.edits).extend(staged);
+        result
+            .edits
+            .extend(staged.into_iter().map(|(c, r)| (c, Some(r))));
         Ok(result)
     }
     pub fn topology(
@@ -526,7 +590,7 @@ impl Pages {
             local.remove_chunk(c).map_err(|e| e.to_string())?;
             desc.chunks.retain(|&v| v != c);
             let mut next = self.with_desc(desc)?;
-            Arc::make_mut(&mut next.edits).remove(&c);
+            next.edits.insert(c, None);
             Ok(next)
         }
     }
@@ -651,18 +715,9 @@ impl TerrainData {
                         "terrain topology must be edited through Add or Remove Chunk".into(),
                     );
                 }
-                if p.desc().layers.iter().any(|l| desc.layer(l.id).is_none())
-                    || p.desc()
-                        .foliage_types
-                        .iter()
-                        .any(|t| desc.foliage_type(t.id).is_none())
-                {
-                    return Err(
-                        "remove terrain layers or foliage types through their dedicated operation"
-                            .into(),
-                    );
-                }
-                Ok(Self::Paged(Arc::new(p.with_desc(desc)?)))
+                Ok(Self::Paged(Arc::new(
+                    p.with_settings(header(&desc), false)?,
+                )))
             }
         }
     }
@@ -735,7 +790,7 @@ impl TerrainData {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Delta(Records);
+pub(crate) struct Delta(BTreeMap<ChunkCoord, Arc<Record>>);
 
 impl Pages {
     pub fn delta(&self, coords: &BTreeSet<ChunkCoord>) -> Delta {
@@ -772,9 +827,47 @@ impl Pages {
         }
         let mut result = self.clone();
         result.queries = Arc::default();
-        Arc::make_mut(&mut result.edits).extend(delta.0.clone());
+        result
+            .edits
+            .extend(delta.0.iter().map(|(&c, r)| (c, Some(r.clone()))));
         Ok(result)
     }
+    /// Publish only the changed branches into a new pinned base. Saved and
+    /// retained versions can still disagree on the same coordinate.
+    pub(super) fn accept_edits(pages: &mut Arc<Self>) {
+        if pages.edits.is_empty() {
+            return;
+        }
+        let pages = Arc::make_mut(pages);
+        // Queued picks use a Weak to the previous Arc. Never inherit their
+        // pending flags when the previous owner can disappear.
+        pages.queries = Arc::default();
+        let mut records = pages
+            .sources
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (coord, record) in std::mem::take(&mut pages.edits) {
+            if let Some(record) = record {
+                records.insert(coord, record);
+            } else {
+                records.remove(&coord);
+            }
+        }
+        let manifest = pages
+            .sources
+            .manifest
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        pages.sources = Arc::new(Sources {
+            manifest: std::sync::RwLock::new(manifest),
+            records: Mutex::new(records),
+            file: OnceLock::new(),
+        });
+    }
+
     pub(super) fn saved_fingerprint(&self, c: ChunkCoord) -> Option<WriteFingerprint> {
         self.known(c).map(|r| r.fingerprint.clone())
     }

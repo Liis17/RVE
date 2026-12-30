@@ -4722,6 +4722,60 @@ fn project_terrain_creation_registers_writes_before_the_asset_is_loaded() {
 }
 
 #[test]
+fn terrain_paged_inspector_drag_commits_once_with_shared_coordinates() {
+    let project = ProjectFixture::new("");
+    let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+        0, "Clay", "a.png",
+    )]);
+    desc.chunks = crate::terrain_edit::streaming_tests::grid(9, 1);
+    project.write_asset("Terrain.rveterrain", &desc.to_toml().unwrap());
+    let mut h = Harness::new();
+    h.state.project = Some(OpenProject::open(&project.0).unwrap());
+    let panel = terrain_manifest_panel;
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    let row = labels
+        .iter()
+        .find(|(t, _)| t == "Height Step")
+        .unwrap()
+        .1
+        .center();
+    let at = labels
+        .iter()
+        .find(|(t, r)| {
+            t != "Height Step" && r.center().x > row.x && (r.center().y - row.y).abs() < 3.
+        })
+        .unwrap_or_else(|| panic!("{labels:?}"))
+        .1
+        .center();
+    let pages = |h: &Harness| {
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .pages()
+            .unwrap()
+            .clone()
+    };
+    let original = pages(&h);
+    h.panel(vec![Event::PointerMoved(at)], panel);
+    h.panel(vec![button(at, PointerButton::Primary, true)], panel);
+    let end = at + vec2(30., 0.);
+    for amount in [10., 20., 30.] {
+        h.panel(vec![Event::PointerMoved(at + vec2(amount, 0.))], panel);
+        assert!(std::sync::Arc::ptr_eq(&original, &pages(&h)));
+    }
+    h.panel(vec![button(end, PointerButton::Primary, false)], panel);
+    let updated = pages(&h);
+    assert_ne!(updated.desc().height_step, desc.height_step);
+    assert!(std::sync::Arc::ptr_eq(&updated.area, &original.area));
+    assert_eq!(updated.metrics().0, 0);
+    assert!(h.scene_mut().undo());
+    assert_eq!(pages(&h).desc(), &desc);
+    assert!(!h.scene().can_undo());
+}
+
+#[test]
 fn terrain_variation_combos_commit_to_history_and_persist() {
     let fixture = ProjectFixture::new("");
     let mut harness = Harness::new();

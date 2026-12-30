@@ -69,6 +69,27 @@ impl<'a> TerrainCoverage<'a> {
     pub fn owned(desc: TerrainDesc) -> Result<TerrainCoverage<'static>, TerrainError> {
         TerrainCoverage::build(std::borrow::Cow::Owned(desc))
     }
+    /// Reuse this validated topology for a new settings-only descriptor.
+    /// The caller supplies no coordinates. The returned manifest owns a copy
+    /// in its original order and shares the sorted region index.
+    pub fn with_settings(
+        &self,
+        mut settings: TerrainDesc,
+    ) -> Result<TerrainCoverage<'static>, TerrainError> {
+        if !settings.chunks.is_empty() {
+            return Err(TerrainError::InvalidManifest(
+                "settings cannot change terrain membership".into(),
+            ));
+        }
+        settings.validate()?;
+        settings.chunks.clone_from(&self.desc.chunks);
+        Ok(TerrainCoverage {
+            desc: std::sync::Arc::new(std::borrow::Cow::Owned(settings)),
+            coords: self.coords.clone(),
+            renderable: self.renderable,
+        })
+    }
+
     fn build(desc: std::borrow::Cow<'a, TerrainDesc>) -> Result<Self, TerrainError> {
         desc.validate()?;
         let mut coords = desc.chunks.clone().into_boxed_slice();

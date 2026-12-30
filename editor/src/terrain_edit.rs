@@ -329,7 +329,7 @@ pub struct EditorTerrain {
     /// The derived far data file is missing or was not built from the chunk files on disk.
     far_outdated: bool,
     manifest_render_dirty: bool,
-    changed_chunks: BTreeSet<ChunkCoord>,
+    changed_chunks: imbl::OrdSet<ChunkCoord>,
     brush_changes: SurfaceChanges,
 }
 
@@ -484,7 +484,7 @@ impl EditorTerrain {
         !self.desc().chunks.is_empty()
     }
 
-    pub fn changed_chunks(&self) -> &BTreeSet<ChunkCoord> {
+    pub fn changed_chunks(&self) -> &imbl::OrdSet<ChunkCoord> {
         &self.changed_chunks
     }
 
@@ -553,10 +553,17 @@ pub struct EditorTerrains {
     pub(crate) registry_id: TerrainRegistryId,
     entries: BTreeMap<u64, EditorTerrain>,
     by_path: HashMap<String, u64>,
-    expected_writes: Arc<HashMap<String, Option<WriteFingerprint>>>,
+    expected_writes: imbl::OrdMap<String, Option<WriteFingerprint>>,
+    expected_temporary: Arc<BTreeSet<String>>,
     root: Option<Arc<PathBuf>>,
     next_slot: u64,
     next_revision: u64,
+}
+
+fn is_save_temporary(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| name.contains(".save-tmp-") || name.contains(".save-bak-"))
 }
 
 impl EditorTerrains {
@@ -607,6 +614,7 @@ impl EditorTerrains {
             registry_id: self.registry_id,
             root: Some(Arc::new(assets_root.to_owned())),
             expected_writes: self.expected_writes.clone(),
+            expected_temporary: self.expected_temporary.clone(),
             next_slot: self.next_slot,
             next_revision: self.next_revision,
             ..Self::default()
@@ -688,11 +696,24 @@ impl EditorTerrains {
     }
 
     pub fn take_expected_writes(&mut self) -> HashMap<String, Option<WriteFingerprint>> {
-        Arc::unwrap_or_clone(std::mem::take(&mut self.expected_writes))
+        std::mem::take(&mut self.expected_writes)
+            .into_iter()
+            .chain(
+                Arc::unwrap_or_clone(std::mem::take(&mut self.expected_temporary))
+                    .into_iter()
+                    .map(|p| (p, None)),
+            )
+            .collect()
     }
 
     pub fn register_expected_writes(&mut self, writes: HashMap<String, Option<WriteFingerprint>>) {
-        Arc::make_mut(&mut self.expected_writes).extend(writes);
+        for (path, fp) in writes {
+            if fp.is_none() && is_save_temporary(&path) {
+                Arc::make_mut(&mut self.expected_temporary).insert(path);
+            } else {
+                self.expected_writes.insert(path, fp);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -804,18 +825,13 @@ impl EditorTerrains {
                         pages.replace(&chunks)?
                     }
                     TerrainEdit::SetManifest { before, after, .. } => {
-                        if forward {
-                            let data =
-                                TerrainData::Paged(pages.clone()).with_desc(after.clone())?;
-                            data.pages().unwrap().as_ref().clone()
-                        } else {
-                            // Undo may remove the just-added type. Later edits using
-                            // that type have already been undone in reverse order.
-                            if pages.desc() != after || after.chunks != before.chunks {
-                                return Err("terrain manifest history no longer matches".into());
-                            }
-                            pages.with_desc(before.clone())?
+                        // Only an Undo of the matching settings may drop the
+                        // just-added type. Later uses have already been undone.
+                        if !forward && pages::header(pages.desc()) != *after {
+                            return Err("terrain manifest history no longer matches".into());
                         }
+                        pages
+                            .with_settings(if forward { after } else { before }.clone(), !forward)?
                     }
                     TerrainEdit::RemoveLayer {
                         before,
@@ -888,8 +904,9 @@ impl EditorTerrains {
                         .map_err(|e| e.to_string())?;
                 }
                 TerrainEdit::SetManifest { before, after, .. } => {
-                    let desc = if forward { after } else { before };
-                    *terrain = Arc::new(terrain_with_desc(terrain, desc.clone())?);
+                    let mut desc = if forward { after } else { before }.clone();
+                    desc.chunks.clone_from(&terrain.desc().chunks);
+                    *terrain = Arc::new(terrain_with_desc(terrain, desc)?);
                 }
                 TerrainEdit::RemoveLayer { layer_id, .. } if forward => {
                     Arc::make_mut(terrain)
@@ -913,7 +930,9 @@ impl EditorTerrains {
         match edit {
             TerrainEdit::Stroke { changes, .. } | TerrainEdit::PagedStroke { changes, .. } => {
                 entry.disk.mark(changes.coords());
-                entry.brush_changes.merge(changes);
+                if entry.pages().is_none() {
+                    entry.brush_changes.merge(changes);
+                }
                 entry.changed_chunks.extend(
                     changes
                         .heights
@@ -927,6 +946,7 @@ impl EditorTerrains {
                 entry.manifest_render_dirty = true;
             }
             TerrainEdit::AddChunk { coord, .. } => {
+                entry.disk.manifest_changed = true;
                 entry.disk.mark([*coord]);
                 entry.changed_chunks.insert(*coord);
                 // Topology replaces the whole heightfield, including any pending brush region.
@@ -936,6 +956,7 @@ impl EditorTerrains {
                     .insert(*coord, engine_terrain::GridRect::new(0, 0, 257, 257));
             }
             TerrainEdit::RemoveChunk { chunk, .. } => {
+                entry.disk.manifest_changed = true;
                 entry.disk.mark([chunk.coord()]);
                 entry.changed_chunks.insert(chunk.coord());
                 entry
@@ -944,6 +965,7 @@ impl EditorTerrains {
                     .insert(chunk.coord(), engine_terrain::GridRect::new(0, 0, 257, 257));
             }
             TerrainEdit::SetManifest { .. } | TerrainEdit::RemoveLayer { .. } => {
+                entry.disk.manifest_changed = true;
                 entry.manifest_render_dirty = true;
             }
             TerrainEdit::Generate { .. }
@@ -975,7 +997,7 @@ impl EditorTerrains {
         let entry = self.entries.get_mut(&slot).unwrap();
         entry.disk.all();
         entry.changed_chunks = if terrain.pages().is_some() {
-            BTreeSet::new()
+            Default::default()
         } else {
             terrain.desc().chunks.iter().copied().collect()
         };
@@ -1035,7 +1057,9 @@ impl EditorTerrains {
         };
         if !changes.coords().is_empty() {
             entry.disk.mark(changes.coords());
-            entry.brush_changes.merge(&changes);
+            if entry.pages().is_none() {
+                entry.brush_changes.merge(&changes);
+            }
             entry.changed_chunks.extend(
                 changes
                     .heights
@@ -1071,7 +1095,8 @@ impl EditorTerrains {
         let mut external = changes.clone();
         external.paths.retain(|path| {
             let key = path.as_str().trim_start_matches('/');
-            !self.expected_writes.contains_key(key) || !self.is_expected_write(key, root)
+            (!self.expected_writes.contains_key(key) && !self.expected_temporary.contains(key))
+                || !self.is_expected_write(key, root)
         });
         external
             .directory_paths
@@ -1081,10 +1106,13 @@ impl EditorTerrains {
 
     pub fn is_expected_write(&mut self, relative_path: &str, assets_root: &Path) -> bool {
         let key = relative_path.trim_start_matches('/').replace('\\', "/");
+        if self.expected_temporary.contains(&key) {
+            return expected_write_matches(&None, &assets_root.join(&key));
+        }
         if let Some(expected) = self.expected_writes.get(&key) {
             let matches = expected_write_matches(expected, &assets_root.join(&key));
             if !matches {
-                Arc::make_mut(&mut self.expected_writes).remove(&key);
+                self.expected_writes.remove(&key);
             }
             return matches;
         }
@@ -1108,7 +1136,7 @@ impl EditorTerrains {
         let mut all_match = true;
         for (path, expected) in descendants {
             if !expected_write_matches(&expected, &assets_root.join(&path)) {
-                Arc::make_mut(&mut self.expected_writes).remove(&path);
+                self.expected_writes.remove(&path);
                 all_match = false;
             }
         }
@@ -1257,7 +1285,7 @@ impl EditorTerrains {
         }
         let terrain = terrain.into();
         let changed_chunks = if terrain.pages().is_some() {
-            BTreeSet::new()
+            Default::default()
         } else {
             terrain.desc().chunks.iter().copied().collect()
         };
@@ -1374,6 +1402,7 @@ impl EditorTerrains {
             entry.path = path;
             entry.terrain = terrain;
             entry.created_files = created_files;
+            entry.disk.manifest_changed = true;
             entry.dirty = true;
             entry.manifest_render_dirty = true;
             entry.set_revision(revision);
@@ -1396,13 +1425,13 @@ impl EditorTerrains {
             {
                 let fingerprint = WriteFingerprint::new(&bytes);
                 entry.disk.manifest = Some(fingerprint.clone());
-                Arc::make_mut(&mut self.expected_writes).insert(name, Some(fingerprint));
+                self.expected_writes.insert(name, Some(fingerprint));
             }
             let path = generator_path(&entry.path);
             if written.contains(&crate::asset_refs::ReferenceSource::Asset(path.clone())) {
                 remap_generator(&mut entry.saved_generator, remap);
                 if let Ok(bytes) = fs::read(root.join(&path)) {
-                    Arc::make_mut(&mut self.expected_writes)
+                    self.expected_writes
                         .insert(path, Some(WriteFingerprint::new(&bytes)));
                 }
             }
@@ -1414,7 +1443,7 @@ impl EditorTerrains {
             let expected = fs::read(assets_root.join(&path))
                 .ok()
                 .map(|bytes| WriteFingerprint::new(&bytes));
-            Arc::make_mut(&mut self.expected_writes).insert(path, expected);
+            self.expected_writes.insert(path, expected);
         }
     }
 
@@ -1611,7 +1640,7 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
             slot,
             path: path.to_owned(),
             changed_chunks: if terrain.pages().is_some() {
-                BTreeSet::new()
+                Default::default()
             } else {
                 terrain.desc().chunks.iter().copied().collect()
             },
@@ -2502,7 +2531,7 @@ id = "camera"
                 created_files: BTreeMap::new(),
                 far_outdated: false,
                 manifest_render_dirty: false,
-                changed_chunks: BTreeSet::new(),
+                changed_chunks: Default::default(),
                 brush_changes: Default::default(),
                 generator: new_generator.clone(),
                 saved_generator: old_generator.clone(),
@@ -2596,7 +2625,7 @@ id = "camera"
             created_files: BTreeMap::new(),
             far_outdated: false,
             manifest_render_dirty: false,
-            changed_chunks: BTreeSet::new(),
+            changed_chunks: Default::default(),
             brush_changes: Default::default(),
             generator: GeneratorState::Missing,
             saved_generator: GeneratorState::Missing,
@@ -2667,7 +2696,7 @@ id = "camera"
             created_files: BTreeMap::new(),
             far_outdated: false,
             manifest_render_dirty: false,
-            changed_chunks: BTreeSet::new(),
+            changed_chunks: Default::default(),
             brush_changes: Default::default(),
             generator: GeneratorState::Missing,
             saved_generator: GeneratorState::Missing,
@@ -2740,7 +2769,7 @@ id = "camera"
         scene.terrains_mut().save_dirty(&root).unwrap();
         assert!(scene.can_undo());
 
-        let expected = &scene.terrains().expected_writes;
+        let expected = scene.terrains().clone().take_expected_writes();
         assert!(expected.contains_key("island.chunks/.save-journal"));
         assert!(expected.keys().any(|path| path.contains("save-tmp-")));
         assert!(expected.keys().any(|path| path.contains("save-bak-")));

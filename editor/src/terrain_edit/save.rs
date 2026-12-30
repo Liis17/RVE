@@ -69,7 +69,8 @@ pub(super) struct Disk {
     known: Arc<BTreeMap<ChunkCoord, WriteFingerprint>>,
     pub original: Option<Arc<Pages>>,
     /// None means that a whole version was replaced.
-    changed: Option<Arc<BTreeSet<ChunkCoord>>>,
+    changed: Option<imbl::OrdSet<ChunkCoord>>,
+    pub(super) manifest_changed: bool,
     verified: bool,
 }
 impl Disk {
@@ -79,16 +80,17 @@ impl Disk {
     pub fn loaded(source: &str) -> Self {
         Self {
             manifest: Some(WriteFingerprint::new(source.as_bytes())),
-            changed: Some(Arc::default()),
+            changed: Some(Default::default()),
             ..Default::default()
         }
     }
     pub fn mark(&mut self, coords: impl IntoIterator<Item = ChunkCoord>) {
         if let Some(set) = &mut self.changed {
-            Arc::make_mut(set).extend(coords);
+            set.extend(coords);
         }
     }
     pub fn all(&mut self) {
+        self.manifest_changed = true;
         self.changed = None;
     }
     pub fn remember(&mut self, c: ChunkCoord, bytes: &[u8]) {
@@ -106,13 +108,14 @@ impl Disk {
     pub(super) fn accepted(
         &mut self,
         entry: &EditorTerrain,
-        expected: &HashMap<String, Option<WriteFingerprint>>,
+        expected: &imbl::OrdMap<String, Option<WriteFingerprint>>,
     ) {
         let key = entry.path.trim_start_matches('/');
         if let Some(f) = expected.get(key) {
             self.manifest = f.clone();
         }
-        self.changed = Some(Arc::default());
+        self.changed = Some(Default::default());
+        self.manifest_changed = false;
         self.verified = true;
         let previous = std::mem::replace(&mut self.original, entry.pages().cloned());
         if self.original.is_some() {
@@ -242,7 +245,11 @@ impl Pages {
     }
 }
 
-pub(super) type SerializedChanges = (Vec<(String, Payload)>, Vec<String>, BTreeSet<ChunkCoord>);
+pub(super) type SerializedChanges = (
+    Vec<(String, Payload)>,
+    Vec<String>,
+    Arc<BTreeSet<ChunkCoord>>,
+);
 
 #[cfg(test)]
 pub(super) fn serialized_changes(
@@ -259,7 +266,18 @@ fn prepare(
 ) -> Result<SerializedChanges, String> {
     let path = VirtualPath::parse(&entry.path).map_err(|e| e.to_string())?;
     let manifest = path.as_str().trim_start_matches('/').to_owned();
-    let current: BTreeSet<_> = entry.desc().chunks.iter().copied().collect();
+    // Only topology edits can change the set of manifest coordinates. A
+    // brush, material change or generator settings edit shares the old set.
+    let same_members = entry.disk_chunks.len() == entry.desc().chunks.len()
+        && entry.disk.changed.as_ref().is_some_and(|set| {
+            set.iter()
+                .all(|c| entry.disk_chunks.contains(c) == entry.data().contains(*c))
+        });
+    let current = if same_members {
+        entry.disk_chunks.clone()
+    } else {
+        Arc::new(entry.desc().chunks.iter().copied().collect())
+    };
     let mut writes = Vec::new();
     let mut deletes = BTreeSet::new();
     let mut changed = BTreeSet::new();
@@ -267,7 +285,20 @@ fn prepare(
     let legacy = current.len() <= MAX_FAR_CHUNKS;
     let cold = entry.pages().is_some() && !entry.disk.verified;
     if entry.dirty || entry.far_outdated || cold {
-        for &c in &current {
+        let old_legacy = entry.disk_chunks.len() <= MAX_FAR_CHUNKS;
+        // A legacy file stores all sources. Transitions, full replacement and
+        // a lost disk proof also require a complete pass. Otherwise the delta
+        // is sufficient for both additions and removals.
+        let local = entry
+            .disk
+            .changed
+            .as_ref()
+            .filter(|_| !legacy && !old_legacy && entry.disk.verified && !entry.far_outdated);
+        let candidates: Box<dyn Iterator<Item = &ChunkCoord>> = match local {
+            Some(coords) => Box::new(coords.iter().filter(|c| current.contains(*c))),
+            None => Box::new(current.iter()),
+        };
+        for &c in candidates {
             control.step()?;
             let requested =
                 entry.dirty && (entry.disk.requested(c) || !entry.disk_chunks.contains(&c));
@@ -304,7 +335,15 @@ fn prepare(
                 sources.insert(c, source);
             }
         }
-        for &c in entry.disk_chunks.difference(&current) {
+        let removed: Box<dyn Iterator<Item = &ChunkCoord>> = match local {
+            Some(coords) => Box::new(
+                coords
+                    .iter()
+                    .filter(|c| entry.disk_chunks.contains(*c) && !current.contains(*c)),
+            ),
+            None => Box::new(entry.disk_chunks.difference(&current)),
+        };
+        for &c in removed {
             control.check()?;
             // Pin the old value before removing its only source.
             if let Some(old) = &entry.disk.original {
@@ -313,13 +352,14 @@ fn prepare(
             deletes.insert(chunk_name(&path, c)?);
             changed.insert(c);
         }
-        let old_regions: BTreeSet<_> = entry
-            .disk_chunks
-            .iter()
-            .copied()
-            .map(FarRegionCoord::of)
-            .collect();
-        let old_legacy = entry.disk_chunks.len() <= MAX_FAR_CHUNKS;
+        let old_regions = || {
+            entry
+                .disk_chunks
+                .iter()
+                .copied()
+                .map(FarRegionCoord::of)
+                .collect::<BTreeSet<_>>()
+        };
         let legacy_path = far_relative_path(&path)?;
         if legacy {
             let needs_legacy = entry.far_outdated
@@ -340,7 +380,7 @@ fn prepare(
                     Payload::Legacy(entry.data().clone(), sources, path.clone()),
                 ));
             }
-            for r in old_regions {
+            for r in old_regions() {
                 let name = region_name(&path, r)?;
                 if root.join(&name).is_file() {
                     deletes.insert(name);
@@ -356,38 +396,42 @@ fn prepare(
             for c in changed {
                 affected.extend(coverage.affected_regions(c));
             }
-            for r in old_regions {
-                if coverage.region_chunks(r).is_empty() {
-                    let name = region_name(&path, r)?;
-                    if root.join(&name).is_file() {
-                        deletes.insert(name);
+            if local.is_none() {
+                for r in old_regions() {
+                    if coverage.region_chunks(r).is_empty() {
+                        affected.insert(r);
                     }
                 }
-            }
-            for (r, members) in coverage.regions() {
-                control.check()?;
-                if old_legacy || entry.far_outdated {
-                    affected.insert(r);
-                } else if cold {
-                    // A brush can already invalidate this region while an
-                    // independent source edit invalidates the opposite halo.
-                    // Only an unreadable index or frame requires considering
-                    // every edge. A valid index pinpoints the changed members.
-                    let file = checked_target(root, &region_name(&path, r)?)?;
-                    let stale = pages.stale_members(r, &file);
-                    for &c in stale.as_deref().unwrap_or(members) {
-                        affected.extend(coverage.affected_regions(c));
+                if old_legacy || entry.far_outdated || cold {
+                    for (r, members) in coverage.regions() {
+                        control.check()?;
+                        if old_legacy || entry.far_outdated {
+                            affected.insert(r);
+                        } else {
+                            // A different changed member on the opposite edge
+                            // may independently invalidate its adjacent halo.
+                            let file = checked_target(root, &region_name(&path, r)?)?;
+                            let stale = pages.stale_members(r, &file);
+                            for &c in stale.as_deref().unwrap_or(members) {
+                                affected.extend(coverage.affected_regions(c));
+                            }
+                        }
                     }
                 }
             }
             for r in affected {
+                let name = region_name(&path, r)?;
                 if !coverage.region_chunks(r).is_empty() {
-                    writes.push((region_name(&path, r)?, Payload::Region(pages.clone(), r)));
+                    writes.push((name, Payload::Region(pages.clone(), r)));
+                } else if root.join(&name).is_file() {
+                    deletes.insert(name);
                 }
             }
         }
     }
-    if entry.dirty {
+    if entry.dirty
+        && (entry.disk.manifest.is_none() || entry.disk.manifest_changed || !same_members)
+    {
         writes.push((
             manifest,
             Payload::Bytes(
@@ -398,6 +442,8 @@ fn prepare(
                     .into_bytes(),
             ),
         ));
+    }
+    if entry.dirty {
         writes.extend(entry.created_files.iter().map(|(p, b)| {
             (
                 p.trim_start_matches('/').to_owned(),
@@ -479,6 +525,7 @@ impl EditorTerrains {
         }
         self.root = saved.root.take();
         self.expected_writes = saved.expected_writes;
+        self.expected_temporary = saved.expected_temporary;
         for (slot, s) in saved.entries {
             let entry = self.entries.get_mut(&slot).unwrap();
             entry.disk = s.disk;
@@ -513,10 +560,7 @@ impl EditorTerrains {
         // Transaction-specific names never recur. Keep only the most recent
         // batch, delayed directory events are reconciled against the sources.
         if !dirty.is_empty() {
-            Arc::make_mut(&mut self.expected_writes).retain(|name, fingerprint| {
-                fingerprint.is_some()
-                    || !(name.contains(".save-tmp-") || name.contains(".save-bak-"))
-            });
+            self.expected_temporary = Arc::default();
         }
         for slot in dirty {
             control.check()?;
@@ -546,8 +590,24 @@ impl EditorTerrains {
                         Some(fp.clone()),
                     );
                 }
-                for &c in entry.disk_chunks.iter() {
-                    if entry.disk.requested(c) || !current.contains(&c) {
+                let mut guarded = BTreeSet::new();
+                if let Some(coords) = &entry.disk.changed {
+                    guarded.extend(coords.iter().copied());
+                    // Rebuilding a region also consumes unchanged sources on
+                    // the opposite edge and in its one-chunk halo.
+                    for (_, payload) in &writes {
+                        if let Payload::Region(pages, r) = payload {
+                            for &c in pages.coverage.region_chunks(*r) {
+                                guarded.insert(c);
+                                guarded.extend(pages.area.neighbors(c));
+                            }
+                        }
+                    }
+                } else {
+                    guarded.extend(entry.disk_chunks.iter().copied());
+                }
+                for c in guarded {
+                    if entry.disk_chunks.contains(&c) {
                         let fp = entry
                             .disk
                             .fingerprint(c)
@@ -588,18 +648,26 @@ impl EditorTerrains {
                     self.track_expected_paths(root, paths);
                     return Err(format!("{path}: {error}"));
                 }
-                Arc::make_mut(&mut self.expected_writes)
-                    .extend(paths.into_iter().map(|p| (p, None)));
-                Arc::make_mut(&mut self.expected_writes).extend(
+                for path in paths {
+                    if is_save_temporary(&path) {
+                        Arc::make_mut(&mut self.expected_temporary).insert(path);
+                    } else {
+                        self.expected_writes.insert(path, None);
+                    }
+                }
+                self.expected_writes.extend(
                     ops.fingerprints
                         .iter()
                         .map(|(p, f)| (p.clone(), Some(f.clone()))),
                 );
             }
+            if let TerrainData::Paged(pages) = &mut entry.terrain {
+                Pages::accept_edits(pages);
+            }
             let mut disk = std::mem::take(&mut entry.disk);
             disk.accepted(entry, &self.expected_writes);
             entry.disk = disk;
-            entry.disk_chunks = Arc::new(current);
+            entry.disk_chunks = current;
             entry.dirty = false;
             entry.far_outdated = false;
             entry.saved_generator = entry.generator.clone();
