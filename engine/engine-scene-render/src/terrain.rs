@@ -415,6 +415,38 @@ pub fn prepare_full_terrain_page<'a>(
     format: &std::sync::Arc<engine_render::TerrainChunkFormat>,
     source: impl Fn(ChunkCoord) -> Option<(&'a engine_terrain::FarRegionIndex, &'a TerrainChunk)>,
 ) -> Result<engine_render::PreparedTerrainPage, String> {
+    prepare_checked_terrain_page(hierarchy, tile, format, |n| {
+        let (index, chunk) = source(n).ok_or_else(|| format!("missing full source {n}"))?;
+        hierarchy
+            .validate_full(index, chunk)
+            .map_err(|e| e.to_string())?;
+        Ok(chunk)
+    })
+}
+
+/// The editor can have newer versions than any existing RVTF index.
+/// Validate the same complete halo against the snapshot's verified sources.
+pub fn prepare_snapshot_terrain_page<'a>(
+    hierarchy: &engine_terrain::FarHierarchy<'_>,
+    tile: &engine_terrain::FarTile,
+    format: &std::sync::Arc<engine_render::TerrainChunkFormat>,
+    source: impl Fn(ChunkCoord) -> Option<&'a TerrainChunk>,
+) -> Result<engine_render::PreparedTerrainPage, String> {
+    prepare_checked_terrain_page(hierarchy, tile, format, |n| {
+        let chunk = source(n).ok_or_else(|| format!("missing full source {n}"))?;
+        hierarchy
+            .validate_source(chunk)
+            .map_err(|e| e.to_string())?;
+        Ok(chunk)
+    })
+}
+
+fn prepare_checked_terrain_page<'a>(
+    hierarchy: &engine_terrain::FarHierarchy<'_>,
+    tile: &engine_terrain::FarTile,
+    format: &std::sync::Arc<engine_render::TerrainChunkFormat>,
+    source: impl Fn(ChunkCoord) -> Result<&'a TerrainChunk, String>,
+) -> Result<engine_render::PreparedTerrainPage, String> {
     let data = page_data(hierarchy, tile)?;
     let c = tile.leaf().ok_or("expected L0")?.coord();
     let mut halo = std::collections::BTreeMap::new();
@@ -422,13 +454,10 @@ pub fn prepare_full_terrain_page<'a>(
         for dz in -1..=1 {
             let n = ChunkCoord::new(c.x + dx, c.z + dz);
             if hierarchy.contains(n) {
-                let (index, chunk) = source(n).ok_or_else(|| format!("missing full source {n}"))?;
+                let chunk = source(n)?;
                 if chunk.coord() != n {
                     return Err("wrong halo source".into());
                 }
-                hierarchy
-                    .validate_full(index, chunk)
-                    .map_err(|e| e.to_string())?;
                 halo.insert(n, chunk);
             }
         }
@@ -1349,6 +1378,37 @@ mod hierarchy_tests {
                 .is_err()
             );
         }
+        let mut pinned = engine_terrain::FarHierarchy::begin_snapshot(
+            &coverage,
+            &terrain_material_means(&maps).unwrap(),
+        )
+        .unwrap();
+        let live = |c| if c == a { &ca } else { &cb };
+        let current = pinned
+            .source_leaf(
+                a,
+                None,
+                |c| {
+                    Ok(engine_terrain::TerrainFarSource {
+                        file_len: 5000,
+                        content_hash: live(c).content_hash(),
+                    })
+                },
+                |c| Ok(Arc::new(live(c).clone())),
+            )
+            .unwrap();
+        assert!(
+            prepare_snapshot_terrain_page(&pinned, &current, &format, |n| Some(live(n))).is_ok()
+        );
+        assert!(
+            prepare_snapshot_terrain_page(&pinned, &current, &format, |n| Some(if n == b {
+                &stale_b
+            } else {
+                &ca
+            }))
+            .is_err()
+        );
+        assert!(prepare_snapshot_terrain_page(&pinned, &tile, &format, |n| Some(live(n))).is_err());
         let other = terrain_hierarchy(&coverage, [&ia, &ib], &maps).unwrap();
         assert!(prepare_terrain_page(&other, &tile, &format).is_err());
     }
