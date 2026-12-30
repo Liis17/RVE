@@ -74,7 +74,7 @@ For terrain, the builder projects chunk bounds onto tiles and reads full-resolut
 | Points in one path | 256 |
 | Search steps of one query | 65,536 |
 
-There is no fixed limit on the size of the walkable area. A road 100 km long and 5 metres wide with a cell size of 0.2 fits. A bake over a limit fails and names it. Dense ground can reach the 64 MiB index limit before the tile count limit. A much coarser navigation grid also puts more terrain triangles into each tile. For example, a 10 m navigation cell spans 40 cells of a 0.25 m terrain. Such a combination can exceed the per-tile raster budget. Adjust `cell_size` explicitly or exclude layers. The builder preserves your chosen resolution.
+There is no fixed limit on the size of the walkable area. A road 100 km long and 5 metres wide with a cell size of 0.2 fits. A bake over a limit fails and names it. Dense ground can reach the 64 MiB index limit before the tile count limit. A single, level 64 × 64 grid of 256 m terrain chunks reaches this limit at the default 0.2 m cell size. For a complete flat rectangle the baker checks the minimum index cost of interior tiles before writing tile data. It verifies coverage and heights before rejecting the bake. Sparse or uneven ground still uses the incremental checks. A much coarser navigation grid also puts more terrain triangles into each tile. For example, a 10 m navigation cell spans 40 cells of a 0.25 m terrain. Such a combination can exceed the per-tile raster budget. Adjust `cell_size` explicitly or exclude layers. The builder preserves your chosen resolution.
 
 ### Path queries
 
