@@ -862,6 +862,12 @@ impl PhysicsSceneSync {
         Ok(changes)
     }
 
+    /// Reuse the cached heightfield when attaching missing bindings to
+    /// another instance. A cached shape need not be installed everywhere.
+    pub fn streamed_shape(&self, path: &str, coord: ChunkCoord) -> Option<&TerrainChunkShape> {
+        self.streamed_chunks.get(path)?.get(&coord)
+    }
+
     pub fn streamed_shape_coords(&self, path: &str) -> impl Iterator<Item = ChunkCoord> + '_ {
         self.streamed_chunks
             .get(path)

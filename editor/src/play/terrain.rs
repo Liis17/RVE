@@ -317,20 +317,38 @@ impl Streams {
         let demands = self.demands(world, &moving, &self.snapshots)?;
         let mut insertions = Vec::new();
         for ((path, s), demand) in self.paths.iter_mut().zip(demands) {
+            // Activation can attach only part of a cached path to a new
+            // instance. The previous plan is useful for hysteresis, but
+            // only the intersection of the live bindings proves support.
+            let (_, installed) = physics.sync.terrain_residency(path);
+            let removed: Vec<_> = physics
+                .sync
+                .streamed_shape_coords(path)
+                .filter(|c| !demand.bodies.contains(c))
+                .collect();
+            let same_full = demand.full.len() == s.chunks.len()
+                && demand.full.iter().all(|c| s.chunks.contains_key(c));
             if demand.bodies == s.bodies
+                && demand.bodies == installed
+                && removed.is_empty()
                 && demand.priority == s.near_bodies
-                && demand.full.len() == s.chunks.len()
-                && demand.full.iter().all(|c| s.chunks.contains_key(c))
+                && same_full
             {
                 continue;
             }
-            let chunks = s.load(&demand.full)?;
+            let chunks = if same_full {
+                s.chunks.clone()
+            } else {
+                s.load(&demand.full)?
+            };
             let added = demand
                 .bodies
-                .difference(&s.bodies)
-                .map(|&c| s.support(&chunks, c))
+                .difference(&installed)
+                .map(|&c| match physics.sync.streamed_shape(path, c) {
+                    Some(shape) => Ok(shape.clone()),
+                    None => s.support(&chunks, c),
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            let removed: Vec<_> = s.bodies.difference(&demand.bodies).copied().collect();
             // Finish all removals on a trial copy before any new insert.
             // Two paths can exchange the final available body slots.
             if !removed.is_empty() {
@@ -784,6 +802,108 @@ kind='dynamic'
                 .bodies
                 .contains(&ChunkCoord::new(68, 0))
         );
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_activation_repairs_partial_bindings_even_if_the_plan_does_not_grow() {
+        use engine_terrain::{Terrain, TerrainRenderSettings};
+        let files = Files::new(grid(9, 1));
+        let mut scene = files.open_as(&format!(
+            "{SCENE}[[objects]]
+id='upper'
+static=true
+active=false
+[objects.transform]
+position=[0,20,0]
+[objects.terrain]
+terrain='/land.rveterrain'
+"
+        ));
+        let mut desc = scene.terrain_for_object("earth").unwrap().desc().clone();
+        desc.render = Some(TerrainRenderSettings {
+            lod_base_distance: Some(200.),
+            ..Default::default()
+        });
+        scene
+            .set_terrain_manifest_by_path(PATH, desc.clone(), None)
+            .unwrap();
+        // 63 × 64 + 16 + 48 = 4096 real bodies. The first two groups
+        // share 80 in-memory heightfields across all placements.
+        let mut add = |path: &str, side, count| {
+            desc.chunks = grid(side, 1);
+            let data = Arc::new(Terrain::new(desc.clone()).unwrap());
+            let mut id = String::new();
+            for i in 0..count {
+                id = scene
+                    .create_terrain_from_asset(
+                        VirtualPath::parse(path).unwrap(),
+                        data.clone(),
+                        [0., -100. - i as f32 * 4., 0.],
+                        "Static",
+                    )
+                    .unwrap();
+            }
+            id
+        };
+        let group = add("group.rveterrain", 8, 63);
+        let small = add("small.rveterrain", 4, 1);
+        let mut play = session(&scene);
+        let first = play.world.handle("earth").unwrap();
+        let second = play.world.handle("upper").unwrap();
+        let group = play.world.handle(&group).unwrap();
+        let small = play.world.handle(&small).unwrap();
+        let bindings = |play: &PlaySession, object| {
+            play.physics.as_ref().unwrap().sync.terrain_bindings()[&object].clone()
+        };
+        assert_eq!(bindings(&play, first).len(), 48);
+        for (partial, planned) in [(0, 48), (16, 32)] {
+            if partial > 0 {
+                play.world.set_active(second, false).unwrap();
+                play.world.set_active(small, false).unwrap();
+                play.world.set_active(group, true).unwrap();
+                play.apply_activity_changes();
+            }
+            play.world.set_active(second, true).unwrap();
+            play.apply_activity_changes();
+            assert_eq!(bindings(&play, second).len(), partial);
+            if partial == 0 {
+                // Space becomes available before the next physics step.
+                play.world.set_active(group, false).unwrap();
+                play.apply_activity_changes();
+            }
+            play.step(1. / 60.).unwrap();
+            let restored = bindings(&play, second);
+            let expected = &play.terrain_streams.paths[PATH].bodies;
+            assert_eq!(expected.len(), planned);
+            for instance in [first, second] {
+                let bodies = bindings(&play, instance);
+                assert_eq!(bodies.len(), planned);
+                assert_eq!(
+                    &bodies.iter().map(|v| v.0).collect::<BTreeSet<_>>(),
+                    expected
+                );
+            }
+            let physics = play.physics.as_mut().unwrap();
+            physics.receive(&mut play.world, &mut play.host).unwrap();
+            let ray =
+                engine_physics::Ray::new(glam::Vec3::new(8., 22., 8.), -glam::Vec3::Y, 4.).unwrap();
+            let hit = physics
+                .snapshot
+                .raycast(&ray, Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(physics.sync.object_for_body(hit.body), Some(second));
+            assert_eq!(
+                &physics
+                    .sync
+                    .streamed_shape_coords(PATH)
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
+            play.step(1. / 60.).unwrap();
+            assert_eq!(bindings(&play, second), restored);
+        }
         play.stop();
     }
 
