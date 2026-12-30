@@ -41,11 +41,15 @@ impl EditorApp {
         if self.terrain_writer.is_some() {
             return Err("a terrain Save is already running".into());
         }
+        // Actions and MCP can run before the normal watcher drain in update.
+        // Account for queued and debounced events without waiting on the UI.
+        self.drain_asset_events(Instant::now());
+        let pending = self.terrain_sources_pending();
         let Some(scene) = self.state.scene.as_mut() else {
             return Ok(false);
         };
         scene.commit_terrain_stroke();
-        if self.terrain_watch.pending() {
+        if pending {
             // A lost or still pending event invalidates the previous disk proof.
             for e in scene.terrains_mut().iter_mut() {
                 e.recheck_sources();
@@ -178,7 +182,10 @@ pub(super) mod tests {
     use crate::terrain_edit::streaming_tests::{Files, SCENE, grid};
     use engine_terrain::ChunkCoord;
     pub(in crate::app) fn editing() -> (Files, EditorApp) {
-        let files = Files::new(grid(9, 1));
+        editing_side(9)
+    }
+    fn editing_side(side: i32) -> (Files, EditorApp) {
+        let files = Files::new(grid(side, 1));
         let root = files.assets.parent().unwrap();
         std::fs::write(files.assets.join("main.rvescene"), SCENE).unwrap();
         std::fs::write(
@@ -281,6 +288,39 @@ pub(super) mod tests {
         assert!(app.exit);
         assert!(!app.state.scene.as_ref().unwrap().is_dirty());
     }
+    #[test]
+    fn terrain_save_then_during_watcher_debounce_rechecks_an_untouched_distant_chunk() {
+        for side in [5, 9] {
+            let (files, mut app) = editing_side(side);
+            let scene = app.state.scene.as_mut().unwrap();
+            scene.terrains_mut().save_dirty(&files.assets).unwrap();
+            let here = files.chunk(ChunkCoord::new(0, 0));
+            let before = std::fs::read(&here).unwrap();
+            scene
+                .apply_terrain_brush_path(0, brush(Tool::Raise), [[4., 4.]])
+                .unwrap();
+            let distant = files.chunk(ChunkCoord::new(side / 2, side / 2));
+            let mut external = std::fs::read(&distant).unwrap();
+            external[0] ^= 1;
+            std::fs::write(&distant, &external).unwrap();
+            app.asset_changes.add(
+                AssetChanges {
+                    rescan: true,
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            assert!(!app.terrain_watch.pending());
+            submit(&mut app, Action::Exit);
+            app.finish_terrain_save();
+            assert!(!app.exit);
+            let scene = app.state.scene.as_mut().unwrap();
+            assert!(scene.is_dirty() && scene.undo());
+            assert_eq!(std::fs::read(here).unwrap(), before);
+            assert_eq!(std::fs::read(distant).unwrap(), external);
+        }
+    }
+
     #[test]
     fn terrain_save_cancelled_after_no_op_verification_never_saves_the_document() {
         let (files, mut app) = editing();

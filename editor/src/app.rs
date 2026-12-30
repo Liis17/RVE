@@ -1199,6 +1199,21 @@ impl EditorApp {
         self.save_settings();
     }
 
+    fn drain_asset_events(&mut self, now: Instant) {
+        let watcher_errors = self
+            .asset_watcher
+            .as_mut()
+            .map(|watcher| watcher.drain(&mut self.asset_changes, now))
+            .unwrap_or_default();
+        for error in watcher_errors {
+            self.state.log.push(LogLevel::Warn, error);
+        }
+    }
+
+    fn terrain_sources_pending(&self) -> bool {
+        self.asset_changes.deadline().is_some() || self.terrain_watch.pending()
+    }
+
     fn apply_asset_changes(&mut self, changes: AssetChanges) {
         if let Some(viewer) = &mut self.state.viewer {
             viewer.changes.extend(changes.clone());
@@ -4510,14 +4525,7 @@ impl WindowHandler for EditorApp {
         {
             window.request_redraw();
         }
-        let watcher_errors = self
-            .asset_watcher
-            .as_mut()
-            .map(|watcher| watcher.drain(&mut self.asset_changes, now))
-            .unwrap_or_default();
-        for error in watcher_errors {
-            self.state.log.push(LogLevel::Warn, error);
-        }
+        self.drain_asset_events(now);
         for error in self.state.external_editor.drain_errors() {
             self.state.log.error(error);
         }
@@ -4597,14 +4605,14 @@ impl WindowHandler for EditorApp {
             playing,
             self.terrain_clock.elapsed(),
         );
-        let messages = if self.terrain_watch.pending() && self.state.terrain_generate.is_applying()
-        {
-            Vec::new()
-        } else {
-            self.state
-                .terrain_generate
-                .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
-        };
+        let messages =
+            if self.terrain_sources_pending() && self.state.terrain_generate.is_applying() {
+                Vec::new()
+            } else {
+                self.state
+                    .terrain_generate
+                    .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
+            };
         for message in messages {
             let level = if matches!(
                 self.state.terrain_generate.status(),
@@ -4665,12 +4673,11 @@ impl WindowHandler for EditorApp {
         }
         // A verification can still invalidate the source snapshot, even if
         // the navigation worker has already finished its temporary file.
-        let nav_bake_result =
-            if self.terrain_watch.pending() || self.asset_changes.deadline().is_some() {
-                None
-            } else {
-                self.state.nav_bake.poll(self.state.scene.as_ref())
-            };
+        let nav_bake_result = if self.terrain_sources_pending() {
+            None
+        } else {
+            self.state.nav_bake.poll(self.state.scene.as_ref())
+        };
         let nav_bake_changed = nav_bake_result.is_some();
         if let Some((level, message)) = nav_bake_result {
             self.state.log.push(level, message);

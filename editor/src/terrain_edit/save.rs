@@ -422,9 +422,8 @@ fn prepare(
 
 impl EditorTerrain {
     pub(crate) fn recheck_sources(&mut self) {
-        if self.pages().is_some() {
-            self.disk.verified = false;
-        } else {
+        self.disk.verified = false;
+        if self.pages().is_none() {
             self.far_outdated = true;
         }
     }
