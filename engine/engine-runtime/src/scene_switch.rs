@@ -841,6 +841,7 @@ impl SceneSwitch {
         // the terrain resources referenced by the replacement scene.
         gpu.terrain_streams = table.terrain_streams;
         gpu.full_terrains = table.full_terrains;
+        gpu.server_terrains = table.server_terrains;
         gpu.terrains = table.terrains;
         gpu.terrain_meshes = table.terrain_meshes;
         gpu.leaf_collision_terrains = table.leaf_collision_terrains;
@@ -2654,13 +2655,21 @@ return Script
         }
         let names = rig.names();
         let changes = rig.spawn_physics.changes.len();
+        rig._dir
+            .write_bytes("terrain/ground.chunks/c_0_0.rvetchunk", b"corrupt");
         let error = rig.load("levels/terrain_overflow.rvescene").unwrap_err();
-        assert!(error.contains("4096"), "{error}");
+        assert!(error.contains("c_0_0.rvetchunk"), "{error}");
         assert!(rig.commit().is_empty());
         assert_eq!(rig.names(), names);
         assert_eq!(rig.spawn_physics.changes.len(), changes);
         assert_eq!(rig.host.current_scene(), "levels/terrain_b.rvescene");
         assert_eq!(rig.physics.as_ref().unwrap().terrain_bindings().len(), 3000);
+        write_terrain(&rig, 0);
+        rig.load("levels/terrain_overflow.rvescene").unwrap();
+        assert!(rig.commit().is_empty());
+        let bindings = rig.physics.as_ref().unwrap().terrain_bindings();
+        assert_eq!(bindings.len(), 4097);
+        assert!(bindings.values().all(Vec::is_empty));
     }
 
     #[test]

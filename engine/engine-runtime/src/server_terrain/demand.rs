@@ -1,0 +1,283 @@
+use super::*;
+use engine_physics::{PhysicsSceneSync, WorldBounds, query::TerrainMotion};
+use engine_terrain::{CHUNK_CELLS, SurfacePoint};
+use glam::DVec3;
+
+/// Script samples are independent of height and collision layers. Start
+/// with the canonical owner (including an occupied edge next to a hole).
+pub(super) fn near(
+    source: &Source,
+    origin: ExactPosition,
+    point: DVec3,
+    margin: f64,
+    mut visit: impl FnMut(ChunkCoord) -> bool,
+) {
+    let desc = source.desc();
+    let at = origin.to_meters();
+    let owner = SurfacePoint::locate_exact(
+        at.to_array(),
+        point.x,
+        point.z,
+        desc.cell_size,
+        desc.height_step,
+        |c| source.coverage.contains(c),
+    )
+    .map(|s| s.coord());
+    if owner.is_some_and(&mut visit) {
+        return;
+    }
+    let radius = margin.min(CHUNK_CELLS as f64 * desc.cell_size * 2.);
+    let query = WorldBounds {
+        min: DVec3::new(point.x - radius, f64::NEG_INFINITY, point.z - radius),
+        max: DVec3::new(point.x + radius, f64::INFINITY, point.z + radius),
+    };
+    let mut nearby = Vec::new();
+    source.index.visit(origin, query, |c, b| {
+        if Some(c) != owner {
+            let b = b.translated(origin);
+            let d = point - point.clamp(b.min, b.max);
+            nearby.push((d.x * d.x + d.z * d.z, c));
+        }
+        false
+    });
+    nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (_, c) in nearby {
+        if visit(c) {
+            break;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Plan {
+    pub shapes: BTreeSet<Key>,
+    pub partial: BTreeSet<Key>,
+    pub complete: BTreeSet<Key>,
+    pub samples: BTreeSet<Key>,
+    pub order: Vec<Key>,
+    pub overflow: bool,
+    free: usize,
+}
+
+impl Plan {
+    fn sample(&mut self, k: Key) {
+        if self.samples.len() < SAMPLES && self.samples.insert(k) && !self.shapes.contains(&k) {
+            self.order.push(k);
+        }
+    }
+    fn shape(&mut self, k: Key, copies: usize) -> bool {
+        if copies == 0 || self.shapes.contains(&k) {
+            return true;
+        }
+        if self.free < copies {
+            return false;
+        }
+        self.free -= copies;
+        self.shapes.insert(k);
+        if !self.samples.contains(&k) {
+            self.order.push(k);
+        }
+        true
+    }
+}
+
+pub(super) fn plan(
+    sources: &[Arc<Source>],
+    sync: &PhysicsSceneSync,
+    world: &World,
+    moving: &[TerrainMotion],
+    observers: &[(u32, engine_scene::WorldPosition)],
+    resident: &BTreeSet<Key>,
+    failed: &BTreeSet<Key>,
+) -> Plan {
+    let mut plan = Plan {
+        free: capacity(sync.bindings().len()),
+        ..Default::default()
+    };
+    let mut instances = vec![BTreeMap::new(); sources.len()];
+    let mut copies = vec![0usize; sources.len()];
+    let mut installed = BTreeMap::<Key, usize>::new();
+    for o in world.objects() {
+        let Some(t) = &o.terrain else { continue };
+        let Ok(i) = sources.binary_search_by(|s| s.path().cmp(t.terrain.as_str())) else {
+            continue;
+        };
+        if world.active_in_hierarchy(o.handle) != Some(true) {
+            continue;
+        }
+        let Some(origin) = world.current_exact_world_position(o.handle) else {
+            continue;
+        };
+        let mut layer = 0;
+        if let Some(chunks) = sync.terrain_bindings().get(&o.handle) {
+            copies[i] += 1;
+            layer = 1u32 << o.layer;
+            for &(c, _) in chunks {
+                *installed.entry((i, c)).or_default() += 1;
+            }
+        }
+        // Count every binding but query coincident placements just once.
+        let (sector, offset) = origin.parts();
+        instances[i]
+            .entry((sector, offset.map(f32::to_bits)))
+            .or_insert((ExactPosition::from(origin), 0u32))
+            .1 |= layer;
+    }
+
+    // Protect installed supports before admitting new sweeps. Counting
+    // distinct coordinates after XYZ filtering bounds even a world-wide cast.
+    let mut required = BTreeSet::new();
+    for (i, source) in sources.iter().enumerate() {
+        if copies[i] == 0 {
+            continue;
+        }
+        let limit = capacity(sync.bindings().len()) / copies[i];
+        let mut local = BTreeSet::new();
+        'placements: for &(origin, layer) in instances[i].values() {
+            for m in moving.iter().filter(|m| m.mask & layer != 0) {
+                if source.index.visit(origin, m.bounds, |c, _| {
+                    if !failed.contains(&(i, c)) {
+                        local.insert(c);
+                    }
+                    local.len() > limit
+                }) {
+                    plan.overflow = true;
+                    break 'placements;
+                }
+            }
+        }
+        // If the search was truncated, also check the bounded live set.
+        for (&(path, c), &count) in installed
+            .range((i, ChunkCoord::new(i32::MIN, i32::MIN))..)
+            .take_while(|(k, _)| k.0 == i)
+        {
+            if count == copies[i] {
+                plan.complete.insert((i, c));
+            }
+            let live = local.contains(&c)
+                || (plan.overflow
+                    && instances[path].values().any(|&(origin, layer)| {
+                        let b = source.revisions[&c].field.bounds.translated(origin);
+                        moving
+                            .iter()
+                            .any(|m| m.mask & layer != 0 && b.overlaps(m.bounds))
+                    }));
+            if live && count <= plan.free {
+                plan.free -= count;
+                if count == copies[i] {
+                    plan.shapes.insert((i, c));
+                    plan.order.push((i, c));
+                } else {
+                    plan.partial.insert((i, c));
+                }
+            }
+        }
+        // Round-robin across paths. Keep at most a scene's worth of
+        // candidates even if many independent sweeps span entire maps.
+        for (rank, c) in local.into_iter().enumerate() {
+            required.insert((rank, (i, c)));
+            if required.len() > MAX_TERRAIN_BODIES {
+                required.pop_last();
+                plan.overflow = true;
+            }
+        }
+    }
+    for (_, k) in required {
+        if plan.partial.contains(&k) {
+            let extra = copies[k.0] - installed[&k];
+            if extra <= plan.free {
+                plan.free -= extra;
+                plan.partial.remove(&k);
+                plan.shapes.insert(k);
+                plan.order.push(k);
+            } else {
+                plan.overflow = true;
+            }
+        } else if !plan.shape(k, copies[k.0]) {
+            plan.overflow = true;
+        }
+    }
+
+    // Nearest samples for each observer and body first. Interleave
+    // subsequent rings by peer and resource instead of filling one path.
+    let mut groups = BTreeMap::<(u32, usize), Vec<Key>>::new();
+    for (i, source) in sources.iter().enumerate() {
+        for &(origin, _) in instances[i].values() {
+            let side = source.desc().cell_size * CHUNK_CELLS as f64;
+            let mut collect = |peer, point: DVec3| {
+                near(source, origin, point, side + 32., |c| {
+                    let k = (i, c);
+                    if failed.contains(&k) {
+                        return false;
+                    }
+                    let b = source.revisions[&c].field.bounds.translated(origin);
+                    let d = point - point.clamp(b.min, b.max);
+                    let keep = if resident.contains(&k) || installed.contains_key(&k) {
+                        32.
+                    } else {
+                        0.
+                    };
+                    if d.x.abs().max(d.z.abs()) <= side + keep {
+                        let list = groups.entry((peer, i)).or_default();
+                        if list.len() >= SAMPLES {
+                            return true;
+                        }
+                        if !list.contains(&k) {
+                            list.push(k);
+                        }
+                        return list.len() >= SAMPLES;
+                    }
+                    false
+                });
+            };
+            for &(peer, p) in observers {
+                collect(peer, DVec3::from_array(p.to_meters()));
+            }
+            for m in moving {
+                collect(0, m.bounds.center());
+            }
+        }
+    }
+    // Admit a nearby coordinate for each peer/path before allowing a wide
+    // predictive sweep to consume the remaining capacity.
+    for (&(peer, _), group) in &groups {
+        let k = group[0];
+        plan.sample(k);
+        if !plan.overflow && peer != 0 {
+            plan.shape(k, copies[k.0]);
+        }
+    }
+    if !plan.overflow {
+        for (i, source) in sources.iter().enumerate() {
+            if copies[i] == 0 {
+                continue;
+            }
+            'placements: for &(origin, layer) in instances[i].values() {
+                for m in moving.iter().filter(|m| m.mask & layer != 0) {
+                    if plan.free < copies[i] {
+                        break 'placements;
+                    }
+                    source
+                        .index
+                        .visit(origin, m.bounds.swept(m.velocity).expanded(32.), |c, _| {
+                            if !failed.contains(&(i, c)) {
+                                plan.shape((i, c), copies[i]);
+                            }
+                            plan.free < copies[i]
+                        });
+                }
+            }
+        }
+    }
+    let rings = groups.values().map(Vec::len).max().unwrap_or_default();
+    for rank in 1..rings {
+        for (&(peer, _), group) in &groups {
+            let Some(&k) = group.get(rank) else { continue };
+            plan.sample(k);
+            if !plan.overflow && peer != 0 {
+                plan.shape(k, copies[k.0]);
+            }
+        }
+    }
+    plan
+}

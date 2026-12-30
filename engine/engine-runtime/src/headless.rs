@@ -91,22 +91,26 @@ pub(crate) fn is_quit_command(line: &str) -> bool {
 
 /// Читает stdin и на `quit` штатно останавливает скрипты (`Shutdown`, без прерывания вызовов).
 /// Закрытый stdin (например, `</dev/null`) не останавливает сервер: поток просто завершается.
-pub(crate) fn spawn_quit_listener(script_tx: Sender<ScriptControl>) -> std::io::Result<()> {
+pub(crate) fn spawn_quit_listener(
+    script_tx: Sender<ScriptControl>,
+    quit: Arc<AtomicBool>,
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("rve-stdin".to_owned())
         .spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                match line {
-                    Ok(line) if is_quit_command(&line) => {
-                        let _ = script_tx.send(ScriptControl::Shutdown);
-                        return;
-                    }
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
+            read_quit(std::io::stdin().lock(), &script_tx, &quit);
         })
         .map(|_| ())
+}
+
+fn read_quit(input: impl BufRead, tx: &Sender<ScriptControl>, quit: &AtomicBool) {
+    for line in input.lines().map_while(Result::ok) {
+        if is_quit_command(&line) {
+            quit.store(true, Ordering::Release);
+            let _ = tx.send(ScriptControl::Shutdown);
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +213,18 @@ mod tests {
         let (script_tx, _script_rx) = flume::unbounded();
         drop(request_tx);
         run_resource_responder(request_rx, script_tx, Arc::new(AtomicBool::new(false)));
+    }
+
+    #[test]
+    fn terrain_quit_cancels_preparation_and_signals_once_even_before_ready() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let (tx, rx) = flume::unbounded();
+        super::read_quit(&b"other\n"[..], &tx, &flag);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+        super::read_quit(&b" quit \nquit\n"[..], &tx, &flag);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(ScriptControl::Shutdown)));
+        assert!(rx.is_empty());
     }
 
     #[test]

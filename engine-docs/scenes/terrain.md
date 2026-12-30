@@ -14,13 +14,13 @@ The largest width and largest height across all layer maps determine the shared 
 
 Each rendered terrain has a 512 MiB budget for its three layer arrays combined. The budget includes repeated layers, neutral defaults and every mip at the shared dimensions. Original textures in the editor, loose projects and older archives use RGBA8 for albedo and normals and R8 for blend height. Eight complete 2048×2048 layers fit in about 384 MiB. If the original arrays exceed the budget or the editor reports a GPU size limit, reduce the largest source dimensions or the layer count. Check both axes because different images can supply the largest width and height.
 
-The headless server validates each distinct layer PNG once per scene and keeps its dimensions. It loads the full terrain for physics and scripts without building render arrays, so the array budget does not apply. Individual PNG decode limits still apply.
+The headless server validates each distinct layer PNG once per scene and keeps its dimensions. It selects [full loading or CPU streaming](../physics/terrain-collision.md#dedicated-server) for the whole scene. Both modes validate all source chunks before startup and skip render arrays, so the array budget does not apply. Individual PNG decode limits still apply.
 
 [Player archives](../build/archives.md#terrain-data) store albedo and grass cards as BC7 sRGB with linear alpha, blend heights as BC4 and tangent normals as BC5 XY. The shader reconstructs positive Z before rotation. A negative Z after resampling keeps the whole terrain normal array on the original RGBA path. Every compressed texture includes mips down to 1×1. Terrain geometry, elevation, weights, foliage placement, far data and mesh billboards are unchanged.
 
 ### Chunk streaming
 
-The player and separate-process Play load full chunks around the active camera. Far data starts with a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Regional builds can combine these pages into coarser levels at a distance. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor and embedded Play use a bounded set of full chunks for large terrain. The dedicated server keeps the whole terrain loaded within its [scene limits](../physics/terrain-collision.md).
+The player and separate-process Play load full chunks around the active camera. Far data starts with a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Regional builds can combine these pages into coarser levels at a distance. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor and embedded Play use a bounded set of full chunks for large terrain. The dedicated server [streams larger scenes](../physics/terrain-collision.md#dedicated-server) from source chunks around bodies and connected players, independently of cameras and far data.
 
 The default radius is the larger of eight times the resolved `lod_base_distance` and the longest `max_distance` among drawable foliage types. On a one-metre grid with default LOD settings and 300 m foliage, the radius is 480 m. A tree visible for 2 km can therefore increase memory use substantially. To limit the radius, enable **Custom Stream Distance** in the Terrain Inspector and set **Stream Distance** (initially 500 m, minimum 1 m in the Inspector). Foliage beyond the loaded chunks disappears even when its own draw distance is greater.
 
@@ -36,7 +36,7 @@ Keep the manifest and every listed source chunk. For `Assets/terrain/hill.rveter
 
 A normal export stores `/terrain/hill.chunks/far/r_<rx>_<rz>.rvetfar` (RVTF v2) for each occupied 16 × 16 region. Divide each signed chunk coordinate by 16 and round down. Chunk [−1, 2] belongs to `r_-1_0.rvetfar`. Empty coverage creates no region files. Each file has a 64-byte header followed by a 120-byte entry per occupied chunk and one independently compressed page per entry. The player reads the header and index together, then requests page ranges as needed.
 
-The builder selects one format for every scene sharing a manifest. For up to 1,024 chunks it switches that manifest to v1 if any scene exceeds a regional budget. Larger terrain requires RVTF v2 in both loose projects and archives. Remove explicit legacy dependencies and reduce placements, layer map sizes or foliage if a regional budget fails. The check accounts for distinct paths including empty terrain, every placement including inactive objects, layer maps, foliage buffers and level distances. The renderer also checks device limits at runtime.
+The builder selects one format for every scene sharing a manifest. For up to 1,024 chunks it switches that manifest to v1 if any scene exceeds a regional budget. The graphical player requires RVTF v2 for larger terrain in both loose projects and archives. Remove explicit legacy dependencies and reduce placements, layer map sizes or foliage if a regional budget fails. The check accounts for distinct paths including empty terrain, every placement including inactive objects, layer maps, foliage buffers and level distances. The renderer also checks device limits at runtime.
 
 Exact script queries use full chunks. With v2, an approximate query only sees resident L0 pages, up to 64 per terrain snapshot. A distant point may be unavailable even inside coverage. A query never starts a load. For up to 1,024 chunks, to retain approximate coverage of the whole terrain, add the exact legacy path to a scene that declares the manifest. The builder regenerates the file even when it is absent.
 
@@ -160,7 +160,7 @@ With billboards, an instance farther from the camera than `billboard_distance` i
 
 For `Assets/terrain/hill.rveterrain`, coordinate [−1,2] resolves to `Assets/terrain/hill.chunks/c_-1_2.rvetchunk`. Multi-byte values are little-endian. The 22-byte header contains ASCII `RVTC`, unsigned 16-bit version 1, signed 32-bit X, Z and height base, then unsigned 32-bit decompressed length. One Zstandard frame follows.
 
-A graphical build, including `--with-server`, accepts a complete chunk file of at most 2 MiB (2,097,152 bytes, including the header) for both far data versions. The server-only build loads terrain eagerly and does not apply this streaming limit.
+A graphical build, including `--with-server`, accepts a complete chunk file of at most 2 MiB (2,097,152 bytes, including the header) for both far data versions. Server-only builds apply the same limit to every path used in at least one streamed scene. Paths used only by fully loaded server scenes retain the previous file size rules.
 
 ### Decompressed payload
 

@@ -46,7 +46,7 @@ use std::hash::Hash;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-// Only the headless path keeps all chunk data and physics shapes resident.
+// Retain the legacy headless path while the complete scene fits both thresholds.
 const MAX_EAGER_CHUNKS: usize = engine_terrain::MAX_FAR_CHUNKS;
 
 /// Ресурсы одного объекта с мешом: уровни LOD (модель и текстура) и замена материала.
@@ -195,6 +195,14 @@ impl PreparedRenderAssets {
             self.clips.clone(),
         );
         GpuSceneTable {
+            server_terrains: self
+                .terrains
+                .values()
+                .filter_map(|p| match &p.terrain {
+                    Ground::Server(s) => Some(s.source.clone()),
+                    _ => None,
+                })
+                .collect(),
             full_terrains: self.full_terrains(),
             animation_models: animation.models,
             animation_clips: animation.clips,
@@ -206,6 +214,9 @@ impl PreparedRenderAssets {
         self.terrains
             .iter()
             .filter_map(|(path, prepared)| {
+                if let Ground::Server(initial) = &prepared.terrain {
+                    return Some((path.clone(), initial.samples.clone()));
+                }
                 let Ground::Full(terrain) = &prepared.terrain else {
                     return None;
                 };
@@ -249,6 +260,7 @@ pub(crate) fn template_ribbon_paths(template: &PrefabTemplate) -> Vec<Option<Rib
 
 pub(crate) enum Ground {
     Full(Arc<Terrain>),
+    Server(Box<crate::server_terrain::Initial>),
     Streaming(Box<crate::terrain_stream::Initial>),
 }
 
@@ -256,6 +268,7 @@ impl Ground {
     fn desc(&self) -> &TerrainDesc {
         match self {
             Self::Full(terrain) => terrain.desc(),
+            Self::Server(initial) => initial.source.desc(),
             Self::Streaming(initial) => &initial.source.desc,
         }
     }
@@ -487,7 +500,37 @@ pub(crate) struct PreparedScene {
 impl PreparedScene {
     /// Хэш сцены вместе с рельефом физики для проверки совместимости клиента и сервера.
     /// Считается по запросу: одиночная игра не хеширует высоты.
+    #[cfg(test)]
     pub(crate) fn network_scene_hash(&self) -> Result<[u8; 32], String> {
+        self.network_scene_hash_until(&|| false)
+    }
+    pub(crate) fn network_scene_hash_until(
+        &self,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<[u8; 32], String> {
+        if self
+            .render_assets
+            .terrains
+            .values()
+            .any(|t| matches!(t.terrain, Ground::Server(_)))
+        {
+            let terrain = engine_physics::streamed_terrain_digest(
+                &self.world,
+                &self.physics_shapes,
+                |path, c| {
+                    let Ground::Server(initial) = &self.render_assets.terrains.get(path)?.terrain
+                    else {
+                        return None;
+                    };
+                    initial.source.field(c)
+                },
+                stop,
+            )?;
+            return Ok(engine_network::replication::scene_hash_with_terrain(
+                self.scene_hash,
+                terrain,
+            ));
+        }
         let mut indices = Default::default();
         let terrain = engine_physics::terrain_digest_with(
             &self.world,
@@ -555,6 +598,7 @@ fn load_scene(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn load_scene_with_physics(
     resources: &ResourceHandle,
     assets: &Assets,
@@ -567,7 +611,7 @@ pub(crate) fn load_scene_with_physics(
 }
 
 /// Текст ошибки для вызовов без прерывания: их `interrupted` всегда ложный.
-fn load_error_text(error: LoadError) -> String {
+pub(crate) fn load_error_text(error: LoadError) -> String {
     match error {
         LoadError::Interrupted => "подготовка сцены прервана".to_owned(),
         LoadError::Failed(message) => message,
@@ -1114,6 +1158,10 @@ fn prepare_scene_with_loaders_interruptible(
             Ground::Full(full) => physics_shapes
                 .insert_terrain(path, full)
                 .map_err(|error| LoadError::Failed(error.to_string()))?,
+            Ground::Server(initial) => {
+                physics_shapes.insert_terrain_index(path, initial.source.index.clone());
+                physics_shapes.set_streamed_chunks(path, std::mem::take(&mut initial.shapes));
+            }
             Ground::Streaming(initial) => {
                 if let Some(far) = &initial.far {
                     physics_shapes.insert_streamed_terrain(path, far);
@@ -1190,11 +1238,12 @@ fn load_navigation(
                     models: &models,
                     terrain: &|path| match &assets.terrains.get(path)?.terrain {
                         Ground::Full(full) => Some(full),
-                        Ground::Streaming(_) => None,
+                        Ground::Streaming(_) | Ground::Server(_) => None,
                     },
                 },
                 &|path| match &assets.terrains.get(path)?.terrain {
                     Ground::Streaming(initial) => initial.nav,
+                    Ground::Server(initial) => Some(initial.source.nav),
                     Ground::Full(_) => None,
                 },
             )
@@ -1213,18 +1262,6 @@ fn load_navigation(
             None
         }
     }
-}
-
-// Charge unique paths in whole chunks. The budget fits one legacy world,
-// including the shared height field and decoding scratch (~1,100,000 bytes each).
-fn reserve_eager(total: &mut usize, count: usize, path: &str) -> Result<(), LoadError> {
-    if count > MAX_EAGER_CHUNKS - *total {
-        return Err(LoadError::Failed(format!(
-            "{path}: eager terrain exceeds scene budget of {MAX_EAGER_CHUNKS} chunks"
-        )));
-    }
-    *total += count;
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1279,13 +1316,7 @@ fn prepare_terrain_assets(
         let desc = TerrainDesc::from_toml(&source)
             .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
         if !graphical {
-            if desc.chunks.len() > MAX_EAGER_CHUNKS {
-                return Err(LoadError::Failed(format!(
-                    "{label}: headless terrain has {} chunks, maximum is {MAX_EAGER_CHUNKS}",
-                    desc.chunks.len()
-                )));
-            }
-            reserve_eager(&mut eager_chunks, desc.chunks.len(), &label)?;
+            eager_chunks += desc.chunks.len();
         } else if desc.chunks.len() > engine_terrain::MAX_FAR_CHUNKS {
             let legacy = TerrainDesc::far_path(&manifest_path)
                 .map_err(|e| LoadError::Failed(format!("{label}: {e}")))?;
@@ -1297,6 +1328,7 @@ fn prepare_terrain_assets(
         }
         descriptions.push((path, manifest_path, label, desc));
     }
+    let mut server = None;
     if !graphical {
         let counts = descriptions
             .iter()
@@ -1315,13 +1347,23 @@ fn prepare_terrain_assets(
                 Err(engine_physics::PhysicsSceneError::OutsideWorld(_)) => continue,
                 Err(error) => return Err(LoadError::Failed(error.to_string())),
             }
-            if bodies > engine_physics::MAX_TERRAIN_BODIES {
-                return Err(LoadError::Failed(format!(
-                    "/{}: {}",
-                    component.terrain,
-                    engine_physics::PhysicsSceneError::TerrainBodyLimit { requested: bodies }
-                )));
-            }
+        }
+        if eager_chunks > MAX_EAGER_CHUNKS || bodies > engine_physics::MAX_TERRAIN_BODIES {
+            let geometry = set
+                .models
+                .iter()
+                .map(|(path, model)| model_geometry(path, model))
+                .collect::<Vec<_>>();
+            let mut initial = PhysicsSceneDesc::from_world(
+                world,
+                &geometry,
+                Vec3::from_array(physics.gravity),
+                physics.fixed_hz,
+                physics.max_substeps as usize,
+            )
+            .map_err(|e| LoadError::Failed(e.to_string()))?;
+            initial.collision_matrix = physics.collision_matrix.masks;
+            server = Some(crate::server_terrain::Startup::new(initial));
         }
     }
     for (path, manifest_path, label, desc) in descriptions {
@@ -1436,7 +1478,9 @@ fn prepare_terrain_assets(
         } else {
             Default::default()
         };
-        let terrain = if graphical && !desc.chunks.is_empty() {
+        let terrain = if let Some(server) = &mut server {
+            Ground::Server(server.prepare(resources, manifest_path, desc, world, interrupted)?)
+        } else if graphical && !desc.chunks.is_empty() {
             let frame = world.build_frame().0;
             let components = world
                 .objects()
@@ -3606,6 +3650,7 @@ fn upload_terrain_resources(
             match &prepared.terrain {
                 Ground::Full(_) => desc.chunks.len() as u32,
                 Ground::Streaming(initial) => initial.slots(),
+                Ground::Server(_) => unreachable!("headless table"),
             },
             &mut layer_descs,
         )
@@ -3658,6 +3703,7 @@ fn upload_terrain_resources(
                 continue;
             }
             Ground::Full(full) => full,
+            Ground::Server(_) => unreachable!("headless table"),
         };
         let changed = terrain_publish_group(full, &desc.chunks);
         let buffers = changed
@@ -8109,43 +8155,35 @@ terrain="/terrain/island.rveterrain"
     }
 
     #[test]
-    fn regional_headless_preflights_the_budget_before_reading_maps_or_chunks() {
+    fn headless_selects_the_streamed_file_limit_for_the_whole_scene() {
         let project = TempProject::new();
-        let mut total = 0;
-        super::reserve_eager(&mut total, 512, "first").unwrap();
-        super::reserve_eager(&mut total, 512, "second").unwrap();
-        assert!(super::reserve_eager(&mut total, 1, "third").is_err());
-        assert_eq!(total, 1024);
-        for (count, reason) in [(1024, "probe texture"), (1025, "maximum is 1024")] {
+        let path = "terrain/island.chunks/c_0_0.rvetchunk";
+        project.write(
+            path,
+            &vec![0; engine_terrain::MAX_STREAMED_CHUNK_BYTES as usize + 1],
+        );
+        for (chunks, instances, streamed) in [
+            (1024, 4, false),
+            (1025, 1, true),
+            (1024, 5, true),
+            (1, 4096, false),
+            (1, 4097, true),
+        ] {
             project.write(
                 "terrain/island.rveterrain",
-                manifest((0..count).map(|x| ChunkCoord::new(x, 0)).collect()).as_bytes(),
+                manifest((0..chunks).map(|x| ChunkCoord::new(x, 0)).collect()).as_bytes(),
             );
             let error = error_text(
-                prepare(&project, terrain_scene(2), |_| Err("probe texture".into()))
+                prepare(&project, terrain_scene(instances), |_| Ok(texture()))
                     .err()
                     .unwrap(),
             );
-            assert!(error.contains(reason), "{error}");
-        }
-    }
-
-    #[test]
-    fn regional_headless_counts_colliding_instances_before_decoding_the_first_map() {
-        let project = TempProject::new();
-        project.write(
-            "terrain/island.rveterrain",
-            manifest((0..1024).map(|x| ChunkCoord::new(x, 0)).collect()).as_bytes(),
-        );
-        for (instances, expected) in [(4, "probe texture"), (5, "4096")] {
-            let error = error_text(
-                prepare(&project, terrain_scene(instances), |_| {
-                    Err("probe texture".into())
-                })
-                .err()
-                .unwrap(),
+            assert!(error.contains(path), "{error}");
+            assert_eq!(
+                error.contains("2097152"),
+                streamed,
+                "{chunks} x {instances}: {error}"
             );
-            assert!(error.contains(expected), "{error}");
         }
     }
 
@@ -8474,7 +8512,7 @@ terrain="/terrain/island.rveterrain"
     }
 
     #[test]
-    fn chunk_limit_is_reported_before_chunk_reads() {
+    fn large_headless_terrain_reports_missing_chunk_with_its_path() {
         let project = TempProject::new();
         let chunks = (0..=1024)
             .map(|x| ChunkCoord::new(x, 0))
@@ -8488,7 +8526,10 @@ terrain="/terrain/island.rveterrain"
         );
 
         assert!(error.contains("/terrain/island.rveterrain"));
-        assert!(error.contains("maximum is 1024"));
+        assert!(
+            error.contains("/terrain/island.chunks/c_0_0.rvetchunk"),
+            "{error}"
+        );
     }
     #[test]
     fn headless_terrain_does_not_load_foliage_assets() {
