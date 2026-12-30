@@ -49,7 +49,7 @@ impl SaveControl {
         self.done.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-    pub(super) fn commit(&self) -> Result<(), String> {
+    pub(crate) fn commit(&self) -> Result<(), String> {
         self.check()?;
         match self.state.compare_exchange(
             PREPARING,
@@ -208,39 +208,37 @@ impl Pages {
     }
     /// A complete checked source set is required before a derived region can
     /// be reused. The index alone cannot detect same-length replacements.
-    fn region_current(&self, r: FarRegionCoord, path: &Path) -> bool {
+    fn stale_members(&self, r: FarRegionCoord, path: &Path) -> Option<Vec<ChunkCoord>> {
         use std::io::Read;
-        let current = || -> Option<()> {
-            let file = fs::File::open(path).ok()?;
-            let len = file.metadata().ok()?.len();
-            let range = self.coverage.region_prefix_range(r, len).ok()?;
-            let mut bytes = Vec::new();
-            file.take(len + 1).read_to_end(&mut bytes).ok()?;
-            if bytes.len() as u64 != len {
-                return None;
+        let mut stale = Vec::new();
+        let file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let range = self.coverage.region_prefix_range(r, len).ok()?;
+        let mut bytes = Vec::new();
+        file.take(len + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != len {
+            return None;
+        }
+        let index = self
+            .coverage
+            .decode_region_prefix(r, len, bytes.get(..range.end as usize)?)
+            .ok()?;
+        for e in index.entries() {
+            let record = self.record(e.coord).ok()?;
+            if record.source.file_len != e.file_len
+                || record.source.content_hash != e.content_hash
+                || record.heights != e.heights_hash
+            {
+                stale.push(e.coord);
             }
-            let index = self
-                .coverage
-                .decode_region_prefix(r, len, bytes.get(..range.end as usize)?)
+            index
+                .decode_chunk(
+                    e.coord,
+                    bytes.get(e.range.start as usize..e.range.end as usize)?,
+                )
                 .ok()?;
-            for e in index.entries() {
-                let record = self.record(e.coord).ok()?;
-                if record.source.file_len != e.file_len
-                    || record.source.content_hash != e.content_hash
-                    || record.heights != e.heights_hash
-                {
-                    return None;
-                }
-                index
-                    .decode_chunk(
-                        e.coord,
-                        bytes.get(e.range.start as usize..e.range.end as usize)?,
-                    )
-                    .ok()?;
-            }
-            Some(())
-        };
-        current().is_some()
+        }
+        Some(stale)
     }
 }
 
@@ -370,13 +368,14 @@ fn prepare(
                 control.check()?;
                 if old_legacy || entry.far_outdated {
                     affected.insert(r);
-                } else if cold
-                    && !affected.contains(&r)
-                    && !pages.region_current(r, &root.join(region_name(&path, r)?))
-                {
-                    // With an untrusted index the changed member may be any
-                    // border or corner of the region. Include all such halos.
-                    for &c in members {
+                } else if cold {
+                    // A brush can already invalidate this region while an
+                    // independent source edit invalidates the opposite halo.
+                    // Only an unreadable index or frame requires considering
+                    // every edge. A valid index pinpoints the changed members.
+                    let file = checked_target(root, &region_name(&path, r)?)?;
+                    let stale = pages.stale_members(r, &file);
+                    for &c in stale.as_deref().unwrap_or(members) {
                         affected.extend(coverage.affected_regions(c));
                     }
                 }

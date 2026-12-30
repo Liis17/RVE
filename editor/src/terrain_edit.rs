@@ -1132,14 +1132,15 @@ impl EditorTerrains {
         (reloaded, warnings)
     }
 
-    /// The caller has already filtered expected writes. Verifying a rescan
-    /// and large directory notifications is deliberately off the UI thread.
+    /// A directory event may combine our own write with an unrelated
+    /// replacement. Verify the rest of its sources as well. Large directory
+    /// notifications and rescans run on the verification worker.
     pub(crate) fn inspect_changes(
         &mut self,
         changes: &AssetChanges,
         root: &Path,
     ) -> (AssetChanges, BTreeSet<u64>, BTreeSet<u64>) {
-        let external = self.external_changes(changes, root);
+        let mut external = self.external_changes(changes, root);
         let mut affected = BTreeSet::new();
         let mut derivatives = BTreeSet::new();
         for entry in self.iter() {
@@ -1173,8 +1174,18 @@ impl EditorTerrains {
                     check = true;
                 }
             }
-            if check && !entry.matches_disk(root) {
+            let coalesced = || {
+                changes.directory_paths.iter().filter(|dir| {
+                    let parent = dir.as_str().trim_matches('/');
+                    parent == chunks
+                        || chunks
+                            .strip_prefix(parent)
+                            .is_some_and(|s| s.starts_with('/'))
+                })
+            };
+            if (check || coalesced().next().is_some()) && !entry.matches_disk(root) {
                 affected.insert(entry.slot);
+                external.directory_paths.extend(coalesced().cloned());
             } else if derived || check {
                 derivatives.insert(entry.slot);
             }

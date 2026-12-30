@@ -282,6 +282,24 @@ fn crossing_the_legacy_boundary_in_both_directions_is_one_recoverable_file_set()
     assert!(files.region(extra).exists());
     assert!(files.chunk(extra).exists());
     assert!(files.region(ChunkCoord::new(0, 0)).exists());
+    // The region (-1,0) will be rebuilt by the brush anyway. A stale
+    // *different* member on its opposite edge also affects the extra region.
+    let stale = ChunkCoord::new(-16, 3);
+    let original = fs::read(files.chunk(stale)).unwrap();
+    let mut external = TerrainChunk::new(stale, 0).unwrap();
+    external.set_height_q(1, 64, 17).unwrap();
+    files.write(&external);
+    let mut cold = files.open();
+    raise(&mut cold);
+    let (writes, _, _) =
+        save::serialized_changes(&files.assets, cold.terrain_for_object("earth").unwrap()).unwrap();
+    assert!(
+        writes
+            .iter()
+            .any(|(name, _)| files.assets.join(name) == files.region(extra))
+    );
+    drop((writes, cold));
+    fs::write(files.chunk(stale), original).unwrap();
     let retained = pages(&scene).clone();
     let bytes = retained.read(extra).unwrap().encode().unwrap();
     scene.terrains_mut().take_expected_writes();
@@ -362,6 +380,23 @@ fn same_size_edits_and_unexpected_new_targets_are_never_accepted_as_own_writes()
     assert!(scene.terrains().watch_in_background(&own));
     let (external, affected, far) = scene.terrains_mut().inspect_changes(&own, &files.assets);
     assert!(external.is_empty() && affected.is_empty() && far.is_empty());
+    // A directory notification can coalesce an expected write with an
+    // unrelated external edit. The latter isn't in the expected map.
+    let directory = AssetChanges {
+        directory_paths: own.directory_paths.clone(),
+        ..Default::default()
+    };
+    let path = files.chunk(ChunkCoord::new(4, 4));
+    let before = fs::read(&path).unwrap();
+    let mut replacement = before.clone();
+    replacement[0] ^= 1;
+    fs::write(&path, &replacement).unwrap();
+    let (external, affected, _) = scene
+        .terrains_mut()
+        .inspect_changes(&directory, &files.assets);
+    assert_eq!(affected, BTreeSet::from([0]));
+    assert_eq!(external.directory_paths, directory.directory_paths);
+    fs::write(&path, before).unwrap();
     let rescan = AssetChanges {
         rescan: true,
         ..Default::default()

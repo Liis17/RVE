@@ -5,20 +5,36 @@ use crate::terrain_edit::TerrainRegistryId;
 use std::{collections::BTreeSet, thread::JoinHandle};
 
 type Report = (AssetChanges, BTreeSet<u64>, BTreeSet<u64>);
+struct Verification {
+    registry: TerrainRegistryId,
+    revision: u64,
+    superseded_by_save: bool,
+    thread: JoinHandle<Report>,
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
-    running: Option<(TerrainRegistryId, u64, JoinHandle<Report>)>,
+    running: Option<Verification>,
     queued: AssetChanges,
 }
 impl Watch {
+    pub(super) fn before_save(&mut self) {
+        // A successful Save can change the proof of disk contents without
+        // changing the document revision. Never apply an earlier comparison
+        // against our own journal moves or partially installed files.
+        if let Some(task) = &mut self.running {
+            task.superseded_by_save = true;
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.running.is_some() || !self.queued.is_empty()
     }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        if let Some((_, _, task)) = self.running.take() {
-            let _ = task.join();
+        if let Some(task) = self.running.take() {
+            let _ = task.thread.join();
         }
     }
 }
@@ -46,35 +62,22 @@ impl EditorApp {
                 .terrain_watch
                 .running
                 .as_ref()
-                .is_some_and(|(_, _, job)| job.is_finished())
-                && let Some((_, _, job)) = self.terrain_watch.running.take()
+                .is_some_and(|task| task.thread.is_finished())
+                && let Some(task) = self.terrain_watch.running.take()
             {
-                let _ = job.join();
+                let _ = task.thread.join();
             }
             return false;
         };
-        let mut changed = false;
-        if let Some((_, _, task)) = &self.terrain_watch.running {
-            if !task.is_finished() {
-                return false;
-            }
-            let (registry, revision, task) = self.terrain_watch.running.take().unwrap();
-            if let Some(scene) = self.state.scene.as_ref()
-                && registry == scene.terrains().registry_id
-            {
-                if revision != scene.revision() {
-                    self.terrain_watch.queued.rescan = true;
-                } else if let Ok(report) = task.join() {
-                    self.apply_terrain_report(&root, report);
-                    changed = true;
-                } else {
-                    self.state
-                        .log
-                        .error("Terrain file verification worker stopped");
-                    self.terrain_watch.queued.rescan = true;
-                }
-            }
+        if self
+            .terrain_watch
+            .running
+            .as_ref()
+            .is_some_and(|v| !v.thread.is_finished())
+        {
+            return false;
         }
+        let changed = self.finish_terrain_verification(&root);
         let changes = std::mem::take(&mut self.terrain_watch.queued);
         if changes.is_empty() {
             return changed;
@@ -90,7 +93,14 @@ impl EditorApp {
                 .name("rve-terrain-verify".into())
                 .spawn(move || snapshot.inspect_changes(&changes, &root))
             {
-                Ok(task) => self.terrain_watch.running = Some((registry, revision, task)),
+                Ok(thread) => {
+                    self.terrain_watch.running = Some(Verification {
+                        registry,
+                        revision,
+                        thread,
+                        superseded_by_save: false,
+                    })
+                }
                 Err(e) => {
                     self.state
                         .log
@@ -102,6 +112,36 @@ impl EditorApp {
             self.apply_terrain_report(&root, snapshot.inspect_changes(&changes, &root));
         }
         true
+    }
+
+    fn finish_terrain_verification(&mut self, root: &Path) -> bool {
+        let Some(task) = self.terrain_watch.running.take() else {
+            return false;
+        };
+        let report = task.thread.join();
+        let Some(scene) = &self.state.scene else {
+            return false;
+        };
+        if scene.terrains().registry_id != task.registry {
+            return false;
+        }
+        if task.superseded_by_save || task.revision != scene.revision() {
+            self.terrain_watch.queued.rescan = true;
+            return false;
+        }
+        match report {
+            Ok(report) => {
+                self.apply_terrain_report(root, report);
+                true
+            }
+            Err(_) => {
+                self.state
+                    .log
+                    .error("Terrain file verification worker stopped");
+                self.terrain_watch.queued.rescan = true;
+                false
+            }
+        }
     }
 
     fn apply_terrain_report(&mut self, root: &Path, (external, affected, derivatives): Report) {
@@ -147,4 +187,42 @@ impl EditorApp {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn terrain_verification_from_before_save_cannot_discard_undo() {
+    let (files, mut app) = super::terrain_save::tests::editing();
+    let root = files.assets.clone();
+    let scene = app.state.scene.as_ref().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut snapshot = scene.terrains().clone();
+    app.terrain_watch.running = Some(Verification {
+        registry: snapshot.registry_id,
+        revision: scene.revision(),
+        superseded_by_save: false,
+        thread: std::thread::spawn(move || {
+            rx.recv().unwrap();
+            // The old disk fingerprints now see the Save as an external edit.
+            let report = snapshot.inspect_changes(
+                &AssetChanges {
+                    rescan: true,
+                    ..Default::default()
+                },
+                &root,
+            );
+            assert_eq!(report.1, BTreeSet::from([0]));
+            report
+        }),
+    });
+    assert!(app.begin_terrain_save(AfterSave::Terrain).unwrap());
+    let control = app.state.terrain_saving.as_ref().unwrap().clone();
+    app.finish_terrain_save();
+    assert!(control.committing() && !control.cancel());
+    tx.send(()).unwrap();
+    assert!(!app.finish_terrain_verification(&files.assets));
+    assert!(app.terrain_watch.queued.rescan);
+    assert!(app.poll_terrain_watch());
+    assert!(app.finish_terrain_verification(&files.assets));
+    assert!(app.state.scene.as_mut().unwrap().undo());
 }

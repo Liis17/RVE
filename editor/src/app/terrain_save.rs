@@ -73,6 +73,7 @@ impl EditorApp {
                 (snapshot, result)
             })
             .map_err(|e| format!("terrain Save: {e}"))?;
+        self.terrain_watch.before_save();
         self.state.terrain_saving = Some(control.clone());
         self.terrain_writer = Some(PendingSave {
             thread: Some(thread),
@@ -113,6 +114,11 @@ impl EditorApp {
                     .ok_or("the document closed during terrain Save")?;
                 if scene.revision() != job.revision {
                     return Err("document changed during terrain Save".into());
+                }
+                if result.is_ok() {
+                    // A cold scan may finish without a file transaction. In
+                    // that case cancellation still wins until this point.
+                    job.control.commit()?;
                 }
                 scene.terrains_mut().accept_save(snapshot)?;
                 result
@@ -166,12 +172,12 @@ impl EditorApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::terrain_brush::{Tool, tests::brush};
     use crate::terrain_edit::streaming_tests::{Files, SCENE, grid};
     use engine_terrain::ChunkCoord;
-    fn editing() -> (Files, EditorApp) {
+    pub(in crate::app) fn editing() -> (Files, EditorApp) {
         let files = Files::new(grid(9, 1));
         let root = files.assets.parent().unwrap();
         std::fs::write(files.assets.join("main.rvescene"), SCENE).unwrap();
@@ -275,6 +281,34 @@ mod tests {
         assert!(app.exit);
         assert!(!app.state.scene.as_ref().unwrap().is_dirty());
     }
+    #[test]
+    fn terrain_save_cancelled_after_no_op_verification_never_saves_the_document() {
+        let (files, mut app) = editing();
+        app.state
+            .scene
+            .as_mut()
+            .unwrap()
+            .terrains_mut()
+            .save_dirty(&files.assets)
+            .unwrap();
+        app.state.scene = Some(files.open());
+        app.mcp_save_scene(Some("never.rvescene")).unwrap();
+        let job = app.terrain_writer.as_mut().unwrap();
+        let ready = job.thread.take().unwrap().join().unwrap();
+        assert!(ready.1.is_ok());
+        // The worker has no chunks to install. An abandoned request can still
+        // win the race before the main thread commits the document.
+        assert!(job.control.cancel());
+        job.thread = Some(std::thread::spawn(move || ready));
+        app.finish_terrain_save();
+        assert!(!files.assets.join("never.rvescene").exists());
+        assert_eq!(
+            app.state.scene.as_ref().unwrap().path().unwrap().as_str(),
+            "main.rvescene"
+        );
+        assert!(!app.state.editor_modal_open());
+    }
+
     #[test]
     fn terrain_mcp_save_as_changes_the_target_only_after_commit() {
         let (files, mut app) = editing();
