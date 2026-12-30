@@ -1,6 +1,6 @@
 [package]
 name = "engine-render"
-version = "0.52.0"
+version = "0.53.0"
 edition.workspace = true
 license.workspace = true
 
@@ -11,6 +11,7 @@ dlss = []
 engine-core = { path = "../engine-core" }
 engine-assets = { path = "../engine-assets", default-features = false }
 ash.workspace = true
+blake3.workspace = true
 libloading.workspace = true
 log.workspace = true
 raw-window-handle = { workspace = true, features = ["std"] }

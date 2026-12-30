@@ -403,6 +403,10 @@ impl<T> RetireQueue<T> {
         }
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, _, v)| v)
+    }
+
     pub fn any(&self, predicate: impl Fn(&T) -> bool) -> bool {
         self.entries.iter().any(|(_, _, value)| predicate(value))
     }

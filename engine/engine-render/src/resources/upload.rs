@@ -606,17 +606,35 @@ impl UploadQueue for Renderer {
     }
 }
 
-impl Renderer {
-    pub(crate) fn retryable_page_upload(&self, e: &RenderError) -> bool {
-        self.pending_upload.as_ref().is_some_and(|b| {
-            b.terrain_owner.is_some()
-                && !b.recording
-                && b.transfer.as_ref().is_none_or(|t| !t.recording)
-        }) && matches!(
+fn retry_page_submission(sealed_page: bool, e: &RenderError) -> bool {
+    sealed_page
+        && matches!(
             e,
             RenderError::Vulkan(
                 vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
             )
+        )
+}
+impl Renderer {
+    /// Both the window and offscreen editor views keep drawing the last
+    /// complete terrain while an already sealed submission is retryable.
+    pub(crate) fn flush_frame_uploads(&mut self) -> Result<(), RenderError> {
+        if let Err(e) = self.flush_uploads()
+            && !self.retryable_page_upload(&e)
+        {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retryable_page_upload(&self, e: &RenderError) -> bool {
+        retry_page_submission(
+            self.pending_upload.as_ref().is_some_and(|b| {
+                b.terrain_owner.is_some()
+                    && !b.recording
+                    && b.transfer.as_ref().is_none_or(|t| !t.recording)
+            }),
+            e,
         )
     }
 
@@ -1485,4 +1503,20 @@ pub(crate) fn tree_vertex_bytes(vertices: &[TreeVertex]) -> &[u8] {
 pub(crate) fn index_bytes(indices: &[u32]) -> &[u8] {
     // SAFETY: u32 has no padding and any initialized u32 slice is readable as bytes.
     unsafe { std::slice::from_raw_parts(indices.as_ptr().cast(), size_of_val(indices)) }
+}
+
+#[test]
+fn terrain_editor_retries_only_sealed_page_submissions_and_propagates_device_loss() {
+    for code in [
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    ] {
+        let error = RenderError::Vulkan(code);
+        assert!(retry_page_submission(true, &error));
+        assert!(!retry_page_submission(false, &error));
+    }
+    assert!(!retry_page_submission(
+        true,
+        &RenderError::Vulkan(vk::Result::ERROR_DEVICE_LOST)
+    ));
 }

@@ -469,6 +469,7 @@ struct LayerArrays {
 }
 
 pub(crate) struct TerrainPreview {
+    hierarchy_bytes: usize,
     _pool: OwnedDescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     arrays: LayerArrays,
@@ -1148,6 +1149,8 @@ impl Renderer {
 
                 if let Some((cut, view)) = selection {
                     let mut ctx = DrawContext {
+                        material_set: preview
+                            .map_or(resource.descriptor_set(frame_slot), |p| p.sets[frame_slot]),
                         resource,
                         slot: frame_slot,
                         view: *view,
@@ -2062,10 +2065,19 @@ impl Renderer {
     ) -> Result<TerrainPreviewStep, RenderError> {
         validate_terrain_desc(desc)?;
         let r = self.terrain_resource(id)?;
-        if r.hierarchy.is_some() {
-            return Err(RenderError::InvalidTerrain(
-                "hierarchy uses immutable materials, create a new revision for preview".into(),
-            ));
+        let staging = r.hierarchy.as_ref().map(|h| h.config.budget.staging_bytes);
+        if let Some(h) = &r.hierarchy {
+            h.config.validate_materials(desc)?;
+            if !desc
+                .layers
+                .iter()
+                .map(|l| l.tiling)
+                .eq(r.format.layer_tiling.iter().copied())
+            {
+                return Err(RenderError::InvalidTerrain(
+                    "preview tiling differs from the immutable hierarchy".into(),
+                ));
+            }
         }
         if desc.layers[0].cooked.is_none()
             || desc.layers.len() != r._arrays.count
@@ -2079,6 +2091,38 @@ impl Renderer {
             p
         } else {
             let r = self.terrain_resource(id)?;
+            let hierarchy_bytes = if let Some(h) = &r.hierarchy {
+                let (_, direct) = self.terrain_layer_formats(desc)?;
+                let maps = engine_assets::lit::terrain_map_bytes(
+                    desc.layers[0].size,
+                    desc.layers.len(),
+                    direct,
+                )
+                .map_err(RenderError::InvalidTerrain)?;
+                let mut extra = maps
+                    + TERRAIN_LAYER_PARAMS_HEADER_SIZE
+                    + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>();
+                for (_, t) in cards {
+                    let (w, h) = (t.width(), t.height());
+                    let fallback = (0..mip_level_count(w, h))
+                        .map(|i| (w >> i).max(1) as usize * (h >> i).max(1) as usize * 4)
+                        .sum::<usize>();
+                    extra = extra.saturating_add(fallback.max(t.blocks().len()));
+                }
+                if extra > h.config.budget.gpu_bytes.saturating_sub(h.usage.gpu_bytes)
+                    || extra
+                        > TerrainHierarchyBudget::default()
+                            .gpu_bytes
+                            .saturating_sub(self.hierarchy_memory())
+                {
+                    return Err(RenderError::InvalidTerrain(
+                        "compressed preview exceeds terrain hierarchy budget".into(),
+                    ));
+                }
+                extra
+            } else {
+                0
+            };
             let arrays = self.create_layer_arrays(desc)?;
             let (pool, sets) = self.layer_sets(
                 &arrays,
@@ -2088,13 +2132,14 @@ impl Renderer {
                     &r.chunk_weights_0,
                     &r.chunk_weights_1,
                 ],
-                r.far.as_ref(),
+                r.hierarchy.as_ref().map(|h| &h.images).or(r.far.as_ref()),
                 &r._material_sampler,
                 &r._chunk_sampler,
                 &r.chunk_tables,
                 &r.patch_tables,
             )?;
             Box::new(TerrainPreview {
+                hierarchy_bytes,
                 _pool: pool,
                 sets,
                 arrays,
@@ -2104,58 +2149,63 @@ impl Renderer {
             })
         };
         let steps = desc.layers.len() * 3;
-        if !preview.ready {
-            let n = preview.next;
-            if n < steps {
-                if decoded.is_none()
-                    && let Some(request) = preview_layer_fallback(preview.arrays.direct, n)
-                {
-                    self.terrain_resource_mut(id)?.preview = Some(preview);
-                    return Ok(request);
+        let result = (|| {
+            if !preview.ready {
+                let n = preview.next;
+                if n < steps {
+                    if decoded.is_none()
+                        && let Some(request) = preview_layer_fallback(preview.arrays.direct, n)
+                    {
+                        return Ok(request);
+                    }
+                    let serial = self.upload_layer_slice(
+                        &preview.arrays,
+                        &desc.layers[n / 3],
+                        (n / 3) as u32,
+                        TerrainArrayRole::ALL[n % 3],
+                        decoded,
+                        staging,
+                    )?;
+                    self.terrain_resource_mut(id)?.max_upload_serial = serial;
+                } else if let Some((types, t)) = cards.get(n - steps) {
+                    let (w, h) = (t.width(), t.height());
+                    let texture = if let Some(rgba) = decoded {
+                        self.create_color_texture_from_mips(w, h, rgba)?
+                    } else if self.supports_sampled_array(
+                        vk::Format::BC7_SRGB_BLOCK,
+                        w,
+                        h,
+                        mip_level_count(w, h),
+                        1,
+                    )? {
+                        self.create_lit_texture(t)?
+                    } else {
+                        return Ok(TerrainPreviewStep::DecodeCard(n - steps));
+                    };
+                    let material = self.upload_material(&Material {
+                        base_color_texture: Some(texture),
+                        double_sided: true,
+                        ..Default::default()
+                    });
+                    self.destroy_texture(texture)?;
+                    preview.cards.push((types.clone(), material?));
                 }
-                let serial = self.upload_layer_slice(
-                    &preview.arrays,
-                    &desc.layers[n / 3],
-                    (n / 3) as u32,
-                    TerrainArrayRole::ALL[n % 3],
-                    decoded,
-                    None,
-                )?;
-                self.terrain_resource_mut(id)?.max_upload_serial = serial;
-            } else if let Some((types, t)) = cards.get(n - steps) {
-                let (w, h) = (t.width(), t.height());
-                let texture = if let Some(rgba) = decoded {
-                    self.create_color_texture_from_mips(w, h, rgba)?
-                } else if self.supports_sampled_array(
-                    vk::Format::BC7_SRGB_BLOCK,
-                    w,
-                    h,
-                    mip_level_count(w, h),
-                    1,
-                )? {
-                    self.create_lit_texture(t)?
-                } else {
-                    self.terrain_resource_mut(id)?.preview = Some(preview);
-                    return Ok(TerrainPreviewStep::DecodeCard(n - steps));
-                };
-                let material = self.upload_material(&Material {
-                    base_color_texture: Some(texture),
-                    double_sided: true,
-                    ..Default::default()
-                });
-                self.destroy_texture(texture)?;
-                preview.cards.push((types.clone(), material?));
+                preview.next += 1;
+                preview.ready = preview.next >= steps + cards.len();
             }
-            preview.next += 1;
-            preview.ready = preview.next >= steps + cards.len();
-        }
-        let ready = preview.ready;
+            Ok(if preview.ready {
+                TerrainPreviewStep::Complete
+            } else {
+                TerrainPreviewStep::Uploaded
+            })
+        })();
+        // Keep ownership across every failure, including partially uploaded
+        // arrays. The normal clear path observes both frame and upload fences.
         self.terrain_resource_mut(id)?.preview = Some(preview);
-        Ok(if ready {
-            TerrainPreviewStep::Complete
-        } else {
-            TerrainPreviewStep::Uploaded
-        })
+        if result.is_err() {
+            self.clear_terrain_preview(id)?;
+        }
+        result
     }
 
     /// True while this terrain is live or waiting for frame/upload completion.
