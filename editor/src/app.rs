@@ -4163,6 +4163,25 @@ fn render_scene_frame(
                         || frame.fog_volumes.iter().any(FogVolume::is_animated))
             });
     let result = renderer.render_frame_with_ui_outcome(&scenes, &primitives, window_clear);
+    if let Err(error) = &result
+        && error.is_terrain_patch_budget()
+    {
+        // No image was acquired. A third camera can be refused without
+        // dropping either panel or advancing its capture warmup.
+        if let Some(job) = state.mcp_capture.as_mut() {
+            job.reject_frame(requested, error.to_string());
+        }
+        state.log.warn(error.to_string());
+        if capture_drawn {
+            scene.finish_motion_frame([scene_size.is_some(), game_size.is_some(), false], false);
+            return Ok((FrameStatus::Skipped, false));
+        }
+        scene.finish_motion_frame([false; 3], false);
+        // Keep controls available and let frame fences retire previews
+        // even if the two panels themselves cannot fit the current budget.
+        state.shown_scene = None;
+        return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
+    }
     let submitted = matches!(result, Ok(outcome) if outcome.submitted);
     let result = result.map(|outcome| outcome.status);
     if !reflection_probes.is_empty() {

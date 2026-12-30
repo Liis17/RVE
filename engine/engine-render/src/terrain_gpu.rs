@@ -1354,12 +1354,35 @@ impl Renderer {
         let instance = self.instance()?.clone();
         let device = self.device()?.clone();
         let physical_device = self.physical_device;
-        let max_storage_buffer_range = unsafe {
-            instance
-                .get_physical_device_properties(self.physical_device)
-                .limits
-                .max_storage_buffer_range as usize
-        };
+        // Preflight every replacement in write order before touching even
+        // the first chunk table. Reused buffers already passed both checks.
+        let mut growth = self
+            .terrains
+            .resources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let r = entry.as_ref()?;
+                let old = &r.patch_tables[frame_slot];
+                let bytes = std::mem::size_of_val(self.terrains.patch_records[i].as_slice());
+                (self.terrains.used_resources[i] && bytes > old.capacity).then(|| {
+                    (
+                        old,
+                        bytes,
+                        r.hierarchy.as_ref().map(|h| h.config.budget.patch_bytes),
+                    )
+                })
+            })
+            .peekable();
+        if growth.peek().is_some() {
+            let max = unsafe {
+                instance
+                    .get_physical_device_properties(physical_device)
+                    .limits
+                    .max_storage_buffer_range as usize
+            };
+            self.terrain_memory().check_patch_tables(growth, max)?;
+        }
         let TerrainSystem {
             resources,
             patch_records,
@@ -1398,18 +1421,6 @@ impl Renderer {
                 continue;
             }
             let bytes = bytemuck_bytes(records);
-            let capacity =
-                bytes
-                    .len()
-                    .checked_next_power_of_two()
-                    .ok_or(RenderError::InvalidConfig(
-                        "terrain patch table size exceeds addressable range",
-                    ))?;
-            if capacity > max_storage_buffer_range {
-                return Err(RenderError::InvalidConfig(
-                    "terrain patch table exceeds maxStorageBufferRange",
-                ));
-            }
             let previous = resource.patch_tables[frame_slot].write_keep_old(
                 &instance,
                 &device,

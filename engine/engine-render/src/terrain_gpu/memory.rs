@@ -6,6 +6,21 @@ use std::collections::BTreeSet;
 pub(super) const PARAM_BYTES: usize =
     TERRAIN_LAYER_PARAMS_HEADER_SIZE + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>();
 
+const PATCH_BUDGET: &str = "terrain patch tables exceed the shared GPU budget. Close terrain previews or reduce simultaneous terrain instances and retry";
+const PATCH_RANGE: &str = "terrain patch table exceeds maxStorageBufferRange";
+const PATCH_SIZE: &str = "terrain patch table size exceeds addressable range";
+
+impl RenderError {
+    /// This frame was rejected before writing any terrain table or acquiring
+    /// the swapchain image. The editor may still draw UI or retry fewer views.
+    pub fn is_terrain_patch_budget(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidConfig(PATCH_BUDGET | PATCH_RANGE | PATCH_SIZE)
+        )
+    }
+}
+
 fn invalid() -> RenderError {
     RenderError::InvalidTerrain("terrain GPU budget exceeded. Reduce layer sizes, simultaneous previews or terrain instances and retry".into())
 }
@@ -50,6 +65,38 @@ impl Memory {
             .gpu_bytes
             .saturating_sub(self.bytes)
     }
+    // Simulate write_keep_old in resource order. The frame slot's old
+    // allocation is still live until its descriptor sets are redirected.
+    pub(super) fn check_patch_tables<'a>(
+        mut self,
+        tables: impl IntoIterator<Item = (&'a GrowingBuffer, usize, Option<usize>)>,
+        max: usize,
+    ) -> Result<Self, RenderError> {
+        for (old, bytes, reserved) in tables {
+            if bytes == 0 {
+                continue;
+            }
+            let capacity = bytes
+                .checked_next_power_of_two()
+                .ok_or(RenderError::InvalidConfig(PATCH_SIZE))?;
+            if capacity > max {
+                return Err(RenderError::InvalidConfig(PATCH_RANGE));
+            }
+            if let Some(limit) = reserved {
+                // TerrainHierarchyBudget::check included each slot and one replacement.
+                if capacity > limit {
+                    return Err(RenderError::InvalidConfig(PATCH_BUDGET));
+                }
+            } else if capacity > old.capacity {
+                if self.limited && capacity > self.remaining() {
+                    return Err(RenderError::InvalidConfig(PATCH_BUDGET));
+                }
+                self = self.plus(Self::ordinary(capacity - old.capacity));
+            }
+        }
+        Ok(self)
+    }
+
     pub fn admit(self, request: Self) -> Result<(), RenderError> {
         if (self.limited || request.limited) && request.bytes > self.remaining() {
             return Err(invalid());
@@ -281,6 +328,77 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_patch_growth_requires_both_buffers_and_checks_all_tables_before_writing() {
+        let limit = TerrainHierarchyBudget::default().gpu_bytes;
+        let old = || GrowingBuffer {
+            capacity: 32,
+            ..Default::default()
+        };
+        let (a, b) = (old(), old());
+        let tables = [(&a, 64, None), (&b, 64, None)];
+        let scene = |left: usize| {
+            Memory::collect(
+                [Memory::ordinary(limit - 128)],
+                [Memory::limited(128 - left)],
+            )
+        };
+        // The old 32-byte allocation cannot be freed before descriptor rebinding.
+        assert!(scene(63).check_patch_tables([tables[0]], 128).is_err());
+        // After the first replacement 32 bytes remain charged. Another
+        // 64-byte allocation must fit before we touch either frame slot.
+        let current = scene(95);
+        let Err(error) = current.check_patch_tables(tables, 128) else {
+            panic!("second table cannot grow while its old descriptor is live");
+        };
+        assert!(error.is_terrain_patch_budget());
+        assert!(!error.is_device_lost());
+        assert!(!RenderError::InvalidConfig("another error").is_terrain_patch_budget());
+        assert!(!RenderError::Vulkan(vk::Result::ERROR_DEVICE_LOST).is_terrain_patch_budget());
+        assert_eq!(
+            (a.capacity, b.capacity, current.bytes),
+            (32, 32, limit - 95)
+        );
+        let after = scene(96).check_patch_tables(tables, 128).unwrap();
+        assert_eq!(after.remaining(), 32);
+        assert!(
+            scene(127)
+                .check_patch_tables([(&a, 65, None)], 128)
+                .is_err()
+        );
+        assert_eq!(
+            scene(128)
+                .check_patch_tables([(&a, 65, None)], 128)
+                .unwrap()
+                .remaining(),
+            32
+        );
+    }
+
+    #[test]
+    fn terrain_patch_growth_respects_reservations_and_ordinary_projects() {
+        let limit = TerrainHierarchyBudget::default().gpu_bytes;
+        let old = GrowingBuffer {
+            capacity: 32,
+            ..Default::default()
+        };
+        let full = Memory::limited(limit);
+        let reserved = [(&old, 32, None), (&old, 64, Some(64)), (&old, 0, None)];
+        assert_eq!(full.check_patch_tables(reserved, 128).unwrap().bytes, limit);
+        assert!(
+            full.check_patch_tables([(&old, 65, Some(64))], 128)
+                .is_err()
+        );
+        let legacy = Memory::ordinary(limit);
+        assert!(legacy.check_patch_tables([(&old, 64, None)], 64).is_ok());
+        assert!(legacy.check_patch_tables([(&old, 65, None)], 96).is_err());
+        assert!(
+            legacy
+                .check_patch_tables([(&old, usize::MAX, None)], usize::MAX)
+                .is_err()
+        );
+    }
 
     #[test]
     fn terrain_memory_counts_live_and_retiring_generator_previews_before_allocation() {
