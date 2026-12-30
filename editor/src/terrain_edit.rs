@@ -334,6 +334,19 @@ pub struct EditorTerrain {
     brush_changes: SurfaceChanges,
 }
 
+/// A paged stroke pins its previous pages. An eager stroke already keeps
+/// the touched chunks in Stroke::before, so retaining an Arc<Terrain> here
+/// would copy the whole resource on the next dab.
+pub(crate) struct StrokeCheckpoint {
+    pub pages: Option<Arc<Pages>>,
+    dirty: bool,
+    disk_changes: Option<imbl::OrdSet<ChunkCoord>>,
+    generation: Option<Arc<TerrainSnapshot>>,
+    render_error: Option<String>,
+    changed_chunks: imbl::OrdSet<ChunkCoord>,
+    brush_changes: SurfaceChanges,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceChanges {
     pub heights: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
@@ -427,6 +440,18 @@ impl EditorTerrain {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    pub(crate) fn stroke_checkpoint(&self) -> StrokeCheckpoint {
+        StrokeCheckpoint {
+            pages: self.pages().cloned(),
+            dirty: self.dirty,
+            disk_changes: self.disk.changed.clone(),
+            generation: self.generation_snapshot(),
+            render_error: self.render_error.clone(),
+            changed_chunks: self.changed_chunks.clone(),
+            brush_changes: self.brush_changes.clone(),
+        }
     }
 
     pub fn generation_snapshot(&self) -> Option<Arc<TerrainSnapshot>> {
@@ -919,8 +944,13 @@ impl EditorTerrains {
                         .map(Arc::new)
                         .map_err(|error| error.to_string())?;
                 }
-                TerrainEdit::PagedStroke { .. }
-                | TerrainEdit::Generate { .. }
+                TerrainEdit::PagedStroke { before, after, .. } => {
+                    let chunks = if forward { after } else { before }.decode()?;
+                    Arc::make_mut(terrain)
+                        .replace_chunks(chunks)
+                        .map_err(|e| e.to_string())?;
+                }
+                TerrainEdit::Generate { .. }
                 | TerrainEdit::CreateTerrain { .. }
                 | TerrainEdit::SetGenerator { .. } => unreachable!(),
             },
@@ -1076,13 +1106,35 @@ impl EditorTerrains {
         Ok(changes)
     }
 
-    pub fn rollback_stroke(&mut self, mut saved: EditorTerrain) {
+    pub fn rollback_stroke(
+        &mut self,
+        slot: u64,
+        stroke: &crate::terrain_brush::Stroke,
+        saved: &StrokeCheckpoint,
+    ) -> Result<(), String> {
         let revision = self.allocate_revision();
-        let current = saved.generation_snapshot();
-        saved.set_revision(revision);
-        saved.generation_snapshot = current.map(|snapshot| (revision, snapshot));
-        saved.manifest_render_dirty = true;
-        self.entries.insert(saved.slot, saved);
+        let entry = self
+            .entries
+            .get_mut(&slot)
+            .ok_or("terrain slot is not loaded")?;
+        match (&mut entry.terrain, &saved.pages) {
+            (TerrainData::Paged(pages), Some(old)) => *pages = old.clone(),
+            (TerrainData::Full(terrain), None) => {
+                if !stroke.changes.coords().is_empty() {
+                    stroke.restore(Arc::make_mut(terrain))?;
+                }
+            }
+            _ => return Err("terrain storage changed during the stroke".into()),
+        }
+        entry.set_revision(revision);
+        entry.dirty = saved.dirty;
+        entry.disk.changed = saved.disk_changes.clone();
+        entry.generation_snapshot = saved.generation.clone().map(|s| (revision, s));
+        entry.render_error.clone_from(&saved.render_error);
+        entry.changed_chunks = saved.changed_chunks.clone();
+        entry.brush_changes.clone_from(&saved.brush_changes);
+        entry.manifest_render_dirty = true;
+        Ok(())
     }
     pub fn touched_by(&self, relative_path: &str) -> Vec<u64> {
         self.entries

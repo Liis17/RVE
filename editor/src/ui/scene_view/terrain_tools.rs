@@ -82,7 +82,10 @@ fn wait_for_surface(state: &mut EditorState, ui: &egui::Ui, press: Press, focuse
 }
 
 fn surface_error(state: &mut EditorState, error: String) {
-    state.scene.as_mut().unwrap().cancel_terrain_stroke();
+    let error = match state.scene.as_mut().unwrap().cancel_terrain_stroke() {
+        Ok(()) => error,
+        Err(rollback) => format!("{error}. Terrain stroke rollback failed: {rollback}"),
+    };
     state.terrain_tools.active = None;
     state.terrain_tools.blocked = true;
     warn(state, error);

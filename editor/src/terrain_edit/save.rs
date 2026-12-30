@@ -69,7 +69,7 @@ pub(super) struct Disk {
     known: Arc<BTreeMap<ChunkCoord, WriteFingerprint>>,
     pub original: Option<Arc<Pages>>,
     /// None means that a whole version was replaced.
-    changed: Option<imbl::OrdSet<ChunkCoord>>,
+    pub(super) changed: Option<imbl::OrdSet<ChunkCoord>>,
     pub(super) manifest_changed: bool,
     verified: bool,
 }

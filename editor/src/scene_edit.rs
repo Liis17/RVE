@@ -1,7 +1,7 @@
 //! Редактируемая сцена: команды над документом, undo/redo и сохранение.
 
 use crate::terrain_edit::{
-    EditorTerrain, EditorTerrains, TerrainData, TerrainEdit, TerrainSnapshot,
+    EditorTerrain, EditorTerrains, StrokeCheckpoint, TerrainData, TerrainEdit, TerrainSnapshot,
     remap_terrain_desc_paths,
 };
 use engine_files::VirtualPath;
@@ -426,7 +426,7 @@ pub struct EditorScene {
     disk_text: Option<String>,
     /// CPU-модели тирейнов сцены; история обращается к ним по стабильному id слота.
     terrains: EditorTerrains,
-    stroke: Option<(u64, crate::terrain_brush::Stroke, Box<EditorTerrain>)>,
+    stroke: Option<(u64, crate::terrain_brush::Stroke, Box<StrokeCheckpoint>)>,
 }
 
 #[derive(Clone)]
@@ -860,7 +860,7 @@ impl EditorScene {
             .terrains
             .by_slot(slot)
             .ok_or("terrain slot is not loaded")?
-            .clone();
+            .stroke_checkpoint();
         self.coalesce = None;
         self.stroke = Some((
             slot,
@@ -880,17 +880,21 @@ impl EditorScene {
         if result.is_ok() {
             self.revision += 1;
         }
-        if result.is_err() {
-            self.cancel_terrain_stroke();
+        if let Err(error) = &result {
+            self.cancel_terrain_stroke().map_err(|rollback| {
+                format!("{error}. Terrain stroke rollback failed: {rollback}")
+            })?;
         }
         result
     }
 
-    pub fn cancel_terrain_stroke(&mut self) {
-        if let Some((_, _, checkpoint)) = self.stroke.take() {
-            self.terrains.rollback_stroke(*checkpoint);
+    pub fn cancel_terrain_stroke(&mut self) -> Result<(), String> {
+        if let Some((slot, stroke, checkpoint)) = &self.stroke {
+            self.terrains.rollback_stroke(*slot, stroke, checkpoint)?;
+            self.stroke = None;
             self.revision += 1;
         }
+        Ok(())
     }
 
     pub fn apply_terrain_brush_path(
@@ -927,7 +931,7 @@ impl EditorScene {
             .terrains
             .by_slot(slot)
             .expect("live stroke owns a loaded slot");
-        let edit = if let (Some(old), Some(new)) = (checkpoint.pages(), terrain.pages()) {
+        let edit = if let (Some(old), Some(new)) = (checkpoint.pages.as_ref(), terrain.pages()) {
             let coords = stroke.changes.coords();
             TerrainEdit::PagedStroke {
                 slot,
@@ -5945,6 +5949,101 @@ mod tests {
     }
 
     #[test]
+    fn paged_stroke_history_survives_a_full_generation_or_creation_redo() {
+        use crate::terrain_brush::Tool;
+        use crate::terrain_edit::streaming_tests::{Files, PATH, SCENE, grid};
+        use std::fs;
+
+        for create in [false, true] {
+            let files = Files::new(grid(1, 1));
+            let mut scene = files.open();
+            let mut desc = scene.terrains.by_slot(0).unwrap().desc().clone();
+            desc.chunks = grid(8, 1);
+            let mut generated = Terrain::new(desc).unwrap();
+            generated.set_height_q(0, 0, 12).unwrap();
+            let path = if create { "new.rveterrain" } else { PATH };
+            let id = if create {
+                scene
+                    .create_terrain_from_asset(
+                        VirtualPath::parse(path).unwrap(),
+                        generated,
+                        [0.; 3],
+                        "Ground",
+                    )
+                    .unwrap()
+            } else {
+                generate_for_test(&mut scene, 0, generated, usize::MAX);
+                "earth".to_string()
+            };
+            let slot = scene.terrain_for_object(&id).unwrap().slot();
+            let heights = |s: &EditorScene| {
+                let entry = s.terrains.by_path(path).unwrap();
+                [(-1, -1), (-1, 0), (0, -1), (0, 0)].map(|(x, z)| {
+                    entry
+                        .data()
+                        .read(ChunkCoord::new(x, z))
+                        .unwrap()
+                        .height_q(if x < 0 { 256 } else { 0 }, if z < 0 { 256 } else { 0 })
+                        .unwrap()
+                })
+            };
+            assert_eq!(heights(&scene), [12; 4]);
+            scene.add_terrain_chunk(&id, ChunkCoord::new(4, 0)).unwrap();
+            assert_eq!(
+                scene.terrains.by_slot(slot).unwrap().desc().chunks.len(),
+                65
+            );
+            assert!(scene.undo());
+            assert!(scene.terrains.by_slot(slot).unwrap().pages().is_some());
+
+            let dir = files
+                .assets
+                .parent()
+                .unwrap()
+                .join(".rve/editor/terrain-versions");
+            let versions = || {
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|f| f.unwrap().path())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let old = versions();
+            scene
+                .apply_terrain_brush_path(slot, stroke_brush(Tool::Raise), [[0., 0.]])
+                .unwrap();
+            let delta = versions().difference(&old).next().unwrap().clone();
+            let raised = heights(&scene);
+            assert!(raised[0] > 12 && raised == [raised[0]; 4]);
+            scene.terrains_mut().save_dirty(&files.assets).unwrap();
+            let reopened = || files.open_as(&SCENE.replace(PATH, path));
+            assert_eq!(heights(&reopened()), raised);
+            assert!(scene.undo());
+            assert_eq!(heights(&scene), [12; 4]);
+            assert!(scene.undo());
+            assert_eq!(scene.terrains.by_path(path).is_none(), create);
+            assert!(scene.redo());
+            assert!(scene.terrains.by_slot(slot).unwrap().small().is_some());
+            assert_eq!(heights(&scene), [12; 4]);
+
+            // A failed read of the final record leaves the other three intact
+            // and permits a retry of the very same history entry.
+            let bytes = fs::read(&delta).unwrap();
+            fs::write(&delta, &bytes[..bytes.len() - 1]).unwrap();
+            assert!(!scene.redo() && scene.can_redo());
+            assert_eq!(heights(&scene), [12; 4]);
+            fs::write(delta, bytes).unwrap();
+            assert!(scene.redo() && !scene.can_redo());
+            assert_eq!(heights(&scene), raised);
+            assert!(scene.undo());
+            scene.terrains_mut().save_dirty(&files.assets).unwrap();
+            assert_eq!(heights(&reopened()), [12; 4]);
+            assert!(scene.redo());
+            scene.terrains_mut().save_dirty(&files.assets).unwrap();
+            assert_eq!(heights(&reopened()), raised);
+        }
+    }
+
+    #[test]
     fn terrain_cancel_preserves_only_current_generation_for_the_next_undo() {
         use crate::terrain_brush::Tool;
         use std::sync::Arc;
@@ -5973,7 +6072,7 @@ mod tests {
                         .is_err()
                 );
             } else {
-                scene.cancel_terrain_stroke();
+                scene.cancel_terrain_stroke().unwrap();
                 assert!(Arc::ptr_eq(
                     &snapshot,
                     &scene

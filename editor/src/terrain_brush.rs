@@ -552,6 +552,11 @@ impl Stroke {
         self.changes.merge(&changes);
         Ok(changes)
     }
+    pub(crate) fn restore(&self, terrain: &mut Terrain) -> Result<(), String> {
+        terrain
+            .replace_chunks(self.before.values().cloned().collect())
+            .map_err(|e| e.to_string())
+    }
     pub fn snapshots(&self, terrain: &Terrain) -> Result<(ChunkSnapshots, ChunkSnapshots), String> {
         let encode = |chunk: &TerrainChunk| {
             chunk

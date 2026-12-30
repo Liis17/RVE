@@ -911,6 +911,19 @@ impl TerrainData {
 #[derive(Clone, Debug)]
 pub(crate) struct Delta(BTreeMap<ChunkCoord, Arc<Record>>);
 
+impl Delta {
+    /// Generation or creation history can restore an eager terrain after
+    /// a transient topology change promoted the original to pages.
+    pub(super) fn decode(&self) -> Result<Vec<TerrainChunk>, String> {
+        self.0
+            .iter()
+            .map(|(&coord, record)| {
+                TerrainChunk::decode(&record.bytes()?, coord).map_err(|e| e.to_string())
+            })
+            .collect()
+    }
+}
+
 impl Pages {
     pub fn delta(&self, coords: &BTreeSet<ChunkCoord>) -> Delta {
         Delta(
