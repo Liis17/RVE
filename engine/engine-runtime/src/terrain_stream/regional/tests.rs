@@ -287,8 +287,8 @@ fn regional_streaming_measurements() {
                 let live_gpu = r.installed.len() * 65 * 65 * 18
                     + r.installed.values().filter(|v| **v).count()
                         * (257 * 257 * 12 + 256 * 256 * 2);
-                let meta = source.desc.chunks.len()
-                    * (24 + 2 * std::mem::size_of::<super::super::plan::Node>())
+                let meta = source.desc.chunks.len() * 24
+                    + source.area.tree_bytes()
                     + data.files.len() * 40;
                 eprintln!(
                     "REGIONAL {stride} {} {initial} bytes={} reads={} heap={high} meta={meta} gpu={live_gpu} ms={:.2} turns={turns} max_reads={max_reads} max_packet={max_packet} max_us={}",

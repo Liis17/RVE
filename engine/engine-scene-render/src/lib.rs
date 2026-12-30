@@ -24,6 +24,7 @@ mod model;
 mod particle_commands;
 pub mod ribbon;
 mod terrain;
+pub mod terrain_stream;
 
 pub use model::{
     create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,

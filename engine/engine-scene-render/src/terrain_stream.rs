@@ -1,8 +1,11 @@
 //! Какие чанки тирейна нужны при данной камере и телах: радиус, ёмкость и порядок загрузки.
 
 use engine_physics::WorldBounds;
+use engine_render::{TerrainDemand, TerrainPageKey as Key};
 use engine_terrain::{CHUNK_CELLS, ChunkCoord, TerrainDesc};
+use engine_terrain::{FarRegionCoord as Region, TerrainCoverage};
 use glam::Vec3;
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// Запас вокруг AABB подвижного тела, метры. К нему добавляется путь тела за секунду.
@@ -11,7 +14,7 @@ const BODY_MARGIN: f64 = 32.0;
 /// Радиус полных чанков объекта: заданный в компоненте или по LOD и растительности `foliage`.
 /// Заданный радиус меньше дальности самого грубого LOD поднимается до неё; `Err` — такой радиус
 /// вместе с исходным значением для предупреждения.
-pub(super) fn stream_radius(
+pub fn stream_radius(
     desc: &TerrainDesc,
     foliage: impl IntoIterator<Item = f32>,
     requested: Option<f32>,
@@ -27,7 +30,7 @@ pub(super) fn stream_radius(
 
 /// Область полных чанков вокруг камеры для одного тирейна.
 #[derive(Debug)]
-pub(super) struct StreamArea {
+pub struct StreamArea {
     coords: BTreeSet<ChunkCoord>,
     chunks: Spatial,
     roots: Spatial,
@@ -41,7 +44,7 @@ pub(super) struct StreamArea {
 
 /// Чанки тирейна, которые нужны сейчас.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Plan {
+pub struct Plan {
     /// Полные чанки, ближние первыми, не больше ёмкости.
     pub full: Vec<ChunkCoord>,
     /// Чанки с телами физики: сначала под подвижными телами, затем ближние к камере.
@@ -52,7 +55,7 @@ pub(super) struct Plan {
 }
 
 /// Состояние, от которого зависит план.
-pub(super) struct PlanInput<'a> {
+pub struct PlanInput<'a> {
     /// XZ камеры в координатах каждого активного объекта с этим тирейном.
     pub cameras: &'a [[f64; 2]],
     /// Положения этих объектов в мировых метрах, как их видит физика.
@@ -65,7 +68,7 @@ pub(super) struct PlanInput<'a> {
 }
 
 impl StreamArea {
-    pub(super) fn new(desc: &TerrainDesc, radius: f32) -> Self {
+    pub fn new(desc: &TerrainDesc, radius: f32) -> Self {
         let side = CHUNK_CELLS as f64 * desc.cell_size;
         let load = f64::from(radius) + side * 0.5;
         Self {
@@ -86,12 +89,12 @@ impl StreamArea {
         }
     }
 
-    pub(super) fn contains(&self, coord: ChunkCoord) -> bool {
+    pub fn contains(&self, coord: ChunkCoord) -> bool {
         self.coords.contains(&coord)
     }
 
     /// Существующие соседи чанка, включая угловых.
-    pub(super) fn neighbors(&self, coord: ChunkCoord) -> impl Iterator<Item = ChunkCoord> + '_ {
+    pub fn neighbors(&self, coord: ChunkCoord) -> impl Iterator<Item = ChunkCoord> + '_ {
         (-1..=1)
             .flat_map(|z| (-1..=1).map(move |x| (x, z)))
             .filter(|offset| *offset != (0, 0))
@@ -106,7 +109,7 @@ impl StreamArea {
 
     /// Наибольшее число чанков, которые один объект может держать полными при любом положении
     /// камеры. Оценка сверху с точностью до клетки размером в чанк.
-    pub(super) fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         let reach = self.keep / self.side;
         let extent = reach.ceil().min(f64::from(u16::MAX)) as i64 + 1;
         // Смещение чанка от клетки камеры: между ними `|offset| - 1` целых сторон.
@@ -124,7 +127,7 @@ impl StreamArea {
 
     /// Only v1 uses the unbounded capacity for GPU arrays. All chunks in a
     /// camera window must lie within this diameter of any one member.
-    pub(super) fn legacy_capacity(&self) -> usize {
+    pub fn legacy_capacity(&self) -> usize {
         let diameter = (2.0 * self.keep / self.side + 1.0).floor() as u32;
         let upper = self.capacity();
         let mut best = 0;
@@ -142,7 +145,7 @@ impl StreamArea {
         best
     }
 
-    pub(super) fn plan(&self, input: &PlanInput<'_>) -> Plan {
+    pub fn plan(&self, input: &PlanInput<'_>) -> Plan {
         let mut near = BTreeMap::<ChunkCoord, f64>::new();
         for &camera in input.cameras {
             self.chunks.nearest(
@@ -243,20 +246,20 @@ impl StreamArea {
     }
 
     /// Расстояние от камеры до чанка ближайшего объекта.
-    pub(super) fn nearest(&self, coord: ChunkCoord, cameras: &[[f64; 2]]) -> f64 {
+    pub fn nearest(&self, coord: ChunkCoord, cameras: &[[f64; 2]]) -> f64 {
         cameras
             .iter()
             .map(|camera| self.distance(coord, *camera))
             .fold(f64::INFINITY, f64::min)
     }
 
-    pub(super) fn visit(&self, min: [f64; 2], max: [f64; 2], mut visit: impl FnMut(ChunkCoord)) {
+    pub fn visit(&self, min: [f64; 2], max: [f64; 2], mut visit: impl FnMut(ChunkCoord)) {
         self.chunks
             .nearest(min, max, 0., engine_physics::MAX_TERRAIN_BODIES, |c, _| {
                 visit(c)
             });
     }
-    pub(super) fn tile_distance(&self, c: ChunkCoord, level: u8, cameras: &[[f64; 2]]) -> f64 {
+    pub fn tile_distance(&self, c: ChunkCoord, level: u8, cameras: &[[f64; 2]]) -> f64 {
         let lo = [c.x, c.z].map(|n| f64::from(n) * self.side);
         cameras
             .iter()
@@ -270,7 +273,7 @@ impl StreamArea {
             })
             .fold(f64::INFINITY, f64::min)
     }
-    pub(super) fn roots(&self, cameras: &[[f64; 2]], far: f64, cap: usize) -> Vec<ChunkCoord> {
+    pub fn roots(&self, cameras: &[[f64; 2]], far: f64, cap: usize) -> Vec<ChunkCoord> {
         let mut roots = BTreeMap::new();
         for &eye in cameras {
             self.roots.nearest(eye, eye, far, cap, |r, d| {
@@ -294,7 +297,7 @@ struct Spatial {
     side: f64,
 }
 #[derive(Debug)]
-pub(super) struct Node {
+struct Node {
     min: ChunkCoord,
     max: ChunkCoord,
     children: Option<[usize; 2]>,
@@ -382,6 +385,164 @@ impl Spatial {
     }
 }
 
+pub fn key(c: ChunkCoord, level: u8) -> Key {
+    Key {
+        level,
+        coord: [c.x >> level, c.z >> level],
+    }
+}
+pub fn base(k: Key) -> ChunkCoord {
+    ChunkCoord::new(k.coord[0] << k.level, k.coord[1] << k.level)
+}
+pub fn parent(k: Key) -> Key {
+    key(base(k), k.level + 1)
+}
+pub fn children(k: Key) -> [Key; 4] {
+    std::array::from_fn(|i| Key {
+        level: k.level - 1,
+        coord: [
+            k.coord[0] * 2 + (i & 1) as i32,
+            k.coord[1] * 2 + (i >> 1) as i32,
+        ],
+    })
+}
+
+/// Parameters of a single bounded traversal. Cameras and far are terrain-local metres.
+/// Failed keys and unavailable full data belong to this version only.
+pub struct PageInput<'a> {
+    pub cameras: &'a [[f64; 2]],
+    pub far: f64,
+    pub full: &'a [ChunkCoord],
+    pub initial: bool,
+    pub capacity: usize,
+    pub failed: &'a BTreeSet<Key>,
+    pub bad_full: &'a BTreeSet<ChunkCoord>,
+}
+
+pub fn occupied(coverage: &TerrainCoverage<'_>, k: Key) -> bool {
+    coverage
+        .region_chunks(Region::of(base(k)))
+        .iter()
+        .any(|&c| key(c, k.level) == k)
+}
+
+impl StreamArea {
+    /// Allocated node storage for both spatial indexes, excluding the membership set.
+    pub fn tree_bytes(&self) -> usize {
+        (self.chunks.nodes.capacity() + self.roots.nodes.capacity()) * std::mem::size_of::<Node>()
+    }
+
+    /// Bounds in chunk coordinates, inclusive. Empty terrains have no bounds.
+    pub fn bounds(&self) -> Option<(ChunkCoord, ChunkCoord)> {
+        self.chunks.nodes.first().map(|n| (n.min, n.max))
+    }
+    /// Visit at most limit occupied cells touching a closed rectangle, including both sides of seams.
+    pub fn query(
+        &self,
+        min: [f64; 2],
+        max: [f64; 2],
+        limit: usize,
+        mut visit: impl FnMut(ChunkCoord),
+    ) {
+        self.chunks.nearest(min, max, 0., limit, |c, _| visit(c));
+    }
+    pub fn pages(
+        &self,
+        coverage: &TerrainCoverage<'_>,
+        input: PageInput<'_>,
+    ) -> Vec<TerrainDemand> {
+        let PageInput {
+            cameras,
+            far,
+            full,
+            initial,
+            capacity: cap,
+            failed,
+            bad_full,
+        } = input;
+        let blocked = |k: Key| (k.level..=4).any(|level| failed.contains(&key(base(k), level)));
+        let occupied_tile = |k| occupied(coverage, k);
+        let mut seen = BTreeSet::new();
+        let mut desired = Vec::new();
+        // Admit entire sibling groups. A partial group cannot refine the cut.
+        let mut request = |k: Key| {
+            if blocked(k) {
+                return false;
+            }
+            if k.level == 4 {
+                if seen.len() < cap && seen.insert(k) {
+                    desired.push((k, false));
+                }
+                return seen.contains(&k);
+            }
+            if !seen.contains(&parent(k)) {
+                return false;
+            }
+            if seen.contains(&k) {
+                return true;
+            }
+            let siblings = children(parent(k));
+            let occupied = |v: &&Key| occupied_tile(**v);
+            let group = siblings.iter().filter(occupied);
+            if group.clone().any(|&v| blocked(v)) || group.clone().count() > cap - seen.len() {
+                return false;
+            }
+            for &v in group {
+                if seen.insert(v) {
+                    desired.push((v, false));
+                }
+            }
+            true
+        };
+        for &c in full {
+            for level in (0..=4).rev() {
+                if !request(key(c, level)) {
+                    break;
+                }
+            }
+        }
+        if !initial {
+            let roots = self.roots(cameras, far, cap);
+            for &c in &roots {
+                request(key(c, 4));
+            }
+            // Sorted nearest first. Only expand groups for which the view can use a finer cut.
+            let base_distance = f64::from(
+                coverage
+                    .description()
+                    .render
+                    .clone()
+                    .unwrap_or_default()
+                    .resolve(coverage.description().cell_size)
+                    .lod_base_distance,
+            );
+            let mut queue: VecDeque<_> = roots.into_iter().map(|c| key(c, 4)).collect();
+            let mut work = 0;
+            while let Some(k) = queue.pop_front() {
+                if work >= cap {
+                    break;
+                }
+                work += 1;
+                if k.level == 0
+                    || self.tile_distance(base(k), k.level, cameras)
+                        > far.min(base_distance * (4 << k.level) as f64 * 1.2)
+                {
+                    continue;
+                }
+                for child in children(k) {
+                    if occupied_tile(child) && request(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        for (k, f) in &mut desired {
+            *f = k.level == 0 && full.contains(&base(*k)) && !bad_full.contains(&base(*k));
+        }
+        desired
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +555,52 @@ mod tests {
             .flat_map(|z| (0..side).map(move |x| ChunkCoord::new(x, z)))
             .collect();
         desc
+    }
+
+    #[test]
+    fn queries_include_diagonals_and_limit_broad_searches() {
+        let d = desc(128);
+        let area = StreamArea::new(&d, 480.);
+        assert_eq!(
+            area.bounds(),
+            Some((ChunkCoord::new(0, 0), ChunkCoord::new(127, 127)))
+        );
+        let mut coords = BTreeSet::new();
+        area.query([256.; 2], [256.; 2], 5, |c| {
+            coords.insert(c);
+        });
+        assert_eq!(coords, desc(2).chunks.into_iter().collect());
+        let mut visited = 0;
+        area.query([-1e10; 2], [1e10; 2], 65, |_| {
+            visited += 1;
+        });
+        assert_eq!(visited, 65);
+        let coverage = TerrainCoverage::new(&d).unwrap();
+        let leaves = [ChunkCoord::new(0, 0), ChunkCoord::new(127, 127)];
+        let demand = area.pages(
+            &coverage,
+            PageInput {
+                cameras: &[[0.; 2], [32767.; 2]],
+                far: 1e10,
+                full: &leaves,
+                initial: false,
+                capacity: 48,
+                failed: &BTreeSet::new(),
+                bad_full: &BTreeSet::new(),
+            },
+        );
+        assert!(demand.len() <= 48);
+        for c in leaves {
+            assert!(demand.contains(&(key(c, 0), true)));
+        }
+        for (k, _) in &demand {
+            if k.level < 4 {
+                assert!(demand.iter().any(|(v, _)| *v == parent(*k)));
+                for sibling in children(parent(*k)) {
+                    assert!(demand.iter().any(|(v, _)| *v == sibling));
+                }
+            }
+        }
     }
 
     fn plan_at(area: &StreamArea, camera: [f64; 2], loaded: &BTreeSet<ChunkCoord>) -> Plan {

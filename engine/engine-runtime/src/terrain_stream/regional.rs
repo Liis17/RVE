@@ -146,27 +146,7 @@ pub(super) struct Regional {
     pub ranges_dirty: bool,
 }
 
-fn key(c: ChunkCoord, level: u8) -> Key {
-    Key {
-        level,
-        coord: [c.x >> level, c.z >> level],
-    }
-}
-fn base(k: Key) -> ChunkCoord {
-    ChunkCoord::new(k.coord[0] << k.level, k.coord[1] << k.level)
-}
-fn parent(k: Key) -> Key {
-    key(base(k), k.level + 1)
-}
-fn children(k: Key) -> [Key; 4] {
-    std::array::from_fn(|i| Key {
-        level: k.level - 1,
-        coord: [
-            k.coord[0] * 2 + (i & 1) as i32,
-            k.coord[1] * 2 + (i >> 1) as i32,
-        ],
-    })
-}
+use super::plan::{PageInput, base, children, key, occupied, parent};
 
 impl Regional {
     pub fn interruptible(&mut self, stop: &Arc<dyn Fn() -> bool + Send + Sync>) {
@@ -292,13 +272,6 @@ impl Regional {
         Ok(())
     }
 
-    fn occupied(&self, k: Key) -> bool {
-        self.hierarchy
-            .coverage()
-            .region_chunks(Region::of(base(k)))
-            .iter()
-            .any(|&c| key(c, k.level) == k)
-    }
     fn blocked(&self, k: Key) -> bool {
         (k.level..=4).any(|level| self.failed.contains(&key(base(k), level)))
     }
@@ -311,86 +284,22 @@ impl Regional {
         initial: bool,
     ) {
         let cap = (self.budget.slots - self.budget.reserve) as usize;
-        let mut seen = BTreeSet::new();
-        let mut desired = Vec::new();
-        // Admit entire sibling groups. A partial group cannot refine the cut.
-        let mut request = |k: Key| {
-            if self.blocked(k) {
-                return false;
-            }
-            if k.level == 4 {
-                if seen.len() < cap && seen.insert(k) {
-                    desired.push((k, false));
-                }
-                return seen.contains(&k);
-            }
-            if !seen.contains(&parent(k)) {
-                return false;
-            }
-            if seen.contains(&k) {
-                return true;
-            }
-            let siblings = children(parent(k));
-            let occupied = |v: &&Key| self.occupied(**v);
-            let group = siblings.iter().filter(occupied);
-            if group.clone().any(|&v| self.blocked(v)) || group.clone().count() > cap - seen.len() {
-                return false;
-            }
-            for &v in group {
-                if seen.insert(v) {
-                    desired.push((v, false));
-                }
-            }
-            true
-        };
-        for &c in full {
-            for level in (0..=4).rev() {
-                if !request(key(c, level)) {
-                    break;
-                }
-            }
-        }
-        if !initial {
-            let roots = area.roots(cameras, far, cap);
-            for &c in &roots {
-                request(key(c, 4));
-            }
-            // Sorted nearest first. Only expand groups for which the view can use a finer cut.
-            let base_distance = f64::from(
-                self.hierarchy
-                    .description()
-                    .render
-                    .clone()
-                    .unwrap_or_default()
-                    .resolve(self.hierarchy.description().cell_size)
-                    .lod_base_distance,
-            );
-            let mut queue: VecDeque<_> = roots.into_iter().map(|c| key(c, 4)).collect();
-            let mut work = 0;
-            while let Some(k) = queue.pop_front() {
-                if work >= cap {
-                    break;
-                }
-                work += 1;
-                if k.level == 0
-                    || area.tile_distance(base(k), k.level, cameras)
-                        > far.min(base_distance * (4 << k.level) as f64 * 1.2)
-                {
-                    continue;
-                }
-                for child in children(k) {
-                    if self.occupied(child) && request(child) {
-                        queue.push_back(child);
-                    }
-                }
-            }
-        }
-        for (k, f) in &mut desired {
-            *f = k.level == 0 && full.contains(&base(*k)) && !self.bad_full.contains(&base(*k));
-        }
+        let desired = area.pages(
+            self.hierarchy.coverage(),
+            PageInput {
+                cameras,
+                far,
+                full,
+                initial,
+                capacity: cap,
+                failed: &self.failed,
+                bad_full: &self.bad_full,
+            },
+        );
         if self.desired == desired {
             return;
         }
+        let seen = desired.iter().map(|&(k, _)| k).collect::<BTreeSet<_>>();
         self.desired = desired;
         self.dirty = true;
         if self.job.first().is_some_and(|k| !seen.contains(k)) {
@@ -411,7 +320,7 @@ impl Regional {
         self.job.push(k);
         if k.level > 0 {
             for child in children(k) {
-                if self.occupied(child) && !self.tiles.contains_key(&child) {
+                if occupied(self.hierarchy.coverage(), child) && !self.tiles.contains_key(&child) {
                     self.walk(child)
                 }
             }

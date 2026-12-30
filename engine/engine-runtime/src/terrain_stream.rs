@@ -1,6 +1,6 @@
 //! Подгрузка чанков в оконном player.
 mod far;
-mod plan;
+use engine_scene_render::terrain_stream as plan;
 mod regional;
 mod state;
 mod worker;
