@@ -46,8 +46,8 @@ use std::hash::Hash;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-// Kept in sync with engine-render's renderer-enforced terrain capacity limit.
-const MAX_TERRAIN_CHUNKS: usize = engine_terrain::MAX_FAR_CHUNKS;
+// Only the headless path keeps all chunk data and physics shapes resident.
+const MAX_EAGER_CHUNKS: usize = engine_terrain::MAX_FAR_CHUNKS;
 
 /// Ресурсы одного объекта с мешом: уровни LOD (модель и текстура) и замена материала.
 #[derive(Clone, Debug)]
@@ -1218,9 +1218,9 @@ fn load_navigation(
 // Charge unique paths in whole chunks. The budget fits one legacy world,
 // including the shared height field and decoding scratch (~1,100,000 bytes each).
 fn reserve_eager(total: &mut usize, count: usize, path: &str) -> Result<(), LoadError> {
-    if count > MAX_TERRAIN_CHUNKS - *total {
+    if count > MAX_EAGER_CHUNKS - *total {
         return Err(LoadError::Failed(format!(
-            "{path}: eager terrain exceeds scene budget of {MAX_TERRAIN_CHUNKS} chunks"
+            "{path}: eager terrain exceeds scene budget of {MAX_EAGER_CHUNKS} chunks"
         )));
     }
     *total += count;
@@ -1251,7 +1251,9 @@ fn prepare_terrain_assets(
     let mut headless_sizes = HashMap::new();
     let mut prepared = BTreeMap::new();
     let resource_count = manifests.len();
+    // Preflight the *whole* scene before opening any terrain texture or chunk.
     let mut eager_chunks = 0usize;
+    let mut descriptions = Vec::with_capacity(resource_count);
     for (path, manifest_path) in manifests {
         check_scene_interrupted(interrupted)?;
         let label = format!("/{}", manifest_path.as_str());
@@ -1276,17 +1278,54 @@ fn prepare_terrain_assets(
         let source = read_utf8(resources, &label).map_err(LoadError::Failed)?;
         let desc = TerrainDesc::from_toml(&source)
             .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
-        if desc.chunks.len() > MAX_TERRAIN_CHUNKS {
-            return Err(LoadError::Failed(format!(
-                "{label}: terrain has {} chunks, maximum is {MAX_TERRAIN_CHUNKS}",
-                desc.chunks.len()
-            )));
-        }
-
         if !graphical {
+            if desc.chunks.len() > MAX_EAGER_CHUNKS {
+                return Err(LoadError::Failed(format!(
+                    "{label}: headless terrain has {} chunks, maximum is {MAX_EAGER_CHUNKS}",
+                    desc.chunks.len()
+                )));
+            }
             reserve_eager(&mut eager_chunks, desc.chunks.len(), &label)?;
+        } else if desc.chunks.len() > engine_terrain::MAX_FAR_CHUNKS {
+            let legacy = TerrainDesc::far_path(&manifest_path)
+                .map_err(|e| LoadError::Failed(format!("{label}: {e}")))?;
+            if world.asset_paths().contains(&legacy) {
+                return Err(LoadError::Failed(format!(
+                    "{label}: remove the explicit /{legacy} dependency and save RVTF v2 regions in the editor"
+                )));
+            }
         }
-
+        descriptions.push((path, manifest_path, label, desc));
+    }
+    if !graphical {
+        let counts = descriptions
+            .iter()
+            .map(|(path, _, _, desc)| (path.as_str(), desc.chunks.len()))
+            .collect::<BTreeMap<_, _>>();
+        let mut bodies = 0usize;
+        for object in world.objects() {
+            let Some(component) = &object.terrain else {
+                continue;
+            };
+            if !component.collides || world.active_in_hierarchy(object.handle) != Some(true) {
+                continue;
+            }
+            match engine_physics::object_world_transform(world, object.handle) {
+                Ok(_) => bodies += counts[component.terrain.as_str()],
+                Err(engine_physics::PhysicsSceneError::OutsideWorld(_)) => continue,
+                Err(error) => return Err(LoadError::Failed(error.to_string())),
+            }
+            if bodies > engine_physics::MAX_TERRAIN_BODIES {
+                return Err(LoadError::Failed(format!(
+                    "/{}: {}",
+                    component.terrain,
+                    engine_physics::PhysicsSceneError::TerrainBodyLimit { requested: bodies }
+                )));
+            }
+        }
+    }
+    for (path, manifest_path, label, desc) in descriptions {
+        check_scene_interrupted(interrupted)?;
         let prepared_maps = if graphical {
             set.cooked.terrain(
                 &Assets::with_resources(resources.clone()),
@@ -1405,6 +1444,37 @@ fn prepare_terrain_assets(
                 .filter_map(|o| o.terrain.as_ref())
                 .filter(|t| t.terrain.as_str() == path)
                 .collect::<Vec<_>>();
+            if desc.chunks.len() > engine_terrain::MAX_FAR_CHUNKS {
+                let lod = desc
+                    .render
+                    .clone()
+                    .unwrap_or_default()
+                    .resolve(desc.cell_size)
+                    .lod_base_distance;
+                let mut extra_draws = 0;
+                let mut billboards = false;
+                let mut enabled = false;
+                for ty in &desc.foliage_types {
+                    if ty.kind.is_none() || ty.density == 0. || disabled_foliage.contains(&ty.id) {
+                        continue;
+                    }
+                    enabled = true;
+                    if let Some(model) = ty
+                        .model
+                        .as_deref()
+                        .and_then(|p| set.models.get(p.trim_start_matches('/')))
+                    {
+                        extra_draws += model.meshes.len();
+                        if ty.has_billboards() {
+                            billboards = true;
+                            extra_draws += model.meshes.len() + 1;
+                        }
+                    }
+                }
+                engine_render::TerrainHierarchyBudget::for_scene(resource_count, components.len())
+                    .preflight(desc.chunks.len(), lod, layer_maps.size, desc.layers.len(), enabled.then_some((extra_draws, billboards)))
+                    .map_err(|e| LoadError::Failed(format!("{label}: RVTF v2: {e}; reduce terrain placements or material and foliage costs")))?;
+            }
             let collides = components.iter().any(|t| t.collides);
             let moving = if collides {
                 let geometry = set
@@ -8057,6 +8127,166 @@ terrain="/terrain/island.rveterrain"
                     .unwrap(),
             );
             assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn regional_headless_counts_colliding_instances_before_decoding_the_first_map() {
+        let project = TempProject::new();
+        project.write(
+            "terrain/island.rveterrain",
+            manifest((0..1024).map(|x| ChunkCoord::new(x, 0)).collect()).as_bytes(),
+        );
+        for (instances, expected) in [(4, "probe texture"), (5, "4096")] {
+            let error = error_text(
+                prepare(&project, terrain_scene(instances), |_| {
+                    Err("probe texture".into())
+                })
+                .err()
+                .unwrap(),
+            );
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    fn graphical(
+        project: &TempProject,
+        mode: SourceMode,
+        world: World,
+    ) -> Result<PreparedScene, LoadError> {
+        let mut system = ResourceSystem::start(ResourceConfig {
+            root: project.root().to_owned(),
+            source_mode: mode,
+            worker_count: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let handle = system.handle();
+        let result = prepare_scene_with_loaders_interruptible(
+            &handle,
+            &Assets::with_resources(handle.clone()),
+            "scene.rvescene",
+            world,
+            PreparedPrefabs::default(),
+            [0; 32],
+            true,
+            &engine_project::PhysicsSettings::default(),
+            &|| false,
+            |_| unreachable!(),
+            |_| Ok(texture()),
+        );
+        system.shutdown().unwrap();
+        result
+    }
+
+    #[test]
+    fn regional_large_graphical_requires_regions_even_with_a_stale_legacy_file() {
+        let project = TempProject::new();
+        project.write(
+            "terrain/island.rveterrain",
+            manifest((0..1025).map(|i| ChunkCoord::new(i % 32, i / 32)).collect()).as_bytes(),
+        );
+        project.write("terrain/island.chunks/far.rvetfar", b"stale");
+        let error = error_text(
+            graphical(&project, SourceMode::Loose, terrain_scene(1))
+                .err()
+                .unwrap(),
+        );
+        assert!(
+            error.contains("RVTF v2") && error.contains("far/r_0_0.rvetfar"),
+            "{error}"
+        );
+        let error = error_text(
+            graphical(&project, SourceMode::Loose, terrain_scene(17))
+                .err()
+                .unwrap(),
+        );
+        assert!(
+            error.contains("RVTF v2") && error.contains("budget"),
+            "{error}"
+        );
+        let source = "[[assets]]\npath='/terrain/island.rveterrain'\n[[assets]]\npath='/terrain/island.chunks/far.rvetfar'\n[[objects]]\nid='camera'\n[objects.camera]\nactive=true\n[[objects]]\nid='land'\nstatic=true\n[objects.terrain]\nterrain='/terrain/island.rveterrain'\n";
+        let world =
+            World::from_document(&SceneDocument::parse("scene.rvescene", source).unwrap()).unwrap();
+        let error = error_text(graphical(&project, SourceMode::Loose, world).err().unwrap());
+        assert!(
+            error.contains("RVTF v2") && error.contains("/terrain/island.chunks/far.rvetfar"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[ignore = "builds dense and sparse 4096-chunk loose and packed terrain fixtures"]
+    fn regional_large_graphical_loads_actual_loose_and_packed_scenes() {
+        use engine_files::VirtualPath;
+        use engine_pak::{ArchiveSetRegistry, ArchiveWriter, WriterOptions};
+        use engine_terrain::TerrainCoverage;
+        use std::collections::BTreeMap;
+        let path = VirtualPath::parse("terrain/island.rveterrain").unwrap();
+        for stride in [1, 17] {
+            let project = TempProject::new();
+            let text = manifest(
+                (0..4096)
+                    .map(|i| ChunkCoord::new(i % 64 * stride, i / 64 * stride))
+                    .collect(),
+            );
+            let desc = TerrainDesc::from_toml(&text).unwrap();
+            let coverage = TerrainCoverage::new(&desc).unwrap();
+            let mut files = BTreeMap::from([
+                (path.clone(), text.into_bytes()),
+                (TerrainDesc::far_path(&path).unwrap(), b"stale".to_vec()),
+            ]);
+            let mut flat = TerrainChunk::new(desc.chunks[0], 0)
+                .unwrap()
+                .encode()
+                .unwrap();
+            for &c in &desc.chunks {
+                flat[6..10].copy_from_slice(&c.x.to_le_bytes());
+                flat[10..14].copy_from_slice(&c.z.to_le_bytes());
+                files.insert(TerrainDesc::chunk_path(&path, c).unwrap(), flat.clone());
+            }
+            for (r, _) in coverage.regions() {
+                let region = coverage
+                    .build_region(r, |c| Ok((TerrainChunk::new(c, 0)?, flat.len() as u64)))
+                    .unwrap();
+                files.insert(TerrainDesc::far_region_path(&path, r).unwrap(), region);
+            }
+            let registry = VirtualPath::parse("rve/assets.toml").unwrap();
+            files.insert(registry.clone(), Vec::new());
+            let assignments = files.keys().map(|p| (p.clone(), "base".into())).collect();
+            let index = ArchiveSetRegistry::new(vec!["base".into()], assignments)
+                .unwrap()
+                .to_toml()
+                .unwrap();
+            files.insert(registry, index.into_bytes());
+            let mut archive =
+                ArchiveWriter::new(std::io::Cursor::new(Vec::new()), WriterOptions::default())
+                    .unwrap();
+            for (p, bytes) in files {
+                project.write(p.as_str(), &bytes);
+                archive.add_local(p, bytes.as_slice(), None).unwrap();
+            }
+            project.write(
+                "base.rvepak",
+                &archive.finish().unwrap().into_inner().into_inner(),
+            );
+            for mode in [SourceMode::Loose, SourceMode::Registry] {
+                let start = std::time::Instant::now();
+                let scene = graphical(&project, mode.clone(), terrain_scene(2)).unwrap();
+                let super::Ground::Streaming(initial) =
+                    &scene.render_assets.terrains[path.as_str()].terrain
+                else {
+                    panic!()
+                };
+                assert!(initial.hierarchy.is_some() && initial.far.is_none());
+                let view = initial.snapshot_before_upload();
+                assert!(view.is_loaded([0.; 3], 1., 1.));
+                assert!(!view.is_loaded([0.; 3], f64::from(63 * stride * 256) + 1., 1.));
+                eprintln!(
+                    "4096 stride={stride} {mode:?} scene preparation {:?}",
+                    start.elapsed()
+                );
+            }
         }
     }
 

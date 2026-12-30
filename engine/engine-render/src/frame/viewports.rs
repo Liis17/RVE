@@ -130,7 +130,7 @@ impl Renderer {
         let fence_wait = fence_started.elapsed();
         let uploads_started = Instant::now();
         self.poll_uploads()?;
-        self.flush_uploads()?;
+        self.flush_frame_uploads()?;
         self.complete_frame_slot(frame_slot);
         for ((viewport, frame), (set, _)) in scenes.iter().zip(&mut scene_environment_sets) {
             *set =

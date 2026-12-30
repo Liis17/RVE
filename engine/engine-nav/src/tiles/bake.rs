@@ -260,6 +260,34 @@ fn margin(config: NavConfig) -> i64 {
         + 3
 }
 
+/// Reject a single filled, level rectangle only if the fully interior tiles
+/// alone exceed the decoded index budget. Excludes every link and every edge
+/// tile. Holes, slopes, overlapping geometry and additional surfaces require
+/// the regular per-tile checks instead.
+pub fn check_flat_tile_index(config: NavConfig, extent_metres: [f64; 2]) -> Result<(), BakeError> {
+    config.validate()?;
+    let side = |length: f64| {
+        let interior = length / f64::from(config.cell_size) - 2. * (margin(config) + 1) as f64;
+        // At most two partial ends for any translation of the rectangle.
+        ((interior / TILE_CELLS as f64).floor() as usize).saturating_sub(2)
+    };
+    let [x, z] = extent_metres.map(side);
+    if x.saturating_mul(z) > MAX_INDEX_BYTES / flat_tile_index_bytes() {
+        return Err(BakeError::IndexTooLarge);
+    }
+    Ok(())
+}
+
+fn flat_tile_index_bytes() -> usize {
+    // One component spanning the tile. A border run cannot cross an
+    // ENTRY_CELLS boundary. See entries, connect_entries and NavIndex::memory.
+    let entries = u32::from(SIDE.div_ceil(ENTRY_CELLS)) * 4;
+    size_of::<TileInfo>()
+        + size_of::<ComponentInfo>()
+        + entries as usize * (size_of::<EntryInfo>() + size_of::<u32>())
+        + triangle_len(entries) * size_of::<u16>()
+}
+
 /// One column is visited for its height intervals and then once per layer.
 /// No triangle soup or per-triangle range table is kept between visits.
 fn bake_column<E: From<BakeError> + Send>(

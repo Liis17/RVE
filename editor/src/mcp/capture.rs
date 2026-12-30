@@ -87,11 +87,18 @@ pub(crate) struct CapturePlan {
     camera: CameraChoice,
     source: Source,
     ticket: Option<CaptureTicket>,
+    frame_error: Option<String>,
 }
 
 impl CapturePlan {
     pub(crate) fn is_offscreen(&self) -> bool {
         matches!(self.source, Source::Offscreen(_))
+    }
+
+    fn reject_frame(&mut self, requested: Option<CaptureTicket>, reason: String) {
+        // Keep ownership until poll releases both the ticket and the viewport.
+        self.ticket = requested.or(self.ticket);
+        self.frame_error = Some(reason);
     }
 
     fn source_label(&self) -> &'static str {
@@ -119,6 +126,12 @@ impl CaptureJob {
         self.phase.rendering()
     }
 
+    pub(crate) fn reject_frame(&mut self, requested: Option<CaptureTicket>, reason: String) {
+        if self.rendering() {
+            self.plan.reject_frame(requested, reason);
+        }
+    }
+
     /// Нужен ли кадр offscreen-вида для этой задачи.
     pub(crate) fn wants_offscreen_frame(&self) -> bool {
         self.phase.wants_offscreen_frame(&self.plan)
@@ -143,12 +156,12 @@ impl Phase {
     }
 
     fn wants_offscreen_frame(&self, plan: &CapturePlan) -> bool {
-        self.rendering() && plan.is_offscreen()
+        self.rendering() && plan.frame_error.is_none() && plan.is_offscreen()
     }
 
     /// Параметры offscreen-кадра: панельные задачи и фаза Encoding их не требуют.
     fn offscreen_frame(&self, plan: &CapturePlan) -> Option<OffscreenFrame> {
-        if !self.rendering() {
+        if !self.wants_offscreen_frame(plan) {
             return None;
         }
         let Source::Offscreen(offscreen) = plan.source else {
@@ -411,6 +424,18 @@ pub(crate) fn poll(app: &mut EditorApp, server_running: bool) -> bool {
     let Some(mut job) = app.mcp_state_mut().mcp_capture.take() else {
         return false;
     };
+    if let Some(error) = job.plan.frame_error.take() {
+        abort(app, &mut job, &error);
+        return true;
+    }
+    if job.wants_offscreen_frame()
+        && let Some(error) = check_terrain_capture(app.mcp_state_mut())
+            .err()
+            .or_else(|| app.mcp_capture_gpu()?.1.take_terrain_capture_error())
+    {
+        abort(app, &mut job, &error);
+        return true;
+    }
     let env = Environment {
         generation: app.mcp_state_mut().mcp_generation,
         now: Instant::now(),
@@ -614,6 +639,9 @@ fn prepare(
         CaptureView::Game => (state.game_view.visible, state.game_view.size),
     };
     let mode = choose_mode(panel_visible, &request);
+    if mode == Mode::Offscreen {
+        check_terrain_capture(state)?;
+    }
     let Some((renderer, scene)) = app.mcp_capture_gpu() else {
         return Err("renderer is not available".to_owned());
     };
@@ -629,6 +657,8 @@ fn prepare(
             )
         }
         Mode::Offscreen => {
+            // A failure of a previous, abandoned ticket must not affect this one.
+            scene.take_terrain_capture_error();
             let max_side = MAX_CAPTURE_SIDE.min(renderer.max_texture_size());
             let size = resolve_size(request.width, request.height, last_size, max_side)?;
             let offscreen = Offscreen {
@@ -647,6 +677,7 @@ fn prepare(
         camera,
         source,
         ticket,
+        frame_error: None,
     })
 }
 
@@ -722,6 +753,13 @@ fn side(name: &str, value: Option<u64>, fallback: u32, max_side: u32) -> Result<
             .filter(|side| (1..=max_side).contains(side))
             .ok_or_else(|| format!("{name} must be between 1 and {max_side}")),
     }
+}
+
+fn check_terrain_capture(state: &mut EditorState) -> Result<(), String> {
+    let parts = state
+        .frame_parts()
+        .ok_or_else(|| "scene is not open".to_string())?;
+    crate::viewport::render::SceneRenderer::check_terrain_capture(parts.scene)
 }
 
 /// Проверяет, что у задачи есть сцена и, для объекта, камера. Ошибка не меняет состояние.
@@ -910,6 +948,7 @@ mod tests {
             camera,
             source,
             ticket: None,
+            frame_error: None,
         }
     }
 
@@ -1046,6 +1085,21 @@ mod tests {
             resolve_size(None, None, [4000, 3000], 2048),
             Ok([2048, 2048])
         );
+    }
+
+    #[test]
+    fn terrain_patch_refusal_stops_capture_before_another_warmup_or_readback() {
+        for source in [offscreen(2), offscreen(0), Source::Panel] {
+            let mut plan = plan(source, CameraChoice::Editor, Instant::now());
+            plan.reject_frame(None, "terrain patch budget".into());
+            assert!(!Phase::Rendering.wants_offscreen_frame(&plan));
+            assert!(Phase::Rendering.offscreen_frame(&plan).is_none());
+            assert_eq!(plan.frame_error.as_deref(), Some("terrain patch budget"));
+            if let Source::Offscreen(view) = plan.source {
+                assert!(view.reset_pending);
+                assert_eq!(view.warmup_left, view.warmup_frames);
+            }
+        }
     }
 
     #[test]

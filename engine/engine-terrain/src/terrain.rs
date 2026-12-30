@@ -1180,185 +1180,18 @@ impl Terrain {
             })
             .collect::<Vec<_>>();
         intervals.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+        let surface = RaySurface {
+            desc: &self.desc,
+            heights: |x, z| self.cell_heights(x, z),
+        };
         for (start_t, end_t) in intervals {
-            if let Some(hit) = self.raycast_chunk_interval(origin, direction, max_t, start_t, end_t)
+            if let Some(hit) =
+                surface.raycast_chunk_interval(origin, direction, max_t, start_t, end_t)
             {
                 return Some(hit);
             }
         }
         None
-    }
-
-    fn raycast_chunk_interval(
-        &self,
-        origin: DVec3,
-        direction: DVec3,
-        max_t: f64,
-        start_t: f64,
-        end_t: f64,
-    ) -> Option<(f64, DVec3)> {
-        let cell_size = self.desc.cell_size;
-        let ray_start = origin + direction * start_t;
-        let grid_x = ray_start.x / cell_size;
-        let grid_z = ray_start.z / cell_size;
-        let (base_x, fraction_x) = grid_coordinate(ray_start.x, cell_size)?;
-        let (base_z, fraction_z) = grid_coordinate(ray_start.z, cell_size)?;
-        let initial_x = adjacent_cells(base_x, fraction_x)
-            .into_iter()
-            .flatten()
-            .map(|(cell, _)| cell)
-            .collect::<Vec<_>>();
-        let initial_z = adjacent_cells(base_z, fraction_z)
-            .into_iter()
-            .flatten()
-            .map(|(cell, _)| cell)
-            .collect::<Vec<_>>();
-        let direction_x = direction.x / cell_size;
-        let direction_z = direction.z / cell_size;
-        if direction_x == 0.0 && direction_z == 0.0 {
-            return self.raycast_cells(
-                origin,
-                direction,
-                max_t,
-                initial_x
-                    .iter()
-                    .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
-                start_t,
-                end_t,
-            );
-        }
-        if let Some(hit) = self.raycast_cells(
-            origin,
-            direction,
-            max_t,
-            initial_x
-                .iter()
-                .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
-            start_t,
-            start_t,
-        ) {
-            return Some(hit);
-        }
-
-        let step_x = if direction_x > 0.0 {
-            1_i64
-        } else if direction_x < 0.0 {
-            -1_i64
-        } else {
-            0_i64
-        };
-        let step_z = if direction_z > 0.0 {
-            1_i64
-        } else if direction_z < 0.0 {
-            -1_i64
-        } else {
-            0_i64
-        };
-        let mut cell_x = base_x;
-        let mut cell_z = base_z;
-        if fraction_x == 0.0 && step_x < 0 {
-            cell_x = cell_x.checked_sub(1)?;
-        }
-        if fraction_z == 0.0 && step_z < 0 {
-            cell_z = cell_z.checked_sub(1)?;
-        }
-
-        let mut current_t = start_t;
-        loop {
-            let next_x = start_t + next_cell_t(grid_x, direction_x, cell_x, step_x);
-            let next_z = start_t + next_cell_t(grid_z, direction_z, cell_z, step_z);
-            let next_t = next_x.min(next_z).min(end_t);
-            let x_cells = if step_x == 0 && fraction_x == 0.0 {
-                [cell_x.checked_sub(1), Some(cell_x)]
-            } else {
-                [Some(cell_x), None]
-            };
-            let z_cells = if step_z == 0 && fraction_z == 0.0 {
-                [cell_z.checked_sub(1), Some(cell_z)]
-            } else {
-                [Some(cell_z), None]
-            };
-            if let Some(hit) = self.raycast_cells(
-                origin,
-                direction,
-                max_t,
-                x_cells
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|x| z_cells.into_iter().flatten().map(move |z| (x, z))),
-                current_t,
-                next_t,
-            ) {
-                return Some(hit);
-            }
-
-            if next_t >= end_t {
-                return None;
-            }
-            let crosses_x = next_x <= next_z;
-            let crosses_z = next_z <= next_x;
-            if crosses_x && crosses_z {
-                let side_cells = [
-                    cell_x.checked_add(step_x).map(|x| (x, cell_z)),
-                    cell_z.checked_add(step_z).map(|z| (cell_x, z)),
-                ];
-                if let Some(hit) = self.raycast_cells(
-                    origin,
-                    direction,
-                    max_t,
-                    side_cells.into_iter().flatten(),
-                    current_t,
-                    next_t,
-                ) {
-                    return Some(hit);
-                }
-            }
-            if crosses_x {
-                cell_x = cell_x.checked_add(step_x)?;
-            }
-            if crosses_z {
-                cell_z = cell_z.checked_add(step_z)?;
-            }
-            current_t = next_t;
-        }
-    }
-
-    fn raycast_cells(
-        &self,
-        origin: DVec3,
-        direction: DVec3,
-        max_t: f64,
-        cells: impl IntoIterator<Item = (i64, i64)>,
-        min_t: f64,
-        max_cell_t: f64,
-    ) -> Option<(f64, DVec3)> {
-        let mut closest = None;
-        for (cell_x, cell_z) in cells {
-            let Some(heights) = self.cell_heights(cell_x, cell_z) else {
-                continue;
-            };
-            let x = cell_x as f64 * self.desc.cell_size;
-            let z = cell_z as f64 * self.desc.cell_size;
-            let step = self.desc.height_step;
-            let size = self.desc.cell_size;
-            let p00 = DVec3::new(x, heights[0] as f64 * step, z);
-            let p10 = DVec3::new(x + size, heights[1] as f64 * step, z);
-            let p01 = DVec3::new(x, heights[2] as f64 * step, z + size);
-            let p11 = DVec3::new(x + size, heights[3] as f64 * step, z + size);
-            for (a, b, c) in [(p00, p11, p10), (p00, p01, p11)] {
-                let Some(t) = ray_triangle_intersection(origin, direction, a, b, c) else {
-                    continue;
-                };
-                let tolerance = 1e-10 * t.abs().max(1.0);
-                if t < min_t - tolerance || t > max_cell_t + tolerance || t > max_t {
-                    continue;
-                }
-                if closest.is_none_or(|(closest_t, _)| t < closest_t) {
-                    closest = Some((t, origin + direction * t));
-                }
-            }
-        }
-        closest
     }
 
     fn vertex_chunk_candidates(
@@ -1655,6 +1488,234 @@ fn next_cell_t(grid_origin: f64, grid_direction: f64, cell: i64, step: i64) -> f
         cell as f64
     };
     ((boundary - grid_origin) / grid_direction).max(0.0)
+}
+
+impl TerrainChunk {
+    /// Exact raycast against one declared chunk of a validated terrain. Both
+    /// sides of a shared edge are closed, including when the ray is vertical.
+    pub fn raycast(
+        &self,
+        desc: &TerrainDesc,
+        origin: DVec3,
+        direction: DVec3,
+        max_t: f64,
+    ) -> Option<(f64, DVec3)> {
+        if !origin.is_finite()
+            || !direction.is_finite()
+            || direction.length_squared() == 0.
+            || !max_t.is_finite()
+            || max_t < 0.
+            || !desc.cell_size.is_finite()
+            || desc.cell_size <= 0.
+        {
+            return None;
+        }
+        let c = self.coord();
+        let side = CHUNK_CELLS as f64 * desc.cell_size;
+        let (start, end) = ray_xz_interval(
+            DVec2::new(origin.x, origin.z),
+            DVec2::new(direction.x, direction.z),
+            DVec2::new(f64::from(c.x), f64::from(c.z)) * side,
+            DVec2::new(f64::from(c.x) + 1., f64::from(c.z) + 1.) * side,
+            max_t,
+        )?;
+        let surface = RaySurface {
+            desc,
+            heights: |x, z| {
+                let (cx, u) = crate::global_cell_location(x)?;
+                let (cz, v) = crate::global_cell_location(z)?;
+                if (cx, cz) != (c.x, c.z) {
+                    return None;
+                }
+                let (u, v) = (usize::from(u), usize::from(v));
+                Some([
+                    self.height_q(u, v)?,
+                    self.height_q(u + 1, v)?,
+                    self.height_q(u, v + 1)?,
+                    self.height_q(u + 1, v + 1)?,
+                ])
+            },
+        };
+        surface.raycast_chunk_interval(origin, direction, max_t, start, end)
+    }
+}
+
+struct RaySurface<'a, F> {
+    desc: &'a TerrainDesc,
+    heights: F,
+}
+impl<F: Fn(i64, i64) -> Option<[i64; 4]>> RaySurface<'_, F> {
+    fn raycast_chunk_interval(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_t: f64,
+        start_t: f64,
+        end_t: f64,
+    ) -> Option<(f64, DVec3)> {
+        let cell_size = self.desc.cell_size;
+        let ray_start = origin + direction * start_t;
+        let grid_x = ray_start.x / cell_size;
+        let grid_z = ray_start.z / cell_size;
+        let (base_x, fraction_x) = grid_coordinate(ray_start.x, cell_size)?;
+        let (base_z, fraction_z) = grid_coordinate(ray_start.z, cell_size)?;
+        let initial_x = adjacent_cells(base_x, fraction_x)
+            .into_iter()
+            .flatten()
+            .map(|(cell, _)| cell)
+            .collect::<Vec<_>>();
+        let initial_z = adjacent_cells(base_z, fraction_z)
+            .into_iter()
+            .flatten()
+            .map(|(cell, _)| cell)
+            .collect::<Vec<_>>();
+        let direction_x = direction.x / cell_size;
+        let direction_z = direction.z / cell_size;
+        if direction_x == 0.0 && direction_z == 0.0 {
+            return self.raycast_cells(
+                origin,
+                direction,
+                max_t,
+                initial_x
+                    .iter()
+                    .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
+                start_t,
+                end_t,
+            );
+        }
+        if let Some(hit) = self.raycast_cells(
+            origin,
+            direction,
+            max_t,
+            initial_x
+                .iter()
+                .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
+            start_t,
+            start_t,
+        ) {
+            return Some(hit);
+        }
+
+        let step_x = if direction_x > 0.0 {
+            1_i64
+        } else if direction_x < 0.0 {
+            -1_i64
+        } else {
+            0_i64
+        };
+        let step_z = if direction_z > 0.0 {
+            1_i64
+        } else if direction_z < 0.0 {
+            -1_i64
+        } else {
+            0_i64
+        };
+        let mut cell_x = base_x;
+        let mut cell_z = base_z;
+        if fraction_x == 0.0 && step_x < 0 {
+            cell_x = cell_x.checked_sub(1)?;
+        }
+        if fraction_z == 0.0 && step_z < 0 {
+            cell_z = cell_z.checked_sub(1)?;
+        }
+
+        let mut current_t = start_t;
+        loop {
+            let next_x = start_t + next_cell_t(grid_x, direction_x, cell_x, step_x);
+            let next_z = start_t + next_cell_t(grid_z, direction_z, cell_z, step_z);
+            let next_t = next_x.min(next_z).min(end_t);
+            let x_cells = if step_x == 0 && fraction_x == 0.0 {
+                [cell_x.checked_sub(1), Some(cell_x)]
+            } else {
+                [Some(cell_x), None]
+            };
+            let z_cells = if step_z == 0 && fraction_z == 0.0 {
+                [cell_z.checked_sub(1), Some(cell_z)]
+            } else {
+                [Some(cell_z), None]
+            };
+            if let Some(hit) = self.raycast_cells(
+                origin,
+                direction,
+                max_t,
+                x_cells
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|x| z_cells.into_iter().flatten().map(move |z| (x, z))),
+                current_t,
+                next_t,
+            ) {
+                return Some(hit);
+            }
+
+            if next_t >= end_t {
+                return None;
+            }
+            let crosses_x = next_x <= next_z;
+            let crosses_z = next_z <= next_x;
+            if crosses_x && crosses_z {
+                let side_cells = [
+                    cell_x.checked_add(step_x).map(|x| (x, cell_z)),
+                    cell_z.checked_add(step_z).map(|z| (cell_x, z)),
+                ];
+                if let Some(hit) = self.raycast_cells(
+                    origin,
+                    direction,
+                    max_t,
+                    side_cells.into_iter().flatten(),
+                    current_t,
+                    next_t,
+                ) {
+                    return Some(hit);
+                }
+            }
+            if crosses_x {
+                cell_x = cell_x.checked_add(step_x)?;
+            }
+            if crosses_z {
+                cell_z = cell_z.checked_add(step_z)?;
+            }
+            current_t = next_t;
+        }
+    }
+
+    fn raycast_cells(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_t: f64,
+        cells: impl IntoIterator<Item = (i64, i64)>,
+        min_t: f64,
+        max_cell_t: f64,
+    ) -> Option<(f64, DVec3)> {
+        let mut closest = None;
+        for (cell_x, cell_z) in cells {
+            let Some(heights) = (self.heights)(cell_x, cell_z) else {
+                continue;
+            };
+            let x = cell_x as f64 * self.desc.cell_size;
+            let z = cell_z as f64 * self.desc.cell_size;
+            let step = self.desc.height_step;
+            let size = self.desc.cell_size;
+            let p00 = DVec3::new(x, heights[0] as f64 * step, z);
+            let p10 = DVec3::new(x + size, heights[1] as f64 * step, z);
+            let p01 = DVec3::new(x, heights[2] as f64 * step, z + size);
+            let p11 = DVec3::new(x + size, heights[3] as f64 * step, z + size);
+            for (a, b, c) in [(p00, p11, p10), (p00, p01, p11)] {
+                let Some(t) = ray_triangle_intersection(origin, direction, a, b, c) else {
+                    continue;
+                };
+                let tolerance = 1e-10 * t.abs().max(1.0);
+                if t < min_t - tolerance || t > max_cell_t + tolerance || t > max_t {
+                    continue;
+                }
+                if closest.is_none_or(|(closest_t, _)| t < closest_t) {
+                    closest = Some((t, origin + direction * t));
+                }
+            }
+        }
+        closest
+    }
 }
 
 fn ray_xz_interval(

@@ -179,6 +179,10 @@ impl McpHost {
                 handled = true;
                 continue;
             }
+            let call = std::sync::Arc::new(call);
+            if call.name == "save_scene" {
+                app.attach_save_call(Some(call.clone()));
+            }
             let result = execute_pending(
                 &call.name,
                 &call.arguments,
@@ -189,6 +193,13 @@ impl McpHost {
                 app,
             );
             server.set_generation(app.mcp_state_mut().mcp_generation);
+            if call.name == "save_scene" {
+                app.attach_save_call(None);
+                if app.save_call_pending(&call) {
+                    handled = true;
+                    continue;
+                }
+            }
             if let Some(result) = result {
                 handled |= call.respond(result);
             }
@@ -1107,7 +1118,7 @@ mod tests {
             for patch in [
                 json!({"seed":3,"unknown":1}),
                 json!({"base":{"amplitude":-1}}),
-                json!({"grid":{"size":[64,64],"origin":[0,0]}}),
+                json!({"grid":{"size":[64,64],"origin":[i32::MAX,0]}}),
                 json!({"erosion":{"rain":2}}),
                 json!({"seed":"bad"}),
                 json!({"layers":[{"layer":254}]}),

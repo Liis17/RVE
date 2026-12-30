@@ -1,6 +1,6 @@
 //! Подгрузка чанков в оконном player.
 mod far;
-mod plan;
+use engine_scene_render::terrain_stream as plan;
 mod regional;
 mod state;
 mod worker;
@@ -138,25 +138,35 @@ impl Initial {
         start: Start<'_>,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<Self, LoadError> {
-        let legacy =
-            TerrainDesc::far_path(manifest).map_err(|e| LoadError::Failed(e.to_string()))?;
-        let missing = match resources
-            .stat(format!("/{}", legacy.as_str()))
-            .and_then(|r| r.wait())
-        {
-            Ok(_) => false,
-            Err(e) if e.kind() == engine_resources::ResourceErrorKind::NotFound => true,
-            Err(e) => return Err(LoadError::Failed(format!("/{}: {e}", legacy.as_str()))),
+        let large = desc.chunks.len() > engine_terrain::MAX_FAR_CHUNKS;
+        // Large scenes never consult a stray v1 file, even in a loose project.
+        let use_regions = if large {
+            true
+        } else {
+            let legacy =
+                TerrainDesc::far_path(manifest).map_err(|e| LoadError::Failed(e.to_string()))?;
+            match resources.stat(format!("/{legacy}")).and_then(|r| r.wait()) {
+                Ok(_) => false,
+                Err(e) if e.kind() == engine_resources::ResourceErrorKind::NotFound => true,
+                Err(e) => return Err(LoadError::Failed(format!("/{legacy}: {e}"))),
+            }
         };
-        let mut regional = None;
-        if missing {
+        let fallback = !large && !resources.is_packed();
+        let failure = |error| match error {
+            _ if interrupted() => LoadError::Interrupted,
+            LoadError::Failed(e) if large => LoadError::Failed(format!(
+                "/{manifest}: RVTF v2 regions required, save the terrain in the editor or rebuild the archives: {e}"
+            )),
+            other => other,
+        };
+        if use_regions {
             let budget = engine_render::TerrainHierarchyBudget::for_scene(
                 start.resources,
                 start.distances.len(),
             );
             let means = engine_scene_render::terrain_material_means(start.maps)
                 .map_err(LoadError::Failed)?;
-            match regional::Regional::open(
+            let regional = regional::Regional::open(
                 Arc::new(resources.clone()),
                 manifest,
                 &desc,
@@ -164,34 +174,43 @@ impl Initial {
                 budget,
                 start.nav,
                 interrupted,
-            ) {
+            );
+            match regional {
                 Ok(r) => {
-                    budget
-                        .check_window(desc.chunks.len())
-                        .map_err(|e| LoadError::Failed(format!("/{}: {e}", manifest.as_str())))?;
-                    regional = Some(Box::new(r));
+                    budget.check_window(desc.chunks.len()).map_err(|e| {
+                        LoadError::Failed(format!("/{manifest}: RVTF v2: {e}; reduce terrain instances or resources in the scene"))
+                    })?;
+                    let retry = fallback.then(|| desc.clone());
+                    let result = Self::prepare(
+                        resources,
+                        manifest,
+                        desc,
+                        &start,
+                        interrupted,
+                        Some(Box::new(r)),
+                        false,
+                    )
+                    .map_err(failure);
+                    return match (result, retry) {
+                        (Err(LoadError::Failed(e)), Some(desc)) => {
+                            log::warn!("[terrain] {e}; rebuilding RVTF v1 in memory");
+                            Self::prepare(
+                                resources,
+                                manifest,
+                                desc,
+                                &start,
+                                interrupted,
+                                None,
+                                false,
+                            )
+                        }
+                        (result, _) => result,
+                    };
                 }
-                Err(LoadError::Failed(e)) if !resources.is_packed() => {
+                Err(LoadError::Failed(e)) if fallback && !interrupted() => {
                     log::warn!("[terrain] {e}; rebuilding RVTF v1 in memory")
                 }
-                Err(e) => return Err(e),
-            }
-        }
-        if let Some(regional) = regional {
-            match Self::prepare(
-                resources,
-                manifest,
-                desc.clone(),
-                &start,
-                interrupted,
-                Some(regional),
-                false,
-            ) {
-                Err(_) if interrupted() => return Err(LoadError::Interrupted),
-                Err(LoadError::Failed(e)) if !resources.is_packed() => {
-                    log::warn!("[terrain] {e}; rebuilding RVTF v1 in memory")
-                }
-                result => return result,
+                Err(e) => return Err(failure(e)),
             }
         }
         Self::prepare(resources, manifest, desc, &start, interrupted, None, false)

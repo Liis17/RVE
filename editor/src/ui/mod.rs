@@ -194,6 +194,20 @@ pub fn show_with_mcp(
         ctx.input_mut(|input| input.events = events);
         player_build::show(&ctx, state);
         terrain_generator::modal(&ctx, state);
+        if let Some(control) = &state.terrain_saving {
+            egui::Modal::new(egui::Id::new("terrain-save")).show(&ctx, |ui| {
+                ui.set_width(360.);
+                ui.heading("Save Terrain");
+                ui.add(egui::ProgressBar::new(control.progress()).show_percentage());
+                if control.committing() {
+                    ui.label("Committing terrain files…");
+                } else if ui.button("Cancel").clicked()
+                    || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    control.cancel();
+                }
+            });
+        }
         if state.preview_modal_open() {
             let previews = &mut state.project_previews;
             egui::Modal::new(egui::Id::new("project_previews")).show(&ctx, |ui| {

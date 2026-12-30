@@ -9,8 +9,8 @@ mod search;
 mod tests;
 
 pub use bake::{
-    NavBakeSummary, TileBlock, TileGeometry, TileSource, TryTileSource, bake_tiles, triangle_tiles,
-    try_bake_tiles,
+    NavBakeSummary, TileBlock, TileGeometry, TileSource, TryTileSource, bake_tiles,
+    check_flat_tile_index, triangle_tiles, try_bake_tiles,
 };
 pub use format::{
     NAV_FORMAT_VERSION, NavFile, NavFormatError, NavHeader, verify_nav_file, verify_nav_revision,

@@ -431,10 +431,11 @@ impl Plan {
         let grading = roads
             .map(|roads| Grading::new(self, roads, relief, cancel))
             .transpose()?;
+        crate::budget::memory(width as u128 * height as u128 * 8)?;
         let mut heights = vec![0; width * height];
         let work = Mutex::new(heights.chunks_mut(BLOCK * width).enumerate());
         let counts = std::thread::scope(|scope| {
-            let jobs: Vec<_> = (0..threads.max(1))
+            let jobs: Vec<_> = (0..threads.clamp(1, 64).min(height.div_ceil(BLOCK)))
                 .map(|_| {
                     scope.spawn(|| {
                         let mut steep = BTreeMap::new();
@@ -517,7 +518,7 @@ impl<'a> Grading<'a> {
         let mut total = 0_usize;
         for s in &roads.segments {
             let [columns, rows] = near(s);
-            total = total.saturating_add(columns.len() * rows.len());
+            total = total.saturating_add(columns.len().saturating_mul(rows.len()));
         }
         if total > MAX_BIN_ENTRIES {
             return Err(

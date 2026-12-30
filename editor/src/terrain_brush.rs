@@ -30,9 +30,12 @@ pub struct Brush {
 
 impl Brush {
     pub fn validate(self, terrain: &Terrain) -> Result<(), String> {
+        self.validate_desc(terrain.desc())
+    }
+    pub fn validate_desc(self, desc: &engine_terrain::TerrainDesc) -> Result<(), String> {
         if !self.radius.is_finite()
             || !(0.1..=128.0).contains(&self.radius)
-            || self.radius > terrain.desc().cell_size * 128.0
+            || self.radius > desc.cell_size * 128.0
             || !self.strength.is_finite()
             || !(0.0..=1.0).contains(&self.strength)
             || !self.hardness.is_finite()
@@ -49,10 +52,10 @@ impl Brush {
             Tool::Flatten(height) if !height.is_finite() => {
                 return Err("invalid flatten height".into());
             }
-            Tool::PaintLayer(id) if terrain.desc().layer(id).is_none() => {
+            Tool::PaintLayer(id) if desc.layer(id).is_none() => {
                 return Err("unknown terrain layer".into());
             }
-            Tool::PaintFoliage(id) if terrain.desc().foliage_type(id).is_none() => {
+            Tool::PaintFoliage(id) if desc.foliage_type(id).is_none() => {
                 return Err("unknown foliage type".into());
             }
             _ => {}
@@ -423,12 +426,20 @@ fn dab_impl<const LEGACY: bool>(
 }
 
 /// Validates a whole request before any CPU mutation. Callers share this path for MCP.
+#[cfg(test)]
 pub fn prepare_path(
     terrain: &Terrain,
     brush: Brush,
     points: &[[f64; 2]],
 ) -> Result<Vec<[f64; 2]>, String> {
-    brush.validate(terrain)?;
+    prepare_data_path(&terrain.clone().into(), brush, points)
+}
+pub fn prepare_data_path(
+    terrain: &crate::terrain_edit::TerrainData,
+    brush: Brush,
+    points: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, String> {
+    brush.validate_desc(terrain.desc())?;
     if !(1..=1024).contains(&points.len()) {
         return Err("brush path needs 1 to 1024 points".into());
     }
@@ -447,18 +458,15 @@ pub fn prepare_path(
             return Err("brush request exceeds 4096 dabs".into());
         }
     }
-    let side = terrain.desc().cell_size * 256.0;
     for point in &dabs {
-        for (&coord, _) in terrain.chunks() {
-            let (x, z) = (f64::from(coord.x) * side, f64::from(coord.z) * side);
-            if x <= point[0] + brush.radius
-                && z <= point[1] + brush.radius
-                && x + side >= point[0] - brush.radius
-                && z + side >= point[1] - brush.radius
-            {
+        terrain.query(
+            point.map(|x| x - brush.radius),
+            point.map(|x| x + brush.radius),
+            65,
+            |coord| {
                 chunks.insert(coord);
-            }
-        }
+            },
+        );
         if chunks.len() > 64 {
             return Err("brush request exceeds 64 chunks".into());
         }
@@ -474,6 +482,27 @@ pub struct Stroke {
     pub changes: Changes,
 }
 impl Stroke {
+    /// The caller owns a transaction and the immutable before-version.
+    /// Retain only the changed rectangles and the same per-stroke budget.
+    pub fn update_window(
+        &mut self,
+        terrain: &mut Terrain,
+        brush: Brush,
+        point: [f64; 2],
+        core: &[ChunkCoord],
+    ) -> Result<Changes, String> {
+        let mut touched = self.changes.coords();
+        touched.extend(core);
+        if touched.len() > 64 {
+            return Err("stroke exceeds 64 chunks".into());
+        }
+        let mut delta = dab(terrain, brush, point)?;
+        if !self.changes.warnings.is_empty() {
+            delta.warnings.clear();
+        }
+        self.changes.merge(&delta);
+        Ok(delta)
+    }
     pub fn update(
         &mut self,
         terrain: &mut Terrain,
@@ -522,6 +551,11 @@ impl Stroke {
         }
         self.changes.merge(&changes);
         Ok(changes)
+    }
+    pub(crate) fn restore(&self, terrain: &mut Terrain) -> Result<(), String> {
+        terrain
+            .replace_chunks(self.before.values().cloned().collect())
+            .map_err(|e| e.to_string())
     }
     pub fn snapshots(&self, terrain: &Terrain) -> Result<(ChunkSnapshots, ChunkSnapshots), String> {
         let encode = |chunk: &TerrainChunk| {

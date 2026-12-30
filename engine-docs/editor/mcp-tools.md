@@ -23,7 +23,7 @@ Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly o
 
 `set` requires `settings`, a partial JSON object using the complete [generator settings reference](terrain-generation.md#settings-file). Nested objects merge recursively, arrays replace entirely (empty arrays clear rules), and `grid: null` restores the current chunks' bounding rectangle. Changing `base.kind` replaces the base object rather than retaining fields from the previous kind; noise uses defaults, heightmap requires path, min_height and max_height, and geo requires the `geo` section with an imported area. `geo: null` removes the area, which fails while the base or a rule uses it, and `geo.height_scale: null` makes heights follow `geo.scale`. Setting `base.kind` to geo does not change erosion, unlike the window and `terrain_geo_import`; set weaker erosion yourself. A `set` during a real-world import of the same terrain is accepted, but then the import leaves the settings alone. Unknown fields, invalid ranges and IDs absent from the terrain manifest reject the entire update. A successful edit creates one Undo step and returns `{"settings": object}` with the accepted settings. It does not save files.
 
-`apply` starts Generate All; `apply_layers` and `apply_foliage` require at least one corresponding rule. Apply uses current settings; supply a separate set call first (settings on an apply call is unused). No confirmation is shown. Success returns `job_id` (monotonically increasing integer), `overwritten`, `created`, `removed` (integer chunk counts) and `estimated_bytes` (integer, 80 KiB per output chunk). Acceptance is asynchronous; poll status before saving. Partial applies preserve existing heights and footprint.
+`apply` starts Generate All; `apply_layers` and `apply_foliage` require at least one corresponding rule. Apply uses current settings; supply a separate set call first (settings on an apply call is unused). No confirmation is shown. Success returns `job_id` (monotonically increasing integer), `overwritten`, `created`, `removed` (integer chunk counts) and `estimated_bytes` (integer, 80 KiB per output chunk). The additional `working_bytes` and `staging_bytes` estimates cover base computation and disk staging. The worker also checks input files, retained previews and available space. Acceptance is asynchronous; poll status before saving. Partial applies preserve existing heights and footprint.
 
 Errors set `result.isError`: missing permissions, project or scene, invalid target/path/object or action, Play, active apply/modal, invalid settings file, invalid update, missing rules, unsupported grid or a running import. Failures to read or decode the heightmap or the `.rvegeo` area appear in status. Later worker and GPU errors appear in status. Invalid settings files must be repaired externally before set/apply.
 
@@ -178,7 +178,7 @@ Apply one undoable terrain stroke. Requires `edit_scene`, an open editable scene
 
 Supplied numeric options are validated even when unused by the tool. No additional arguments are advertised. Returns `{"changed_chunks": integer, "warnings": [string, ...]}`: the number of distinct changed chunks and any skipped-chunk warning. A no-op returns zero and adds no Undo entry. A changed request adds one entry.
 
-The whole path is checked before painting: at most 4,096 dabs and 64 intersected chunks. A segment cannot exceed 4,096 dab intervals. A dab grid is limited to 4,096 samples per axis and 1,048,576 samples total. Points outside the footprint produce no edits when their brush footprint does not overlap terrain. The Scene panel and MCP reject height and layer brushes above 1,008 terrain chunks. Foliage brushes remain available.
+The whole path is checked before painting: at most 4,096 dabs and 64 intersected chunks. A segment cannot exceed 4,096 dab intervals. A dab grid is limited to 4,096 samples per axis and 1,048,576 samples total. Points outside the footprint produce no edits when their brush footprint does not overlap terrain. The limits apply to the request regardless of the size of the terrain. If a listed source or necessary neighbor cannot be read, the entire request rolls back.
 
 Failures set `result.isError`: Play active, no scene, missing permission, object without loaded terrain, unknown tool/layer/type, missing required argument, wrong JSON type, nonfinite or out-of-range numbers, invalid path or work budget. Budget/path preflight rejection leaves this request unapplied. If a dab fails after painting starts, the entire request is rolled back without an Undo entry. Height-span or layer-palette overflow instead skips affected chunks and shared vertices and returns a warning. `target_height` is local even though path points are world coordinates.
 
@@ -456,6 +456,8 @@ Returns `entries,next_since`. **Possible failure** — Invalid level or negative
 With only view, capture the panel if visible or render offscreen if hidden. The PNG is base64 image content accompanied by view, source, camera, width, height and, for offscreen renders, warmup_frames. A camera ID or either dimension requests an offscreen render. Omitted dimensions use the last valid view size or 1280 × 720. The renderer may impose a smaller maximum. Offscreen warmup defaults to 8 frames. A missing camera, unavailable renderer, concurrent capture or scene switch can fail the request.
 
 ### capture_view
+
+An offscreen camera adds a terrain view alongside Scene and Game. Each streamed terrain can use at most 16 placement/view pairs and must fit its page budget. For example, six placements fit two views but cannot add a third. In that case only the capture fails.
 
 `capture_view(view: "scene"/"game", camera_id?: string, width?: integer 1..4096, height?: integer 1..4096, warmup_frames?: integer 1..64)`
 
@@ -887,6 +889,8 @@ Returns `changed`. **Possible failure** — Scene unavailable.
 Save untitled scenes with an explicit .rvescene path. Discard defaults to false. Save first to avoid losing work. Use a project directory for open_project and Assets-relative destinations for asset operations. Import defaults to the Assets root and rejects directories or unsupported files. Invalid paths, destination conflicts, missing settings assets, invalid prefab targets and filesystem errors can fail writes. File changes can outlive scene undo. Text writes overwrite existing contents. Rename refuses an existing destination. Import adds a numeric suffix to resolve collisions. Prefab creation writes prefabs/{id}.rveprefab and rejects path separators or an existing file. Settings writes replace the settings of an existing .camerasettings, .postprocess or .rvephysmat file.
 
 ### save_scene
+
+With pending terrain work the response waits for the terrain transaction and the document write. Cancellation, disconnect or the 120-second deadline can stop preparation. Once commit starts the editor finishes the transaction or rolls it back even if the client leaves. After a timeout check the scene and editor log before retrying.
 
 `save_scene(path?: string)`
 

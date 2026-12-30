@@ -24,6 +24,7 @@ mod model;
 mod particle_commands;
 pub mod ribbon;
 mod terrain;
+pub mod terrain_stream;
 
 pub use model::{
     create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
@@ -32,10 +33,10 @@ pub use model::{
 pub use particle_commands::{ParticleCommandQueue, PlacedParticleCommand};
 pub use terrain::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMap, TerrainLayerMaps,
-    prepare_full_terrain_page, prepare_terrain_page, terrain_chunk_data, terrain_chunk_data_from,
-    terrain_far_chunk_data, terrain_hierarchy, terrain_hierarchy_config, terrain_layer_maps,
-    terrain_material_means, terrain_normal, terrain_publish_group, terrain_publish_regions,
-    terrain_render_desc,
+    prepare_full_terrain_page, prepare_snapshot_terrain_page, prepare_terrain_page,
+    terrain_chunk_data, terrain_chunk_data_from, terrain_far_chunk_data, terrain_hierarchy,
+    terrain_hierarchy_config, terrain_layer_maps, terrain_material_means, terrain_normal,
+    terrain_publish_group, terrain_publish_regions, terrain_render_desc,
 };
 
 /// Версия крейта, заданная в `Cargo.toml`.

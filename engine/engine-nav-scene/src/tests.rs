@@ -635,3 +635,64 @@ fn quarter_metre_ground_in_a_ten_metre_nav_grid_stops_before_collecting_one_tile
     );
     assert!(output.into_inner().len() < 1024);
 }
+
+#[test]
+fn flat_index_rejection_requires_a_single_dense_unbroken_plane() {
+    struct Flat {
+        desc: TerrainDesc,
+        hill: bool,
+    }
+    impl TerrainSource for Flat {
+        fn description(&self, _: &str) -> Option<&TerrainDesc> {
+            Some(&self.desc)
+        }
+        fn read(&self, _: &str, c: ChunkCoord) -> Result<TerrainChunk, TerrainReadError> {
+            let mut t = TerrainChunk::new(c, 0).unwrap();
+            if self.hill && c == self.desc.chunks[0] {
+                t.set_height_q(5, 5, 1).unwrap();
+            }
+            Ok(t)
+        }
+    }
+    let mut source = Flat {
+        desc: TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "/grass.png")]),
+        hill: false,
+    };
+    source.desc.cell_size = 4.;
+    source.desc.chunks = (-8..8)
+        .flat_map(|x| (-8..8).map(move |z| ChunkCoord::new(x, z)))
+        .collect();
+    let ground =
+        "[[objects]]\nid='ground'\nstatic=true\n[objects.terrain]\nterrain='/ground.rveterrain'\n";
+    let scene = world("cell_size=0.2", ground);
+    let collect = |source: &Flat, scene: &World| {
+        crate::geometry::SceneGeometry::collect(
+            NavInputs {
+                world: scene,
+                models: &[],
+                terrain: &|_| None,
+            },
+            Some(source),
+            scene.navigation().unwrap(),
+            engine_nav::NavConfig::default(),
+            &|| false,
+        )
+        .map(|_| ())
+    };
+    assert_eq!(
+        collect(&source, &scene),
+        Err(NavSceneError::Bake(BakeError::IndexTooLarge))
+    );
+    assert!(
+        collect(
+            &source,
+            &world("cell_size=0.2", &format!("{ground}{FLOOR}"))
+        )
+        .is_ok()
+    );
+    source.hill = true;
+    assert!(collect(&source, &scene).is_ok());
+    source.hill = false;
+    source.desc.chunks.pop();
+    assert!(collect(&source, &scene).is_ok());
+}

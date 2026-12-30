@@ -183,3 +183,37 @@ fn layer_cost_and_grid_limits_are_checked_before_large_allocations() {
     );
     assert!(output.into_inner().is_empty());
 }
+
+#[test]
+fn flat_tile_index_preflight_is_a_lower_bound_for_the_real_stitcher() {
+    let config = NavConfig::default();
+    let mut stitcher = Stitcher::new(config);
+    let adjacent = stitcher.begin(0, 0, false);
+    stitcher
+        .add(0, 0, Default::default(), flat_tile(), &adjacent)
+        .unwrap();
+    assert_eq!(
+        stitcher.index.memory(),
+        flat_tile_index_bytes() + size_of::<u32>()
+    );
+    let side = 64. * 256.;
+    assert_eq!(
+        check_flat_tile_index(config, [side; 2]),
+        Err(BakeError::IndexTooLarge)
+    );
+    assert!(
+        check_flat_tile_index(
+            NavConfig {
+                cell_size: 1.,
+                ..config
+            },
+            [side; 2]
+        )
+        .is_ok()
+    );
+    assert!(check_flat_tile_index(config, [side, 256.]).is_ok());
+    assert_eq!(
+        check_flat_tile_index(config, [f64::MAX; 2]),
+        Err(BakeError::IndexTooLarge)
+    );
+}

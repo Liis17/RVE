@@ -71,13 +71,23 @@ pub fn hierarchy(ui: &mut egui::Ui, state: &mut EditorState) {
                 .as_ref()
                 .and_then(|s| s.terrains().by_path(path))
             {
-                for &coord in &entry.terrain().desc().chunks {
-                    ui.selectable_value(
-                        selection,
-                        Selection::Chunk(coord),
-                        format!("Chunk ({}, {})", coord.x, coord.z),
+                let chunks = &entry.desc().chunks;
+                egui::ScrollArea::vertical()
+                    .max_height(ui.available_height())
+                    .show_rows(
+                        ui,
+                        ui.spacing().interact_size.y,
+                        chunks.len(),
+                        |ui, range| {
+                            for &coord in &chunks[range] {
+                                ui.selectable_value(
+                                    selection,
+                                    Selection::Chunk(coord),
+                                    format!("Chunk ({}, {})", coord.x, coord.z),
+                                );
+                            }
+                        },
                     );
-                }
             }
         });
     });
@@ -120,16 +130,24 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut EditorState) {
                     .as_ref()
                     .and_then(|s| s.terrains().by_path(&path))
                 {
-                    let terrain = entry.terrain();
-                    let desc = terrain.desc();
-                    if let Selection::Chunk(coord) = selected
-                        && let Some(chunk) = terrain.chunk(coord)
-                    {
+                    let desc = entry.desc();
+                    if let Selection::Chunk(coord) = selected {
+                        let palette = match entry.sample(coord, |chunk| chunk.palette().to_vec()) {
+                            Ok(Some(p)) => p,
+                            Ok(None) => {
+                                ui.spinner();
+                                return;
+                            }
+                            Err(e) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e);
+                                return;
+                            }
+                        };
                         ui.heading(format!("Chunk ({}, {})", coord.x, coord.z));
                         ui.label(format!("Size: {} m", desc.cell_size * CHUNK_CELLS as f64));
                         ui.label("Layers");
                         for layer in &desc.layers {
-                            if chunk.palette().contains(&layer.id) {
+                            if palette.contains(&layer.id) {
                                 ui.label(&layer.name);
                             }
                         }
@@ -184,8 +202,18 @@ pub(crate) fn fit(state: &mut EditorState) {
             }
         }
         if let Some(entry) = parts.scene.terrain_for_object(&object.id) {
-            let terrain = entry.terrain();
-            let size = (terrain.desc().cell_size * CHUNK_CELLS as f64) as f32;
+            let size = (entry.desc().cell_size * CHUNK_CELLS as f64) as f32;
+            let Some(terrain) = entry.small() else {
+                if let Some((lo, hi)) = entry.data().bounds() {
+                    include(Vec3::new(lo.x as f32 * size, 0., lo.z as f32 * size));
+                    include(Vec3::new(
+                        (hi.x as f32 + 1.) * size,
+                        0.,
+                        (hi.z as f32 + 1.) * size,
+                    ));
+                }
+                continue;
+            };
             for (coord, chunk) in terrain.chunks() {
                 let base = Vec3::new(
                     coord.x as f32 * size,

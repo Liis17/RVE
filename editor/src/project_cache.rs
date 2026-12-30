@@ -133,7 +133,7 @@ impl VolumeReport {
 }
 
 #[cfg(windows)]
-fn volume_space(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn volume_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let name = path
@@ -144,12 +144,12 @@ fn volume_space(path: &Path) -> Option<(u64, u64)> {
     let (mut total, mut free) = (0, 0);
     // SAFETY: name is NUL-terminated and outputs are valid for one u64 each.
     let ok =
-        unsafe { GetDiskFreeSpaceExW(name.as_ptr(), std::ptr::null_mut(), &mut total, &mut free) };
+        unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
     (ok != 0 && total > 0).then_some((total, free))
 }
 
 #[cfg(unix)]
-fn volume_space(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn volume_space(path: &Path) -> Option<(u64, u64)> {
     use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = MaybeUninit::<libc::statvfs>::uninit();
@@ -159,7 +159,7 @@ fn volume_space(path: &Path) -> Option<(u64, u64)> {
     let bytes =
         |blocks| u64::try_from(u128::from(blocks) * u128::from(stat.f_frsize)).unwrap_or(u64::MAX);
     let total = bytes(stat.f_blocks);
-    (total > 0).then_some((total, bytes(stat.f_bfree)))
+    (total > 0).then_some((total, bytes(stat.f_bavail)))
 }
 
 fn measure(root: &Path) -> (Vec<u64>, Option<VolumeReport>) {

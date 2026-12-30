@@ -1,6 +1,9 @@
 use crate::areas::{Areas, Window};
 use crate::{Error, GeneratorSettings, GeoArea, check_area};
 use engine_terrain::{ChunkCoord, FoliageCell, Terrain, TerrainChunk, TerrainDesc};
+use engine_terrain::{TerrainCoverage, TerrainSeams};
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) fn tangent(d: f64) -> f64 {
@@ -344,18 +347,89 @@ fn apply(
     cancel: &AtomicBool,
     layers: bool,
 ) -> Result<Terrain, Error> {
+    crate::budget::memory(terrain.desc().chunks.len() as u128 * 800_000)?;
+    let mut chunks = Vec::new();
+    let coverage = TerrainCoverage::new(terrain.desc()).map_err(|e| e.to_string())?;
+    let target = if layers {
+        RuleTarget::Layers
+    } else {
+        RuleTarget::Foliage
+    };
+    apply_streamed(
+        &coverage,
+        settings,
+        area,
+        target,
+        threads,
+        &mut progress,
+        cancel,
+        |c| terrain.chunk(c).ok_or_else(|| format!("missing chunk {c}")),
+        |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        },
+    )?;
+    Terrain::from_parts(terrain.desc().clone(), chunks).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleTarget {
+    Layers,
+    Foliage,
+}
+
+fn neighborhood(c: ChunkCoord) -> impl Iterator<Item = ChunkCoord> {
+    (-1..=1).flat_map(move |dx| {
+        (-1..=1)
+            .filter_map(move |dz| Some(ChunkCoord::new(c.x.checked_add(dx)?, c.z.checked_add(dz)?)))
+    })
+}
+
+pub(crate) fn validate_output(
+    desc: &TerrainDesc,
+    chunk: &TerrainChunk,
+    seams: &mut BTreeMap<ChunkCoord, TerrainSeams>,
+) -> Result<(), Error> {
+    desc.validate_chunk(chunk).map_err(|e| e.to_string())?;
+    let current = TerrainSeams::new(chunk);
+    for c in neighborhood(chunk.coord()) {
+        if let Some(previous) = seams.get(&c) {
+            current.validate(previous).map_err(|e| e.to_string())?;
+        }
+    }
+    seams.insert(chunk.coord(), current);
+    Ok(())
+}
+
+/// Repaint actual coverage without materialising a rectangular elevation field.
+/// The caller commits its provisional writes only after all chunks succeed.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_streamed<T: Borrow<TerrainChunk> + Sync>(
+    coverage: &TerrainCoverage<'_>,
+    settings: &GeneratorSettings,
+    area: Option<&GeoArea>,
+    target: RuleTarget,
+    threads: usize,
+    mut progress: impl FnMut(crate::Progress),
+    cancel: &AtomicBool,
+    mut read: impl FnMut(ChunkCoord) -> Result<T, Error>,
+    mut write: impl FnMut(TerrainChunk) -> Result<(), Error>,
+) -> Result<(), Error> {
     settings.validate()?;
-    settings.validate_rules(terrain.desc())?;
-    let coords: Vec<_> = terrain.chunks().map(|(c, _)| *c).collect();
+    let desc = coverage.description();
+    settings.validate_rules(desc)?;
+    let layers = target == RuleTarget::Layers;
+    let coords = &desc.chunks;
+    crate::budget::memory(coords.len() as u128 * 1024)?;
     let mut lo = [i64::MAX; 2];
     let mut hi = [i64::MIN; 2];
-    for c in &coords {
+    for c in coords {
         for (a, v) in [c.x, c.z].into_iter().enumerate() {
             lo[a] = lo[a].min(i64::from(v) * 256);
             hi[a] = hi[a].max(i64::from(v) * 256 + 256);
         }
     }
-    let cell_size = terrain.desc().cell_size;
+    let cell_size = desc.cell_size;
     if !coords.is_empty() {
         check_area(settings, area, cell_size, lo, hi)?;
     }
@@ -365,24 +439,42 @@ fn apply(
         stage,
         fraction: 0.0,
     });
-    let prepared = &Prepared::new(settings, area, cell_size, &coords);
-    let entries: Vec<_> = terrain.chunks().collect();
-    let mut chunks = Vec::new();
-    for batch in entries.chunks(threads.max(1)) {
+    let mut seams = BTreeMap::new();
+    let mut completed = 0;
+    // Bound halo residency even on a host with many logical processors.
+    for batch in coords.chunks(threads.clamp(1, 8)) {
         check(cancel)?;
+        let prepared = &Prepared::new(settings, area, cell_size, batch);
+        let mut sources = BTreeMap::new();
+        for &coord in batch {
+            for c in neighborhood(coord).filter(|&c| coverage.contains(c)) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = sources.entry(c) {
+                    check(cancel)?;
+                    let chunk = read(c)?;
+                    let full: &TerrainChunk = chunk.borrow();
+                    if full.coord() != c {
+                        return Err(format!("unexpected chunk for {c}"));
+                    }
+                    desc.validate_chunk(full).map_err(|e| format!("{c}: {e}"))?;
+                    entry.insert(chunk);
+                }
+            }
+        }
+        let neighbors: BTreeMap<_, &TerrainChunk> = sources
+            .iter()
+            .map(|(&c, chunk)| (c, chunk.borrow()))
+            .collect();
+        desc.validate_seams(&neighbors).map_err(|e| e.to_string())?;
+        let sources = &neighbors;
         let built = std::thread::scope(|scope| {
             let jobs: Vec<_> = batch
                 .iter()
-                .map(|&(coord, old)| {
+                .map(|coord| {
                     scope.spawn(move || {
-                        // Only a one-vertex halo can leave this chunk. Any closest boundary
-                        // is in the surrounding 3x3 chunks (the current edge is at most 1 away).
-                        let neighbors: Vec<_> = terrain
-                            .chunks()
-                            .filter(|(c, _)| {
-                                (i64::from(c.x) - i64::from(coord.x)).abs() <= 1
-                                    && (i64::from(c.z) - i64::from(coord.z)).abs() <= 1
-                            })
+                        let old = sources[coord];
+                        // Ordered (x,z) tie breaking matches the canonical sparse boundary.
+                        let neighbors: Vec<_> = neighborhood(*coord)
+                            .filter_map(|c| Some((c, *sources.get(&c)?)))
                             .collect();
                         let ox = i64::from(coord.x) * 256;
                         let oz = i64::from(coord.z) * 256;
@@ -392,44 +484,33 @@ fn apply(
                             for x in -1..=257i64 {
                                 let gx = ox + x;
                                 let gz = oz + z;
-                                halo[((z + 1) * 259 + x + 1) as usize] =
-                                    if (0..=256).contains(&x) && (0..=256).contains(&z) {
-                                        old.height_q(x as usize, z as usize).unwrap()
-                                    } else {
-                                        terrain.height_q_at(gx, gz).unwrap_or_else(|| {
-                                            let mut best = None;
-                                            for (c, chunk) in &neighbors {
-                                                let lx = (gx - i64::from(c.x) * 256).clamp(0, 256);
-                                                let lz = (gz - i64::from(c.z) * 256).clamp(0, 256);
-                                                let dx = gx - (i64::from(c.x) * 256 + lx);
-                                                let dz = gz - (i64::from(c.z) * 256 + lz);
-                                                let d = dx * dx + dz * dz;
-                                                if best.is_none_or(|(distance, _)| d < distance) {
-                                                    best = Some((
-                                                        d,
-                                                        chunk
-                                                            .height_q(lx as usize, lz as usize)
-                                                            .unwrap(),
-                                                    ));
-                                                }
-                                            }
-                                            best.unwrap().1
-                                        })
-                                    };
+                                halo[((z + 1) * 259 + x + 1) as usize] = if (0..=256).contains(&x)
+                                    && (0..=256).contains(&z)
+                                {
+                                    old.height_q(x as usize, z as usize).unwrap()
+                                } else {
+                                    let mut best = None;
+                                    for (c, chunk) in &neighbors {
+                                        let lx = (gx - i64::from(c.x) * 256).clamp(0, 256);
+                                        let lz = (gz - i64::from(c.z) * 256).clamp(0, 256);
+                                        let dx = gx - (i64::from(c.x) * 256 + lx);
+                                        let dz = gz - (i64::from(c.z) * 256 + lz);
+                                        let d = dx * dx + dz * dz;
+                                        if best.is_none_or(|(distance, _)| d < distance) {
+                                            best = Some((
+                                                d,
+                                                chunk.height_q(lx as usize, lz as usize).unwrap(),
+                                            ));
+                                        }
+                                    }
+                                    best.unwrap().1
+                                };
                             }
                         }
                         let sample =
                             |x: i64, z: i64| halo[((z - oz + 1) * 259 + x - ox + 1) as usize];
                         let fresh = chunk_selected(
-                            *coord,
-                            terrain.desc(),
-                            settings,
-                            &sample,
-                            1,
-                            !layers,
-                            [0; 2],
-                            cancel,
-                            layers,
+                            *coord, desc, settings, &sample, 1, !layers, [0; 2], cancel, layers,
                             prepared,
                         )?;
                         let heights = (0..257)
@@ -470,14 +551,18 @@ fn apply(
                 .map(|job| job.join().map_err(|_| "rule worker panicked".to_string())?)
                 .collect::<Result<Vec<_>, Error>>()
         })?;
-        chunks.extend(built);
+        for chunk in built {
+            check(cancel)?;
+            validate_output(desc, &chunk, &mut seams)?;
+            write(chunk)?;
+            completed += 1;
+        }
         progress(crate::Progress {
             stage,
-            fraction: chunks.len() as f32 / entries.len() as f32,
+            fraction: completed as f32 / coords.len() as f32,
         });
     }
-    check(cancel)?;
-    Terrain::from_parts(terrain.desc().clone(), chunks).map_err(|e| e.to_string())
+    check(cancel)
 }
 
 #[cfg(test)]
@@ -497,6 +582,48 @@ mod tests {
         ];
         d
     }
+    #[test]
+    fn streamed_rules_read_only_occupied_neighbors_and_abort_on_a_failed_sink() {
+        let mut d = desc();
+        d.chunks = vec![
+            ChunkCoord::new(-32767, 0),
+            ChunkCoord::new(32767, 0),
+            ChunkCoord::new(-32766, 1),
+        ];
+        let coverage = TerrainCoverage::new(&d).unwrap();
+        let mut seen = Vec::new();
+        let mut emitted = Vec::new();
+        let settings = GeneratorSettings::default();
+        for target in [RuleTarget::Layers, RuleTarget::Foliage] {
+            let error = apply_streamed(
+                &coverage,
+                &settings,
+                None,
+                target,
+                1,
+                |_| {},
+                &AtomicBool::new(false),
+                |c| {
+                    seen.push(c);
+                    TerrainChunk::new(c, d.layers[0].id).map_err(|e| e.to_string())
+                },
+                |chunk| {
+                    emitted.push(chunk.coord());
+                    if emitted.len() == 2 {
+                        return Err("disk full".into());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error, "disk full");
+            assert_eq!(emitted, d.chunks[..2]);
+            assert_eq!(seen, vec![d.chunks[0], d.chunks[2], d.chunks[1]]);
+            seen.clear();
+            emitted.clear();
+        }
+    }
+
     #[test]
     fn ordered_layers_masks_and_normalization() {
         let d = desc();

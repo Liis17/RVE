@@ -2,6 +2,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub type Error = String;
 
 mod areas;
+mod budget;
+pub use budget::GenerationEstimate;
 mod geo;
 #[cfg(test)]
 mod geo_tests;
@@ -25,4 +27,4 @@ pub use erosion::{
 
 mod rules;
 pub use erosion::Progress;
-pub use rules::{apply_foliage, apply_layers};
+pub use rules::{RuleTarget, apply_foliage, apply_layers, apply_streamed};

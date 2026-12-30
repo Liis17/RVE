@@ -139,7 +139,7 @@ fn full_page_input_budget_counts_reserved_storage_before_publication() {
         palette,
         weights: &[[255, 0, 0, 0, 0, 0, 0, 0]; N],
     };
-    let page = PreparedTerrainPage::new(
+    let mut page = PreparedTerrainPage::new(
         &format,
         TerrainPageData {
             revision: &Arc::new(()),
@@ -155,6 +155,23 @@ fn full_page_input_budget_counts_reserved_storage_before_publication() {
     )
     .unwrap();
 
+    let original = Signature::of(&page);
+    page.full.as_mut().unwrap().chunk.heights_q[0] = 42;
+    assert_ne!(Signature::of(&page).full, original.full, "diagonal halo");
+    page.full.as_mut().unwrap().chunk.heights_q[0] = 0;
+    let foliage = page.full.as_ref().unwrap().staging.len() - 1;
+    page.full.as_mut().unwrap().staging[foliage] ^= 1;
+    assert_ne!(Signature::of(&page).full, original.full, "packed foliage");
+    page.full.as_mut().unwrap().staging[foliage] ^= 1;
+    for offset in [NORMAL, COLOR, SECOND] {
+        page.bytes[offset] ^= 1;
+        assert_ne!(Signature::of(&page).page, original.page);
+        page.bytes[offset] ^= 1;
+    }
+    page.page.rows[0] ^= 1;
+    assert_ne!(Signature::of(&page).page, original.page);
+    page.page.rows[0] ^= 1;
+    assert_eq!(Signature::of(&page), original);
     let mut budget = TerrainHierarchyBudget {
         slots: 9,
         reserve: 1,
@@ -741,6 +758,8 @@ fn terrain_common_flush_completes_pending_once_between_transfer_and_retry() {
     }
     let mut queue = Queue {
         pending: Some(Publication {
+            replacement: None,
+            signatures: Signatures::new(),
             serial: 17,
             prior_retired: [0; 2],
             previous_upload: 0,
@@ -814,4 +833,306 @@ fn upload_preflight_distinguishes_legacy_bases_and_bordered_spans() {
     assert!(!valid([0; 2], 1., [i32::MAX; 2], Some(i32::MAX)));
     assert!(!valid([0; 2], f32::MAX, [0, 2], None));
     assert!(!valid([0; 2], f32::MAX, [0, 0], Some(0)));
+}
+
+#[test]
+fn terrain_snapshot_reuses_only_matching_slots_and_waits_for_a_retired_generation() {
+    let a = key(0, 0);
+    let b = key(1, 0);
+    let digest = |v| Signature {
+        page: blake3::hash(&[v]),
+        full: Some(blake3::hash(&[v, 1])),
+    };
+    let old = Signatures::from([(a, digest(1)), (b, digest(2))]);
+    let next = Signatures::from([(a, digest(3)), (b, digest(2))]);
+    let budget = TerrainHierarchyBudget {
+        slots: 5,
+        reserve: 1,
+        ..Default::default()
+    };
+    let mut slots = TerrainSlotPool::new(5);
+    let mut full = TerrainSlotPool::new(5);
+    slots.set_group(&[a, b], 0, 1, || Ok(())).unwrap();
+    full.set_group(&[a.coord, b.coord], 0, 1, || Ok(()))
+        .unwrap();
+    let old_slot = slots.active_slot(a);
+    let stable = full.active_slot(b.coord);
+    assert!(stage_replacements(&mut slots, &mut full, &old, &next, 2, budget, 5).unwrap());
+    assert_eq!(
+        stage_slots(&mut slots, &BTreeSet::from([a, b]), 2, 3).unwrap(),
+        [a]
+    );
+    assert_eq!(
+        stage_slots(&mut full, &BTreeSet::from([a.coord, b.coord]), 2, 3).unwrap(),
+        [a.coord]
+    );
+    assert_ne!(old_slot, slots.active_slot(a));
+    assert_eq!(stable, full.active_slot(b.coord));
+    assert_eq!(slots.retired_count(), 1);
+    let mut delayed = slots.clone();
+    delayed.set_group(&[a, b], 5, 5, || Ok(())).unwrap();
+    let mut blocked = delayed.clone();
+    assert!(
+        !stage_replacements(&mut blocked, &mut full.clone(), &next, &old, 6, budget, 5).unwrap()
+    );
+    delayed.reclaim(5, 5);
+    assert!(
+        stage_replacements(&mut delayed, &mut full.clone(), &next, &old, 6, budget, 5).unwrap()
+    );
+    let extra = key(2, 0);
+    let mut too_many = next.clone();
+    too_many.insert(extra, digest(0));
+    assert!(stage_replacements(&mut slots, &mut full, &old, &too_many, 7, budget, 5).is_err());
+}
+
+#[test]
+fn terrain_common_flush_after_undo_keeps_previous_window_and_quarantines_only_fresh_writes() {
+    struct Queue {
+        invalidate_after_submit: Option<TerrainUploadGuard>,
+        signaled: bool,
+        transfers: usize,
+        pending: Option<Publication>,
+        slots: TerrainSlotPool<Key>,
+        full: TerrainSlotPool,
+        attempts: u32,
+        installed: bool,
+    }
+    impl UploadQueue for Queue {
+        fn submit_upload(&mut self) -> Result<Option<(TerrainId, u64)>, RenderError> {
+            submit_transfer_once(&mut self.signaled, || {
+                self.transfers += 1;
+                Ok(())
+            })?;
+            self.attempts += 1;
+            if self.attempts == 1 {
+                return Err(RenderError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+            }
+            if let Some(guard) = self.invalidate_after_submit.take() {
+                // Graphics submit succeeded. Undo wins just before the common
+                // upload hook takes ownership of the matching serial.
+                assert!(guard.current());
+                guard.invalidate();
+            }
+            Ok(Some((TerrainId(0), 8)))
+        }
+        fn finish_page_upload(&mut self, _: TerrainId, serial: u64) {
+            let mut publication = Publication::confirm(&mut self.pending, serial).unwrap();
+            self.installed = publication.install_slots(&mut self.slots, &mut self.full);
+        }
+    }
+    for late_undo in [false, true] {
+        let a = key(0, 0);
+        let mut slots = TerrainSlotPool::new(3);
+        let mut full = TerrainSlotPool::new(3);
+        slots.set_group(&[a], 0, 1, || Ok(())).unwrap();
+        full.set_group(&[a.coord], 0, 1, || Ok(())).unwrap();
+        let mut staged = slots.clone();
+        let mut staged_full = full.clone();
+        staged.set_group(&[a], 6, 8, || Ok(())).unwrap();
+        staged_full.set_group(&[a.coord], 6, 8, || Ok(())).unwrap();
+        let guard = TerrainUploadGuard::default();
+        let publication = Publication {
+            replacement: Some(Replacement {
+                guard: guard.clone(),
+                revision: Arc::new(()),
+            }),
+            serial: 8,
+            previous_upload: 1,
+            prior_retired: [0; 2],
+            pages: Pages::new(),
+            signatures: Signatures::new(),
+            slots: staged,
+            full_slots: staged_full,
+            new_full: vec![],
+            refused: 0,
+            dropped_roots: 0,
+        };
+        let mut queue = Queue {
+            pending: Some(publication),
+            slots,
+            full,
+            invalidate_after_submit: late_undo.then(|| guard.clone()),
+            signaled: false,
+            transfers: 0,
+            attempts: 0,
+            installed: false,
+        };
+        assert!(queue.flush_uploads().is_err());
+        if !late_undo {
+            guard.invalidate();
+        }
+        queue.flush_uploads().unwrap();
+        assert_eq!((queue.transfers, queue.attempts), (1, 2));
+        assert!(queue.pending.is_none() && !guard.current());
+        assert!(!queue.installed);
+        assert_eq!(queue.slots.active_slot(a), Some(0));
+        assert_eq!(queue.full.active_slot(a.coord), Some(0));
+        for upload in [7, 8] {
+            let expected = if upload == 7 { 1 } else { 2 };
+            assert_eq!(queue.slots.free_after_reclaim(100, upload), expected);
+            assert_eq!(queue.full.free_after_reclaim(100, upload), expected);
+        }
+    }
+}
+
+#[test]
+fn terrain_capture_charges_all_placements_in_addition_to_scene_and_game() {
+    let budget = TerrainHierarchyBudget::for_scene(1, 16);
+    budget.check_views(6, 2).unwrap();
+    assert!(budget.check_views(6, 3).is_err());
+    budget.check_views(6, 2).unwrap();
+    budget.check_views(5, 3).unwrap();
+    assert!(budget.check_views(usize::MAX, 2).is_err());
+    assert!(
+        TerrainHierarchyBudget::for_scene(1, 18)
+            .check_views(6, 3)
+            .is_err()
+    );
+}
+
+#[test]
+fn terrain_capture_charges_only_additional_pairs_and_preserves_the_two_view_budget_on_failure() {
+    let mut budget = TerrainHierarchyBudget::for_scene(1, 8);
+    let scatter = scatter_bytes(terrain_foliage::cull::TYPE_COUNT, false, usize::MAX).unwrap();
+    let bytes = budget.check_memory(98, usize::MAX, scatter, 4096).unwrap();
+    let extra = 4 * FRAMES_IN_FLIGHT * scatter;
+    budget.gpu_bytes = bytes + extra - 1;
+    assert!(budget.extra_view_bytes(12, 98, scatter, bytes).is_err());
+    assert_eq!(budget.extra_view_bytes(8, 98, scatter, bytes).unwrap(), 0);
+    assert!(budget.check_views(4, 2).is_ok());
+    assert!(budget.check_views(4, 3).is_err());
+    budget.gpu_bytes += 1;
+    assert_eq!(
+        budget.extra_view_bytes(12, 98, scatter, bytes).unwrap(),
+        extra
+    );
+    assert!(budget.extra_view_bytes(18, 98, 0, bytes).is_err());
+    budget.scratch_bytes = budget.fixed_scratch(98);
+    assert!(budget.extra_view_bytes(12, 98, 0, bytes).is_err());
+    assert!(budget.extra_view_bytes(9, 98, usize::MAX, bytes).is_err());
+}
+
+#[test]
+fn terrain_snapshot_four_full_corner_replacements_wait_only_for_retired_slots() {
+    let coords = [[-1, -1], [-1, 0], [0, -1], [0, 0]];
+    let demands: Vec<_> = coords
+        .iter()
+        .flat_map(|&c| {
+            (0..=4)
+                .rev()
+                .map(move |level| (Key::at(c, level), level == 0))
+        })
+        .collect();
+    let signatures = |value| {
+        Signatures::from_iter(demands.iter().map(|&(k, f)| {
+            (
+                k,
+                Signature {
+                    page: blake3::hash(&[value]),
+                    full: f.then(|| blake3::hash(&[value, 1])),
+                },
+            )
+        }))
+    };
+    let old = signatures(1);
+    let next = signatures(2);
+    let budget = TerrainHierarchyBudget {
+        slots: 42,
+        reserve: 2,
+        full_reserve: 2,
+        ..Default::default()
+    };
+    let mut slots = TerrainSlotPool::new(budget.slots);
+    let mut full = TerrainSlotPool::new(10);
+    let window = Window::ordered(&demands, budget, &slots, &full, demands.iter().copied()).unwrap();
+    assert_eq!((window.pages.len(), window.full.len()), (20, 4));
+    stage_slots(&mut slots, &window.pages, 0, 2).unwrap();
+    full.set_group(&coords, 0, 1, || Ok(())).unwrap();
+    full.set_group(&coords, 5, 2, || Ok(())).unwrap();
+    assert_eq!(full.free_count(), 2);
+    let active = coords.map(|c| full.active_slot(c).unwrap());
+    let ready =
+        |s: &mut _, f: &mut _, capacity| stage_replacements(s, f, &old, &next, 6, budget, capacity);
+    // A genuinely impossible second window must not spin forever on Busy.
+    assert!(ready(&mut slots.clone(), &mut full.clone(), 6).is_err());
+    for (frame, upload) in [(4, 2), (5, 0)] {
+        let mut pending = full.clone();
+        pending.reclaim(frame, upload);
+        assert!(!ready(&mut slots.clone(), &mut pending, 10).unwrap());
+        assert_eq!(coords.map(|c| full.active_slot(c).unwrap()), active);
+    }
+    full.reclaim(5, 1);
+    assert!(ready(&mut slots, &mut full, 10).unwrap());
+    assert_eq!(
+        stage_slots(&mut slots, &window.pages, 6, 3).unwrap().len(),
+        20
+    );
+    assert_eq!(stage_slots(&mut full, &window.full, 6, 3).unwrap().len(), 4);
+    assert!(
+        coords
+            .iter()
+            .all(|c| !active.contains(&full.active_slot(*c).unwrap()))
+    );
+    assert_eq!((slots.free_count(), full.free_count()), (2, 2));
+    assert_eq!((slots.retired_count(), full.retired_count()), (20, 4));
+    assert_eq!(full.free_after_reclaim(6, 1), 2);
+    assert_eq!(full.free_after_reclaim(6, 2), 6);
+}
+
+#[test]
+fn terrain_snapshot_zero_byte_removal_still_checks_undo_and_the_last_read_fence() {
+    let root = key(0, 4);
+    let leaf = key(0, 0);
+    for cancel in [true, false] {
+        let mut slots = TerrainSlotPool::new(6);
+        let mut full = TerrainSlotPool::new(3);
+        slots.set_group(&[root, leaf], 0, 1, || Ok(())).unwrap();
+        full.set_group(&[leaf.coord], 0, 1, || Ok(())).unwrap();
+        let guard = TerrainUploadGuard::default();
+        let mut p = Publication {
+            replacement: Some(Replacement {
+                guard: guard.clone(),
+                revision: Arc::new(()),
+            }),
+            signatures: Signatures::new(),
+            serial: 2,
+            prior_retired: [0; 2],
+            previous_upload: 1,
+            slots: slots.clone(),
+            full_slots: full.clone(),
+            pages: Pages::new(),
+            new_full: vec![],
+            refused: 0,
+            dropped_roots: 0,
+        };
+        let window = Window::ordered(
+            &[(root, false)],
+            TerrainHierarchyBudget::default(),
+            &slots,
+            &full,
+            std::iter::once((root, false)),
+        )
+        .unwrap();
+        // Both added lists are empty. The real renderer skips submission and
+        // calls the same install gate directly, without a new upload fence.
+        assert!(
+            stage_slots(&mut p.slots, &window.pages, 9, 2)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            stage_slots(&mut p.full_slots, &window.full, 9, 2)
+                .unwrap()
+                .is_empty()
+        );
+        if cancel {
+            guard.invalidate();
+        }
+        assert_eq!(p.install_slots(&mut slots, &mut full), !cancel);
+        assert_eq!(slots.active_slot(root), Some(0));
+        assert_eq!(slots.active_slot(leaf).is_some(), cancel);
+        assert_eq!(full.active_slot(leaf.coord).is_some(), cancel);
+        assert_eq!(full.free_after_reclaim(8, 1), 2);
+        assert_eq!(full.free_after_reclaim(9, 1), if cancel { 2 } else { 3 });
+    }
 }

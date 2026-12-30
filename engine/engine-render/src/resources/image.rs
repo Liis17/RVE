@@ -26,6 +26,7 @@ pub(crate) enum ImageShape {
 }
 
 pub(crate) struct DeviceImage {
+    pub(crate) allocation_bytes: u64,
     pub(crate) device: ash::Device,
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
@@ -262,6 +263,7 @@ impl DeviceImage {
         // SAFETY: image parameters use a supported optimal format and non-zero extent.
         let image = unsafe { device.create_image(&image_info, None) }?;
         let mut target = Self {
+            allocation_bytes: 0,
             device: device.clone(),
             image,
             memory: vk::DeviceMemory::null(),
@@ -275,6 +277,7 @@ impl DeviceImage {
         };
         // SAFETY: image was created by this device and remains alive.
         let requirements = unsafe { device.get_image_memory_requirements(target.image) };
+        target.allocation_bytes = requirements.size;
         let memory_type = find_memory_type(
             instance,
             physical_device,

@@ -69,12 +69,6 @@ impl Terrains {
             let source = read_asset_text(sources, path, "манифест тирейна")?;
             snapshot.record(path, Revision::of(source.as_bytes()))?;
             let desc = TerrainDesc::from_toml(&source).map_err(|e| input(path, e))?;
-            if desc.chunks.len() > MAX_FAR_CHUNKS {
-                return Err(input(
-                    path,
-                    format!("{} чанков, максимум {MAX_FAR_CHUNKS}", desc.chunks.len()),
-                ));
-            }
             let far = TerrainDesc::far_path(path).map_err(|e| input(path, e))?;
             if let Some(previous) = self.stems.insert(far.clone(), path.clone()) {
                 return Err(input(
@@ -155,15 +149,23 @@ impl Terrains {
                     .resolve(desc.cell_size)
                     .lod_base_distance;
                 let budget = TerrainHierarchyBudget::for_scene(resources, instances);
-                plan.legacy |= budget
-                    .preflight(
-                        desc.chunks.len(),
-                        lod,
-                        plan.size,
-                        desc.layers.len(),
-                        foliage(desc, parts)?,
-                    )
-                    .is_err();
+                if let Err(error) = budget.preflight(
+                    desc.chunks.len(),
+                    lod,
+                    plan.size,
+                    desc.layers.len(),
+                    foliage(desc, parts)?,
+                ) {
+                    if desc.chunks.len() > MAX_FAR_CHUNKS {
+                        return Err(input(
+                            path,
+                            format!(
+                                "сцена /{scene}: нужен RVTF v2, уменьшите число экземпляров, ресурсов или объём карт и растительности: {error}"
+                            ),
+                        ));
+                    }
+                    plan.legacy = true;
+                }
             }
         }
         Ok(())
@@ -202,6 +204,14 @@ impl Terrains {
         for (path, plan) in &mut self.plans {
             let legacy = TerrainDesc::far_path(path).map_err(|e| input(path, e))?;
             let explicit = usages.contains_key(&legacy);
+            if explicit && plan.coverage.description().chunks.len() > MAX_FAR_CHUNKS {
+                return Err(input(
+                    path,
+                    format!(
+                        "удалите явную ссылку /{legacy}: для тирейна свыше {MAX_FAR_CHUNKS} чанков нужен RVTF v2"
+                    ),
+                ));
+            }
             let v1 = explicit || (graphical && plan.legacy);
             let mut stage = |derived: VirtualPath,
                              bytes: Option<&[u8]>,

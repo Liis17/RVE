@@ -125,7 +125,7 @@ pub(crate) fn dimensions(
 
 impl Input {
     fn capture(entry: &EditorTerrain) -> Result<Self, String> {
-        let desc = entry.terrain().desc().clone();
+        let desc = crate::terrain_edit::pages::header(entry.desc());
         let mut created = HashMap::new();
         let mut remaining = MAX_LIT_BYTES;
         for p in sources(&desc).chain(
@@ -463,20 +463,19 @@ impl Preview {
             } else {
                 let entry = entries.by_slot(key.1).unwrap();
                 let mut layers = vec![];
-                let result =
-                    terrain_render_desc(entry.terrain().desc(), &data.maps, 1, &mut layers)
-                        .and_then(|mut desc| {
-                            // The existing chunk resource already owns the validated foliage schema.
-                            desc.foliage_types.clear();
-                            renderer
-                                .advance_terrain_preview(
-                                    id,
-                                    &desc,
-                                    &data.cards,
-                                    data.decoded.as_deref(),
-                                )
-                                .map_err(|e| e.to_string())
-                        });
+                let result = terrain_render_desc(entry.desc(), &data.maps, 1, &mut layers)
+                    .and_then(|mut desc| {
+                        // The existing chunk resource already owns the validated foliage schema.
+                        desc.foliage_types.clear();
+                        renderer
+                            .advance_terrain_preview(
+                                id,
+                                &desc,
+                                &data.cards,
+                                data.decoded.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())
+                    });
                 match result {
                     Ok(TerrainPreviewStep::Complete) => {
                         self.ready.insert(key, (id, data.bc5));

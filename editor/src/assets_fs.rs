@@ -10,6 +10,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TERRAIN_TRASH_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Resolve an Assets-relative file, rejecting links in every existing component.
+pub(crate) fn checked_target(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let path = Path::new(relative);
+    if relative.is_empty()
+        || relative.contains(['\\', ':'])
+        || path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!("unsafe asset path {relative:?}"));
+    }
+    let mut target = root.to_owned();
+    for component in path.components() {
+        target.push(component);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if crate::project_cache::is_link(&meta) => {
+                return Err(format!("unsafe asset link {}", target.display()));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", target.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(target)
+}
+
 /// Дерево `.rvetree`: модель, у которой есть свой редактор.
 pub fn is_tree(path: &str) -> bool {
     path.rsplit_once('.')

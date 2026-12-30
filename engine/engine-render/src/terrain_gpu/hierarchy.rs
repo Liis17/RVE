@@ -6,7 +6,6 @@ use terrain::TerrainSlotPool;
 use terrain::hierarchy::{Key, Page, Pages};
 const N: usize = 65 * 65;
 const PAGE_BYTES: usize = N * 18;
-const FULL_BYTES: usize = 257 * 257 * 12 + 256 * 256 * 2;
 const NORMAL: usize = N * 4;
 const COLOR: usize = (NORMAL + 2 * N).next_multiple_of(4);
 const SECOND: usize = COLOR + N * 4;
@@ -88,7 +87,52 @@ pub enum TerrainPublication {
     Installed(Vec<TerrainDemand>),
 }
 
+/// One-way cancellation shared by the document and a sealed GPU submission.
+/// Invalidating a document never needs a renderer or a fence wait.
+#[derive(Clone, Default, Debug)]
+pub struct TerrainUploadGuard(Arc<std::sync::atomic::AtomicBool>);
+impl TerrainUploadGuard {
+    pub fn invalidate(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn current(&self) -> bool {
+        !self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[derive(Clone)]
+struct Replacement {
+    revision: Arc<()>,
+    guard: TerrainUploadGuard,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Signature {
+    page: blake3::Hash,
+    full: Option<blake3::Hash>,
+}
+impl Signature {
+    fn of(p: &PreparedTerrainPage) -> Self {
+        // The format identity covers the grid, layer data and foliage schema.
+        // Packed normals, weights, colours and scatter masks are not implied
+        // by the height range. Include the full halo and palette as well.
+        let mut h = blake3::Hasher::new();
+        h.update(bytemuck_bytes(&p.page.rows));
+        h.update(bytemuck_bytes(&p.page.range));
+        h.update(bytemuck_bytes(&p.page.table.palette));
+        h.update(&p.bytes);
+        let page = h.finalize();
+        let full = p.full.as_ref().map(|f| {
+            h.update(bytemuck_bytes(&f.chunk.heights_q));
+            h.update(&f.staging);
+            h.finalize()
+        });
+        Self { page, full }
+    }
+}
+type Signatures = BTreeMap<Key, Signature>;
+
 pub struct PreparedTerrainPage {
+    signature: Option<Signature>,
     revision: Arc<()>,
     format: Arc<TerrainChunkFormat>,
     key: Key,
@@ -101,6 +145,12 @@ fn invalid(message: &str) -> RenderError {
 }
 
 impl PreparedTerrainPage {
+    /// Precompute the replacement comparison on a worker. Immutable runtime
+    /// publications have no need to hash the packed payload a second time.
+    pub fn for_snapshot(mut self) -> Self {
+        self.signature = Some(Signature::of(&self));
+        self
+    }
     pub fn demand(&self) -> TerrainDemand {
         (self.key, self.full.is_some())
     }
@@ -198,6 +248,7 @@ impl PreparedTerrainPage {
         };
         table.far = 1 + i32::from(key.level);
         Ok(Self {
+            signature: None,
             revision: data.revision.clone(),
             format: format.clone(),
             key,
@@ -229,7 +280,9 @@ pub(super) struct Hierarchy {
     pub(super) color: DeviceImage,
     pub(super) config: TerrainHierarchyConfig,
     pub(super) pages: Pages,
+    signatures: Signatures,
     pub(super) full_slots: usize,
+    scatter_per_view: usize,
     slots: TerrainSlotPool<Key>,
     pending: Option<Publication>,
     lost: bool,
@@ -244,6 +297,8 @@ impl Hierarchy {
 }
 
 struct Publication {
+    replacement: Option<Replacement>,
+    signatures: Signatures,
     serial: u64,
     prior_retired: [usize; 2],
     previous_upload: u64,
@@ -280,6 +335,26 @@ fn initial_publication<T>(
 }
 
 impl Publication {
+    // Called at the last possible point, including the common frame flush
+    // which can submit a previously failed transfer after the user undid it.
+    fn install_slots(
+        &mut self,
+        slots: &mut TerrainSlotPool<Key>,
+        full: &mut TerrainSlotPool,
+    ) -> bool {
+        if self
+            .replacement
+            .as_ref()
+            .is_some_and(|v| !v.guard.current())
+        {
+            slots.discard_submission(&self.slots, self.serial);
+            full.discard_submission(&self.full_slots, self.serial);
+            return false;
+        }
+        std::mem::swap(slots, &mut self.slots);
+        std::mem::swap(full, &mut self.full_slots);
+        true
+    }
     fn confirm(pending: &mut Option<Self>, serial: u64) -> Option<Self> {
         pending.take_if(|p| p.serial == serial)
     }
@@ -302,22 +377,35 @@ impl TerrainResource {
             h.history = std::mem::take(&mut h.prepared);
         }
     }
-    fn install(&mut self, p: Publication) {
+    fn install(&mut self, mut p: Publication) {
         let h = self.hierarchy.as_mut().unwrap();
-        self.chunks
-            .retain(|&c, _| p.full_slots.active_slot(c).is_some());
-        self.chunks.extend(p.new_full);
-        self.slots = p.full_slots;
-        h.pages = p.pages;
-        h.slots = p.slots;
-        h.usage.refused = p.refused;
-        h.usage.dropped_roots = p.dropped_roots;
         h.usage.pending = 0;
         h.usage.full_pending = 0;
+        if !p.install_slots(&mut h.slots, &mut self.slots) {
+            return;
+        }
+        if let Some(version) = p.replacement
+            && !Arc::ptr_eq(&h.config.revision, &version.revision)
+        {
+            h.config.revision = version.revision;
+            h.history.clear();
+            h.prepared.clear();
+        }
+        h.signatures = p.signatures;
+        self.chunks
+            .retain(|&c, _| self.slots.active_slot(c).is_some());
+        self.chunks.extend(p.new_full);
+        h.pages = p.pages;
+        h.usage.refused = p.refused;
+        h.usage.dropped_roots = p.dropped_roots;
     }
 }
 
-fn scatter_bytes(parts: usize, billboards: bool, max: usize) -> Result<usize, RenderError> {
+pub(super) fn scatter_bytes(
+    parts: usize,
+    billboards: bool,
+    max: usize,
+) -> Result<usize, RenderError> {
     use terrain_foliage::scatter::*;
     if parts > u32::MAX as usize {
         return Err(invalid("too many foliage parts"));
@@ -352,6 +440,49 @@ impl TerrainHierarchyBudget {
             instances: instances.max(1),
             ..limits
         }
+    }
+
+    /// A capture is another real terrain view. Preflight it before allocating
+    /// a readback ticket or extending the publication demand.
+    pub fn check_views(self, placements: usize, views: usize) -> Result<(), RenderError> {
+        if placements
+            .checked_mul(views)
+            .is_none_or(|n| n > self.instances.min(16))
+        {
+            Err(invalid("terrain instance/view budget exceeded"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Additional storage required by an optional editor view. Once charged
+    /// it remains part of this resource until retirement, including fences.
+    fn extra_view_bytes(
+        self,
+        pairs: usize,
+        full: usize,
+        scatter: usize,
+        charged: usize,
+    ) -> Result<usize, RenderError> {
+        if !(1..=16).contains(&pairs) {
+            return Err(invalid("terrain instance/view budget exceeded"));
+        }
+        if pairs <= self.instances {
+            return Ok(0);
+        }
+        let expanded = Self {
+            instances: pairs,
+            ..self
+        };
+        if self.scratch_bytes < expanded.fixed_scratch(full) {
+            return Err(invalid("terrain capture exceeds hierarchy scratch budget"));
+        }
+        let extra = (pairs - self.instances)
+            .checked_mul(scatter)
+            .and_then(|bytes| bytes.checked_mul(FRAMES_IN_FLIGHT))
+            .filter(|&bytes| bytes <= self.gpu_bytes.saturating_sub(charged))
+            .ok_or_else(|| invalid("terrain capture exceeds hierarchy GPU budget"))?;
+        Ok(extra)
     }
 
     /// One full chunk per four page slots (128 in total), excluding replacement slots.
@@ -417,10 +548,11 @@ impl TerrainHierarchyBudget {
         scatter: usize,
         maps: usize,
     ) -> Result<usize, RenderError> {
-        let bytes = self.check(full, max, scatter)?
-            + maps
-            + TERRAIN_LAYER_PARAMS_HEADER_SIZE
-            + MAX_TERRAIN_LAYERS * size_of::<terrain::TerrainLayerGpu>();
+        let bytes = self
+            .check(full, max, scatter)?
+            .checked_add(maps)
+            .and_then(|n| n.checked_add(memory::PARAM_BYTES))
+            .ok_or_else(|| invalid("terrain layer arrays exceed hierarchy budget"))?;
         if bytes > self.gpu_bytes {
             return Err(invalid("terrain layer arrays exceed hierarchy budget"));
         }
@@ -499,27 +631,15 @@ fn check_hierarchy_lod(distance: f32) -> Result<(), RenderError> {
     Ok(())
 }
 
-impl Renderer {
-    pub fn create_terrain_hierarchy(
-        &mut self,
-        desc: &TerrainDesc<'_>,
-        config: TerrainHierarchyConfig,
-    ) -> Result<TerrainId, RenderError> {
-        self.create_terrain_resource(desc, Some(config))
-    }
-    pub(super) fn allocate_hierarchy(
-        &self,
-        desc: &TerrainDesc<'_>,
-        mut config: TerrainHierarchyConfig,
-    ) -> Result<Hierarchy, RenderError> {
-        check_hierarchy_lod(desc.lod_base_distance)?;
-        if config.steps != [desc.cell_size, desc.height_step]
+impl TerrainHierarchyConfig {
+    pub(super) fn validate_materials(&self, desc: &TerrainDesc<'_>) -> Result<(), RenderError> {
+        if self.steps != [desc.cell_size, desc.height_step]
             || !desc.far_chunks.is_empty()
-            || config.materials.len() != desc.layers.len()
+            || self.materials.len() != desc.layers.len()
         {
             return Err(invalid("incompatible hierarchy description"));
         }
-        for (layer, material) in desc.layers.iter().zip(&config.materials) {
+        for (layer, material) in desc.layers.iter().zip(&self.materials) {
             let mean = match layer.cooked {
                 Some(c) => c.mean,
                 None => terrain::average_srgb_rgba8(layer.albedo)?,
@@ -531,6 +651,99 @@ impl Renderer {
                 return Err(invalid("hierarchy materials differ from terrain layers"));
             }
         }
+        Ok(())
+    }
+}
+impl Renderer {
+    /// Reserved instance/view pairs, including previous successful captures.
+    pub fn terrain_reserved_pairs(&self, id: TerrainId) -> Result<usize, RenderError> {
+        let r = self.terrain_resource(id)?;
+        Ok(r.hierarchy
+            .as_ref()
+            .map_or(r.legacy.pairs, |h| h.config.budget.instances))
+    }
+
+    /// Validate all requested views before increasing the reservation of any
+    /// path. A failed capture never reduces the capacity of Scene or Game.
+    pub fn reserve_editor_terrain_views(
+        &mut self,
+        resources: &[(TerrainId, usize)],
+        views: usize,
+    ) -> Result<(), RenderError> {
+        let mut memory = self.terrain_memory();
+        let mut updates = BTreeMap::new();
+        for &(id, placements) in resources {
+            let r = self.terrain_resource(id)?;
+            let pairs = placements
+                .checked_mul(views)
+                .ok_or_else(|| invalid("terrain view count overflow"))?;
+            let extra = if let Some(h) = &r.hierarchy {
+                let charged = h
+                    .usage
+                    .gpu_bytes
+                    .saturating_add(r.preview.as_ref().map_or(0, |p| p.gpu_bytes));
+                h.config.budget.extra_view_bytes(
+                    pairs,
+                    h.full_slots,
+                    h.scatter_per_view,
+                    charged,
+                )?
+            } else {
+                r.legacy.extra_views(pairs)?
+            };
+            let demand = if views > 2 {
+                memory::Memory::limited(extra)
+            } else {
+                memory::Memory::ordinary(extra)
+            };
+            memory.admit(demand)?;
+            memory = memory.plus(demand);
+            if updates.insert(id.0, (pairs, extra)).is_some() {
+                return Err(invalid("duplicate terrain view reservation"));
+            }
+        }
+        for (index, (pairs, extra)) in updates {
+            // All entries were checked above under the same exclusive borrow.
+            let r = self.terrains.resources[index].as_mut().unwrap();
+            if let Some(h) = &mut r.hierarchy {
+                h.config.budget.instances = h.config.budget.instances.max(pairs);
+                h.usage.gpu_bytes += extra;
+            } else {
+                r.legacy.pairs = r.legacy.pairs.max(pairs);
+                r.legacy.charge.bytes += extra;
+            }
+        }
+        Ok(())
+    }
+
+    /// Material/layout changes may require another bounded resource. Include
+    /// live and fence-retired hierarchies, ordinary terrain and both preview kinds.
+    pub fn create_editor_terrain_hierarchy(
+        &mut self,
+        desc: &TerrainDesc<'_>,
+        mut config: TerrainHierarchyConfig,
+    ) -> Result<TerrainId, RenderError> {
+        config.budget.gpu_bytes = config
+            .budget
+            .gpu_bytes
+            .min(self.terrain_memory().remaining());
+        self.create_terrain_hierarchy(desc, config)
+    }
+
+    pub fn create_terrain_hierarchy(
+        &mut self,
+        desc: &TerrainDesc<'_>,
+        config: TerrainHierarchyConfig,
+    ) -> Result<TerrainId, RenderError> {
+        self.create_terrain_resource(desc, Some(config), None)
+    }
+    pub(super) fn allocate_hierarchy(
+        &self,
+        desc: &TerrainDesc<'_>,
+        mut config: TerrainHierarchyConfig,
+    ) -> Result<Hierarchy, RenderError> {
+        check_hierarchy_lod(desc.lod_base_distance)?;
+        config.validate_materials(desc)?;
         let instance = self.instance()?;
         let device = self.device()?;
         let gpu = self.physical_device;
@@ -539,18 +752,15 @@ impl Renderer {
             .max_storage_buffer_range as usize;
         let layers = config.budget.slots;
         let full_slots = desc.chunk_capacity as usize;
-        let mut types = desc.foliage_types.clone();
-        let parts = terrain_foliage::mesh::resolve(self, &mut types);
-        let scatter = if types.iter().any(|t| t.kind.is_some() && t.density > 0.) {
-            scatter_bytes(parts.len(), terrain_foliage::has_billboards(&types), max)?
-        } else {
-            0
-        };
-        let (_, direct) = self.terrain_layer_formats(desc)?;
-        let maps =
-            engine_assets::lit::terrain_map_bytes(desc.layers[0].size, desc.layers.len(), direct)
-                .map_err(RenderError::InvalidTerrain)?;
-        let gpu_bytes = config.budget.check_memory(full_slots, max, scatter, maps)?;
+        let scatter = self.terrain_scatter_bytes(desc, max)?;
+        let maps = self.terrain_maps_bytes(desc)?;
+        let cards = self.terrain_cards_bytes(desc);
+        let gpu_bytes = config
+            .budget
+            .check_memory(full_slots, max, scatter, maps)?
+            .checked_add(cards)
+            .filter(|&n| n <= config.budget.gpu_bytes)
+            .ok_or_else(|| invalid("terrain card textures exceed hierarchy budget"))?;
         if desc.layers[0].cooked.is_none() {
             let [w, h] = desc.layers[0].size;
             let largest: usize = (0..mip_level_count(w, h))
@@ -628,7 +838,9 @@ impl Renderer {
             color,
             config,
             full_slots,
+            scatter_per_view: scatter,
             pages: Pages::new(),
+            signatures: Signatures::new(),
             slots: TerrainSlotPool::new(layers),
             pending: None,
             lost: false,
@@ -654,6 +866,7 @@ impl Renderer {
                 p.prior_retired
             });
         Ok(TerrainHierarchyUsage {
+            gpu_bytes: h.usage.gpu_bytes + r.preview.as_ref().map_or(0, |p| p.gpu_bytes),
             active_bytes: h.pages.len() * PAGE_BYTES + r.chunks.len() * FULL_BYTES,
             pending_bytes: h.usage.pending * PAGE_BYTES + h.usage.full_pending * FULL_BYTES,
             retired_bytes: retired * PAGE_BYTES + full_retired * FULL_BYTES,
@@ -780,7 +993,31 @@ impl Renderer {
         desired: &[TerrainDemand],
         updates: Vec<PreparedTerrainPage>,
     ) -> Result<TerrainPublication, RenderError> {
-        self.publish_pages(id, [0.; 2], &[], Some(desired), updates)
+        self.publish_pages(id, [0.; 2], &[], Some(desired), updates, None)
+    }
+
+    /// Atomically replace a complete bounded window. Every desired page must
+    /// be supplied and carry the new immutable tree identity. Reuse is based
+    /// only on identical prepared content with the same resource format.
+    pub fn publish_terrain_snapshot(
+        &mut self,
+        id: TerrainId,
+        revision: &Arc<()>,
+        guard: &TerrainUploadGuard,
+        desired: &[TerrainDemand],
+        updates: Vec<PreparedTerrainPage>,
+    ) -> Result<TerrainPublication, RenderError> {
+        self.publish_pages(
+            id,
+            [0.; 2],
+            &[],
+            Some(desired),
+            updates,
+            Some(Replacement {
+                revision: revision.clone(),
+                guard: guard.clone(),
+            }),
+        )
     }
 
     /// Publish a delta for the union of all views' desired L4 roots. Supply the
@@ -796,7 +1033,7 @@ impl Renderer {
         roots: &[Key],
         updates: Vec<PreparedTerrainPage>,
     ) -> Result<(), RenderError> {
-        match self.publish_pages(id, eye, roots, None, updates)? {
+        match self.publish_pages(id, eye, roots, None, updates, None)? {
             TerrainPublication::Installed(_) => Ok(()),
             TerrainPublication::Busy(_) => Err(invalid("hierarchy staging budget busy")),
             TerrainPublication::Pending => self.retry_terrain_pages(id),
@@ -810,7 +1047,11 @@ impl Renderer {
         roots: &[Key],
         desired: Option<&[TerrainDemand]>,
         updates: Vec<PreparedTerrainPage>,
+        replacement: Option<Replacement>,
     ) -> Result<TerrainPublication, RenderError> {
+        if replacement.as_ref().is_some_and(|v| !v.guard.current()) {
+            return Err(invalid("stale terrain snapshot"));
+        }
         if let Err(e) = self.flush_uploads() {
             if self.retryable_page_upload(&e) {
                 return Ok(TerrainPublication::Busy(updates));
@@ -825,12 +1066,20 @@ impl Renderer {
         let r = self.terrain_resource(id)?;
         let h = r.hierarchy()?;
         let budget = h.config.budget;
+        if replacement.is_none() && !h.signatures.is_empty() {
+            return Err(invalid(
+                "use publish_terrain_snapshot for a versioned hierarchy",
+            ));
+        }
         if !eye.into_iter().all(f64::is_finite) || !budget.accepts_updates(&updates) {
             return Err(invalid("hierarchy update exceeds input budget"));
         }
+        let revision = replacement
+            .as_ref()
+            .map_or(&h.config.revision, |v| &v.revision);
         let mut incoming = BTreeMap::new();
         for update in updates {
-            if !Arc::ptr_eq(&update.revision, &h.config.revision)
+            if !Arc::ptr_eq(&update.revision, revision)
                 || !Arc::ptr_eq(&update.format, &r.format)
                 || incoming.insert(update.key, update).is_some()
             {
@@ -863,7 +1112,53 @@ impl Renderer {
         slots.reclaim(frame, upload);
         full_slots.reclaim(frame, upload);
         let prior_retired = [slots.retired_count(), full_slots.retired_count()];
-        let target = if let Some(desired) = desired {
+        let mut signatures = Signatures::new();
+        let target = if replacement.is_some() {
+            let desired = desired.unwrap();
+            if !h.pages.is_empty()
+                && h.signatures.is_empty()
+                && Arc::ptr_eq(revision, &h.config.revision)
+            {
+                return Err(invalid("immutable hierarchy needs a new snapshot revision"));
+            }
+            if desired.len() != incoming.len()
+                || desired
+                    .iter()
+                    .any(|(key, full)| incoming.get(key).is_none_or(|p| p.full.is_some() != *full))
+            {
+                return Err(invalid("incomplete terrain snapshot"));
+            }
+            for (&key, p) in &incoming {
+                signatures.insert(key, p.signature.unwrap_or_else(|| Signature::of(p)));
+            }
+            if Arc::ptr_eq(revision, &h.config.revision) {
+                for (k, new) in &signatures {
+                    if let Some(old) = h.signatures.get(k)
+                        && (old.page != new.page
+                            || matches!((old.full,new.full),(Some(a),Some(b)) if a!=b))
+                    {
+                        return Err(invalid("changed page in immutable hierarchy"));
+                    }
+                }
+            }
+            if !stage_replacements(
+                &mut slots,
+                &mut full_slots,
+                &h.signatures,
+                &signatures,
+                r.last_read_frame_serial,
+                budget,
+                h.full_slots,
+            )? {
+                return Ok(TerrainPublication::Busy(incoming.into_values().collect()));
+            }
+            Target {
+                pages: window.pages,
+                full: window.full,
+                refused: 0,
+                dropped: 0,
+            }
+        } else if let Some(desired) = desired {
             window.target(desired, &slots, &full_slots, budget, h.full_slots)
         } else {
             resident(
@@ -877,7 +1172,8 @@ impl Renderer {
             )
         };
         for (&key, update) in &incoming {
-            if let Some(old) = h.pages.get(&key)
+            if Arc::ptr_eq(revision, &h.config.revision)
+                && let Some(old) = h.pages.get(&key)
                 && (old.rows != update.page.rows
                     || old.range != update.page.range
                     || old.heights != update.page.heights)
@@ -886,11 +1182,14 @@ impl Renderer {
             }
             if key.level < 4 && target.pages.contains(&key) {
                 let parent = Key::at(key.origin(), key.level + 1);
-                let parent_page = h
-                    .pages
-                    .get(&parent)
-                    .map(Arc::as_ref)
-                    .unwrap_or_else(|| &incoming[&parent].page);
+                let parent_page = if replacement.is_some() {
+                    &incoming[&parent].page
+                } else {
+                    h.pages
+                        .get(&parent)
+                        .map(Arc::as_ref)
+                        .unwrap_or_else(|| &incoming[&parent].page)
+                };
                 validate_child(parent_page, key, &update.page)?;
             }
         }
@@ -906,6 +1205,8 @@ impl Renderer {
         let layout = terrain::terrain_staging_layout();
         let len = added.len() * STRIDE + add_full.len() * layout.chunk_stride;
         let mut p = Publication {
+            signatures,
+            replacement,
             prior_retired,
             previous_upload: r.max_upload_serial,
             pages,
@@ -1160,6 +1461,63 @@ impl Window {
 
 // Called on cloned pools. Nothing is removed from the live set until the
 // entire publication is installed, and removed slots cannot fund this batch.
+/// New and previous windows must fit simultaneously without consuming
+/// the transfer reserve. Retirements at older fences are a temporary wait.
+fn stage_replacements(
+    slots: &mut TerrainSlotPool<Key>,
+    full: &mut TerrainSlotPool,
+    previous: &Signatures,
+    next: &Signatures,
+    frame: u64,
+    budget: TerrainHierarchyBudget,
+    capacity: usize,
+) -> Result<bool, RenderError> {
+    let full_count = next.values().filter(|s| s.full.is_some()).count();
+    if next.len().saturating_mul(2) > (budget.slots - budget.reserve) as usize
+        || full_count.saturating_mul(2) > capacity.saturating_sub(budget.full_reserve as usize)
+    {
+        return Err(invalid(
+            "snapshot and replacement exceed terrain slot budget",
+        ));
+    }
+    let replace: Vec<_> = slots
+        .active_keys()
+        .filter(|key| {
+            next.get(key)
+                .is_some_and(|s| previous.get(key).is_none_or(|p| p.page != s.page))
+        })
+        .collect();
+    let replace_full: Vec<_> = full
+        .active_keys()
+        .filter(|&c| {
+            let k = Key::at(c, 0);
+            next.get(&k).is_some_and(|s| {
+                s.full.is_some() && previous.get(&k).is_none_or(|p| p.full != s.full)
+            })
+        })
+        .collect();
+    let previous_pages = slots.active_keys().count();
+    let previous_full = full.active_keys().count();
+    slots.remove_group(&replace, frame)?;
+    full.remove_group(&replace_full, frame)?;
+    let pages_needed = next
+        .keys()
+        .filter(|&&k| slots.active_slot(k).is_none())
+        .count();
+    let full_needed = next
+        .iter()
+        .filter(|(k, s)| s.full.is_some() && full.active_slot(k.coord).is_none())
+        .count();
+    if pages_needed + previous_pages > budget.slots as usize
+        || full_needed + previous_full > capacity
+    {
+        return Err(invalid(
+            "previous window leaves no terrain replacement capacity",
+        ));
+    }
+    Ok(pages_needed <= slots.free_count() && full_needed <= full.free_count())
+}
+
 fn stage_slots<K: Copy + Ord>(
     pool: &mut TerrainSlotPool<K>,
     wanted: &BTreeSet<K>,
@@ -1430,7 +1788,13 @@ pub(super) fn prepare_cuts(
             } else {
                 0
             };
-            if *count > h.config.budget.instances || t.compressed_preview {
+            h.config.budget.check_views(*count, 1)?;
+            if t.compressed_preview
+                && !r
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.ready && p.gpu_bytes > 0)
+            {
                 return Err(invalid("hierarchy instance budget or unsupported preview"));
             }
         }
@@ -1547,6 +1911,7 @@ pub(super) fn block_ranges() -> [TerrainIndexRange; 5] {
 }
 
 pub(super) struct DrawContext<'a> {
+    pub material_set: vk::DescriptorSet,
     pub resource: &'a TerrainResource,
     pub view: terrain::TerrainView,
     pub slot: usize,
@@ -1572,16 +1937,13 @@ impl DrawContext<'_> {
             let p = b.patch;
             let page = &h.pages[&b.key];
             let (set, table) = if b.full {
-                (
-                    r.descriptor_set(self.slot),
-                    r.slots.active_slot(p.coord).unwrap(),
-                )
+                (self.material_set, r.slots.active_slot(p.coord).unwrap())
             } else {
                 (
                     if b.key.level > 0 {
                         h.set(self.slot)
                     } else {
-                        r.descriptor_set(self.slot)
+                        self.material_set
                     },
                     h.full_slots as u32 + page.table.layer,
                 )

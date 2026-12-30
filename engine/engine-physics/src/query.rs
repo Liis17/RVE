@@ -1,3 +1,5 @@
+mod terrain;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use crate::pending::PendingRegions;
 use crate::position::{ExactPose, ExactPosition, WorldBounds};
 use crate::ray::{Ray, RayHit, raycast};
 use crate::triangles::Triangles;
-use crate::world::{BodyHandle, BodyKind, PHYSICS_LAYER_COUNT, collider_bounds, layers_collide};
+use crate::world::{BodyHandle, BodyKind, PHYSICS_LAYER_COUNT, collider_bounds, collision_mask};
 use crate::{Aabb, DistanceResult, GeometryError, NarrowphaseError, Pose, Shape};
 
 pub const MAX_QUERY_CANDIDATES: usize = MAX_BROADPHASE_ITEMS;
@@ -160,6 +162,7 @@ pub(crate) struct QueryCollider {
     pub(crate) body: BodyHandle,
     pub(crate) shape: Shape,
     pub(crate) pose: ExactPose,
+    pub(crate) offset: Vec3,
     bounds: WorldBounds,
     pub(crate) enabled: bool,
     pub(crate) trigger: bool,
@@ -175,6 +178,7 @@ pub(crate) struct QueryColliderDesc {
     pub(crate) body: BodyHandle,
     pub(crate) shape: Shape,
     pub(crate) pose: ExactPose,
+    pub(crate) offset: Vec3,
     pub(crate) enabled: bool,
     pub(crate) trigger: bool,
     pub(crate) body_kind: BodyKind,
@@ -192,6 +196,7 @@ impl QueryCollider {
             bounds: collider_bounds(&desc.shape, desc.pose)?,
             shape: desc.shape,
             pose: desc.pose,
+            offset: desc.offset,
             enabled: desc.enabled,
             trigger: desc.trigger,
             body_kind: desc.body_kind,
@@ -337,9 +342,12 @@ impl QuerySnapshot {
         else {
             return u32::MAX;
         };
-        (0..PHYSICS_LAYER_COUNT as u32)
-            .filter(|&other| layers_collide(&self.collision_matrix, layer, other))
-            .fold(0, |mask, other| mask | (1 << other))
+        collision_mask(&self.collision_matrix, layer)
+    }
+
+    /// Reuse the project's actual collision settings when staging a replacement scene.
+    pub fn collision_matrix(&self) -> [u32; PHYSICS_LAYER_COUNT] {
+        self.collision_matrix
     }
 
     /// Области тирейна, чьи тела ещё не загружены: запросы не находят в них землю.

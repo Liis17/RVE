@@ -1,8 +1,10 @@
 //! Play-режим: копия мира сцены и скрипты на главном потоке редактора.
 
+mod terrain;
 use crate::play_network::{PlayNetwork, PlayNetworkPlan};
 use crate::profile::PlayStep;
 use crate::project::read_resource_text;
+use crate::scene_edit::EditorScene;
 use engine_animation::{AnimationBridge, AnimationEvent};
 use engine_assets::{Assets, Model, ModelAnimation};
 use engine_audio::{AudioBridge, AudioConfig, AudioEngine, AudioHandle};
@@ -209,8 +211,12 @@ fn sync_spawned_animation(
 /// фоновым потоком по заявке хоста.
 #[derive(Default)]
 pub struct PlayPrefabs {
+    /// Owned only when this Play world uses a different document from the
+    /// editor. Keep the exact registry supplied to physics and scripts.
+    pub(crate) render_scene: Option<Box<EditorScene>>,
     animations: BTreeMap<String, PrefabAnimations>,
     terrain_shapes: ShapeCache,
+    terrain_streams: terrain::Streams,
     script_terrains: std::collections::HashMap<String, engine_script::TerrainSnapshot>,
     templates: BTreeMap<String, Arc<PrefabTemplate>>,
     catalog: PrefabCatalog,
@@ -233,6 +239,8 @@ impl PlayPrefabs {
         terrains: &crate::terrain_edit::EditorTerrains,
     ) -> Result<(), String> {
         let mut shapes = ShapeCache::default();
+        let mut streams = terrain::Streams::default();
+        let mut registered = BTreeSet::new();
         let mut snapshots = std::collections::HashMap::new();
         for object in world.objects() {
             let Some(component) = &object.terrain else {
@@ -245,16 +253,22 @@ impl PlayPrefabs {
                 }
                 continue;
             };
-            snapshots
-                .entry(path.to_owned())
-                .or_insert_with(|| engine_script::TerrainSnapshot::Full(terrain.terrain_arc()));
-            if !component.collides {
-                continue;
+            if let Some(pages) = terrain.pages() {
+                streams.register(path, pages, component.collides);
+                if component.collides && registered.insert(path) {
+                    shapes.insert_regional_terrain(path, pages.desc());
+                }
+            } else {
+                let t = terrain.data().full().unwrap();
+                snapshots
+                    .entry(path.to_owned())
+                    .or_insert_with(|| engine_script::TerrainSnapshot::Full(t.clone()));
+                if component.collides && registered.insert(path) {
+                    shapes.insert_terrain(path, t).map_err(|e| e.to_string())?;
+                }
             }
-            shapes
-                .insert_terrain(path, terrain.terrain())
-                .map_err(|error| error.to_string())?;
         }
+        self.terrain_streams = streams;
         self.terrain_shapes = shapes;
         self.script_terrains = snapshots;
         Ok(())
@@ -267,7 +281,10 @@ impl PlayPrefabs {
         document: &SceneDocument,
         world: &World,
     ) -> Result<[u8; 32], String> {
-        let terrain = engine_physics::terrain_digest(world, &self.terrain_shapes)
+        let terrain =
+            engine_physics::terrain_digest_with(world, &self.terrain_shapes, |path, c| {
+                self.terrain_streams.shape(path, c)
+            })
             .map_err(|error| error.to_string())?;
         Ok(engine_network::replication::scene_hash_with_terrain(
             engine_network::replication::scene_hash(document),
@@ -618,7 +635,11 @@ pub(crate) fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeom
     let model = assets
         .load_model(path)
         .map_err(|error| format!("{path}: {error}"))?;
-    Ok(ModelGeometry {
+    Ok(geometry_from_model(path, &model))
+}
+
+pub(crate) fn geometry_from_model(path: &str, model: &engine_assets::Model) -> ModelGeometry {
+    ModelGeometry {
         path: path.to_owned(),
         meshes: model
             .meshes
@@ -633,7 +654,7 @@ pub(crate) fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeom
                 indices: mesh.indices.clone(),
             })
             .collect(),
-    })
+    }
 }
 
 /// Имя потока, который готовит тяжёлый префаб для Play.
@@ -809,8 +830,10 @@ fn load_heavy_prefab(
 /// поэтому Stop возвращает редактор к исходному документу простым удалением сессии.
 pub struct PlaySession {
     world: World,
+    render_scene: Option<Box<EditorScene>>,
     host: ScriptHost,
     physics: Option<PlayPhysics>,
+    terrain_streams: terrain::Streams,
     audio: Option<PlayAudio>,
     /// Сетевой Play: поток `rve-network` и мост. `None` — сеть не используется.
     network: Option<PlayNetwork>,
@@ -863,6 +886,10 @@ pub struct PlayScene {
 }
 
 impl PlayScene {
+    pub(crate) fn set_render_scene(&mut self, document: EditorScene) {
+        self.prefabs.render_scene = Some(Box::new(document));
+    }
+
     /// Готовит сцену `world` с путём `path`. `read_source` читает lite-скрипты.
     pub fn prepare(
         path: &str,
@@ -1101,9 +1128,11 @@ impl PlaySession {
         prefabs.prepare_animations(assets.as_ref())?;
         let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
+            render_scene,
             animations: prefab_animations,
             mut terrain_shapes,
-            script_terrains,
+            mut terrain_streams,
+            mut script_terrains,
             templates,
             catalog,
             mut sources,
@@ -1137,7 +1166,6 @@ impl PlaySession {
             },
         )
         .map_err(|error| error.to_string())?;
-        host.set_terrains(script_terrains);
         host.set_enabled_scenes(&enabled_scenes)?;
         host.set_fixed_step_config(
             physics_settings.fixed_hz,
@@ -1163,6 +1191,15 @@ impl PlaySession {
         )
         .map_err(|error| error.to_string())?;
         desc.collision_matrix = physics_settings.collision_matrix.masks;
+        world.recalculate_world_matrices();
+        terrain_streams.prepare(
+            &world,
+            &desc,
+            Vec::new(),
+            &mut terrain_shapes,
+            &mut script_terrains,
+        )?;
+        host.set_terrains(script_terrains);
         let (driver, sync) = desc
             .build_with_terrains(&world, &mut terrain_shapes)
             .map_err(|error| error.to_string())?;
@@ -1181,6 +1218,8 @@ impl PlaySession {
             world,
             host,
             physics: Some(physics),
+            render_scene,
+            terrain_streams,
             audio: Some(audio),
             network: None,
             spawned_roots: Vec::new(),
@@ -1241,9 +1280,15 @@ impl PlaySession {
         self.host.fog_quality()
     }
 
-    /// Мир и мост анимации для кадра: палитры берутся из моста, а скиннинг — из мира.
-    pub fn world_and_animation(&mut self) -> (&mut World, &AnimationBridge) {
-        (&mut self.world, &self.animation)
+    pub fn render_parts(&mut self) -> (&mut World, &AnimationBridge, Option<&mut EditorScene>) {
+        (
+            &mut self.world,
+            &self.animation,
+            self.render_scene.as_deref_mut(),
+        )
+    }
+    pub fn render_scene(&self) -> Option<&EditorScene> {
+        self.render_scene.as_deref()
     }
 
     /// Замеры последнего выполненного шага Play.
@@ -1490,6 +1535,8 @@ impl PlaySession {
             );
             commands.extend(synced);
             commands.append(&mut physics.velocities);
+            self.terrain_streams
+                .update(&mut self.world, &mut self.host, physics, &commands)?;
             let mut changes = std::mem::take(&mut physics.changes);
             changes.extend(joints);
             physics
@@ -1739,20 +1786,20 @@ impl PlaySession {
         }
         let PlayScene {
             path,
-            world,
+            mut world,
             sources,
             sound_events,
-            prefabs,
+            mut prefabs,
             model_geometry,
             animation_models,
             animation_clips,
             navigation,
         } = scene;
         // Тела новой сцены должны строиться, как при старте: иначе замена отвергается до изменений.
-        PhysicsSceneDesc::from_world(&world, &model_geometry, glam::Vec3::ZERO, 60, 8)
-            .map_err(|error| error.to_string())?
-            .build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
-            .map_err(|error| error.to_string())?;
+        let mut desc =
+            PhysicsSceneDesc::from_world(&world, &model_geometry, glam::Vec3::ZERO, 60, 8)
+                .map_err(|error| error.to_string())?;
+        world.recalculate_world_matrices();
         let mut staged_added = None;
         let staged_physics = if let Some(physics) = &self.physics {
             let mut trial = self.world.clone();
@@ -1767,7 +1814,28 @@ impl PlaySession {
                     .map(|error| error.to_string()),
             );
             let mut changes = sync.remove_objects(&replacement.removed);
+            desc.collision_matrix = physics.snapshot.collision_matrix();
+            if !prefabs.terrain_streams.is_empty() {
+                // Use the final camera/placements and the surviving physics
+                // handles. The incoming world's object indices can be reused.
+                trial.recalculate_world_matrices();
+                let retained = physics
+                    .snapshot
+                    .terrain_demand_after(
+                        physics.changes.iter().chain(&changes),
+                        &physics.velocities,
+                    )
+                    .map_err(|e| e.to_string())?;
+                prefabs.terrain_streams.prepare(
+                    &trial,
+                    &desc,
+                    retained,
+                    &mut prefabs.terrain_shapes,
+                    &mut prefabs.script_terrains,
+                )?;
+            }
             let mut shapes = prefabs.terrain_shapes.clone();
+            sync.start_streamed_terrains(&mut shapes);
             let mut geometry = physics.geometry.clone();
             for model in &model_geometry {
                 if !geometry.iter().any(|known| known.path == model.path) {
@@ -1792,8 +1860,17 @@ impl PlaySession {
             staged_added = Some(replacement.added);
             Some((sync, shapes, geometry, changes, warnings))
         } else {
+            prefabs.terrain_streams.prepare(
+                &world,
+                &desc,
+                Vec::new(),
+                &mut prefabs.terrain_shapes,
+                &mut prefabs.script_terrains,
+            )?;
             None
         };
+        desc.build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
+            .map_err(|error| error.to_string())?;
         // Префабы и UI проверяются до любых изменений и применяются только после замены мира.
         let scene_prefabs = self
             .host
@@ -1806,6 +1883,8 @@ impl PlaySession {
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
         // Старые скрипты уже получили on_destroy с прежней сеткой, новые ещё не запускались.
         self.host.set_navigation_map(navigation);
+        self.render_scene = prefabs.render_scene;
+        self.terrain_streams = prefabs.terrain_streams;
         self.host.set_terrains(prefabs.script_terrains);
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
@@ -1972,6 +2051,10 @@ impl PlaySession {
     }
 
     /// Scaled time of the local Play simulation (unchanged while paused).
+    pub(crate) fn terrain_priority(&self, path: &str) -> &[engine_terrain::ChunkCoord] {
+        self.terrain_streams.priority(path)
+    }
+
     pub fn scene_time(&self) -> f64 {
         self.elapsed
     }
@@ -2104,6 +2187,7 @@ impl PlayAudio {
 }
 
 struct PlayPhysics {
+    snapshot: Arc<engine_physics::QuerySnapshot>,
     client: PhysicsClient,
     sync: PhysicsSceneSync,
     /// Геометрия мешевых коллайдеров: по ней вставляются тела spawn-объектов.
@@ -2145,6 +2229,7 @@ impl PlayPhysics {
         let (control_tx, control_rx) = flume::unbounded();
         Ok((
             Self {
+                snapshot: snapshot.clone(),
                 client: PhysicsClient::new_preinitialized(request_tx, reply_rx),
                 sync,
                 geometry,
@@ -2219,6 +2304,7 @@ impl PlayPhysics {
                 self.sync
                     .apply_lost_bodies(world, &result.lost)
                     .map_err(|error| error.to_string())?;
+                self.snapshot = result.snapshot.clone();
                 host.set_physics_snapshot_with_sync(result.snapshot, &self.sync);
                 self.sync.apply_joint_breaks(world, &result.events);
                 host.queue_physics_events(result.events);

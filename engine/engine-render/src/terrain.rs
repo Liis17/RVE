@@ -2341,6 +2341,27 @@ impl<K: Copy + Ord> TerrainSlotPool<K> {
         self.active.get(&coord).map(|slot| slot.slot)
     }
 
+    /// A replacement may have reached the queue after its document was
+    /// invalidated. Keep the live table and quarantine only its fresh writes.
+    pub fn discard_submission(&mut self, staged: &Self, serial: u64) {
+        let fresh: std::collections::BTreeSet<_> = staged
+            .active
+            .values()
+            .filter(|a| a.upload_serial == serial)
+            .map(|a| a.slot)
+            .collect();
+        // The copy used for staging may have reclaimed completed slots which
+        // remain on the live retired list until the next publication.
+        self.free.retain(|s| !fresh.contains(s));
+        self.retired.retain(|r| !fresh.contains(&r.slot));
+        self.retired
+            .extend(fresh.into_iter().map(|slot| RetiredTerrainSlot {
+                slot,
+                frame_serial: 0,
+                upload_serial: serial,
+            }));
+    }
+
     pub fn extend_retirement(&mut self, from: usize, frame: u64) {
         for slot in &mut self.retired[from..] {
             slot.frame_serial = slot.frame_serial.max(frame);

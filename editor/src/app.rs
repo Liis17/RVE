@@ -1,6 +1,9 @@
 //! Приложение редактора: окно, цикл кадра egui + renderer и выполнение действий.
 
 mod asset_viewer;
+mod terrain_save;
+mod terrain_watch;
+use terrain_save::{AfterSave, PendingSave};
 
 use crate::acoustic_bake::{AcousticBakeManager, AcousticBakeStatus};
 use crate::asset_watch::{AssetChanges, AssetWatcher, ChangeBatch};
@@ -184,6 +187,7 @@ fn prepare_play_scene(
     {
         warnings.push(warning);
     }
+    scene.set_render_scene(editor_scene);
     Ok((scene, warnings))
 }
 
@@ -294,6 +298,9 @@ pub struct EditorApp {
     #[cfg(windows)]
     native_backdrop: Option<crate::window_backdrop::AppliedBackdrop>,
     mcp_host: McpHost,
+    terrain_writer: Option<PendingSave>,
+    terrain_watch: terrain_watch::Watch,
+    mcp_save_call: Option<Arc<engine_mcp::ToolCall>>,
     mcp_cli_enabled: bool,
     stored_mcp_enabled: bool,
     initial_project: Option<PathBuf>,
@@ -377,6 +384,9 @@ impl EditorApp {
             #[cfg(windows)]
             native_backdrop: None,
             mcp_host: McpHost::default(),
+            terrain_writer: None,
+            terrain_watch: Default::default(),
+            mcp_save_call: None,
             mcp_cli_enabled: false,
             stored_mcp_enabled: false,
             initial_project: None,
@@ -458,6 +468,9 @@ impl EditorApp {
             #[cfg(windows)]
             native_backdrop: None,
             mcp_host: McpHost::default(),
+            terrain_writer: None,
+            terrain_watch: Default::default(),
+            mcp_save_call: None,
             mcp_cli_enabled: mcp,
             stored_mcp_enabled,
             initial_project: project,
@@ -857,7 +870,7 @@ impl EditorApp {
             }
         }
         self.start_play();
-        if self.state.play_process.is_some() {
+        if self.state.play_process.is_some() || self.state.terrain_saving.is_some() {
             Ok("starting".to_owned())
         } else if self.state.is_playing() {
             Ok("running".to_owned())
@@ -1104,8 +1117,16 @@ impl EditorApp {
     /// Превью, модели или изображения сцены ещё готовятся в фоне: окно должно проснуться,
     /// чтобы показать их.
     fn background_pending(&self) -> bool {
-        (self.state.project_previews.pending()
-            && self.window.as_deref().is_some_and(preview_drawable))
+        self.state.terrain_saving.is_some()
+            || self.terrain_watch.pending()
+            || self.state.pending_pick.is_some()
+            || self.state.scene.as_ref().is_some_and(|s| {
+                s.terrains()
+                    .iter()
+                    .any(|entry| entry.pages().is_some_and(|p| p.pending()))
+            })
+            || (self.state.project_previews.pending()
+                && self.window.as_deref().is_some_and(preview_drawable))
             || self
                 .gpu
                 .as_ref()
@@ -1176,6 +1197,21 @@ impl EditorApp {
         self.stored_mcp_enabled = self.user_settings.mcp.enabled;
         self.preferences.applied(&self.user_settings.mcp);
         self.save_settings();
+    }
+
+    fn drain_asset_events(&mut self, now: Instant) {
+        let watcher_errors = self
+            .asset_watcher
+            .as_mut()
+            .map(|watcher| watcher.drain(&mut self.asset_changes, now))
+            .unwrap_or_default();
+        for error in watcher_errors {
+            self.state.log.push(LogLevel::Warn, error);
+        }
+    }
+
+    fn terrain_sources_pending(&self) -> bool {
+        self.asset_changes.deadline().is_some() || self.terrain_watch.pending()
     }
 
     fn apply_asset_changes(&mut self, changes: AssetChanges) {
@@ -1281,59 +1317,6 @@ impl EditorApp {
             )
         {
             self.fail(&error);
-        }
-    }
-
-    fn apply_terrain_asset_changes(&mut self, changes: &AssetChanges) {
-        if self.state.is_playing() {
-            return;
-        }
-        let Some(root) = self
-            .state
-            .project
-            .as_ref()
-            .map(|project| project.assets_dir.root().to_owned())
-        else {
-            return;
-        };
-        let Some(scene) = self.state.scene.as_mut() else {
-            return;
-        };
-        let external = scene.terrains_mut().external_changes(changes, &root);
-        self.state.terrain_generate.assets_changed(&external);
-        for warning in scene.reload_terrain_generators(changes, &root) {
-            self.state.log.push(LogLevel::Warn, warning);
-        }
-        let affected = scene
-            .terrains_mut()
-            .affected_by_asset_changes(changes, &root);
-        for slot in affected {
-            let Some(entry) = scene.terrains().by_slot(slot) else {
-                continue;
-            };
-            if entry.is_dirty() {
-                self.state.log.push(
-                    LogLevel::Warn,
-                    format!(
-                        "{}: тирейн изменён на диске, но содержит несохранённые правки",
-                        entry.path()
-                    ),
-                );
-                continue;
-            }
-            let path = entry.path().to_owned();
-            match scene.reload_terrain_from_disk(slot, &root) {
-                Ok(()) => {
-                    if self.state.terrain_generate.is_open(slot) {
-                        self.state.terrain_generate.close();
-                    }
-                    self.state.log.push(
-                        LogLevel::Warn,
-                        format!("{path}: тирейн перечитан, история отмены очищена"),
-                    );
-                }
-                Err(error) => self.state.log.error(error),
-            }
         }
     }
 
@@ -2073,11 +2056,13 @@ impl EditorApp {
         if self.state.asset_preview() {
             return Err("Предпросмотр нельзя сохранить как сцену".into());
         }
-        let existing = self
-            .state
-            .scene
-            .as_ref()
-            .and_then(|scene| scene.path().cloned());
+        if self.begin_terrain_save(AfterSave::Document(target.clone()))? {
+            return Ok(());
+        }
+        self.write_saved_document(target)
+    }
+    fn write_saved_document(&mut self, target: VirtualPath) -> Result<(), String> {
+        let existing = self.state.scene.as_ref().and_then(|s| s.path().cloned());
         let (Some(project), Some(scene)) = (&self.state.project, &mut self.state.scene) else {
             return Err("project and scene must be open".to_owned());
         };
@@ -2085,7 +2070,6 @@ impl EditorApp {
             .assets_dir
             .resolve(target.as_str())
             .map_err(|error| error.to_string())?;
-        scene.save_terrains(project.assets_dir.root())?;
         scene.save(&file, target.clone())?;
         if let Some(viewer) = &mut self.state.viewer {
             viewer.path = target.as_str().to_owned();
@@ -2158,15 +2142,16 @@ impl EditorApp {
             scene.commit_terrain_stroke();
         }
         self.write_autosave();
-        if let (Some(project), Some(scene)) =
-            (self.state.project.as_ref(), self.state.scene.as_mut())
-            && let Err(error) = scene.save_terrains(&project.root.join("Assets"))
-        {
-            self.state
+        match self.begin_terrain_save(AfterSave::Play) {
+            Ok(true) => (),
+            Ok(false) => self.play_after_terrain_save(),
+            Err(error) => self
+                .state
                 .log
-                .error(format!("Не удалось сохранить тирейны перед Play: {error}"));
-            return;
+                .error(format!("Не удалось сохранить тирейны перед Play: {error}")),
         }
+    }
+    fn play_after_terrain_save(&mut self) {
         if self.state.play_in_process {
             self.start_player_process();
             return;
@@ -2208,6 +2193,9 @@ impl EditorApp {
         if let Err(error) = prefabs.prepare_terrain_physics(&world, editor_scene.terrains()) {
             self.state.log.error(error);
             return;
+        }
+        if let PlaySceneSource::ProjectStart(document) = play_scene {
+            prefabs.render_scene = Some(document);
         }
         if let Err(error) = project.apply_physics_materials(&mut world) {
             self.state.log.error(error);
@@ -2705,22 +2693,19 @@ impl EditorApp {
                     }
                 }
                 Action::CloseProjectRepair => self.state.project_repair = None,
+                Action::SaveTerrain => {
+                    if !self.state.is_playing()
+                        && let Err(e) = self.begin_terrain_save(AfterSave::Terrain)
+                    {
+                        self.state.log.error(e);
+                    }
+                }
                 Action::SaveThen(then) => {
                     if self.save(false) {
-                        if self.state.viewer.is_some() {
-                            if matches!(*then, Action::BuildPlayerAt { .. })
-                                && self.state.has_unsaved_changes()
-                            {
-                                self.close_asset();
-                                self.run_guarded(*then);
-                            } else {
-                                self.run_confirmed(*then);
-                            }
-                            continue;
-                        }
-                        match self.state.save_project_prefabs() {
-                            Ok(()) => self.run_confirmed(*then),
-                            Err(error) => self.state.log.error(error),
+                        if let Some(job) = &mut self.terrain_writer {
+                            job.then = Some(then);
+                        } else {
+                            self.after_saved(*then);
                         }
                     }
                 }
@@ -3610,8 +3595,6 @@ fn render_scene_frame(
     let mut still_loading = None;
     let (
         scene_frame,
-        terrain_frames,
-        scene_terrain_frames,
         game_camera,
         game_settings,
         game_post,
@@ -3655,23 +3638,6 @@ fn render_scene_frame(
             terrain_generate,
             parts.log,
         )?;
-        let terrain_frames = scene.sync_terrains(
-            renderer,
-            parts.project,
-            parts.scene,
-            &scene_frame.terrains,
-            parts.log,
-        )?;
-        let mut scene_terrain_frames =
-            scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
-        scene.sync_compression(
-            renderer,
-            parts.project,
-            parts.scene,
-            parts.compression,
-            playing || scene_size.is_none(),
-            &mut scene_terrain_frames,
-        );
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
@@ -3715,8 +3681,6 @@ fn render_scene_frame(
         });
         (
             scene_frame,
-            terrain_frames,
-            scene_terrain_frames,
             game_camera,
             game_settings,
             game_post,
@@ -3804,6 +3768,19 @@ fn render_scene_frame(
         .iter()
         .map(engine_scene_render::reflection_probe)
         .collect();
+    let mut priorities = std::collections::BTreeMap::new();
+    if let Some(play) = &state.play
+        && let Some(doc) = play.render_scene().or(state.scene.as_ref())
+    {
+        for e in doc.terrains().iter() {
+            let near = play.terrain_priority(e.path());
+            if !near.is_empty() {
+                priorities.insert(e.slot(), near.to_owned());
+            }
+        }
+    } else if let Some((slot, coord)) = state.terrain_tools.hover {
+        priorities.insert(slot, vec![coord]);
+    }
     let Some(parts) = state.frame_parts() else {
         // Retain particle commands when this frame has no world to consume them.
         if let Some(play) = state.play.as_mut() {
@@ -3832,6 +3809,35 @@ fn render_scene_frame(
             }),
             capture::CameraChoice::Object(id) => capture::object_camera(&*parts.world, id),
         });
+    let terrain_cameras = [
+        scene_camera,
+        game_camera,
+        capture_camera.as_ref().map_or(game_camera, |c| c.camera),
+    ];
+    let cameras = &terrain_cameras[..2 + usize::from(capture_camera.is_some())];
+    let terrain_frames = scene.sync_terrains(
+        renderer,
+        parts.project,
+        parts.scene,
+        crate::viewport::render::TerrainViews {
+            instances: &scene_frame.terrains,
+            cameras,
+            priorities: &priorities,
+        },
+        parts.log,
+    )?;
+    let mut scene_terrain_frames = scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
+    scene.sync_compression(
+        renderer,
+        parts.project,
+        parts.scene,
+        parts.compression,
+        playing || scene_size.is_none(),
+        &mut scene_terrain_frames,
+    );
+    // An offscreen capture must never return the preceding camera's window.
+    // Warmup advances only when its own terrain demand has been published.
+    let capture_camera = capture_camera.filter(|_| !scene.terrain_views_pending());
     if let Some(camera) = &capture_camera {
         scene.sync_color_lut(renderer, parts.project, &camera.post, parts.log);
     }
@@ -4157,6 +4163,25 @@ fn render_scene_frame(
                         || frame.fog_volumes.iter().any(FogVolume::is_animated))
             });
     let result = renderer.render_frame_with_ui_outcome(&scenes, &primitives, window_clear);
+    if let Err(error) = &result
+        && error.is_terrain_patch_budget()
+    {
+        // No image was acquired. A third camera can be refused without
+        // dropping either panel or advancing its capture warmup.
+        if let Some(job) = state.mcp_capture.as_mut() {
+            job.reject_frame(requested, error.to_string());
+        }
+        state.log.warn(error.to_string());
+        if capture_drawn {
+            scene.finish_motion_frame([scene_size.is_some(), game_size.is_some(), false], false);
+            return Ok((FrameStatus::Skipped, false));
+        }
+        scene.finish_motion_frame([false; 3], false);
+        // Keep controls available and let frame fences retire previews
+        // even if the two panels themselves cannot fit the current budget.
+        state.shown_scene = None;
+        return render_ui_only(renderer, ui, thumbnail, window_clear).map(|status| (status, false));
+    }
     let submitted = matches!(result, Ok(outcome) if outcome.submitted);
     let result = result.map(|outcome| outcome.status);
     if !reflection_probes.is_empty() {
@@ -4466,6 +4491,9 @@ impl WindowHandler for EditorApp {
     }
 
     fn update(&mut self, window: &Window) -> bool {
+        if self.poll_terrain_save() || self.poll_terrain_watch() {
+            window.request_redraw();
+        }
         if self.native_drag.poll_finished() {
             window.request_redraw();
         }
@@ -4516,14 +4544,7 @@ impl WindowHandler for EditorApp {
         {
             window.request_redraw();
         }
-        let watcher_errors = self
-            .asset_watcher
-            .as_mut()
-            .map(|watcher| watcher.drain(&mut self.asset_changes, now))
-            .unwrap_or_default();
-        for error in watcher_errors {
-            self.state.log.push(LogLevel::Warn, error);
-        }
+        self.drain_asset_events(now);
         for error in self.state.external_editor.drain_errors() {
             self.state.log.error(error);
         }
@@ -4531,12 +4552,14 @@ impl WindowHandler for EditorApp {
             window.request_redraw();
         }
         if self.state.build.is_none()
+            && self.terrain_writer.is_none()
             && let Some(changes) = self.asset_changes.take_ready(now)
         {
             self.apply_asset_changes(changes);
             window.request_redraw();
         }
         if self.state.scene_file_check_pending
+            && self.terrain_writer.is_none()
             && !self.state.is_playing()
             && self.state.build.is_none()
         {
@@ -4581,7 +4604,7 @@ impl WindowHandler for EditorApp {
             self.state
                 .terrain_generate
                 .is_open(entry.slot())
-                .then(|| (object.id.clone(), entry.terrain().desc().cell_size))
+                .then(|| (object.id.clone(), entry.desc().cell_size))
         });
         let (origin, camera) = self.state.camera.view();
         if let Some((id, cell)) = selected
@@ -4601,11 +4624,15 @@ impl WindowHandler for EditorApp {
             playing,
             self.terrain_clock.elapsed(),
         );
-        for message in self
-            .state
-            .terrain_generate
-            .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
-        {
+        let messages =
+            if self.terrain_sources_pending() && self.state.terrain_generate.is_applying() {
+                Vec::new()
+            } else {
+                self.state
+                    .terrain_generate
+                    .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
+            };
+        for message in messages {
             let level = if matches!(
                 self.state.terrain_generate.status(),
                 crate::terrain_generate::Status::Failed(_)
@@ -4655,15 +4682,17 @@ impl WindowHandler for EditorApp {
         }
         self.state.terrain_generate.finish_tracking();
         let geo_import_pending = self.state.terrain_geo_import.needs_poll();
-        let import_scene = match &mut self.state.viewer {
-            Some(viewer) => viewer.scene.as_mut(),
-            None => self.state.scene.as_mut(),
-        };
-        if let Some((level, message)) = self.state.terrain_geo_import.poll(import_scene, playing) {
+        if let Some((level, message)) = self.state.poll_terrain_import(playing) {
             self.state.log.push(level, message);
             self.refresh_tree_only();
         }
-        let nav_bake_result = self.state.nav_bake.poll();
+        // A verification can still invalidate the source snapshot, even if
+        // the navigation worker has already finished its temporary file.
+        let nav_bake_result = if self.terrain_sources_pending() {
+            None
+        } else {
+            self.state.nav_bake.poll(self.state.scene.as_ref())
+        };
         let nav_bake_changed = nav_bake_result.is_some();
         if let Some((level, message)) = nav_bake_result {
             self.state.log.push(level, message);
@@ -4761,6 +4790,9 @@ impl WindowHandler for EditorApp {
     }
 
     fn close_requested(&mut self) -> bool {
+        if self.terrain_writer.is_some() {
+            return false;
+        }
         self.state.project_previews.background();
         if self.state.terrain_generate.modal_open() {
             self.state.terrain_generate.close();
@@ -5311,6 +5343,79 @@ mod tests {
     }
 
     #[test]
+    fn offline_play_pins_unvisited_sources_at_project_start_and_scene_load() {
+        use crate::terrain_edit::streaming_tests::{Files, SCENE, grid};
+        use engine_terrain::{ChunkCoord, TerrainChunk};
+        let files = Files::new(grid(9, 17));
+        let root = files.assets.parent().unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id='game'\nname='Game'\nversion='1'\n[[scenes]]\npath='/main.rvescene'\n[[scenes]]\npath='/next.rvescene'\n",
+        ).unwrap();
+        for scene in ["main.rvescene", "next.rvescene"] {
+            std::fs::write(files.assets.join(scene), SCENE).unwrap();
+        }
+        let project = OpenProject::open(root).unwrap();
+        let PlaySceneSource::ProjectStart(document) = select_play_scene(&project, None).unwrap()
+        else {
+            panic!("starting scene missing")
+        };
+        let doc = document.view().clone();
+        let world = World::from_document(&doc).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs
+            .prepare_terrain_physics(&world, document.terrains())
+            .unwrap();
+        prefabs.render_scene = Some(document);
+        let mut play = PlaySession::start_with_world_and_physics(
+            &doc,
+            world,
+            None,
+            &Default::default(),
+            |_| Ok(String::new()),
+            prefabs,
+            Vec::new(),
+            &Default::default(),
+            engine_audio::AudioConfig {
+                output: false,
+                mono_output: false,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let far = ChunkCoord::new(17, 0);
+        for (initial, replacement) in [(0, 32), (32, 96)] {
+            if initial != 0 {
+                let (next, _) = prepare_play_scene(&project, None, "/next.rvescene").unwrap();
+                play.replace_scene(next).unwrap();
+            }
+            let pages = play
+                .render_scene()
+                .unwrap()
+                .terrain_for_object("earth")
+                .unwrap()
+                .pages()
+                .unwrap()
+                .clone();
+            // No network digest and no full decode for an unvisited Offline chunk.
+            assert!(pages.pinned_source(far).is_none());
+            let mut changed = TerrainChunk::new(far, 0).unwrap();
+            changed.set_height_q(16, 16, replacement).unwrap();
+            files.write(&changed);
+            let world = play.world_mut();
+            let camera = world.active_camera();
+            let mut transform = world.object(camera).unwrap().transform;
+            transform.position = glam::Vec3::new(17. * 256. + 16., 4., 16.);
+            world.set_local_transform(camera, transform).unwrap();
+            play.tick().unwrap();
+            assert_eq!(pages.resident(far).unwrap().height_q(16, 16), Some(initial));
+            assert!(pages.metrics().0 < 10, "Offline must not decode the world");
+        }
+        play.stop();
+    }
+
+    #[test]
     fn play_takes_keys_and_buttons_only_over_game() {
         let scene_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
         let game_rect = scene_rect.translate(vec2(100.0, 0.0));
@@ -5487,7 +5592,9 @@ mod tests {
         });
 
         app.start_play_now();
-
+        assert!(app.terrain_writer.is_some());
+        assert!(!app.state.is_playing());
+        app.finish_terrain_save();
         assert!(
             !app.state.is_playing(),
             "the test does not launch a player binary"

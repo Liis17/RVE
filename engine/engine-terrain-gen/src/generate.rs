@@ -36,6 +36,7 @@ impl Plan {
         cancel: &AtomicBool,
     ) -> Result<Vec<TerrainChunk>, Error> {
         rect.validate()?;
+        crate::budget::exact(rect)?;
         let roads = self.roads(coarse, cancel)?;
         let chunks = self.chunks_except(
             coarse,
@@ -93,6 +94,7 @@ impl Plan {
     ) -> Result<Vec<TerrainChunk>, Error> {
         rect.validate()?;
         self.settings.validate_rules(&self.desc)?;
+        crate::budget::exact(rect)?;
         let origin = rect.origin.map(|v| i64::from(v) * 256 - 1);
         let size = rect.size.map(|v| v as usize * 256 + 3);
         let (lo, hi) = self.bounds();
@@ -134,7 +136,7 @@ impl Plan {
             .filter(|c| !cached.contains_key(c))
             .collect();
         let mut result = Vec::new();
-        for batch in coords.chunks(threads.max(1)) {
+        for batch in coords.chunks(threads.clamp(1, 64)) {
             check(cancel)?;
             let built = std::thread::scope(|scope| {
                 let jobs = batch
@@ -186,27 +188,64 @@ impl Plan {
         ready: Vec<(TerrainChunk, u32)>,
         coarse: Option<&Coarse>,
         threads: usize,
-        mut progress: impl FnMut(Progress),
+        progress: impl FnMut(Progress),
         cancel: &AtomicBool,
     ) -> Result<Generated, Error> {
+        let mut chunks = Vec::new();
+        let count = self.grid.chunk_count()?;
+        crate::budget::memory(count as u128 * 800_000)?;
+        let steep = self.generate_streamed(ready, coarse, threads, progress, cancel, |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })?;
+        let mut desc = self.desc.clone();
+        desc.chunks = coordinates(self.grid);
+        let terrain = Terrain::from_parts(desc, chunks).map_err(|e| e.to_string())?;
+        Ok(Generated { terrain, steep })
+    }
+
+    /// Emit one exact 8x8 window at a time in z/x order. The sink is provisional
+    /// until this call succeeds, including seam checks across window boundaries.
+    pub fn generate_streamed(
+        &self,
+        ready: Vec<(TerrainChunk, u32)>,
+        coarse: Option<&Coarse>,
+        threads: usize,
+        mut progress: impl FnMut(Progress),
+        cancel: &AtomicBool,
+        mut write: impl FnMut(TerrainChunk) -> Result<(), Error>,
+    ) -> Result<u64, Error> {
         self.settings.validate_rules(&self.desc)?;
         check(cancel)?;
         let mut cached = BTreeMap::new();
-        let coords = coordinates(self.grid);
-        let allowed: std::collections::BTreeSet<_> = coords.iter().copied().collect();
+        let total = self.grid.chunk_count()?;
+        crate::budget::memory(total as u128 * 1024)?;
         for c in ready {
-            if !allowed.contains(&c.0.coord()) || cached.insert(c.0.coord(), c).is_some() {
+            if !self.grid.contains(c.0.coord()) || cached.insert(c.0.coord(), c).is_some() {
                 return Err("ready chunks: duplicate or outside grid".into());
             }
         }
-        if cached.len() == coords.len() {
+        let mut steep = 0u64;
+        let mut seams = BTreeMap::new();
+        let mut emit = |(chunk, count): Counted| {
             check(cancel)?;
+            crate::rules::validate_output(&self.desc, &chunk, &mut seams)?;
+            write(chunk)?;
+            steep = steep
+                .checked_add(u64::from(count))
+                .ok_or("steep count overflow")?;
+            Ok::<_, Error>(())
+        };
+        if cached.len() == total {
+            for c in self.grid.coordinates()? {
+                emit(cached.remove(&c).unwrap())?;
+            }
             progress(Progress {
                 stage: "chunks",
                 fraction: 1.0,
             });
             check(cancel)?;
-            return self.finish(coords, cached.into_values().collect());
+            return Ok(steep);
         }
         let computed;
         let coarse = if let Some(coarse) = coarse {
@@ -248,25 +287,20 @@ impl Plan {
             fraction: 0.3,
         });
         let roads = self.roads(coarse, cancel)?;
-        let mut result = Vec::with_capacity(coords.len());
-        let prepared = &self.prepared(self.grid);
-        // One step-one window and its quantized halo are live at a time.
+        let mut completed = 0;
         for z in (0..self.grid.size[1]).step_by(8) {
             for x in (0..self.grid.size[0]).step_by(8) {
                 check(cancel)?;
                 let rect = Grid {
                     origin: [
-                        self.grid.origin[0] + x as i32,
-                        self.grid.origin[1] + z as i32,
+                        self.grid.origin[0].wrapping_add_unsigned(x),
+                        self.grid.origin[1].wrapping_add_unsigned(z),
                     ],
                     size: [8.min(self.grid.size[0] - x), 8.min(self.grid.size[1] - z)],
                 };
                 let window = coordinates(rect);
-                if window.iter().all(|c| cached.contains_key(c)) {
-                    result.extend(window.iter().map(|c| cached.remove(c).unwrap()));
-                } else {
-                    let offset = result.len() as f32;
-                    let count = window.len() as f32;
+                let count = window.len();
+                if !window.iter().all(|c| cached.contains_key(c)) {
                     let fresh = self.chunks_except(
                         coarse,
                         roads.as_ref(),
@@ -275,32 +309,28 @@ impl Plan {
                         |p| {
                             progress(Progress {
                                 stage: "chunks",
-                                fraction: 0.3 + 0.7 * (offset + p * count) / coords.len() as f32,
+                                fraction: 0.3
+                                    + 0.7 * (completed as f32 + p * count as f32) / total as f32,
                             })
                         },
                         cancel,
                         &cached,
-                        prepared,
+                        &self.prepared(rect),
                     )?;
-                    result.extend(fresh);
-                    result.extend(window.iter().filter_map(|c| cached.remove(c)));
+                    cached.extend(fresh.into_iter().map(|v| (v.0.coord(), v)));
                 }
+                for c in window {
+                    emit(cached.remove(&c).unwrap())?;
+                }
+                completed += count;
                 progress(Progress {
                     stage: "chunks",
-                    fraction: 0.3 + 0.7 * result.len() as f32 / coords.len() as f32,
+                    fraction: 0.3 + 0.7 * completed as f32 / total as f32,
                 });
             }
         }
         check(cancel)?;
-        self.finish(coords, result)
-    }
-    fn finish(&self, coords: Vec<ChunkCoord>, chunks: Vec<Counted>) -> Result<Generated, Error> {
-        let mut desc = self.desc.clone();
-        desc.chunks = coords;
-        let steep = chunks.iter().map(|(_, count)| u64::from(*count)).sum();
-        let chunks = chunks.into_iter().map(|(chunk, _)| chunk).collect();
-        let terrain = Terrain::from_parts(desc, chunks).map_err(|e| e.to_string())?;
-        Ok(Generated { terrain, steep })
+        Ok(steep)
     }
     /// Step-sixteen preview packed into chunks in the reduced coordinate grid.
     /// Unused cells at the far edge continue the terrain boundary. Foliage is empty.
@@ -357,10 +387,17 @@ impl Plan {
         };
         let mut desc = self.desc.clone();
         // Preview cell spacing is sixteen times the source spacing.
+        crate::budget::memory(grid.chunk_count()? as u128 * 800_000)?;
         desc.chunks = coordinates(grid);
-        let prepared = &self.prepared(rect);
         let mut chunks = Vec::new();
         for coord in &desc.chunks {
+            // A draft chunk samples only 16x16 full chunks. Index OSM bands
+            // only for this footprint, including a partial last row/column.
+            let offset = [coord.x, coord.z].map(|v| v as u32 * 16);
+            let footprint = Grid {
+                origin: std::array::from_fn(|a| rect.origin[a].wrapping_add_unsigned(offset[a])),
+                size: std::array::from_fn(|a| (rect.size[a] - offset[a]).min(16)),
+            };
             chunks.push(chunk_selected(
                 *coord,
                 &self.desc,
@@ -371,25 +408,79 @@ impl Plan {
                 preview_lo,
                 cancel,
                 true,
-                prepared,
+                &self.prepared(footprint),
             )?);
         }
         Ok(chunks)
     }
 }
 fn coordinates(grid: Grid) -> Vec<ChunkCoord> {
-    (0..grid.size[1])
-        .flat_map(|z| {
-            (0..grid.size[0])
-                .map(move |x| ChunkCoord::new(grid.origin[0] + x as i32, grid.origin[1] + z as i32))
-        })
-        .collect()
+    grid.coordinates().expect("validated grid").collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{FoliageRule, LayerRule};
+    #[test]
+    fn streamed_windows_preserve_global_sampling_order_seams_and_cached_preview() {
+        let grid = Grid {
+            origin: [-9, -1],
+            size: [9, 1],
+        };
+        let mut s = GeneratorSettings {
+            grid: Some(grid),
+            ..Default::default()
+        };
+        s.erosion.duration = 0.;
+        let desc = TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0,
+            "soil",
+            "ground.png",
+        )]);
+        let p = prepare(s, desc, None, None).unwrap();
+        let cancel = AtomicBool::new(false);
+        let coarse = p.coarse(2, |_| {}, &cancel).unwrap();
+        let expected = p.chunks(&coarse, grid, 1, |_| {}, &cancel).unwrap();
+        let ready = vec![(expected[1].clone(), 3), (expected[8].clone(), 2)];
+        let mut emitted = Vec::new();
+        let mut last = 0.;
+        let steep = p
+            .generate_streamed(
+                ready,
+                Some(&coarse),
+                3,
+                |p| {
+                    assert!(p.fraction >= last);
+                    last = p.fraction;
+                },
+                &cancel,
+                |chunk| {
+                    emitted.push(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(expected, emitted);
+        assert_eq!(last, 1.);
+        assert_eq!(steep, 5);
+        let mut count = 0;
+        let result = p.generate_streamed(
+            expected.into_iter().map(|c| (c, 0)).collect(),
+            None,
+            1,
+            |_| {},
+            &cancel,
+            |_| {
+                count += 1;
+                cancel.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().contains("cancel"));
+        assert_eq!(count, 1);
+    }
+
     #[test]
     fn preview_threads_cache_negative_origin_and_cancellation() {
         for width in [2, 3] {

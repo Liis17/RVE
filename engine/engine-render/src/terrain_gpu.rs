@@ -1,6 +1,7 @@
 //! GPU storage, upload publication and per-frame tables for terrain resources.
 
 mod hierarchy;
+mod memory;
 use crate::terrain::{
     MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_FAR_VERTICES,
     TERRAIN_PALETTE_SLOTS, TerrainOrigin, validate_terrain_desc,
@@ -10,6 +11,8 @@ pub use hierarchy::*;
 use std::collections::BTreeMap;
 
 const TERRAIN_CHUNK_EXTENT: u32 = 257;
+const FULL_BYTES: usize =
+    TERRAIN_CHUNK_EXTENT as usize * TERRAIN_CHUNK_EXTENT as usize * 12 + 256 * 256 * 2;
 const TERRAIN_CHUNK_TABLE_ENTRY_SIZE: usize = size_of::<terrain::TerrainChunkGpu>();
 const TERRAIN_PATCH_ENTRY_SIZE: usize = 32;
 const TERRAIN_LAYER_PARAMS_HEADER_SIZE: usize = 16;
@@ -469,6 +472,7 @@ struct LayerArrays {
 }
 
 pub(crate) struct TerrainPreview {
+    gpu_bytes: usize,
     _pool: OwnedDescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     arrays: LayerArrays,
@@ -504,6 +508,7 @@ pub(crate) struct TerrainResource {
     pub(crate) lod_base_distance: f32,
     format: Arc<TerrainChunkFormat>,
     hierarchy: Option<Box<Hierarchy>>,
+    legacy: memory::Legacy,
     far: Option<TerrainFar>,
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
     pub(crate) slots: terrain::TerrainSlotPool,
@@ -818,8 +823,8 @@ impl Renderer {
             };
             let active = active_views.remove(&index).unwrap_or_default();
             let mut actions = scatter_resource_actions(&resource.scatter, slot, active);
-            let hierarchy = resource.hierarchy.is_some();
-            if hierarchy {
+            let reserved = resource.hierarchy.is_some() || resource.legacy.pairs > 0;
+            if reserved {
                 actions.sort_by_key(|(_, a)| !matches!(a, ResourceAction::Retire));
             }
             for (view, action) in actions {
@@ -842,9 +847,9 @@ impl Renderer {
                             .scatter
                             .remove(&(slot, view))
                             .expect("existing scatter");
-                        // This frame slot's fence has completed. Hierarchies
-                        // release its old keys before allocating replacements.
-                        if !hierarchy {
+                        // This frame slot's fence has completed. Release its
+                        // reserved pairs before allocating replacements.
+                        if !reserved {
                             self.retired
                                 .retire(RetiredResource::Scatter(Box::new(buffers)), 0);
                         }
@@ -1148,6 +1153,8 @@ impl Renderer {
 
                 if let Some((cut, view)) = selection {
                     let mut ctx = DrawContext {
+                        material_set: preview
+                            .map_or(resource.descriptor_set(frame_slot), |p| p.sets[frame_slot]),
                         resource,
                         slot: frame_slot,
                         view: *view,
@@ -1347,12 +1354,35 @@ impl Renderer {
         let instance = self.instance()?.clone();
         let device = self.device()?.clone();
         let physical_device = self.physical_device;
-        let max_storage_buffer_range = unsafe {
-            instance
-                .get_physical_device_properties(self.physical_device)
-                .limits
-                .max_storage_buffer_range as usize
-        };
+        // Preflight every replacement in write order before touching even
+        // the first chunk table. Reused buffers already passed both checks.
+        let mut growth = self
+            .terrains
+            .resources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let r = entry.as_ref()?;
+                let old = &r.patch_tables[frame_slot];
+                let bytes = std::mem::size_of_val(self.terrains.patch_records[i].as_slice());
+                (self.terrains.used_resources[i] && bytes > old.capacity).then(|| {
+                    (
+                        old,
+                        bytes,
+                        r.hierarchy.as_ref().map(|h| h.config.budget.patch_bytes),
+                    )
+                })
+            })
+            .peekable();
+        if growth.peek().is_some() {
+            let max = unsafe {
+                instance
+                    .get_physical_device_properties(physical_device)
+                    .limits
+                    .max_storage_buffer_range as usize
+            };
+            self.terrain_memory().check_patch_tables(growth, max)?;
+        }
         let TerrainSystem {
             resources,
             patch_records,
@@ -1391,18 +1421,6 @@ impl Renderer {
                 continue;
             }
             let bytes = bytemuck_bytes(records);
-            let capacity =
-                bytes
-                    .len()
-                    .checked_next_power_of_two()
-                    .ok_or(RenderError::InvalidConfig(
-                        "terrain patch table size exceeds addressable range",
-                    ))?;
-            if capacity > max_storage_buffer_range {
-                return Err(RenderError::InvalidConfig(
-                    "terrain patch table exceeds maxStorageBufferRange",
-                ));
-            }
             let previous = resource.patch_tables[frame_slot].write_keep_old(
                 &instance,
                 &device,
@@ -1482,15 +1500,32 @@ impl Renderer {
     }
 
     pub fn create_terrain(&mut self, desc: &TerrainDesc<'_>) -> Result<TerrainId, RenderError> {
-        self.create_terrain_resource(desc, None)
+        self.create_terrain_resource(desc, None, None)
+    }
+
+    /// Ordinary editor terrain, including generator previews. The editor
+    /// supplies the number of instance/view pairs sharing this resource.
+    pub fn create_editor_terrain(
+        &mut self,
+        desc: &TerrainDesc<'_>,
+        pairs: usize,
+        generator_preview: bool,
+    ) -> Result<TerrainId, RenderError> {
+        self.create_terrain_resource(desc, None, Some((pairs, generator_preview)))
     }
 
     fn create_terrain_resource(
         &mut self,
         desc: &TerrainDesc<'_>,
         hierarchy: Option<TerrainHierarchyConfig>,
+        editor: Option<(usize, bool)>,
     ) -> Result<TerrainId, RenderError> {
         validate_terrain_desc(desc)?;
+        let legacy = if hierarchy.is_none() {
+            self.legacy_allocation(desc, editor)?
+        } else {
+            memory::Legacy::default()
+        };
         let hierarchy = hierarchy
             .map(|config| self.allocate_hierarchy(desc, config))
             .transpose()?;
@@ -1774,6 +1809,7 @@ impl Renderer {
             lod_base_distance: desc.lod_base_distance,
             format,
             hierarchy,
+            legacy,
             far,
             chunks: BTreeMap::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
@@ -2062,10 +2098,19 @@ impl Renderer {
     ) -> Result<TerrainPreviewStep, RenderError> {
         validate_terrain_desc(desc)?;
         let r = self.terrain_resource(id)?;
-        if r.hierarchy.is_some() {
-            return Err(RenderError::InvalidTerrain(
-                "hierarchy uses immutable materials, create a new revision for preview".into(),
-            ));
+        let staging = r.hierarchy.as_ref().map(|h| h.config.budget.staging_bytes);
+        if let Some(h) = &r.hierarchy {
+            h.config.validate_materials(desc)?;
+            if !desc
+                .layers
+                .iter()
+                .map(|l| l.tiling)
+                .eq(r.format.layer_tiling.iter().copied())
+            {
+                return Err(RenderError::InvalidTerrain(
+                    "preview tiling differs from the immutable hierarchy".into(),
+                ));
+            }
         }
         if desc.layers[0].cooked.is_none()
             || desc.layers.len() != r._arrays.count
@@ -2079,6 +2124,7 @@ impl Renderer {
             p
         } else {
             let r = self.terrain_resource(id)?;
+            let gpu_bytes = self.preview_bytes(r, desc, cards)?;
             let arrays = self.create_layer_arrays(desc)?;
             let (pool, sets) = self.layer_sets(
                 &arrays,
@@ -2088,13 +2134,14 @@ impl Renderer {
                     &r.chunk_weights_0,
                     &r.chunk_weights_1,
                 ],
-                r.far.as_ref(),
+                r.hierarchy.as_ref().map(|h| &h.images).or(r.far.as_ref()),
                 &r._material_sampler,
                 &r._chunk_sampler,
                 &r.chunk_tables,
                 &r.patch_tables,
             )?;
             Box::new(TerrainPreview {
+                gpu_bytes,
                 _pool: pool,
                 sets,
                 arrays,
@@ -2104,58 +2151,63 @@ impl Renderer {
             })
         };
         let steps = desc.layers.len() * 3;
-        if !preview.ready {
-            let n = preview.next;
-            if n < steps {
-                if decoded.is_none()
-                    && let Some(request) = preview_layer_fallback(preview.arrays.direct, n)
-                {
-                    self.terrain_resource_mut(id)?.preview = Some(preview);
-                    return Ok(request);
+        let result = (|| {
+            if !preview.ready {
+                let n = preview.next;
+                if n < steps {
+                    if decoded.is_none()
+                        && let Some(request) = preview_layer_fallback(preview.arrays.direct, n)
+                    {
+                        return Ok(request);
+                    }
+                    let serial = self.upload_layer_slice(
+                        &preview.arrays,
+                        &desc.layers[n / 3],
+                        (n / 3) as u32,
+                        TerrainArrayRole::ALL[n % 3],
+                        decoded,
+                        staging,
+                    )?;
+                    self.terrain_resource_mut(id)?.max_upload_serial = serial;
+                } else if let Some((types, t)) = cards.get(n - steps) {
+                    let (w, h) = (t.width(), t.height());
+                    let texture = if let Some(rgba) = decoded {
+                        self.create_color_texture_from_mips(w, h, rgba)?
+                    } else if self.supports_sampled_array(
+                        vk::Format::BC7_SRGB_BLOCK,
+                        w,
+                        h,
+                        mip_level_count(w, h),
+                        1,
+                    )? {
+                        self.create_lit_texture(t)?
+                    } else {
+                        return Ok(TerrainPreviewStep::DecodeCard(n - steps));
+                    };
+                    let material = self.upload_material(&Material {
+                        base_color_texture: Some(texture),
+                        double_sided: true,
+                        ..Default::default()
+                    });
+                    self.destroy_texture(texture)?;
+                    preview.cards.push((types.clone(), material?));
                 }
-                let serial = self.upload_layer_slice(
-                    &preview.arrays,
-                    &desc.layers[n / 3],
-                    (n / 3) as u32,
-                    TerrainArrayRole::ALL[n % 3],
-                    decoded,
-                    None,
-                )?;
-                self.terrain_resource_mut(id)?.max_upload_serial = serial;
-            } else if let Some((types, t)) = cards.get(n - steps) {
-                let (w, h) = (t.width(), t.height());
-                let texture = if let Some(rgba) = decoded {
-                    self.create_color_texture_from_mips(w, h, rgba)?
-                } else if self.supports_sampled_array(
-                    vk::Format::BC7_SRGB_BLOCK,
-                    w,
-                    h,
-                    mip_level_count(w, h),
-                    1,
-                )? {
-                    self.create_lit_texture(t)?
-                } else {
-                    self.terrain_resource_mut(id)?.preview = Some(preview);
-                    return Ok(TerrainPreviewStep::DecodeCard(n - steps));
-                };
-                let material = self.upload_material(&Material {
-                    base_color_texture: Some(texture),
-                    double_sided: true,
-                    ..Default::default()
-                });
-                self.destroy_texture(texture)?;
-                preview.cards.push((types.clone(), material?));
+                preview.next += 1;
+                preview.ready = preview.next >= steps + cards.len();
             }
-            preview.next += 1;
-            preview.ready = preview.next >= steps + cards.len();
-        }
-        let ready = preview.ready;
+            Ok(if preview.ready {
+                TerrainPreviewStep::Complete
+            } else {
+                TerrainPreviewStep::Uploaded
+            })
+        })();
+        // Keep ownership across every failure, including partially uploaded
+        // arrays. The normal clear path observes both frame and upload fences.
         self.terrain_resource_mut(id)?.preview = Some(preview);
-        Ok(if ready {
-            TerrainPreviewStep::Complete
-        } else {
-            TerrainPreviewStep::Uploaded
-        })
+        if result.is_err() {
+            self.clear_terrain_preview(id)?;
+        }
+        result
     }
 
     /// True while this terrain is live or waiting for frame/upload completion.

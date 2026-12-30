@@ -175,9 +175,13 @@ impl<'a> SceneGeometry<'a> {
             blocks: Vec::new(),
             tile_size: TILE_CELLS as f64 * f64::from(config.cell_size),
         };
-        for object in sources(inputs.world, settings) {
+        let mut objects = sources(inputs.world, settings).peekable();
+        while let Some(object) = objects.next() {
             let first = geometry.items.len();
             add_object(inputs, source, &models, object, &mut geometry.items)?;
+            if first == 0 && objects.peek().is_none() {
+                geometry.check_single_plane(config, cancelled)?;
+            }
             for item in first..geometry.items.len() {
                 if cancelled() {
                     return Err(NavSceneError::Bake(BakeError::Cancelled));
@@ -189,6 +193,70 @@ impl<'a> SceneGeometry<'a> {
         }
         geometry.blocks.sort_unstable();
         Ok(geometry)
+    }
+
+    /// A bounding box is not evidence of a solid surface. Prove uniqueness,
+    /// coverage and a common height before rejecting a large flat input.
+    fn check_single_plane(
+        &self,
+        config: NavConfig,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), NavSceneError> {
+        let Some(Item::Chunk { cell, .. }) = self.items.first() else {
+            return Ok(());
+        };
+        let mut lo = [i32::MAX; 2];
+        let mut hi = [i32::MIN; 2];
+        let mut previous = None;
+        for item in &self.items {
+            let Item::Chunk { samples, .. } = item else {
+                return Ok(());
+            };
+            let c = match samples {
+                Samples::Resident(t) => t.coord(),
+                Samples::Projected(_, c) => *c,
+            };
+            if previous == Some(c) {
+                return Ok(());
+            }
+            previous = Some(c); // add_object sorts the chunk list
+            for (axis, n) in [c.x, c.z].into_iter().enumerate() {
+                lo[axis] = lo[axis].min(n);
+                hi[axis] = hi[axis].max(n);
+            }
+        }
+        let size = [0, 1].map(|i| u64::from(hi[i].abs_diff(lo[i])) + 1);
+        if size[0].checked_mul(size[1]) != Some(self.items.len() as u64) {
+            return Ok(());
+        }
+        let extent = size.map(|n| n as f64 * CHUNK_CELLS as f64 * cell);
+        let Err(BakeError::IndexTooLarge) = engine_nav::check_flat_tile_index(config, extent)
+        else {
+            return Ok(());
+        };
+        let mut plane = None;
+        for item in &self.items {
+            if cancelled() {
+                return Err(BakeError::Cancelled.into());
+            }
+            let Item::Chunk { samples, .. } = item else {
+                unreachable!()
+            };
+            let pin;
+            let (base, offsets) = match samples {
+                Samples::Resident(t) => (t.base(), t.height_offsets()),
+                Samples::Projected(path, c) => {
+                    pin = self.cache.as_ref().unwrap().read(path, *c, cancelled)?;
+                    (pin.base, pin.offsets.as_ref())
+                }
+            };
+            let height = i64::from(base) + i64::from(offsets[0]);
+            if plane.is_some_and(|h| h != height) || offsets.iter().any(|&v| v != offsets[0]) {
+                return Ok(());
+            }
+            plane = Some(height);
+        }
+        Err(BakeError::IndexTooLarge.into())
     }
 
     /// Записывает плитки, которых касается каждый блок геометрии.

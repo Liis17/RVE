@@ -242,15 +242,13 @@ fn declared(
 }
 
 #[test]
-fn public_manifest_and_server_limits_are_checked_before_opening_chunks() {
+fn server_limits_are_checked_before_opening_chunks() {
     let dir = project();
     let root = dir.path();
     declared(root, 1025, 0, 1, 0, 0);
     for prepare in [
-        prepare_project_for_build,
-        prepare_project_for_check,
+        prepare_project_with_server,
         prepare_project_for_server_build,
-        prepare_project,
     ] {
         let error = prepare(root).unwrap_err();
         assert_eq!(error.exit_code(), 2);
@@ -280,6 +278,38 @@ fn public_manifest_and_server_limits_are_checked_before_opening_chunks() {
         let error = prepare_project_for_build(root).unwrap_err();
         assert!(error.to_string().contains(".rvetchunk"), "{error}");
     }
+}
+
+#[test]
+fn large_graphical_manifests_never_downgrade_or_stage_an_explicit_legacy_path() {
+    let dir = project();
+    let root = dir.path();
+    let source = declared(root, 1025, 0, 1, 0, 0);
+    put(root, LEGACY, "stale");
+    for prepare in [
+        prepare_project_for_build,
+        prepare_project_for_check,
+        prepare_project,
+    ] {
+        let error = prepare(root).unwrap_err();
+        assert!(error.to_string().contains(".rvetchunk"), "{error}");
+    }
+    put(
+        root,
+        MAIN,
+        format!("[[assets]]\npath='/{LEGACY}'\n{source}"),
+    );
+    let error = prepare_project_for_check(root).unwrap_err();
+    assert!(
+        error.to_string().contains(LEGACY) && error.to_string().contains("RVTF v2"),
+        "{error}"
+    );
+    put(root, MAIN, scene(17));
+    let error = prepare_project_for_build(root).unwrap_err();
+    assert!(
+        error.to_string().contains(MANIFEST) && error.to_string().contains("RVTF v2"),
+        "{error}"
+    );
 }
 
 #[test]

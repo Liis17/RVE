@@ -133,6 +133,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
 #[derive(Clone)]
 struct TerrainManifestDraft {
     revision: u64,
+    pending: bool,
     desc: TerrainDesc,
     paths: BTreeMap<u8, TerrainLayerPathDraft>,
 }
@@ -162,6 +163,7 @@ impl TerrainManifestDraft {
             .collect();
         Self {
             revision,
+            pending: false,
             desc,
             paths,
         }
@@ -192,8 +194,8 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
         .map(|terrain| {
             (
                 terrain.revision(),
-                terrain.terrain().desc().clone(),
-                terrain.is_dirty(),
+                crate::terrain_edit::pages::header(terrain.desc()),
+                terrain.needs_save(),
             )
         });
     let Some((revision, desc, dirty)) = terrain else {
@@ -218,15 +220,7 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
                 .add_enabled(!state.is_playing(), egui::Button::new("Save Terrain"))
                 .clicked()
         {
-            match state
-                .scene
-                .as_mut()
-                .map(|scene| scene.save_terrains(&assets_root))
-            {
-                Some(Ok(())) => state.log.info(format!("Сохранён тирейн {path}")),
-                Some(Err(error)) => state.log.error(error),
-                None => {}
-            }
+            state.action(crate::state::Action::SaveTerrain);
         }
     });
     ui.separator();
@@ -518,6 +512,33 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
             }
         });
     });
+    if (remove_foliage.is_some() || remove_layer.is_some())
+        && state
+            .scene
+            .as_ref()
+            .unwrap()
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .pages()
+            .is_some()
+    {
+        use crate::terrain_generate::{Input, Kind};
+        let kind = match remove_foliage {
+            Some(id) => Kind::RemoveFoliage(id),
+            None => Kind::RemoveLayer(remove_layer.unwrap()),
+        };
+        let scene = state.scene.as_mut().unwrap();
+        scene.end_continuous_edit();
+        let result = Input::for_action(scene, slot, assets_root, kind)
+            .and_then(|input| state.terrain_generate.start(scene, input, kind));
+        if let Err(message) = result {
+            state.log.error(message);
+        }
+        ui.ctx()
+            .data_mut(|data| data.remove::<TerrainManifestDraft>(draft_id));
+        return;
+    }
     if let Some(id) = remove_foliage {
         state.edit_scene(|scene| scene.remove_terrain_foliage_type_by_path(path, id));
         ui.ctx()
@@ -554,9 +575,25 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
     if let Err(error) = draft.desc.validate() {
         ui.colored_label(ui.visuals().error_fg_color, error.to_string());
     }
-    if changed {
+    // The draft is settings-only. On a paged asset keep intermediate
+    // slider values here and commit once when the gesture ends.
+    draft.pending |= changed;
+    let editing = !finished
+        && !discrete_changed
+        && (ui.input(|i| i.pointer.primary_down()) || ui.ctx().egui_wants_keyboard_input())
+        && state
+            .scene
+            .as_ref()
+            .unwrap()
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .pages()
+            .is_some();
+    if draft.pending && !editing {
+        draft.pending = false;
         let committed = state.edit_scene(|scene| {
-            scene.set_terrain_manifest_by_path(path, draft.desc.clone(), Some(&key))
+            scene.set_terrain_settings_by_path(path, draft.desc.clone(), Some(&key))
         });
         if committed.is_some()
             && let Some(revision) = state

@@ -10,13 +10,25 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 ### New Terrain and Terrain Chunks
 
-**GameObject → Terrain** opens a naming dialog. Confirm a fresh asset name to create a root terrain with an initial chunk at `(0, 0)` and a default layer. Select the object and find **Terrain Chunks** in Inspector. X and Z are integer chunk coordinates. Click **+** to add the coordinate, select a row to copy its coordinates to the controls, or click **×** on that row to remove it. The editor allows up to 1,024 chunks per terrain. Stop Play before editing. Project → Create → Terrain also offers a named terrain asset. Save terrain changes before moving or deleting its manifest, chunk folder or textures.
+**GameObject → Terrain** opens a naming dialog. Confirm a fresh asset name to create a root terrain with an initial chunk at `(0, 0)` and a default layer. Select the object and find **Terrain Chunks** in Inspector. X and Z are integer chunk coordinates. Click **+** to add the coordinate, select a row to copy its coordinates to the controls, or click **×** on that row to remove it. The list displays the visible rows of the manifest. A distant chunk remains part of the terrain even after its decoded data leaves memory. Stop Play before editing. Project → Create → Terrain also offers a named terrain asset. Save terrain changes before moving or deleting its manifest, chunk folder or textures.
+
+### Working with large terrain
+
+Opening a large terrain indexes its occupied coordinates. Full detail follows Scene, Game and the active tool. Distant areas use coarser pages. If Scene and Game together need more terrain views or paths than the page budget permits, the editor can load an older terrain of up to 1024 chunks in small background batches. This does not change the files. Larger terrains require enough space for both views. Reduce simultaneous placements or terrain paths if the editor reports insufficient capacity. An optional capture can be refused independently.
+
+When the camera moves, the renderer may need larger buffers for visible terrain patches. The old buffers stay in memory until their replacements are ready. If a capture would exceed the shared GPU budget, the editor cancels that capture and redraws the panels. If Scene and Game themselves exceed the budget, the editor shows a warning in Console and keeps the controls available. Close other previews or reduce the number of terrain instances, then retry.
+
+A brush, pick or outline waits for exact samples. A missing coordinate is a gap. A damaged listed file requires repair. Restore the named source and use **Retry**.
+
+One stroke makes one Undo entry. The editor keeps compressed versions under `.rve/editor/terrain-versions` in your project, outside Assets. Save preserves Undo and Redo. Removing a layer or foliage type updates the existing footprint in the background. Allow free space for the previous data and the proposed replacement.
+
+**Save Terrain** and scene Save prepare changes in the background. You can cancel before the commit begins. A brush-only save leaves the manifest file intact. Save writes changed chunks and updates the [derived far data](../scenes/terrain.md#derived-far-data) including affected neighboring regions. An unchanged directory rescan keeps history. When a source changes outside the editor while you have unsaved edits, resolve the conflict before saving. If a new chunk would overwrite an existing file, move the conflicting file to a safe location before retrying. Retrying alone preserves the file. Autosave covers the scene document only.
 
 ### Scene texture preview
 
 Select a terrain object or its manifest in Inspector. Under **Scene textures**, choose **Compressed** to preview the [player texture formats](../scenes/terrain.md#layer-and-grass-textures) for layers and grass cards. **Original** is the default. Preparation runs in the background and Scene keeps drawing the original until upload finishes. If preparation fails, check the error and click **Retry**.
 
-The choice applies to instances of this manifest in the current scene session. It creates no edit or Undo entry. Game, Play and generator previews keep the original textures. During comparison both material sets occupy GPU memory and share the same chunks. Identical grass cards share one preview texture. On hardware without a required BC format, a background worker prepares one fallback mip chain at a time. Hiding Scene cancels pending work and releases the comparison materials. Reopening Scene resumes the selected preview.
+The choice applies to instances of this manifest in the current scene session. It creates no edit or Undo entry. Game, Play and generator previews keep the original textures. During comparison both material sets occupy GPU memory and share the same chunks. Identical grass cards share one preview texture. On hardware without a required BC format, a background worker prepares one fallback mip chain at a time. The editor checks the combined memory needed by the original, generator previews and comparison materials, including resources still in use by the GPU. If a preview exceeds the budget, close other previews and retry once their uploads finish. Smaller layer images also reduce memory use. Hiding Scene cancels pending work and releases the comparison materials. Reopening Scene resumes the selected preview.
 
 The editor checks [original layer dimensions and memory](../scenes/terrain.md#layer-and-grass-textures) before loading the maps, including unsaved images. If a texture reload fails, Scene can keep drawing the previous original. Fix the source and retry the terrain upload. Compression resumes after the replacement succeeds.
 
@@ -54,7 +66,7 @@ Dabs follow pointer travel at `Spacing × Radius`, carrying unused distance betw
 
 Left-click and drag on the terrain to paint. `[` divides radius by 1.1 and `]` multiplies it by 1.1 within its limits, while the pointer is over Scene and a text field is not taking keyboard input. Alt navigation and flying suppress painting. Esc finishes the current stroke and switches to None; use Undo to revert it.
 
-A changed stroke creates one scene Undo entry. Releasing the left button, leaving the Scene painting area, losing window focus, switching tools or selection, saving, starting Play, another scene edit, scene changes or resource reload finish the stroke. A budget error finishes the accepted part of a UI stroke and requires releasing the button before painting again. Autosave waits until the stroke ends. Empty strokes create no history entry.
+A changed stroke creates one scene Undo entry. Releasing the left button, leaving the Scene painting area, losing window focus, switching tools or selection, saving, starting Play, another scene edit, scene changes or resource reload finish the stroke. While a contour sample is loading, painting waits for the exact surface. The contour has gaps outside coverage. A read or budget error rolls back the entire active stroke and requires releasing the button before painting again. Autosave waits until the stroke ends. Empty strokes create no history entry.
 
 ### Foliage Types and rendering
 
@@ -144,11 +156,11 @@ Assets/Island.chunks/c_1_0.rvetchunk
 
 ## Pitfalls
 
-Each stroke is limited to 64 intersected chunks. A dab's grid is limited to 4,096 samples on either axis and 1,048,576 samples total; a path segment cannot exceed 4,096 dab intervals. No chunks are created by painting outside the footprint. Height and layer brushes are disabled above 1,008 chunks because the renderer needs spare upload slots; foliage and Edit Chunks remain available.
+Each stroke is limited to 64 intersected chunks. A dab's grid is limited to 4,096 samples on either axis and 1,048,576 samples total; a path segment cannot exceed 4,096 dab intervals. No chunks are created by painting outside the footprint. The same stroke limits apply on large terrain. Height, layer and foliage brushes operate on local full-resolution data and the required neighboring chunks.
 
 A chunk whose height span would exceed 65,535 Height Step quanta, or whose eight-slot layer palette is full, is skipped together with its shared vertices. A warning appears in Terrain Tools and the log; other eligible chunks can still change. Reduce the height range or free a palette slot before retrying. Invalid numbers, unknown layer/type IDs and budget violations reject the operation. Play disables editing and uses unsaved terrain edits when started.
 
-An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. During an active brush stroke, terrain GPU updates are published at most once every 33 ms. Releasing the stroke publishes pending changes on the next frame without that delay. Undo, Redo, Inspector edits and chunk edits outside a stroke publish once per frame. Updates contain at most 16 chunks; larger updates continue in following frames.
+An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. Small terrains publish up to 16 chunks per update with at least 33 ms between updates during an active stroke. Releasing the stroke removes that delay. Large terrains update a complete set of visible pages together when ready. A material change keeps the previous view until the replacement covers the distant areas still in view. If preparation fails, the last successful view stays visible. Repair the source and select **Retry**.
 
 ## See also
 

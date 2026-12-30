@@ -113,7 +113,7 @@ pub use terrain::{
 pub use terrain_gpu::{
     PreparedTerrainChunk, PreparedTerrainPage, TerrainChunkFormat, TerrainDemand,
     TerrainHierarchyBudget, TerrainHierarchyConfig, TerrainHierarchyUsage, TerrainPageData,
-    TerrainPublication,
+    TerrainPublication, TerrainUploadGuard,
 };
 use terrain_gpu::{
     TerrainDrawBatch, TerrainFrameSource, TerrainResource, TerrainSystem, TerrainViewDraws,

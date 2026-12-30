@@ -402,7 +402,8 @@ impl OpenProject {
         let terrain = scene
             .terrain_for_object(&id)
             .ok_or_else(|| "new terrain was not registered".to_owned())?
-            .terrain()
+            .small()
+            .ok_or("new terrain must have one chunk")?
             .clone();
         scene.terrains_mut().save_dirty(self.assets_dir.root())?;
         let expected_writes = scene.terrains_mut().take_expected_writes();

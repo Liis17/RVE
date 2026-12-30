@@ -1,6 +1,9 @@
 //! Редактируемая сцена: команды над документом, undo/redo и сохранение.
 
-use crate::terrain_edit::{EditorTerrain, EditorTerrains, TerrainEdit, remap_terrain_desc_paths};
+use crate::terrain_edit::{
+    EditorTerrain, EditorTerrains, StrokeCheckpoint, TerrainData, TerrainEdit, TerrainSnapshot,
+    remap_terrain_desc_paths,
+};
 use engine_files::VirtualPath;
 use engine_scene::TerrainComponent;
 use engine_scene::document::MaterialOverride;
@@ -423,7 +426,7 @@ pub struct EditorScene {
     disk_text: Option<String>,
     /// CPU-модели тирейнов сцены; история обращается к ним по стабильному id слота.
     terrains: EditorTerrains,
-    stroke: Option<(u64, crate::terrain_brush::Stroke)>,
+    stroke: Option<(u64, crate::terrain_brush::Stroke, Box<StrokeCheckpoint>)>,
 }
 
 #[derive(Clone)]
@@ -641,11 +644,6 @@ impl EditorScene {
         &self.terrains
     }
 
-    pub fn save_terrains(&mut self, assets_root: &Path) -> Result<(), String> {
-        self.commit_terrain_stroke();
-        self.terrains.save_dirty(assets_root)
-    }
-
     pub fn terrains_mut(&mut self) -> &mut EditorTerrains {
         &mut self.terrains
     }
@@ -684,7 +682,7 @@ impl EditorScene {
     ) -> Result<
         (
             u64,
-            std::sync::Arc<Terrain>,
+            TerrainData,
             Option<std::sync::Arc<crate::terrain_edit::TerrainSnapshot>>,
         ),
         String,
@@ -696,7 +694,7 @@ impl EditorScene {
             .ok_or("terrain slot is not loaded")?;
         Ok((
             entry.revision(),
-            entry.terrain_arc(),
+            entry.data().clone(),
             entry.generation_snapshot(),
         ))
     }
@@ -708,7 +706,7 @@ impl EditorScene {
         path: &str,
         expected_revision: u64,
         before_manifest: TerrainDesc,
-        terrain: std::sync::Arc<Terrain>,
+        terrain: TerrainData,
         before: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
         after: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
     ) -> Result<Option<String>, String> {
@@ -731,7 +729,7 @@ impl EditorScene {
         path: &str,
         expected_revision: u64,
         before_manifest: TerrainDesc,
-        terrain: std::sync::Arc<Terrain>,
+        terrain: TerrainData,
         before: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
         after: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
         limit: usize,
@@ -743,7 +741,7 @@ impl EditorScene {
         if self.stroke.is_some()
             || entry.path() != path
             || entry.revision() != expected_revision
-            || entry.terrain().desc() != &before_manifest
+            || entry.desc() != &before_manifest
         {
             return Err("terrain generation is stale: terrain changed during generation".into());
         }
@@ -793,7 +791,7 @@ impl EditorScene {
             .flatten()
             .filter(|snapshot| seen.insert(std::sync::Arc::as_ptr(snapshot)))
             .map(|snapshot| snapshot.byte_len())
-            .sum()
+            .fold(0, usize::saturating_add)
     }
 
     pub fn apply_terrain_edit(&mut self, edit: TerrainEdit) -> Result<(), String> {
@@ -858,11 +856,17 @@ impl EditorScene {
 
     pub fn begin_terrain_stroke(&mut self, slot: u64) -> Result<(), String> {
         self.commit_terrain_stroke();
-        self.terrains
+        let checkpoint = self
+            .terrains
             .by_slot(slot)
-            .ok_or("terrain slot is not loaded")?;
+            .ok_or("terrain slot is not loaded")?
+            .stroke_checkpoint();
         self.coalesce = None;
-        self.stroke = Some((slot, crate::terrain_brush::Stroke::default()));
+        self.stroke = Some((
+            slot,
+            crate::terrain_brush::Stroke::default(),
+            Box::new(checkpoint),
+        ));
         Ok(())
     }
 
@@ -871,15 +875,26 @@ impl EditorScene {
         brush: crate::terrain_brush::Brush,
         point: [f64; 2],
     ) -> Result<crate::terrain_brush::Changes, String> {
-        let (slot, stroke) = self.stroke.as_mut().ok_or("no terrain stroke is active")?;
+        let (slot, stroke, _) = self.stroke.as_mut().ok_or("no terrain stroke is active")?;
         let result = self.terrains.update_stroke(*slot, stroke, brush, point);
         if result.is_ok() {
             self.revision += 1;
         }
-        if result.is_err() {
-            self.commit_terrain_stroke();
+        if let Err(error) = &result {
+            self.cancel_terrain_stroke().map_err(|rollback| {
+                format!("{error}. Terrain stroke rollback failed: {rollback}")
+            })?;
         }
         result
+    }
+
+    pub fn cancel_terrain_stroke(&mut self) -> Result<(), String> {
+        if let Some((slot, stroke, checkpoint)) = &self.stroke {
+            self.terrains.rollback_stroke(*slot, stroke, checkpoint)?;
+            self.stroke = None;
+            self.revision += 1;
+        }
+        Ok(())
     }
 
     pub fn apply_terrain_brush_path(
@@ -890,23 +905,7 @@ impl EditorScene {
     ) -> Result<crate::terrain_brush::Changes, String> {
         self.begin_terrain_stroke(slot)?;
         for point in points {
-            let (_, stroke) = self.stroke.as_mut().expect("stroke started above");
-            if let Err(error) = self.terrains.update_stroke(slot, stroke, brush, point) {
-                let (_, stroke) = self.stroke.take().unwrap();
-                let terrain = self.terrains.by_slot(slot).unwrap().terrain();
-                let (before, after) = stroke.snapshots(terrain)?;
-                self.terrains.apply_edit(
-                    &TerrainEdit::Stroke {
-                        slot,
-                        before,
-                        after,
-                        changes: stroke.changes,
-                    },
-                    false,
-                )?;
-                return Err(error);
-            }
-            self.revision += 1;
+            self.update_terrain_stroke(brush, point)?;
         }
         let changes = self.stroke.as_ref().unwrap().1.changes.clone();
         self.commit_terrain_stroke();
@@ -918,11 +917,11 @@ impl EditorScene {
     }
 
     pub(crate) fn terrain_stroke_slot(&self) -> Option<u64> {
-        self.stroke.as_ref().map(|(slot, _)| *slot)
+        self.stroke.as_ref().map(|(slot, _, _)| *slot)
     }
 
     pub fn commit_terrain_stroke(&mut self) {
-        let Some((slot, stroke)) = self.stroke.take() else {
+        let Some((slot, stroke, checkpoint)) = self.stroke.take() else {
             return;
         };
         if stroke.changes.coords().is_empty() {
@@ -932,23 +931,61 @@ impl EditorScene {
             .terrains
             .by_slot(slot)
             .expect("live stroke owns a loaded slot");
-        let (before, after) = stroke
-            .snapshots(terrain.terrain())
-            .expect("valid terrain chunks encode");
-        self.undo.push(HistoryEntry {
-            document: self.document.clone(),
-            terrain_edit: Some(TerrainEdit::Stroke {
+        let edit = if let (Some(old), Some(new)) = (checkpoint.pages.as_ref(), terrain.pages()) {
+            let coords = stroke.changes.coords();
+            TerrainEdit::PagedStroke {
+                slot,
+                before: old.delta(&coords),
+                after: new.delta(&coords),
+                changes: stroke.changes,
+            }
+        } else {
+            let (before, after) = stroke
+                .snapshots(terrain.small().expect("eager stroke"))
+                .expect("valid terrain chunks encode");
+            TerrainEdit::Stroke {
                 slot,
                 before,
                 after,
                 changes: stroke.changes,
-            }),
+            }
+        };
+        self.undo.push(HistoryEntry {
+            document: self.document.clone(),
+            terrain_edit: Some(edit),
         });
         if self.undo.len() > MAX_UNDO_DEPTH {
             self.undo.remove(0);
         }
         self.redo.clear();
         self.coalesce = None;
+    }
+
+    fn rewrite_pages(
+        &mut self,
+        slot: u64,
+        change: impl Fn(&mut Terrain) -> Result<(), engine_terrain::TerrainError>,
+    ) -> Result<(), String> {
+        let (revision, old, cached) = self.prepare_terrain_generation(slot)?;
+        let path = self.terrains.by_slot(slot).unwrap().path().to_owned();
+        let before = match cached {
+            Some(s) => s,
+            None => TerrainSnapshot::capture_data(&old, &|| false)?,
+        };
+        let result = TerrainData::Paged(std::sync::Arc::new(
+            old.pages().unwrap().rewrite(&path, change)?,
+        ));
+        let after = TerrainSnapshot::capture_data(&result, &|| false)?;
+        self.apply_generated_terrain(
+            slot,
+            &path,
+            revision,
+            old.desc().clone(),
+            result,
+            before,
+            after,
+        )?;
+        Ok(())
     }
 
     pub fn remove_terrain_foliage_type_by_path(
@@ -961,10 +998,18 @@ impl EditorScene {
             .terrains
             .by_path(path)
             .ok_or("terrain asset is not loaded")?;
+        if terrain.pages().is_some() {
+            return self.rewrite_pages(terrain.slot(), |t| t.remove_foliage_type(type_id));
+        }
         let edit = TerrainEdit::RemoveFoliageType {
             slot: terrain.slot(),
-            before: terrain.terrain().desc().clone(),
-            chunks: terrain.terrain().chunks().map(|(_, c)| c.clone()).collect(),
+            before: terrain.desc().clone(),
+            chunks: terrain
+                .small()
+                .unwrap()
+                .chunks()
+                .map(|(_, c)| c.clone())
+                .collect(),
             type_id,
         };
         self.apply_terrain_edit(edit)
@@ -1027,7 +1072,27 @@ impl EditorScene {
             .terrains
             .by_path(path)
             .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
-        let before = terrain.terrain().desc().clone();
+        if after.chunks != terrain.desc().chunks {
+            return Err("terrain topology must be edited through Add or Remove Chunk".into());
+        }
+        self.set_terrain_settings_by_path(
+            path,
+            crate::terrain_edit::pages::header(&after),
+            coalesce,
+        )
+    }
+
+    pub(crate) fn set_terrain_settings_by_path(
+        &mut self,
+        path: &str,
+        after: TerrainDesc,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or("terrain asset is not loaded")?;
+        let before = crate::terrain_edit::pages::header(terrain.desc());
         if before == after {
             return Ok(());
         }
@@ -1050,21 +1115,15 @@ impl EditorScene {
             .terrains
             .by_path(path)
             .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
-        let slot = terrain.slot();
-        let before = terrain.terrain().desc().clone();
-        if before.layers.len() >= engine_terrain::MAX_TERRAIN_LAYERS {
+        if terrain.desc().layers.len() >= engine_terrain::MAX_TERRAIN_LAYERS {
             return Err(format!(
                 "terrain already has {} layers",
                 engine_terrain::MAX_TERRAIN_LAYERS
             ));
         }
-        let mut after = before.clone();
+        let mut after = terrain.desc().clone();
         after.layers.push(layer);
-        self.apply_terrain_edit(TerrainEdit::SetManifest {
-            slot,
-            before,
-            after,
-        })
+        self.set_terrain_manifest_by_path(path, after, None)
     }
 
     pub fn remove_terrain_layer_by_path(&mut self, path: &str, layer_id: u8) -> Result<(), String> {
@@ -1072,13 +1131,17 @@ impl EditorScene {
             .terrains
             .by_path(path)
             .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
-        let before = terrain.terrain().desc().clone();
+        let before = terrain.desc().clone();
         if before.layers.len() == 1 {
             return Err("a terrain must keep at least one layer".to_owned());
         }
         let slot = terrain.slot();
+        if terrain.pages().is_some() {
+            return self.rewrite_pages(slot, |t| t.remove_layer(layer_id));
+        }
         let chunks = terrain
-            .terrain()
+            .small()
+            .unwrap()
             .chunks()
             .map(|(_, chunk)| chunk.clone())
             .collect();
@@ -1105,11 +1168,7 @@ impl EditorScene {
             .terrain_for_object(id)
             .ok_or_else(|| format!("object {id:?} has no loaded terrain"))?;
         let slot = terrain.slot();
-        let chunk = terrain
-            .terrain()
-            .chunk(coord)
-            .cloned()
-            .ok_or_else(|| format!("terrain chunk {coord} was not found on {id:?}"))?;
+        let chunk = (*terrain.data().read(coord)?).clone();
         self.apply_terrain_edit(TerrainEdit::RemoveChunk { slot, chunk })
     }
 
@@ -1228,7 +1287,7 @@ impl EditorScene {
     pub fn can_undo(&self) -> bool {
         self.stroke
             .as_ref()
-            .is_some_and(|(_, s)| !s.changes.coords().is_empty())
+            .is_some_and(|(_, s, _)| !s.changes.coords().is_empty())
             || !self.undo.is_empty()
     }
 
@@ -1238,11 +1297,11 @@ impl EditorScene {
 
     pub fn undo(&mut self) -> bool {
         self.commit_terrain_stroke();
-        let Some(entry) = self.undo.pop() else {
+        let Some(mut entry) = self.undo.pop() else {
             return false;
         };
-        if let Some(edit) = &entry.terrain_edit
-            && let Err(error) = self.terrains.apply_edit(edit, false)
+        if let Some(edit) = &mut entry.terrain_edit
+            && let Err(error) = self.terrains.undo_edit(edit)
         {
             eprintln!("terrain undo failed: {error}");
             self.undo.push(entry);
@@ -1567,23 +1626,35 @@ impl EditorScene {
             albedo_path.as_str().trim_start_matches('/').to_owned(),
             albedo_png,
         )]);
-        self.create_terrain_object(path, terrain, created_files, position.into(), "Terrain")
+        self.create_terrain_object(
+            path,
+            terrain.into(),
+            created_files,
+            position.into(),
+            "Terrain",
+        )
     }
 
     pub fn create_terrain_from_asset(
         &mut self,
         path: VirtualPath,
-        terrain: Terrain,
+        terrain: impl Into<TerrainData>,
         position: impl Into<ScenePosition>,
         object_name: &str,
     ) -> Result<String, String> {
-        self.create_terrain_object(path, terrain, BTreeMap::new(), position.into(), object_name)
+        self.create_terrain_object(
+            path,
+            terrain.into(),
+            BTreeMap::new(),
+            position.into(),
+            object_name,
+        )
     }
 
     fn create_terrain_object(
         &mut self,
         path: VirtualPath,
-        terrain: Terrain,
+        terrain: TerrainData,
         created_files: BTreeMap<String, Vec<u8>>,
         position: ScenePosition,
         object_name: &str,
@@ -2992,37 +3063,7 @@ fn remap_terrain_edit_paths(
 ) -> Result<bool, String> {
     let mut changed = false;
     match edit {
-        TerrainEdit::CreateTerrain {
-            path,
-            terrain,
-            created_files,
-            ..
-        } => {
-            if let Some(mapped) = remap.map_asset_path(path) {
-                *path = mapped;
-                changed = true;
-            }
-            let mut desc = terrain.desc().clone();
-            changed |= remap_terrain_desc_paths(&mut desc, remap);
-            if desc != *terrain.desc() {
-                *terrain = Terrain::from_parts(
-                    desc,
-                    terrain.chunks().map(|(_, chunk)| chunk.clone()).collect(),
-                )
-                .map_err(|error| error.to_string())?;
-                changed = true;
-            }
-            let mut remapped_files = BTreeMap::new();
-            let mut files_changed = false;
-            for (path, bytes) in std::mem::take(created_files) {
-                let mapped = remap.map_asset_path(&path).unwrap_or_else(|| path.clone());
-                files_changed |= mapped != path;
-                let path = mapped;
-                remapped_files.insert(path, bytes);
-            }
-            *created_files = remapped_files;
-            changed |= files_changed;
-        }
+        TerrainEdit::CreateTerrain { entry } => return entry.remap_creation(remap),
         TerrainEdit::SetGenerator { before, after, .. } => {
             changed |= crate::terrain_edit::remap_generator(before, remap);
             changed |= crate::terrain_edit::remap_generator(after, remap);
@@ -3045,6 +3086,7 @@ fn remap_terrain_edit_paths(
             changed |= *before != before_changed;
         }
         TerrainEdit::Stroke { .. }
+        | TerrainEdit::PagedStroke { .. }
         | TerrainEdit::AddChunk { .. }
         | TerrainEdit::RemoveChunk { .. } => {}
     }
@@ -5888,7 +5930,8 @@ mod tests {
     ) -> Option<String> {
         use crate::terrain_edit::TerrainSnapshot;
         let (revision, old, cached) = scene.prepare_terrain_generation(slot).unwrap();
-        let before = cached.unwrap_or_else(|| TerrainSnapshot::capture(&old).unwrap());
+        let before =
+            cached.unwrap_or_else(|| TerrainSnapshot::capture_data(&old, &|| false).unwrap());
         let after = TerrainSnapshot::capture(&terrain).unwrap();
         let path = scene.terrains.by_slot(slot).unwrap().path().to_owned();
         scene
@@ -5897,12 +5940,159 @@ mod tests {
                 &path,
                 revision,
                 old.desc().clone(),
-                std::sync::Arc::new(terrain),
+                terrain.into(),
                 before,
                 after,
                 limit,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn paged_stroke_history_survives_a_full_generation_or_creation_redo() {
+        use crate::terrain_brush::Tool;
+        use crate::terrain_edit::streaming_tests::{Files, PATH, SCENE, grid};
+        use std::fs;
+
+        for create in [false, true] {
+            let files = Files::new(grid(1, 1));
+            let mut scene = files.open();
+            let mut desc = scene.terrains.by_slot(0).unwrap().desc().clone();
+            desc.chunks = grid(8, 1);
+            let mut generated = Terrain::new(desc).unwrap();
+            generated.set_height_q(0, 0, 12).unwrap();
+            let path = if create { "new.rveterrain" } else { PATH };
+            let id = if create {
+                scene
+                    .create_terrain_from_asset(
+                        VirtualPath::parse(path).unwrap(),
+                        generated,
+                        [0.; 3],
+                        "Ground",
+                    )
+                    .unwrap()
+            } else {
+                generate_for_test(&mut scene, 0, generated, usize::MAX);
+                "earth".to_string()
+            };
+            let slot = scene.terrain_for_object(&id).unwrap().slot();
+            let heights = |s: &EditorScene| {
+                let entry = s.terrains.by_path(path).unwrap();
+                [(-1, -1), (-1, 0), (0, -1), (0, 0)].map(|(x, z)| {
+                    entry
+                        .data()
+                        .read(ChunkCoord::new(x, z))
+                        .unwrap()
+                        .height_q(if x < 0 { 256 } else { 0 }, if z < 0 { 256 } else { 0 })
+                        .unwrap()
+                })
+            };
+            assert_eq!(heights(&scene), [12; 4]);
+            scene.add_terrain_chunk(&id, ChunkCoord::new(4, 0)).unwrap();
+            assert_eq!(
+                scene.terrains.by_slot(slot).unwrap().desc().chunks.len(),
+                65
+            );
+            assert!(scene.undo());
+            assert!(scene.terrains.by_slot(slot).unwrap().pages().is_some());
+
+            let dir = files
+                .assets
+                .parent()
+                .unwrap()
+                .join(".rve/editor/terrain-versions");
+            let versions = || {
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|f| f.unwrap().path())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let old = versions();
+            scene
+                .apply_terrain_brush_path(slot, stroke_brush(Tool::Raise), [[0., 0.]])
+                .unwrap();
+            let delta = versions().difference(&old).next().unwrap().clone();
+            let raised = heights(&scene);
+            assert!(raised[0] > 12 && raised == [raised[0]; 4]);
+            scene.terrains_mut().save_dirty(&files.assets).unwrap();
+            let reopened = || files.open_as(&SCENE.replace(PATH, path));
+            assert_eq!(heights(&reopened()), raised);
+            assert!(scene.undo());
+            assert_eq!(heights(&scene), [12; 4]);
+            assert!(scene.undo());
+            assert_eq!(scene.terrains.by_path(path).is_none(), create);
+            assert!(scene.redo());
+            assert!(scene.terrains.by_slot(slot).unwrap().small().is_some());
+            assert_eq!(heights(&scene), [12; 4]);
+
+            // A failed read of the final record leaves the other three intact
+            // and permits a retry of the very same history entry.
+            let bytes = fs::read(&delta).unwrap();
+            fs::write(&delta, &bytes[..bytes.len() - 1]).unwrap();
+            assert!(!scene.redo() && scene.can_redo());
+            assert_eq!(heights(&scene), [12; 4]);
+            fs::write(delta, bytes).unwrap();
+            assert!(scene.redo() && !scene.can_redo());
+            assert_eq!(heights(&scene), raised);
+            assert!(scene.undo());
+            scene.terrains_mut().save_dirty(&files.assets).unwrap();
+            assert_eq!(heights(&reopened()), [12; 4]);
+            assert!(scene.redo());
+            scene.terrains_mut().save_dirty(&files.assets).unwrap();
+            assert_eq!(heights(&reopened()), raised);
+        }
+    }
+
+    #[test]
+    fn terrain_cancel_preserves_only_current_generation_for_the_next_undo() {
+        use crate::terrain_brush::Tool;
+        use std::sync::Arc;
+        for committed in [false, true] {
+            let (mut scene, slot) = stroke_fixture();
+            let generated = scene.terrains.by_slot(slot).unwrap().terrain().clone();
+            generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+            let snapshot = scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .generation_snapshot()
+                .unwrap();
+            let initial = stroke_bytes(&scene, slot);
+            if committed {
+                paint_stroke(&mut scene, slot, Tool::Raise);
+                scene.commit_terrain_stroke();
+            }
+            let expected = stroke_bytes(&scene, slot);
+            assert_eq!(expected != initial, committed);
+            paint_stroke(&mut scene, slot, Tool::Raise);
+            if committed {
+                assert!(
+                    scene
+                        .update_terrain_stroke(stroke_brush(Tool::Raise), [f64::NAN, 0.])
+                        .is_err()
+                );
+            } else {
+                scene.cancel_terrain_stroke().unwrap();
+                assert!(Arc::ptr_eq(
+                    &snapshot,
+                    &scene
+                        .terrains
+                        .by_slot(slot)
+                        .unwrap()
+                        .generation_snapshot()
+                        .unwrap()
+                ));
+            }
+            assert!(stroke_bytes(&scene, slot) == expected);
+            generate_for_test(&mut scene, slot, generated, usize::MAX);
+            assert!(scene.undo());
+            assert!(
+                stroke_bytes(&scene, slot) == expected,
+                "lost the last completed stroke"
+            );
+            assert!(scene.redo());
+            assert!(stroke_bytes(&scene, slot) == initial);
+        }
     }
 
     #[test]
@@ -6032,7 +6222,7 @@ mod tests {
         use std::sync::Arc;
         let (mut scene, slot) = stroke_fixture();
         let (revision, original, _) = scene.prepare_terrain_generation(slot).unwrap();
-        let snapshot = TerrainSnapshot::capture(&original).unwrap();
+        let snapshot = TerrainSnapshot::capture_data(&original, &|| false).unwrap();
         let mut desc = original.desc().clone();
         desc.layers[0].name = "changed".into();
         for (rev, manifest) in [(revision + 1, original.desc().clone()), (revision, desc)] {
@@ -6052,11 +6242,11 @@ mod tests {
             );
             assert!(!scene.can_undo());
             assert!(Arc::ptr_eq(
-                &original,
+                original.full().unwrap(),
                 &scene.terrains.by_slot(slot).unwrap().terrain_arc()
             ));
         }
-        let mut generated = (*original).clone();
+        let mut generated = (**original.full().unwrap()).clone();
         generated.remove_chunk(ChunkCoord::new(1, 1)).unwrap();
         generated.add_chunk(ChunkCoord::new(2, 0)).unwrap();
         let root = std::env::temp_dir().join("rve-generation");
@@ -6140,13 +6330,13 @@ mod tests {
             .unwrap();
         let (revision, terrain, _) = scene.prepare_terrain_generation(slot).unwrap();
         let start = Instant::now();
-        let snapshot = TerrainSnapshot::capture(&terrain).unwrap();
+        let snapshot = TerrainSnapshot::capture_data(&terrain, &|| false).unwrap();
         eprintln!(
             "BENCH snapshot={:?} compressed_bytes={}",
             start.elapsed(),
             snapshot.byte_len()
         );
-        let next = Arc::new((*terrain).clone());
+        let next = terrain.clone();
         let manifest = terrain.desc().clone();
         drop(terrain);
         let start = Instant::now();
@@ -6620,7 +6810,7 @@ mod tests {
         }
         let entry = scene.terrain_for_object(&id).unwrap();
         assert_eq!(publisher.attempts, 3);
-        assert_eq!(entry.terrain().desc().chunks.len(), 3);
+        assert_eq!(entry.desc().chunks.len(), 3);
         assert_eq!(publisher.published.as_ref(), Some(entry.terrain()));
         assert!(entry.render_error().is_none());
     }
@@ -6907,7 +7097,7 @@ mod tests {
             .unwrap();
         let terrain = scene.terrain_for_object(&id).unwrap();
         assert_eq!(terrain.path(), path.as_str());
-        assert_eq!(terrain.terrain().desc().chunks, [ChunkCoord::new(0, 0)]);
+        assert_eq!(terrain.desc().chunks, [ChunkCoord::new(0, 0)]);
         assert_eq!(terrain.created_file(albedo.as_str()), Some(png.as_slice()));
         assert!(scene.object(&id).unwrap().terrain.is_some());
         assert!(scene.undo());

@@ -260,6 +260,8 @@ impl PhysicsSceneDesc {
         self.terrain_demand_for_layer(layer)
             .map(|m| (m.bounds, m.velocity))
     }
+    /// With a specific layer, the returned motions are already filtered for
+    /// that placement. Otherwise they carry their world collision masks.
     pub fn terrain_demand_for_layer(
         &self,
         layer: Option<u32>,
@@ -280,7 +282,11 @@ impl PhysicsSceneDesc {
             Some(crate::query::TerrainMotion {
                 bounds: collider_bounds(&desc.collider.shape, pose).ok()?,
                 velocity: Vec3::ZERO,
-                mask: u32::MAX,
+                mask: if layer.is_some() {
+                    u32::MAX
+                } else {
+                    crate::world::collision_mask(&self.collision_matrix, desc.layer)
+                },
                 dynamic: desc.kind == BodyKind::Dynamic,
                 held: false,
             })
@@ -856,6 +862,12 @@ impl PhysicsSceneSync {
         Ok(changes)
     }
 
+    /// Reuse the cached heightfield when attaching missing bindings to
+    /// another instance. A cached shape need not be installed everywhere.
+    pub fn streamed_shape(&self, path: &str, coord: ChunkCoord) -> Option<&TerrainChunkShape> {
+        self.streamed_chunks.get(path)?.get(&coord)
+    }
+
     pub fn streamed_shape_coords(&self, path: &str) -> impl Iterator<Item = ChunkCoord> + '_ {
         self.streamed_chunks
             .get(path)
@@ -1409,7 +1421,7 @@ pub struct TerrainChunkShape {
 impl TerrainChunkShape {
     pub fn from_chunk(chunk: &TerrainChunk, desc: &TerrainDesc) -> Result<Self, PhysicsSceneError> {
         let coord = chunk.coord();
-        let [x, z] = chunk_origin(coord, desc.cell_size);
+        let [x, z] = chunk_corner(coord, desc.cell_size, 0);
         Ok(Self {
             coord,
             offset: DVec3::new(x, f64::from(chunk.base()) * desc.height_step, z),
@@ -1422,8 +1434,10 @@ impl TerrainChunkShape {
     }
 }
 
-fn chunk_origin(coord: ChunkCoord, cell_size: f64) -> [f64; 2] {
-    [coord.x, coord.z].map(|axis| f64::from(axis) * (CHUNK_CELLS as f64) * cell_size)
+fn chunk_corner(coord: ChunkCoord, cell_size: f64, offset: u8) -> [f64; 2] {
+    // The far edge of i32::MAX is a valid boundary, not another ChunkCoord.
+    [coord.x, coord.z]
+        .map(|axis| (f64::from(axis) + f64::from(offset)) * CHUNK_CELLS as f64 * cell_size)
 }
 
 #[derive(Clone, Debug)]
@@ -1509,8 +1523,8 @@ impl ShapeCache {
             .chunks
             .iter()
             .map(|&c| {
-                let [x, z] = chunk_origin(c, desc.cell_size);
-                let [u, v] = chunk_origin(ChunkCoord::new(c.x + 1, c.z + 1), desc.cell_size);
+                let [x, z] = chunk_corner(c, desc.cell_size, 0);
+                let [u, v] = chunk_corner(c, desc.cell_size, 1);
                 (
                     c,
                     WorldBounds {
@@ -1534,9 +1548,8 @@ impl ShapeCache {
             .chunks()
             .iter()
             .map(|chunk| {
-                let [x, z] = chunk_origin(chunk.coord(), far.cell_size());
-                let next = ChunkCoord::new(chunk.coord().x + 1, chunk.coord().z + 1);
-                let [next_x, next_z] = chunk_origin(next, far.cell_size());
+                let [x, z] = chunk_corner(chunk.coord(), far.cell_size(), 0);
+                let [next_x, next_z] = chunk_corner(chunk.coord(), far.cell_size(), 1);
                 let [low, high] = chunk.height_range_q();
                 let height = |value: i32| f64::from(value) * far.height_step();
                 let region = WorldBounds {
@@ -3382,6 +3395,34 @@ mod tests {
     }
 
     #[test]
+    fn streamed_terrain_boundaries_include_the_last_cell_at_i32_extremes() {
+        let mut desc = terrain_fixture(0).desc().clone();
+        desc.cell_size = 0.75;
+        desc.chunks = vec![
+            ChunkCoord::new(i32::MAX, i32::MIN),
+            ChunkCoord::new(i32::MIN, i32::MAX),
+        ];
+        let mut cache = ShapeCache::default();
+        cache.insert_regional_terrain(GROUND, &desc);
+        let terrain = Terrain::new(desc).unwrap();
+        for cache in [cache, streamed_cache(&terrain)] {
+            let super::CachedTerrain::Streamed(regions) = &cache.terrains[GROUND] else {
+                panic!("expected streamed bounds")
+            };
+            assert_eq!(regions.len(), 2);
+            for (coord, bounds) in regions.iter() {
+                for (axis, min, max) in [
+                    (coord.x, bounds.min.x, bounds.max.x),
+                    (coord.z, bounds.min.z, bounds.max.z),
+                ] {
+                    assert_eq!(min, f64::from(axis) * 192.);
+                    assert_eq!(max, (f64::from(axis) + 1.) * 192.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn regional_terrain_tracks_real_capacity_late_activation_and_y_without_expanding_coverage() {
         let terrain = terrain_fixture(0);
         let mut descriptor = terrain.desc().clone();
@@ -3620,10 +3661,19 @@ mod tests {
         assert_eq!(desc.moving_bounds_for_layer(Some(7)).count(), 0);
         assert_eq!(desc.moving_bounds_for_layer(Some(0)).count(), 2);
         let before = desc.moving_bounds().collect::<Vec<_>>();
+        let masks = desc
+            .terrain_demand_for_layer(None)
+            .map(|m| m.mask)
+            .collect::<Vec<_>>();
         let (driver, _) = desc.build().unwrap();
         let after = driver.world().query_snapshot().unwrap();
         assert_eq!(before.len(), 2);
         assert_eq!(before, after.moving_bounds().collect::<Vec<_>>());
+        assert_eq!(
+            masks,
+            after.terrain_demand().map(|m| m.mask).collect::<Vec<_>>()
+        );
+        assert!(masks.iter().all(|m| m & (1 << 7) == 0));
     }
 
     #[test]
