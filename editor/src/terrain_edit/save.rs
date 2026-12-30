@@ -488,6 +488,24 @@ impl EditorTerrain {
             ));
         }
         let path = VirtualPath::parse(&self.path).map_err(|e| e.to_string())?;
+        // A directory event may be the only notification for an external
+        // file at a newly added coordinate. It is not in disk_chunks yet.
+        if self.dirty {
+            let check_new = |&c: &ChunkCoord| -> Result<(), String> {
+                control.check()?;
+                if !self.disk_chunks.contains(&c) && self.data().contains(c) {
+                    let target = chunk_name(&path, c)?;
+                    if !expected_write_matches(&None, &checked_target(root, &target)?) {
+                        return Err(format!("{target}: terrain target added externally"));
+                    }
+                }
+                Ok(())
+            };
+            match &self.disk.changed {
+                Some(changed) => changed.iter().try_for_each(check_new)?,
+                None => self.desc().chunks.iter().try_for_each(check_new)?,
+            }
+        }
         for &c in self.disk_chunks.iter() {
             control.check()?;
             let Some(expected) = self.disk.fingerprint(c) else {
@@ -616,15 +634,13 @@ impl EditorTerrains {
                     }
                 }
                 for (name, payload) in &writes {
-                    if matches!(payload, Payload::Chunk(..)) && !ops.guards.contains_key(name)
+                    if matches!(payload, Payload::Chunk(..))
                         || entry.created_files.contains_key(name)
                         || name == entry.path.trim_start_matches('/')
-                            && entry.disk.manifest.is_none()
                     {
-                        ops.guards.insert(
-                            name.clone(),
-                            self.expected_writes.get(name).cloned().flatten(),
-                        );
+                        // Existing sources have a disk guard above. Every new
+                        // authoring target must be absent, even on a retry.
+                        ops.guards.entry(name.clone()).or_insert(None);
                     }
                 }
                 if entry.generator_is_dirty() {
@@ -638,28 +654,32 @@ impl EditorTerrains {
                     let fp = fs::read(&file).ok().map(|b| WriteFingerprint::new(&b));
                     ops.guards.insert(path, fp);
                 }
-                let mut paths = BTreeSet::new();
                 let journal = journal_path(&entry.path)?;
+                // Temporary names are expected only while absent. A failed
+                // transaction (including rollback) leaves prior target proofs
+                // intact. Never infer ownership by reading a failed target.
+                let mut auxiliary = Vec::new();
                 let result = write_transaction_with_ops(
-                    root, &journal, writes, deletes, &mut ops, &mut paths,
+                    root,
+                    &journal,
+                    writes,
+                    &deletes,
+                    &mut ops,
+                    &mut auxiliary,
                 );
-                if let Err(error) = result {
-                    let path = entry.path.clone();
-                    self.track_expected_paths(root, paths);
-                    return Err(format!("{path}: {error}"));
-                }
-                for path in paths {
+                for path in auxiliary {
                     if is_save_temporary(&path) {
                         Arc::make_mut(&mut self.expected_temporary).insert(path);
                     } else {
+                        // The journal and commit marker have stable names.
                         self.expected_writes.insert(path, None);
                     }
                 }
-                self.expected_writes.extend(
-                    ops.fingerprints
-                        .iter()
-                        .map(|(p, f)| (p.clone(), Some(f.clone()))),
-                );
+                result.map_err(|error| format!("{}: {error}", entry.path))?;
+                self.expected_writes
+                    .extend(deletes.into_iter().map(|p| (p, None)));
+                self.expected_writes
+                    .extend(ops.fingerprints.into_iter().map(|(p, f)| (p, Some(f))));
             }
             if let TerrainData::Paged(pages) = &mut entry.terrain {
                 Pages::accept_edits(pages);

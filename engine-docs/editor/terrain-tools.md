@@ -20,7 +20,7 @@ A brush, pick or outline waits for exact samples. A missing coordinate is a gap.
 
 One stroke makes one Undo entry. The editor keeps compressed versions under `.rve/editor/terrain-versions` in your project, outside Assets. Save preserves Undo and Redo. Removing a layer or foliage type updates the existing footprint in the background. Allow free space for the previous data and the proposed replacement.
 
-**Save Terrain** and scene Save prepare changes in the background. You can cancel before the commit begins. A brush-only save leaves the manifest file intact. Save writes changed chunks and updates the [derived far data](../scenes/terrain.md#derived-far-data) including affected neighboring regions. An unchanged directory rescan keeps history. When a source changes outside the editor while you have unsaved edits, resolve the conflict before saving. Autosave covers the scene document only.
+**Save Terrain** and scene Save prepare changes in the background. You can cancel before the commit begins. A brush-only save leaves the manifest file intact. Save writes changed chunks and updates the [derived far data](../scenes/terrain.md#derived-far-data) including affected neighboring regions. An unchanged directory rescan keeps history. When a source changes outside the editor while you have unsaved edits, resolve the conflict before saving. If a new chunk would overwrite an existing file, move the conflicting file to a safe location before retrying. Retrying alone preserves the file. Autosave covers the scene document only.
 
 ### Scene texture preview
 

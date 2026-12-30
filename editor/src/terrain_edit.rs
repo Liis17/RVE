@@ -1439,15 +1439,6 @@ impl EditorTerrains {
         }
     }
 
-    fn track_expected_paths(&mut self, assets_root: &Path, paths: BTreeSet<String>) {
-        for path in paths {
-            let expected = fs::read(assets_root.join(&path))
-                .ok()
-                .map(|bytes| WriteFingerprint::new(&bytes));
-            self.expected_writes.insert(path, expected);
-        }
-    }
-
     #[allow(dead_code)]
     pub fn add_loaded(&mut self, path: String, terrain: Terrain) -> Result<u64, String> {
         if let Some(slot) = self.by_path.get(&path) {
@@ -1869,9 +1860,9 @@ fn write_transaction_with_ops(
     assets_root: &Path,
     journal_relative: &str,
     writes: Vec<(String, Payload)>,
-    deletes: Vec<String>,
+    deletes: &[String],
     ops: &mut FileOps,
-    affected_paths: &mut BTreeSet<String>,
+    auxiliary: &mut Vec<String>,
 ) -> Result<(), String> {
     let journal_file = checked_target(assets_root, journal_relative)?;
     let commit_marker = commit_marker_path(&journal_file);
@@ -1927,14 +1918,13 @@ fn write_transaction_with_ops(
         &journal_file,
         &format!("save-tmp-{}.{}", std::process::id(), transaction_id),
     );
-    affected_paths.insert(journal_relative.replace('\\', "/"));
-    affected_paths.insert(relative_to_root(assets_root, &commit_marker)?);
-    affected_paths.insert(relative_to_root(assets_root, &journal_tmp)?);
+    auxiliary.push(journal_relative.replace('\\', "/"));
+    auxiliary.push(relative_to_root(assets_root, &commit_marker)?);
+    auxiliary.push(relative_to_root(assets_root, &journal_tmp)?);
     for entry in &journal.entries {
-        affected_paths.insert(entry.target.clone());
-        affected_paths.insert(entry.backup.clone());
+        auxiliary.push(entry.backup.clone());
         if let Some(temporary) = &entry.temporary {
-            affected_paths.insert(temporary.clone());
+            auxiliary.push(temporary.clone());
         }
     }
     let mut installed = false;
@@ -2009,7 +1999,7 @@ fn write_transaction_with_ops(
         if commit_marker.exists()
             || (installed
                 && !journal_file.exists()
-                && transaction_matches(&ops.fingerprints, &deletes, assets_root))
+                && transaction_matches(&ops.fingerprints, deletes, assets_root))
         {
             return match finalize_committed(
                 assets_root,
@@ -2528,9 +2518,9 @@ id = "camera"
                 &probe_root,
                 &journal_path(path).unwrap(),
                 writes.clone(),
-                deletes.clone(),
+                &deletes,
                 &mut probe_ops,
-                &mut BTreeSet::new(),
+                &mut Vec::new(),
             )
             .unwrap();
             let operation_count = probe_ops.count;
@@ -2544,16 +2534,22 @@ id = "camera"
                         .unwrap();
                 }
                 let mut ops = FileOps::new(Some(fail_after));
-                let mut affected_paths = BTreeSet::new();
+                let mut auxiliary = Vec::new();
                 let _ = write_transaction_with_ops(
                     &root,
                     &journal_path(path).unwrap(),
                     writes.clone(),
-                    deletes.clone(),
+                    &deletes,
                     &mut ops,
-                    &mut affected_paths,
+                    &mut auxiliary,
                 );
                 assert!(ops.failed_after.contains(&fail_after));
+                assert!(auxiliary.iter().all(|name| {
+                    (is_save_temporary(name)
+                        || name.ends_with(SAVE_JOURNAL)
+                        || name.ends_with(".save-journal.commit"))
+                        && !root.join(name).exists()
+                }));
                 let (reloaded, _) = load_entry(&root, path, 0).unwrap();
                 assert!(
                     reloaded.terrain() == &old || reloaded.terrain() == &new,
@@ -2616,9 +2612,9 @@ id = "camera"
                 &root,
                 &journal_path(path).unwrap(),
                 writes.clone(),
-                deletes.clone(),
+                &deletes,
                 &mut ops,
-                &mut BTreeSet::new(),
+                &mut Vec::new(),
             );
             assert!(result.is_err(), "rollback operation {fail_before}");
             assert!(ops.failed_after.contains(&11));
@@ -2686,9 +2682,9 @@ id = "camera"
             &root,
             &journal_path(path).unwrap(),
             writes,
-            deletes,
+            &deletes,
             &mut ops,
-            &mut BTreeSet::new(),
+            &mut Vec::new(),
         );
         assert!(result.is_err());
         let journal_file = root.join("island.chunks/.save-journal");

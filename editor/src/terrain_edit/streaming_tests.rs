@@ -549,14 +549,91 @@ fn same_size_edits_and_unexpected_new_targets_are_never_accepted_as_own_writes()
     assert!(scene.can_undo());
     assert_eq!(fs::read(&path).unwrap(), damaged);
     fs::write(&path, &original).unwrap();
+    // Establish a trusted baseline so the next worker goes all the way
+    // through staging and encounters the conflict at the commit boundary.
+    scene.terrains_mut().save_dirty(&files.assets).unwrap();
     let extra = ChunkCoord::new(5, 0);
     scene.add_terrain_chunk("earth", extra).unwrap();
     files.write(&TerrainChunk::new(extra, 1).unwrap());
     let external = fs::read(files.chunk(extra)).unwrap();
-    let error = scene.terrains_mut().save_dirty(&files.assets).unwrap_err();
-    assert!(error.contains("externally"), "{error}");
-    assert_eq!(fs::read(files.chunk(extra)).unwrap(), external);
-    assert!(scene.terrains().is_dirty() && scene.undo());
+    let edited = digest(&scene, extra);
+    // The application accepts the worker snapshot even on failure because
+    // another resource may already have committed. Retry before any event.
+    for _ in 0..2 {
+        let mut worker = scene.terrains().clone();
+        let error = worker.save_dirty(&files.assets).unwrap_err();
+        scene.terrains_mut().accept_save(worker).unwrap();
+        assert!(error.contains("externally"), "{error}");
+        assert_eq!(fs::read(files.chunk(extra)).unwrap(), external);
+        assert!(scene.terrains().is_dirty() && scene.can_undo());
+    }
+    let mut event = AssetChanges::default();
+    let name = TerrainDesc::chunk_path(&VirtualPath::parse(PATH).unwrap(), extra).unwrap();
+    event.paths.insert(name.clone());
+    let (changes, affected, _) = scene.terrains_mut().inspect_changes(&event, &files.assets);
+    assert!(changes.paths.contains(&name));
+    let (coalesced, slots, _) = scene
+        .terrains_mut()
+        .inspect_changes(&directory, &files.assets);
+    assert_eq!(coalesced.directory_paths, directory.directory_paths);
+    assert_eq!(slots, BTreeSet::from([0]));
+    assert_eq!(affected, slots);
+    fs::remove_file(files.chunk(extra)).unwrap();
+    let mut worker = scene.terrains().clone();
+    worker.save_dirty(&files.assets).unwrap();
+    scene.terrains_mut().accept_save(worker).unwrap();
+    assert_eq!(digest(&files.open(), extra), edited);
+    assert!(!scene.terrains().is_dirty() && scene.undo());
+}
+
+#[test]
+fn failed_terrain_save_keeps_earlier_commits_and_only_filters_its_temporary_files() {
+    let files = Files::new(grid(2, 1));
+    let mut scene = files.open();
+    raise(&mut scene);
+    let source = ChunkCoord::new(0, 0);
+    let before = fs::read(files.chunk(source)).unwrap();
+    let albedo = VirtualPath::parse("other.png").unwrap();
+    scene
+        .create_terrain(
+            VirtualPath::parse("other.rveterrain").unwrap(),
+            albedo.clone(),
+            b"my texture".to_vec(),
+            [0.; 3],
+        )
+        .unwrap();
+    let target = files.assets.join(albedo.as_str());
+    fs::write(&target, b"external").unwrap();
+    let mut worker = scene.terrains().clone();
+    let error = worker.save_dirty(&files.assets).unwrap_err();
+    assert!(error.contains("other.png"), "{error}");
+    scene.terrains_mut().accept_save(worker).unwrap();
+    let saved = fs::read(files.chunk(source)).unwrap();
+    assert_ne!(saved, before);
+    assert!(!scene.terrains().by_slot(0).unwrap().is_dirty());
+    assert!(scene.terrains().by_slot(1).unwrap().is_dirty());
+    let mut batch = AssetChanges::default();
+    batch.paths.insert(albedo.clone());
+    batch
+        .paths
+        .insert(TerrainDesc::chunk_path(&VirtualPath::parse(PATH).unwrap(), source).unwrap());
+    let temporary = scene.terrains().clone().take_expected_writes();
+    let mut includes_failed_temporary = false;
+    for path in temporary.keys().filter(|p| is_save_temporary(p)) {
+        includes_failed_temporary |= path.starts_with("other.");
+        batch.paths.insert(VirtualPath::parse(path).unwrap());
+    }
+    assert!(includes_failed_temporary);
+    let (external, affected, _) = scene.terrains_mut().inspect_changes(&batch, &files.assets);
+    assert!(affected.is_empty());
+    assert_eq!(external.paths.len(), 1);
+    assert!(external.paths.contains(&albedo));
+    assert_eq!(fs::read(&target).unwrap(), b"external");
+    fs::remove_file(&target).unwrap();
+    scene.terrains_mut().save_dirty(&files.assets).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"my texture");
+    assert_eq!(fs::read(files.chunk(source)).unwrap(), saved);
+    assert!(!scene.terrains().is_dirty() && scene.can_undo());
 }
 
 #[cfg(target_os = "macos")]
