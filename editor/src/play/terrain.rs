@@ -559,6 +559,70 @@ mod tests {
     }
 
     #[test]
+    fn terrain_frames_switch_with_physics_and_stop_restores_the_dirty_editor() {
+        use crate::project::OpenProject;
+        use crate::state::EditorState;
+        let files = Files::new(grid(9, 1));
+        let root = files.assets.parent().unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id='game'\nname='Game'\nversion='1'\n[[scenes]]\npath='/main.rvescene'\n",
+        )
+        .unwrap();
+        std::fs::write(files.assets.join("main.rvescene"), SCENE).unwrap();
+        let mut state = EditorState::new(None);
+        state.project = Some(OpenProject::open(root).unwrap());
+        let mut original = files.open();
+        let old = original.terrains().registry_id;
+        original
+            .apply_terrain_brush_path(0, brush(Tool::Raise), [[3., 3.]])
+            .unwrap();
+        let mut play = session(&original);
+        state.scene = Some(original);
+        let next = files.open_as(&SCENE.replace("id='earth'", "id='after'"));
+        let new = next.terrains().registry_id;
+        let mut replacement = candidate(&next);
+        replacement.set_render_scene(next);
+        play.replace_scene(replacement).unwrap();
+        let pages = play.terrain_streams.paths[PATH].data.clone();
+        state.enter_play(play);
+        let frame = state.frame_parts().unwrap();
+        assert_eq!(frame.scene.terrains().registry_id, new);
+        assert!(frame.world.handle("after").is_some());
+        assert!(Arc::ptr_eq(
+            frame
+                .scene
+                .terrain_for_object("after")
+                .unwrap()
+                .pages()
+                .unwrap(),
+            &pages
+        ));
+        let broken = Files::new(grid(9, 17));
+        std::fs::remove_file(broken.chunk(ChunkCoord::new(0, 0))).unwrap();
+        let broken_doc = broken.open();
+        let mut replacement = candidate(&broken_doc);
+        replacement.set_render_scene(broken_doc);
+        assert!(
+            state
+                .play
+                .as_mut()
+                .unwrap()
+                .replace_scene(replacement)
+                .is_err()
+        );
+        assert_eq!(
+            state.frame_parts().unwrap().scene.terrains().registry_id,
+            new
+        );
+        state.play.take().unwrap().stop();
+        let frame = state.frame_parts().unwrap();
+        assert_eq!(frame.scene.terrains().registry_id, old);
+        assert!(frame.scene.is_dirty() && frame.scene.undo());
+        assert!(frame.world.handle("earth").is_some());
+    }
+
+    #[test]
     fn terrain_network_hash_matches_fully_resident_physics_and_includes_distant_edits() {
         let files = Files::new(grid(9, 17));
         let mut scene = files.open();

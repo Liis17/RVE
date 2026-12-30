@@ -149,6 +149,14 @@ impl EditorApp {
             return;
         };
         self.state.terrain_generate.assets_changed(&external);
+        if !affected.is_empty() && self.state.nav_bake.is_running() {
+            // A dirty document keeps its revision on an external conflict.
+            // Its worker may already have written the replacement sidecar.
+            self.state.nav_bake.cancel();
+            self.state
+                .log
+                .warn("Navigation bake cancelled because terrain sources changed");
+        }
         scene.terrains_mut().invalidate_derivatives(&derivatives);
         for warning in scene.reload_terrain_generators(&external, root) {
             self.state.log.push(LogLevel::Warn, warning);
@@ -225,4 +233,37 @@ fn terrain_verification_from_before_save_cannot_discard_undo() {
     assert!(app.poll_terrain_watch());
     assert!(app.finish_terrain_verification(&files.assets));
     assert!(app.state.scene.as_mut().unwrap().undo());
+}
+
+#[cfg(test)]
+#[test]
+fn terrain_external_conflict_cancels_navigation_even_if_dirty_document_keeps_revision() {
+    use crate::terrain_brush::{Tool, tests::brush};
+    use crate::terrain_edit::streaming_tests::SCENE;
+    let (files, mut app) = super::terrain_save::tests::editing();
+    let mut scene = files.open_as(&format!("[navigation]\ncell_size=1.0\n{SCENE}"));
+    scene
+        .apply_terrain_brush_path(0, brush(Tool::Raise), [[0., 0.]])
+        .unwrap();
+    let revision = scene.revision();
+    app.state.scene = Some(scene);
+    crate::nav_bake::start(&mut app.state).unwrap();
+    let source = files.chunk(engine_terrain::ChunkCoord::new(0, 0));
+    let mut bytes = std::fs::read(&source).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&source, &bytes).unwrap();
+    let mut changes = AssetChanges::default();
+    changes
+        .directory_paths
+        .insert(VirtualPath::parse("land.chunks").unwrap());
+    app.apply_terrain_asset_changes(&changes);
+    assert!(app.finish_terrain_verification(&files.assets));
+    assert!(matches!(
+        app.state.nav_bake.status(),
+        crate::nav_bake::NavBakeStatus::Cancelled
+    ));
+    let scene = app.state.scene.as_ref().unwrap();
+    assert_eq!(scene.revision(), revision);
+    assert!(scene.can_undo() && scene.is_dirty());
+    assert!(!files.assets.join("main.rvenav").exists());
 }

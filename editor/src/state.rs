@@ -952,19 +952,15 @@ impl EditorState {
     /// Заимствует всё, что нужно для подготовки кадра сцены.
     pub fn frame_parts(&mut self) -> Option<FrameParts<'_>> {
         self.world_mut()?;
-        let (world, animation) = match &mut self.play {
+        let (world, animation, playing) = match &mut self.play {
             Some(play) => {
-                let (world, animation) = play.world_and_animation();
-                (world, Some(animation))
+                let (world, animation, document) = play.render_parts();
+                (world, Some(animation), document)
             }
-            None => (&mut self.edit_world.as_mut()?.1, None),
+            None => (&mut self.edit_world.as_mut()?.1, None, None),
         };
-        let selected = self
-            .scene
-            .as_ref()
-            .and_then(|scene| scene.selected_object())
-            .map(|object| object.id.clone());
-        let scene = self.scene.as_mut()?;
+        let scene = playing.or(self.scene.as_mut())?;
+        let selected = scene.selected_object().map(|object| object.id.clone());
         Some(FrameParts {
             compression: &mut self.compression,
             world,

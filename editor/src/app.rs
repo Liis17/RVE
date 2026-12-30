@@ -187,6 +187,7 @@ fn prepare_play_scene(
     {
         warnings.push(warning);
     }
+    scene.set_render_scene(editor_scene);
     Ok((scene, warnings))
 }
 
@@ -2178,6 +2179,9 @@ impl EditorApp {
             self.state.log.error(error);
             return;
         }
+        if let PlaySceneSource::ProjectStart(document) = play_scene {
+            prefabs.render_scene = Some(document);
+        }
         if let Err(error) = project.apply_physics_materials(&mut world) {
             self.state.log.error(error);
             return;
@@ -3750,7 +3754,9 @@ fn render_scene_frame(
         .map(engine_scene_render::reflection_probe)
         .collect();
     let mut priorities = std::collections::BTreeMap::new();
-    if let (Some(play), Some(doc)) = (&state.play, &state.scene) {
+    if let Some(play) = &state.play
+        && let Some(doc) = play.render_scene().or(state.scene.as_ref())
+    {
         for e in doc.terrains().iter() {
             let near = play.terrain_priority(e.path());
             if !near.is_empty() {
@@ -4657,7 +4663,14 @@ impl WindowHandler for EditorApp {
             self.state.log.push(level, message);
             self.refresh_tree_only();
         }
-        let nav_bake_result = self.state.nav_bake.poll(self.state.scene.as_ref());
+        // A verification can still invalidate the source snapshot, even if
+        // the navigation worker has already finished its temporary file.
+        let nav_bake_result =
+            if self.terrain_watch.pending() || self.asset_changes.deadline().is_some() {
+                None
+            } else {
+                self.state.nav_bake.poll(self.state.scene.as_ref())
+            };
         let nav_bake_changed = nav_bake_result.is_some();
         if let Some((level, message)) = nav_bake_result {
             self.state.log.push(level, message);

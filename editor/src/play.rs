@@ -4,6 +4,7 @@ mod terrain;
 use crate::play_network::{PlayNetwork, PlayNetworkPlan};
 use crate::profile::PlayStep;
 use crate::project::read_resource_text;
+use crate::scene_edit::EditorScene;
 use engine_animation::{AnimationBridge, AnimationEvent};
 use engine_assets::{Assets, Model, ModelAnimation};
 use engine_audio::{AudioBridge, AudioConfig, AudioEngine, AudioHandle};
@@ -210,6 +211,9 @@ fn sync_spawned_animation(
 /// фоновым потоком по заявке хоста.
 #[derive(Default)]
 pub struct PlayPrefabs {
+    /// Owned only when this Play world uses a different document from the
+    /// editor. Keep the exact registry supplied to physics and scripts.
+    pub(crate) render_scene: Option<Box<EditorScene>>,
     animations: BTreeMap<String, PrefabAnimations>,
     terrain_shapes: ShapeCache,
     terrain_streams: terrain::Streams,
@@ -822,6 +826,7 @@ fn load_heavy_prefab(
 /// поэтому Stop возвращает редактор к исходному документу простым удалением сессии.
 pub struct PlaySession {
     world: World,
+    render_scene: Option<Box<EditorScene>>,
     host: ScriptHost,
     physics: Option<PlayPhysics>,
     terrain_streams: terrain::Streams,
@@ -877,6 +882,10 @@ pub struct PlayScene {
 }
 
 impl PlayScene {
+    pub(crate) fn set_render_scene(&mut self, document: EditorScene) {
+        self.prefabs.render_scene = Some(Box::new(document));
+    }
+
     /// Готовит сцену `world` с путём `path`. `read_source` читает lite-скрипты.
     pub fn prepare(
         path: &str,
@@ -1115,6 +1124,7 @@ impl PlaySession {
         prefabs.prepare_animations(assets.as_ref())?;
         let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
+            render_scene,
             animations: prefab_animations,
             mut terrain_shapes,
             mut terrain_streams,
@@ -1198,6 +1208,7 @@ impl PlaySession {
             world,
             host,
             physics: Some(physics),
+            render_scene,
             terrain_streams,
             audio: Some(audio),
             network: None,
@@ -1259,9 +1270,15 @@ impl PlaySession {
         self.host.fog_quality()
     }
 
-    /// Мир и мост анимации для кадра: палитры берутся из моста, а скиннинг — из мира.
-    pub fn world_and_animation(&mut self) -> (&mut World, &AnimationBridge) {
-        (&mut self.world, &self.animation)
+    pub fn render_parts(&mut self) -> (&mut World, &AnimationBridge, Option<&mut EditorScene>) {
+        (
+            &mut self.world,
+            &self.animation,
+            self.render_scene.as_deref_mut(),
+        )
+    }
+    pub fn render_scene(&self) -> Option<&EditorScene> {
+        self.render_scene.as_deref()
     }
 
     /// Замеры последнего выполненного шага Play.
@@ -1834,6 +1851,7 @@ impl PlaySession {
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
         // Старые скрипты уже получили on_destroy с прежней сеткой, новые ещё не запускались.
         self.host.set_navigation_map(navigation);
+        self.render_scene = prefabs.render_scene;
         self.terrain_streams = prefabs.terrain_streams;
         self.host.set_terrains(prefabs.script_terrains);
         if let Some(added) = staged_added {
