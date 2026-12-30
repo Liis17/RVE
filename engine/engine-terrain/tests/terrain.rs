@@ -726,3 +726,20 @@ fn sampling_is_continuous_across_chunk_edges_and_outside_regions_are_none() {
     assert_eq!(terrain.height_at(1000.0, 1000.0), None);
     assert_eq!(terrain.normal_at(1000.0, 1000.0), None);
 }
+
+#[test]
+fn one_page_raycast_matches_grid_at_seams_and_signed_limits() {
+    for x in [-32767, -1, 0, 32767] {
+        let c = ChunkCoord::new(x, -2);
+        let mut t = terrain(&[c], 1);
+        t.set_height_q(i64::from(x) * 256 + 1, -511, 17).unwrap();
+        for offset in [0., 0.125, 0.875, 256.] {
+            let eye = DVec3::new(f64::from(x) * 256. + offset, 15., -511.5);
+            let single = t.chunk(c).unwrap();
+            let hit = single.raycast(t.desc(), eye, DVec3::NEG_Y, 100.);
+            assert!(hit.is_some());
+            assert_eq!(hit, t.raycast(eye, DVec3::NEG_Y, 100.));
+            assert!(single.raycast(t.desc(), eye, DVec3::NEG_Y, 1.).is_none());
+        }
+    }
+}

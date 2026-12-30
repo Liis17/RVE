@@ -432,6 +432,86 @@ impl StreamArea {
         (self.chunks.nodes.capacity() + self.roots.nodes.capacity()) * std::mem::size_of::<Node>()
     }
 
+    /// Count occupied chunks inside inclusive integer bounds. A fully
+    /// enclosed binary subtree of n nodes contains (n+1)/2 leaves.
+    pub fn count_in(&self, lo: ChunkCoord, hi: ChunkCoord) -> usize {
+        fn count(
+            nodes: &[Node],
+            first: usize,
+            end: usize,
+            lo: ChunkCoord,
+            hi: ChunkCoord,
+        ) -> usize {
+            let n = &nodes[first];
+            if n.max.x < lo.x || n.min.x > hi.x || n.max.z < lo.z || n.min.z > hi.z {
+                return 0;
+            }
+            if lo.x <= n.min.x && n.max.x <= hi.x && lo.z <= n.min.z && n.max.z <= hi.z {
+                return (end - first).div_ceil(2);
+            }
+            n.children.map_or(0, |[a, b]| {
+                count(nodes, a, b, lo, hi) + count(nodes, b, end, lo, hi)
+            })
+        }
+        let nodes = &self.chunks.nodes;
+        if nodes.is_empty() {
+            return 0;
+        }
+        count(nodes, 0, nodes.len(), lo, hi)
+    }
+
+    /// Traverse actual coverage in ray-entry order. A callback can stop at
+    /// the first exact hit or pending page. No stepping through empty space.
+    pub fn visit_ray(
+        &self,
+        origin: [f64; 2],
+        direction: [f64; 2],
+        max_t: f64,
+        mut visit: impl FnMut(ChunkCoord) -> bool,
+    ) {
+        if self.chunks.nodes.is_empty()
+            || !max_t.is_finite()
+            || max_t < 0.
+            || !origin.into_iter().chain(direction).all(f64::is_finite)
+        {
+            return;
+        }
+        let entry = |i: usize| {
+            let node = &self.chunks.nodes[i];
+            let (mut start, mut end) = (0.0f64, max_t);
+            for (j, (lo, hi)) in [(node.min.x, node.max.x), (node.min.z, node.max.z)]
+                .into_iter()
+                .enumerate()
+            {
+                let a = f64::from(lo) * self.side - origin[j];
+                let b = (f64::from(hi) + 1.) * self.side - origin[j];
+                let d = direction[j];
+                if d == 0. {
+                    if a > 0. || b < 0. {
+                        return None;
+                    }
+                    continue;
+                }
+                start = start.max((a / d).min(b / d));
+                end = end.min((a / d).max(b / d));
+                if start > end {
+                    return None;
+                }
+            }
+            Some(std::cmp::Reverse((start.to_bits(), i)))
+        };
+        let mut queue = BinaryHeap::new();
+        queue.extend(entry(0));
+        while let Some(std::cmp::Reverse((_, i))) = queue.pop() {
+            let node = &self.chunks.nodes[i];
+            if let Some(children) = node.children {
+                queue.extend(children.into_iter().filter_map(entry));
+            } else if !visit(node.min) {
+                break;
+            }
+        }
+    }
+
     /// Bounds in chunk coordinates, inclusive. Empty terrains have no bounds.
     pub fn bounds(&self) -> Option<(ChunkCoord, ChunkCoord)> {
         self.chunks.nodes.first().map(|n| (n.min, n.max))
@@ -601,6 +681,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ray_order_and_range_count_are_sparse_signed_and_closed() {
+        let mut d = desc(0);
+        d.chunks = [-32767, -10, 0, 1, 300, 32767]
+            .map(|x| ChunkCoord::new(x, -2))
+            .to_vec();
+        let area = StreamArea::new(&d, 300.);
+        let mut hits = Vec::new();
+        area.visit_ray([10000000., -300.], [-1., 0.], 20000000., |c| {
+            hits.push(c.x);
+            hits.len() < 3
+        });
+        assert_eq!(hits, [32767, 300, 1]);
+        let mut edges = Vec::new();
+        area.visit_ray([256., -256.], [0., 0.], 5., |c| {
+            edges.push(c.x);
+            true
+        });
+        edges.sort();
+        assert_eq!(edges, [0, 1]);
+        assert_eq!(
+            area.count_in(ChunkCoord::new(-10, -2), ChunkCoord::new(300, 0)),
+            4
+        );
+        assert_eq!(
+            area.count_in(ChunkCoord::new(-10, -1), ChunkCoord::new(300, 0)),
+            0
+        );
     }
 
     fn plan_at(area: &StreamArea, camera: [f64; 2], loaded: &BTreeSet<ChunkCoord>) -> Plan {
