@@ -13,7 +13,9 @@ use std::thread;
 
 pub(super) type Requests = HashMap<BodyHandle, Option<(WorldBounds, u32)>>;
 
+type Reply = (Key, Result<Loaded, ReadError>);
 struct Job {
+    reply: mpsc::SyncSender<Reply>,
     key: Key,
     source: Arc<Source>,
     cancelled: Arc<AtomicBool>,
@@ -26,6 +28,9 @@ pub(super) struct Loaded {
 
 impl Job {
     fn load(&self) -> Result<Loaded, ReadError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(ReadError::Retry);
+        }
         let cancel = self.cancelled.clone();
         let stop: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || cancel.load(Ordering::Acquire));
@@ -53,7 +58,10 @@ impl Job {
 /// result is consumed, including encoded bytes, decode and staging.
 pub(crate) struct Stream {
     tx: Option<mpsc::SyncSender<Job>>,
-    rx: mpsc::Receiver<(Key, Result<Loaded, ReadError>)>,
+    results: mpsc::SyncSender<Reply>,
+    rx: mpsc::Receiver<Reply>,
+    retry: BTreeMap<Key, u8>,
+    cursors: [usize; 3],
     thread: Option<thread::JoinHandle<()>>,
     pending: BTreeMap<Key, Arc<AtomicBool>>,
     pub(super) failed: BTreeSet<Key>,
@@ -82,21 +90,37 @@ impl Stream {
             .spawn(move || {
                 for job in jobs {
                     let result = job.load();
-                    if results.send((job.key, result)).is_err() {
-                        break;
-                    }
+                    // A scene change drops only the old reply channel.
+                    let _ = job.reply.send((job.key, result));
                 }
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tx: Some(tx),
             rx,
+            results,
+            retry: Default::default(),
+            cursors: Default::default(),
             thread: Some(thread),
             pending: Default::default(),
             failed: Default::default(),
             controllers: Default::default(),
             overloaded: false,
         })
+    }
+
+    /// Retire one generation without waiting on its in-flight I/O or
+    /// decoder. The worker is joined only during script-thread shutdown.
+    pub fn reset(&mut self) {
+        for (_, cancel) in std::mem::take(&mut self.pending) {
+            cancel.store(true, Ordering::Release);
+        }
+        (self.results, self.rx) = mpsc::sync_channel(STAGING);
+        self.retry.clear();
+        self.cursors = [0; 3];
+        self.failed.clear();
+        self.controllers.clear();
+        self.overloaded = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -107,7 +131,7 @@ impl Stream {
         sync: &mut PhysicsSceneSync,
         snapshot: &QuerySnapshot,
         changes: &mut Vec<BodyChange>,
-        commands: &[PhysicsCommand],
+        commands: &mut Vec<PhysicsCommand>,
         mut requests: Requests,
         observers: &[(u32, engine_scene::WorldPosition)],
     ) -> Result<(), String> {
@@ -118,7 +142,7 @@ impl Stream {
             requests.contains_key(body)
                 && snapshot.pending_regions().overlaps_layers(*bounds, *mask)
         });
-        for cmd in commands {
+        for cmd in commands.iter() {
             if let PhysicsCommand::Teleport { body, .. }
             | PhysicsCommand::SetColliderEnabled {
                 body,
@@ -179,6 +203,10 @@ impl Stream {
                 cancel.store(true, Ordering::Release);
             }
         }
+        self.retry.retain(|k, ticks| {
+            *ticks -= 1;
+            *ticks != 0 && wanted(k)
+        });
         let mut ready = BTreeMap::new();
         while let Ok((k, result)) = self.rx.try_recv() {
             let cancelled = self.pending.remove(&k).expect("admitted terrain request");
@@ -189,7 +217,11 @@ impl Stream {
                 Ok(data) => {
                     ready.insert(k, data);
                 }
-                Err(ReadError::Retry) => {}
+                Err(ReadError::Retry | ReadError::Budget(_)) => {
+                    // A validated chunk previously fit. An unreceived result
+                    // elsewhere can hold the shared byte budget temporarily.
+                    self.retry.insert(k, 3);
+                }
                 Err(ReadError::Failed(e)) => {
                     log::warn!("[terrain] {e}; unavailable until scene reload");
                     self.failed.insert(k);
@@ -200,6 +232,12 @@ impl Stream {
             return Err("terrain worker stopped".into());
         }
         publish(sources, sync, changes, &plan, &ready, &self.failed)?;
+        if let Some(pending) = sync.sync_streamed_layers(world, commands) {
+            if matches!(changes.last(), Some(BodyChange::PendingRegions(_))) {
+                changes.pop();
+            }
+            changes.push(pending);
+        }
         for (i, source) in sources.iter().enumerate() {
             let Some(TerrainSnapshot::Regional { chunks, .. }) =
                 table.full_terrains.get_mut(source.path())
@@ -225,28 +263,49 @@ impl Stream {
             }
         }
         drop(ready);
-        for &k in &plan.order {
-            if self.pending.len() == STAGING {
-                break;
-            }
-            let source = &sources[k.0];
-            if self.pending.contains_key(&k) || self.failed.contains(&k) {
-                continue;
-            }
-            if (plan.samples.contains(&k) && !resident.contains(&k))
-                || (plan.shapes.contains(&k) && sync.streamed_shape(source.path(), k.1).is_none())
-            {
-                let cancelled = Arc::new(AtomicBool::new(false));
-                self.tx
-                    .as_ref()
-                    .unwrap()
-                    .try_send(Job {
+        let queues = [
+            &plan.order[..plan.mandatory_end],
+            &plan.order[plan.mandatory_end..plan.centers_end],
+            &plan.order[plan.centers_end..],
+        ];
+        // Rotate I/O admission within each priority, not window membership.
+        for (keys, cursor) in queues.into_iter().zip(&mut self.cursors) {
+            let start = *cursor;
+            for offset in 0..keys.len() {
+                if self.pending.len() == STAGING {
+                    return Ok(());
+                }
+                let index = (start + offset) % keys.len();
+                let k = keys[index];
+                if self.pending.contains_key(&k)
+                    || self.failed.contains(&k)
+                    || self.retry.contains_key(&k)
+                {
+                    continue;
+                }
+                let source = &sources[k.0];
+                if (plan.samples.contains(&k) && !resident.contains(&k))
+                    || (plan.shapes.contains(&k)
+                        && sync.streamed_shape(source.path(), k.1).is_none())
+                {
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let job = Job {
                         key: k,
                         source: source.clone(),
                         cancelled: cancelled.clone(),
-                    })
-                    .map_err(|e| e.to_string())?;
-                self.pending.insert(k, cancelled);
+                        reply: self.results.clone(),
+                    };
+                    match self.tx.as_ref().unwrap().try_send(job) {
+                        Ok(()) => {
+                            self.pending.insert(k, cancelled);
+                            *cursor = index + 1;
+                        }
+                        Err(mpsc::TrySendError::Full(_)) => return Ok(()),
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            return Err("terrain worker stopped".into());
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -321,6 +380,20 @@ pub(super) fn publish(
         }
     });
     if let Some(regions) = pending {
+        // Activation may already have queued an insert, including for a
+        // coordinate evicted in this very tick. Never resurrect that handle.
+        let removed = changes
+            .iter()
+            .filter_map(|change| match change {
+                BodyChange::Remove { handle } => Some(*handle),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if !removed.is_empty() {
+            changes
+                .retain(|c| !matches!(c,BodyChange::Insert{handle,..} if removed.contains(handle)));
+            changes.sort_by_key(|c| !matches!(c, BodyChange::Remove { .. }));
+        }
         changes.push(BodyChange::PendingRegions(regions));
     }
     Ok(())

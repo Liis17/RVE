@@ -493,7 +493,7 @@ fn run_from_args(
     };
     // Подготовка сцены, физики, сети и потока скриптов. Без сплешскринов она выполняется сразу,
     // со сплешскринами окно открывается раньше, а подготовка идёт в отдельном потоке.
-    let quit = Arc::new(AtomicBool::new(false));
+    let quit = Arc::new(headless::Startup::default());
     if headless && let Err(error) = spawn_quit_listener(script_tx.clone(), quit.clone()) {
         return finish_failed_start(
             &mut resources,
@@ -536,8 +536,10 @@ fn run_from_args(
                     ));
                 }
             };
-            let stop: Arc<dyn Fn() -> bool + Send + Sync> =
-                Arc::new(move || quit.load(Ordering::Acquire));
+            let stop: Arc<dyn Fn() -> bool + Send + Sync> = {
+                let gate = quit.clone();
+                Arc::new(move || gate.stopped())
+            };
             let scene_resources = if headless {
                 resource_handle.interruptible(&stop)
             } else {
@@ -836,9 +838,7 @@ fn run_from_args(
             // Do not start callbacks if quit raced the Ready reply. Shutdown
             // was already queued by the listener and still runs on_destroy.
             if headless && !stop() {
-                // Сервер без render thread работает фоновыми тиками с CPU-данными сцены.
-                let _ = script_tx.send(ScriptControl::Background(true));
-                let _ = script_tx.send(ScriptControl::Go(Box::new(render_assets.cpu_table())));
+                quit.ready(&script_tx, render_assets.cpu_table());
             }
             startup.record("scripts ready", phase_started.elapsed());
             Ok(GameReady {
@@ -856,11 +856,7 @@ fn run_from_args(
         let mut ready = match prepare_game() {
             Ok(ready) => ready,
             Err((code, message)) => {
-                let code = if quit.load(Ordering::Acquire) {
-                    0
-                } else {
-                    code
-                };
+                let code = quit.exit_code(code);
                 return finish_failed_start(&mut resources, &mut instance_lock, code, message);
             }
         };

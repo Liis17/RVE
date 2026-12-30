@@ -49,6 +49,7 @@ pub(crate) struct Initial {
 #[derive(Debug)]
 enum ReadError {
     Retry,
+    Budget(String),
     Failed(String),
 }
 
@@ -63,6 +64,7 @@ fn read(
     let name = format!("/{file}");
     let failed = |e: ResourceError| match e.kind() {
         ResourceErrorKind::QueueFull | ResourceErrorKind::Cancelled => ReadError::Retry,
+        ResourceErrorKind::BudgetExceeded => ReadError::Budget(format!("{name}: {e}")),
         _ => ReadError::Failed(format!("{name}: {e}")),
     };
     let len = resources
@@ -187,7 +189,7 @@ fn startup_read(
         match read(resources, manifest, c, revision) {
             _ if stop() => return Err(LoadError::Interrupted),
             Ok(data) => return Ok(data),
-            Err(ReadError::Failed(message)) => {
+            Err(ReadError::Failed(message) | ReadError::Budget(message)) => {
                 return Err(LoadError::Failed(format!("/{manifest}: {message}")));
             }
             Err(ReadError::Retry) => std::thread::park_timeout(std::time::Duration::from_millis(1)),
@@ -251,7 +253,7 @@ impl Startup {
                     });
                 }
                 if samples.len() < self.samples {
-                    demand::near(&source, origin, m.bounds.center(), 0., |c| {
+                    demand::near(&source, origin, m.bounds.center(), 0., |c, _| {
                         samples.insert(c);
                         samples.len() >= self.samples
                     });

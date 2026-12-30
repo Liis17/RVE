@@ -651,7 +651,10 @@ impl PhysicsSceneSync {
         let mut requested = HashSet::with_capacity(handles.len());
         let mut staged = Vec::with_capacity(handles.len());
         let mut streamed = Vec::new();
-        let mut terrain_count = self.reserved_terrain_bodies();
+        let reserved = self.reserved_terrain_bodies();
+        let mut terrain_count = reserved;
+        let stream_capacity =
+            MAX_TERRAIN_BODIES.min(crate::MAX_QUERY_CANDIDATES.saturating_sub(self.bindings.len()));
         let mut warnings = Vec::new();
         let mut outside = Vec::new();
         for &object in handles {
@@ -691,7 +694,8 @@ impl PhysicsSceneSync {
                             .get(&terrain.path)
                             .into_iter()
                             .flat_map(BTreeMap::values)
-                            .take(MAX_TERRAIN_BODIES - terrain_count)
+                            // A late activation must not evict a working copy.
+                            .take(stream_capacity.saturating_sub(terrain_count))
                             .map(|chunk| (chunk.coord, terrain.template.body(chunk)))
                             .collect();
                         let chunks: Vec<_> = chunks;
@@ -727,6 +731,20 @@ impl PhysicsSceneSync {
             staged.push((body, world_pose(world, object)?, None));
         }
 
+        let total = self.bindings.len() + staged.len() + reserved;
+        if !streamed.is_empty() && total > crate::MAX_QUERY_CANDIDATES {
+            // An ordinary spawn later in this same batch also needs a slot.
+            // Trim only newly staged streamed copies, never an eager terrain.
+            let objects: HashSet<_> = streamed.iter().map(|(object, _)| *object).collect();
+            let mut excess = total - crate::MAX_QUERY_CANDIDATES;
+            staged.retain(|(body, _, _)| {
+                if excess > 0 && objects.contains(&body.object) {
+                    excess -= 1;
+                    return false;
+                }
+                true
+            });
+        }
         let first = self.next_body;
         let end = first
             .checked_add(staged.len() as u64)
@@ -945,6 +963,33 @@ impl PhysicsSceneSync {
             changes.push(self.pending_change());
         }
         changes
+    }
+
+    /// Apply committed layer edits to the same placements used to produce
+    /// pending bounds and future bodies. Call after the last residency delta.
+    pub fn sync_streamed_layers(
+        &mut self,
+        world: &World,
+        commands: &mut Vec<PhysicsCommand>,
+    ) -> Option<BodyChange> {
+        let mut changed = false;
+        for (object, terrain) in &mut self.streamed_objects {
+            let Some(o) = world.object(*object) else {
+                continue;
+            };
+            let layer = u32::from(o.layer);
+            if terrain.template.layer == layer {
+                continue;
+            }
+            terrain.template.layer = layer;
+            changed = true;
+            commands.extend(
+                self.terrain_bindings[object]
+                    .iter()
+                    .map(|&(_, body)| PhysicsCommand::SetLayer { body, layer }),
+            );
+        }
+        changed.then(|| self.pending_change())
     }
 
     fn reserved_terrain_bodies(&self) -> usize {
@@ -1423,6 +1468,9 @@ pub struct TerrainChunkShape {
     /// Положение поля высот относительно объекта тирейна.
     offset: DVec3,
     field: Arc<crate::HeightField>,
+    /// The collision mesh rounds offsets to f32. Keep the original extrema
+    /// separately for conservative server bounds, outside the field digest.
+    source_y: [f64; 2],
 }
 
 /// Compact description retained after validation. The hash is of f32
@@ -1439,6 +1487,8 @@ impl TerrainChunkShape {
         let mut bounds =
             WorldBounds::new(ExactPosition::from_meters(self.offset), self.field.bounds());
         let [x, z] = chunk_corner(self.coord, desc.cell_size, 1);
+        bounds.min.y = bounds.min.y.min(self.source_y[0]);
+        bounds.max.y = bounds.max.y.max(self.source_y[1]);
         bounds.max.x = bounds.max.x.max(x);
         bounds.max.z = bounds.max.z.max(z);
         // Re-parenting and normalizing sectors changes the order of f64
@@ -1457,8 +1507,12 @@ impl TerrainChunkShape {
     pub fn from_chunk(chunk: &TerrainChunk, desc: &TerrainDesc) -> Result<Self, PhysicsSceneError> {
         let coord = chunk.coord();
         let [x, z] = chunk_corner(coord, desc.cell_size, 0);
+        let offsets = chunk.height_offsets();
+        let source_y = [offsets.iter().min().unwrap(), offsets.iter().max().unwrap()]
+            .map(|q| (f64::from(chunk.base()) + f64::from(*q)) * desc.height_step);
         Ok(Self {
             coord,
+            source_y,
             offset: DVec3::new(x, f64::from(chunk.base()) * desc.height_step, z),
             field: Arc::new(crate::HeightField::from_chunk(chunk, desc)?),
         })
@@ -1731,15 +1785,15 @@ fn check_terrain_components(object: &WorldObject) -> Result<(), PhysicsSceneErro
     Ok(())
 }
 
-fn terrain_bodies(
+fn terrain_template<'a>(
     world: &World,
     object: &WorldObject,
-    cache: &ShapeCache,
-) -> Result<TerrainBodies, PhysicsSceneError> {
+    cache: &'a ShapeCache,
+) -> Result<Option<(&'a CachedTerrain, TerrainBodyTemplate)>, PhysicsSceneError> {
     check_terrain_components(object)?;
     let terrain = object.terrain.as_ref().expect("terrain object");
     if !terrain.collides {
-        return Ok(TerrainBodies::Full(Vec::new()));
+        return Ok(None);
     }
     let material = match (&terrain.physics_material, terrain.resolved_material) {
         (Some(_), Some(settings)) => Some(physics_material(settings)),
@@ -1759,6 +1813,17 @@ fn terrain_bodies(
         material,
         layer: u32::from(object.layer),
     };
+    Ok(Some((cached, template)))
+}
+
+fn terrain_bodies(
+    world: &World,
+    object: &WorldObject,
+    cache: &ShapeCache,
+) -> Result<TerrainBodies, PhysicsSceneError> {
+    let Some((cached, template)) = terrain_template(world, object, cache)? else {
+        return Ok(TerrainBodies::Full(Vec::new()));
+    };
     Ok(match cached {
         CachedTerrain::Full(chunks) => TerrainBodies::Full(
             chunks
@@ -1767,7 +1832,7 @@ fn terrain_bodies(
                 .collect(),
         ),
         CachedTerrain::Streamed(regions) => TerrainBodies::Streamed(StreamedTerrainObject {
-            path: terrain.terrain.as_str().to_owned(),
+            path: object.terrain.as_ref().unwrap().terrain.as_str().to_owned(),
             template,
             regions: regions.clone(),
         }),
@@ -3297,7 +3362,20 @@ mod tests {
             let field = |_: &str, c: ChunkCoord| {
                 Some(chunk_shape(&terrain, c.x).field_info(terrain.desc()))
             };
+            let mut eager = ShapeCache::default();
+            eager.insert_terrain(GROUND, &terrain).unwrap();
             for block in [1, 2, 3, 5, 17] {
+                assert_eq!(
+                    super::digest::compute(
+                        &scene,
+                        &eager,
+                        |_, _| panic!("eager reread"),
+                        &|| false,
+                        block
+                    )
+                    .unwrap(),
+                    digest_of(&scene, &terrain)
+                );
                 assert_eq!(
                     super::digest::compute(&scene, &cache, field, &|| false, block).unwrap(),
                     digest_of(&scene, &terrain)
@@ -3305,6 +3383,22 @@ mod tests {
             }
             assert!(super::streamed_terrain_digest(&scene, &cache, field, &|| true).is_err());
         }
+    }
+
+    #[test]
+    fn terrain_index_includes_both_quantized_and_rounded_heights() {
+        use engine_terrain::{TerrainChunk, TerrainDesc};
+        let mut desc = TerrainDesc::new(vec![]);
+        desc.height_step = 0.1;
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+        chunk.set_height_q(1, 1, 9).unwrap();
+        let shape = super::TerrainChunkShape::from_chunk(&chunk, &desc).unwrap();
+        let bounds = shape.field_info(&desc).bounds;
+        assert!(f64::from(shape.field.bounds().max.y) < 0.9);
+        assert!(bounds.max.y >= 0.9 && bounds.min.y <= 0.);
+        chunk.set_height_q(1, 1, 11).unwrap();
+        let shape = super::TerrainChunkShape::from_chunk(&chunk, &desc).unwrap();
+        assert!(shape.field_info(&desc).bounds.max.y >= f64::from(shape.field.bounds().max.y));
     }
 
     #[test]

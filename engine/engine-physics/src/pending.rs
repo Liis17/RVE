@@ -57,12 +57,23 @@ impl TerrainIndex {
             if cells.len() > 8 {
                 let size = bounds.max - bounds.min;
                 let axis = if size.x >= size.z { 0 } else { 2 };
-                let axis = if size.y.is_finite() && size.y > size[axis] {
-                    1
-                } else {
-                    axis
-                };
-                let half = cells.len() / 2;
+                // Split separated floors before horizontal distance. Otherwise
+                // alternating heights can make every leaf span an empty gap.
+                let mid = bounds.min.y + size.y * 0.5;
+                let split_y = size.y.is_finite()
+                    && size.y > 0.
+                    && cells.iter().all(|(_, b)| b.max.y < mid || b.min.y > mid);
+                let mut half = cells.len() / 2;
+                let mut axis = axis;
+                if split_y {
+                    let below = cells.iter().filter(|(_, b)| b.max.y < mid).count();
+                    if below.min(cells.len() - below) >= cells.len() / 4 {
+                        axis = 1;
+                        half = below;
+                    }
+                } else if size.y.is_finite() && size.y > size[axis] {
+                    axis = 1;
+                }
                 cells.select_nth_unstable_by(half, |a, b| {
                     a.1.min[axis].total_cmp(&b.1.min[axis]).then(a.0.cmp(&b.0))
                 });
@@ -275,6 +286,33 @@ mod tests {
     }
 
     #[test]
+    fn terrain_index_skips_interleaved_floors_for_a_wide_query() {
+        let index = TerrainIndex::new(
+            (0..8192)
+                .map(|x| {
+                    let mut b: WorldBounds = region(x as f32 * 256., 0.).into();
+                    b.min.y = f64::from(x % 2) * 100.;
+                    b.max.y = b.min.y + 1.;
+                    (ChunkCoord::new(x, 0), b)
+                })
+                .collect(),
+        );
+        let mut gap = index.nodes[0].bounds;
+        gap.min.y = 49.;
+        gap.max.y = 51.;
+        let mut visited = 0;
+        assert!(!index.traverse(
+            crate::ExactPosition::ZERO,
+            gap,
+            |_, _| panic!("between floors"),
+            || visited += 1
+        ));
+        assert!(visited <= 3, "visited {visited} nodes");
+        gap.max.y = 100.;
+        assert!(index.visit(crate::ExactPosition::ZERO, gap, |c, _| c.x == 8191));
+    }
+
+    #[test]
     fn overlap_checks_the_rectangle_and_the_height_range() {
         let pending = PendingRegions::new(vec![
             region(256.0, 0.0).into(),
@@ -394,6 +432,59 @@ mod tests {
                 .unwrap();
             assert!(demand.iter().any(|m| !m.held && m.bounds.max.x < -25.));
         }
+    }
+
+    #[test]
+    fn terrain_held_sweep_is_cancelled_by_reversal_but_not_repeated_velocity() {
+        let (mut driver, handles) = pending_driver(vec![ball(at(-0.6, 2., 1.))]);
+        let body = handles[0];
+        let set = |velocity| PhysicsCommand::SetVelocity { body, velocity };
+        driver.advance_step(DT, [set(Vec3::X * 20.)]).unwrap();
+        assert_eq!(driver.world().body_is_held(body), Some(true));
+        let current = velocity(&driver, body);
+        let snap = driver.world().query_snapshot().unwrap();
+        assert!(snap.terrain_demand_after([], &[set(current)]).unwrap()[0].held);
+        driver.advance_step(DT, [set(current)]).unwrap();
+        assert_eq!(driver.world().body_is_held(body), Some(true));
+        let reverse = set(-Vec3::X * 20.);
+        assert!(!snap.terrain_demand_after([], &[reverse]).unwrap()[0].held);
+        driver.advance_step(DT, [reverse]).unwrap();
+        assert_eq!(driver.world().body_is_held(body), Some(false));
+        assert!(position(&driver, body).x < -0.9);
+    }
+
+    #[test]
+    fn terrain_idle_controller_has_no_phantom_skin_probe() {
+        let controller = CharacterController::new(0.25, 0.5, 0., 45., 0., 0.01, 1.).unwrap();
+        let pose = at(1., 2., 1.);
+        let origin = crate::ExactPosition::from_meters(pose.position.as_dvec3());
+        let reach = controller.terrain_reach(origin, Vec3::ZERO).unwrap();
+        let mut below = reach;
+        below.max.y = 1.485;
+        below.min.y = 1.;
+        assert!(reach.min.y > below.max.y);
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world.set_pending_regions(PendingRegions::new(vec![below]));
+        let snapshot = world.query_snapshot().unwrap();
+        let run = |controller: CharacterController, delta| {
+            controller
+                .move_capsule_tracked(&snapshot, BodyHandle(0), pose, delta, &[], &[])
+                .unwrap()
+        };
+        let (idle, request) = run(controller, Vec3::ZERO);
+        assert!(!idle.grounded && request.is_none());
+        assert!(run(controller, -Vec3::Y * 0.01).1.is_some());
+        assert!(
+            run(
+                CharacterController {
+                    snap_distance: 0.2,
+                    ..controller
+                },
+                Vec3::ZERO
+            )
+            .1
+            .is_some()
+        );
     }
 
     #[test]

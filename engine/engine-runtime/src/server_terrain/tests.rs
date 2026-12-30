@@ -150,6 +150,7 @@ impl Rig {
     ) -> Duration {
         let snapshot = self.driver.world().query_snapshot().unwrap();
         let mut changes = Vec::new();
+        let mut commands = commands.to_vec();
         let start = Instant::now();
         self.stream
             .tick(
@@ -158,7 +159,7 @@ impl Rig {
                 &mut self.sync,
                 &snapshot,
                 &mut changes,
-                commands,
+                &mut commands,
                 requests,
                 peers,
             )
@@ -648,6 +649,459 @@ fn server_terrain_sample_window_limits_all_observers_and_uses_the_seam_owner() {
     assert_eq!(seam.order[0], (0, ChunkCoord::new(0, 0)));
 }
 
+#[test]
+fn server_terrain_budget_contention_keeps_a_working_support_and_retries_samples() {
+    let (files, desc) = Files::new(1, 1, false);
+    fs::write(files.0.join("hold.bin"), [0; 1024]).unwrap();
+    let system = ResourceSystem::start(ResourceConfig {
+        root: files.0.clone(),
+        source_mode: SourceMode::Loose,
+        worker_count: 1,
+        queue_capacity: 16,
+        max_memory_bytes: 1024,
+        ..Default::default()
+    })
+    .unwrap();
+    let h = system.handle();
+    let world = world(true, 1);
+    let mut initial = prepare(&world, &h, desc);
+    let c = ChunkCoord::new(0, 0);
+    let src = &initial.source;
+    let (chunk, _, _) = read(&h, &src.manifest, c, None).unwrap();
+    initial
+        .shapes
+        .push(TerrainChunkShape::from_chunk(&chunk, src.desc()).unwrap());
+    let lease = h.read_all("/hold.bin").unwrap();
+    // One worker and a completed stat guarantee an unreceived read result.
+    h.stat("/hold.bin").unwrap().wait().unwrap();
+    let calls = std::cell::Cell::new(0);
+    let result = startup_read(&h, &src.manifest, c, src.revisions.get(&c), &|| {
+        calls.set(calls.get() + 1);
+        calls.get() > 4
+    });
+    assert!(matches!(result, Err(LoadError::Failed(_))));
+    let mut rig = Rig::new(world, *initial);
+    let before = h.stats().failed;
+    let peers = [(1, point(10., 10.))];
+    rig.settle(&peers, |_| h.stats().failed > before);
+    assert!(rig.loaded(c));
+    assert_eq!(rig.sample_count(), 0);
+    drop(lease);
+    rig.settle(&peers, |r| r.sample_count() == 1);
+    assert!(rig.stream.failed.is_empty());
+    assert!(rig.loaded(c));
+}
+
+#[test]
+fn server_terrain_centers_precede_neighbors_for_every_body_and_owned_replica() {
+    use engine_physics::{WorldBounds, query::TerrainMotion};
+    let (files, desc) = Files::new(16, 1, false);
+    let system = files.open(false);
+    let world = world(false, 1);
+    let mut initial = prepare(&world, &system.handle(), desc);
+    let (tx, rx) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut initial.source).unwrap().resources =
+        system.handle().with_job_hook(Arc::new(move |path, stat| {
+            if !stat {
+                let _ = tx.send(path.to_owned());
+            }
+        }));
+    let mut rig = Rig::new(world, *initial);
+    let centers = (0..16)
+        .map(|i| ChunkCoord::new(i % 4 * 4 + 1, i / 4 * 4 + 1))
+        .collect::<Vec<_>>();
+    let peers = centers
+        .iter()
+        .map(|c| (7, point(c.x as f64 * 256. + 13., c.z as f64 * 256. + 23.)))
+        .collect::<Vec<_>>();
+    let moving = peers
+        .iter()
+        .map(|(_, p)| {
+            let v = glam::DVec3::from_array(p.to_meters());
+            TerrainMotion {
+                bounds: WorldBounds { min: v, max: v },
+                velocity: glam::Vec3::ZERO,
+                mask: u32::MAX,
+                dynamic: true,
+                held: false,
+            }
+        })
+        .collect::<Vec<_>>();
+    for (bodies, observers) in [(&moving[..], &[][..]), (&[][..], &peers[..])] {
+        let plan = demand::plan(
+            &rig.table.server_terrains,
+            &rig.sync,
+            &rig.world,
+            bodies,
+            observers,
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_eq!(plan.samples.len(), SAMPLES);
+        assert_eq!(plan.centers_end, 16);
+        assert!(centers.iter().all(|&c| plan.order[..16].contains(&(0, c))));
+    }
+    rig.settle(&peers, |r| r.sample_count() >= 16);
+    let reads = rx.try_iter().take(16).collect::<BTreeSet<_>>();
+    for c in centers {
+        assert!(
+            reads.contains(&format!("ground.chunks/c_{}_{}.rvetchunk", c.x, c.z)),
+            "{reads:?}"
+        );
+    }
+}
+
+#[test]
+fn server_terrain_balances_peers_before_paths_without_window_churn() {
+    let selection = || {
+        let mut plan = demand::Plan::default();
+        let mut centers = demand::Groups::default();
+        for peer in 1..=64 {
+            for path in 0..3 {
+                centers.add(peer, (path, ChunkCoord::new(peer as i32, 0)));
+            }
+        }
+        centers.admit(&mut plan, &[0; 3]);
+        plan.samples
+    };
+    let keys = selection();
+    assert_eq!(keys, selection());
+    assert_eq!(keys.len(), 128);
+    for x in 1..=64 {
+        assert_eq!(keys.iter().filter(|(_, c)| c.x == x).count(), 2);
+    }
+    for i in 0..3 {
+        assert!(keys.iter().filter(|(p, _)| *p == i).count() >= 42);
+    }
+}
+
+fn scripted_world(count: usize, script: bool) -> World {
+    let extra = if script {
+        "[[assets]]\npath='/move.lua'\n"
+    } else {
+        ""
+    };
+    let mut doc = format!(
+        "[[assets]]\npath='/{PATH}'\n{extra}[[objects]]\nid='cam'\n[objects.camera]\nactive=true\n[[objects]]\nid='ground'\nstatic=true\n[objects.terrain]\nterrain='/{PATH}'\n"
+    );
+    for i in 0..count {
+        doc += &format!(
+            "[[objects]]\nid='player{i}'\n[objects.transform]\nposition=[{},0.5,10]\n[objects.character_controller]\nradius=0.3\nheight=1.0\n",
+            i * 256 + 10
+        );
+        if script {
+            doc += "[[objects.lite_scripts]]\npath='/move.lua'\n";
+        }
+    }
+    let mut world =
+        World::from_document(&SceneDocument::parse("player.rvescene", &doc).unwrap()).unwrap();
+    world.recalculate_world_matrices();
+    world
+}
+
+#[test]
+fn server_terrain_reads_missing_support_before_seven_resident_samples() {
+    let (files, desc) = Files::new(8, 1, false);
+    let system = files.open(false);
+    let world = scripted_world(8, false);
+    let mut initial = prepare(&world, &system.handle(), desc);
+    let (tx, rx) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut initial.source).unwrap().resources =
+        system.handle().with_job_hook(Arc::new(move |path, stat| {
+            if !stat {
+                let _ = tx.send(path.to_owned());
+            }
+        }));
+    let missing = ChunkCoord::new(7, 0);
+    initial.shapes.retain(|s| s.coord() != missing);
+    assert_eq!(initial.shapes.len(), 7);
+    let TerrainSnapshot::Regional { chunks, .. } = &mut initial.samples else {
+        panic!()
+    };
+    *chunks = Default::default();
+    let mut rig = Rig::new(world, *initial);
+    rig.tick(&[]);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "ground.chunks/c_7_0.rvetchunk"
+    );
+    rig.settle(&[], |r| r.loaded(missing));
+}
+
+#[test]
+fn server_terrain_scene_reset_drops_old_replies_while_io_is_blocked() {
+    let (files, desc) = Files::new(2, 17, false);
+    let system = files.open(false);
+    let world = world(true, 1);
+    let mut initial = prepare(&world, &system.handle(), desc);
+    let (started, arrived) = std::sync::mpsc::channel();
+    let (release, gate) = flume::bounded(1);
+    Arc::get_mut(&mut initial.source).unwrap().resources =
+        system.handle().with_job_hook(Arc::new(move |path, stat| {
+            if !stat && path.ends_with("c_0_0.rvetchunk") {
+                let _ = started.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+        }));
+    let mut rig = Rig::new(world, *initial);
+    rig.tick(&[(1, point(10., 10.))]);
+    arrived.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.stream.reset();
+    release.send(()).unwrap();
+    rig.settle(&[(2, point(17. * 256. + 10., 10.))], |r| {
+        r.loaded(ChunkCoord::new(17, 0))
+    });
+    assert!(!rig.loaded(ChunkCoord::new(0, 0)));
+    assert_eq!(rig.sample_count(), 1);
+}
+
+#[test]
+fn server_terrain_activation_leaves_old_copies_until_an_ordinary_slot_is_released() {
+    use engine_physics::{BodyDesc, BodyKind, ColliderDesc, ExactPose, PhysicsSceneBody, Shape};
+    let (files, desc) = Files::new(1, 1, false);
+    let system = files.open(false);
+    let mut doc = format!(
+        "[[assets]]\npath='/{PATH}'\n[[objects]]\nid='cam'\n[objects.camera]\nactive=true\n[[objects]]\nid='spare'\n[objects.collider]\n"
+    );
+    for i in 0..4096 {
+        doc += &format!(
+            "[[objects]]\nid='t{i}'\nstatic=true\n[objects.transform]\nposition=[{},0,0]\n[objects.terrain]\nterrain='/{PATH}'\n",
+            i * 512
+        );
+    }
+    let mut world =
+        World::from_document(&SceneDocument::parse("budget.rvescene", &doc).unwrap()).unwrap();
+    world.recalculate_world_matrices();
+    let last = world.handle("t4095").unwrap();
+    let spare = world.handle("spare").unwrap();
+    world.set_active(last, false).unwrap();
+    let mut scene = physics(&world);
+    let mut body = PhysicsSceneBody {
+        object: world.handle("cam").unwrap(),
+        desc: BodyDesc::new(
+            BodyKind::Dynamic,
+            ExactPose::IDENTITY,
+            ColliderDesc::new(Shape::sphere(0.5).unwrap()),
+        ),
+        character_controller: None,
+    };
+    scene.bodies.clear();
+    scene.bodies.push(body.clone());
+    body.desc.collider.enabled = false;
+    scene.bodies.resize(12289, body);
+    scene.bodies.last_mut().unwrap().object = spare;
+    let source = Arc::new(
+        Source::validate(
+            &system.handle(),
+            VirtualPath::parse(PATH).unwrap(),
+            desc,
+            &|| false,
+        )
+        .unwrap(),
+    );
+    let mut cache = ShapeCache::default();
+    cache.insert_terrain_index(PATH, source.index.clone());
+    let c = ChunkCoord::new(0, 0);
+    cache.set_streamed_chunks(
+        PATH,
+        vec![
+            TerrainChunkShape::from_chunk(&TerrainChunk::new(c, 0).unwrap(), source.desc())
+                .unwrap(),
+        ],
+    );
+    let (mut driver, mut sync) = scene.build_with_terrains(&world, &mut cache).unwrap();
+    let original = sync.terrain_bindings().clone();
+    assert_eq!(original.len(), 4095);
+    let mut table = GpuSceneTable::default();
+    table.full_terrains.insert(
+        PATH.into(),
+        TerrainSnapshot::Regional {
+            coverage: source.coverage.clone(),
+            chunks: Default::default(),
+            leaves: Default::default(),
+            stale: Default::default(),
+        },
+    );
+    table.server_terrains.push(source);
+    let mut stream = Stream::new().unwrap();
+    world.set_active(last, true).unwrap();
+    let mut changes = sync
+        .insert_objects(&world, &[last], &[], &mut cache)
+        .unwrap();
+    let mut commands = Vec::new();
+    let snapshot = driver.world().query_snapshot().unwrap();
+    stream
+        .tick(
+            &mut table,
+            &world,
+            &mut sync,
+            &snapshot,
+            &mut changes,
+            &mut commands,
+            Default::default(),
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        changes.as_slice(),
+        [BodyChange::PendingRegions(_)]
+    ));
+    assert!(
+        original
+            .iter()
+            .all(|(o, b)| sync.terrain_bindings()[o] == *b)
+    );
+    assert!(sync.terrain_bindings()[&last].is_empty());
+    driver
+        .advance_step_with_changes(0., changes, commands)
+        .unwrap();
+    let mut changes = sync.remove_objects(&[spare]);
+    let mut commands = Vec::new();
+    let snapshot = driver.world().query_snapshot().unwrap();
+    stream
+        .tick(
+            &mut table,
+            &world,
+            &mut sync,
+            &snapshot,
+            &mut changes,
+            &mut commands,
+            Default::default(),
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        changes.as_slice(),
+        [
+            BodyChange::Remove { .. },
+            BodyChange::Insert { .. },
+            BodyChange::PendingRegions(_)
+        ]
+    ));
+    driver
+        .advance_step_with_changes(0., changes, commands)
+        .unwrap();
+    assert_eq!(sync.terrain_bindings()[&last].len(), 1);
+    assert!(
+        driver
+            .world()
+            .query_snapshot()
+            .unwrap()
+            .pending_regions()
+            .is_empty()
+    );
+    let mut changes = sync.remove_objects(&[last]);
+    changes.extend(
+        sync.insert_objects(&world, &[last, spare], &[], &mut cache)
+            .unwrap(),
+    );
+    driver.advance_step_with_changes(0., changes, []).unwrap();
+    assert_eq!(sync.bindings().len(), 12289);
+    assert!(sync.terrain_bindings()[&last].is_empty());
+    assert!(driver.world().query_snapshot().is_ok());
+}
+
+#[test]
+fn server_terrain_script_commit_and_rollback_control_sweeps_and_layers() {
+    use engine_physics::{QueryFilter, Ray, WorldBounds};
+    use engine_script::{ScriptHost, ScriptTime};
+    use glam::{DVec3, Vec3};
+    let (files, desc) = Files::new(2, 17, false);
+    let system = files.open(false);
+    for rollback in [true, false] {
+        let world = scripted_world(1, true);
+        let initial = prepare(&world, &system.handle(), desc.clone());
+        let mut rig = Rig::new(world, *initial);
+        let fail = if rollback { "error('rollback')" } else { "" };
+        let lua = format!(
+            "local s={{}}; function s:on_update() assert(rve.find('ground'):set_layer(3)); rve.find('player0'):move({{x=4352,y=0,z=0}}); {fail} end; return s"
+        );
+        let mut host = ScriptHost::load(
+            &rig.world,
+            "player.rvescene",
+            &[("move.lua".to_owned(), lua)].into(),
+            None,
+        )
+        .unwrap();
+        let body = rig.sync.bindings()[0].body;
+        let old = rig.driver.world().body_pose(body).unwrap();
+        let snapshot = rig.driver.world().query_snapshot().unwrap();
+        host.set_physics_snapshot_with_sync(snapshot, &rig.sync);
+        host.start(&mut rig.world, ScriptTime::default());
+        host.update(&mut rig.world, 1. / 60., ScriptTime::default());
+        let mut commands = host.drain_physics_commands();
+        commands.extend(rig.sync.sync_world_commands(&mut rig.world).unwrap());
+        let requests = host.drain_terrain_controllers(rig.sync.bindings());
+        assert_eq!(requests[&body].is_some(), !rollback);
+        rig.tick_with(&[], requests, &commands);
+        let distant = ChunkCoord::new(17, 0);
+        let query = WorldBounds {
+            min: DVec3::new(4360., -1., 1.),
+            max: DVec3::new(4361., 1., 2.),
+        };
+        let snap = rig.driver.world().query_snapshot().unwrap();
+        assert_eq!(
+            snap.pending_regions().overlaps_layers(query, 1 << 3),
+            !rollback
+        );
+        assert_eq!(snap.pending_regions().overlaps_layers(query, 1), rollback);
+        let check_layer = |rig: &Rig, x: f32| {
+            let snap = rig.driver.world().query_snapshot().unwrap();
+            let ray = Ray::new(Vec3::new(x, 10., 30.), -Vec3::Y, 20.).unwrap();
+            let hit = |layer_mask| {
+                snap.raycast(
+                    &ray,
+                    QueryFilter {
+                        layer_mask,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .is_some()
+            };
+            assert_eq!(hit(1 << 3), !rollback);
+            assert_eq!(hit(1), rollback);
+        };
+        check_layer(&rig, 30.);
+        if rollback {
+            assert!(!rig.loaded(distant));
+            continue;
+        }
+        let start = Instant::now();
+        while !rig.loaded(distant) {
+            host.set_physics_snapshot_with_sync(
+                rig.driver.world().query_snapshot().unwrap(),
+                &rig.sync,
+            );
+            let requests = host.drain_terrain_controllers(rig.sync.bindings());
+            rig.tick_with(&[], requests, &[]);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        check_layer(&rig, 4382.);
+        assert_eq!(rig.driver.world().body_pose(body).unwrap(), old);
+    }
+}
+
+fn report_rss(stage: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let ps = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        assert!(ps.status.success());
+        let kib = std::str::from_utf8(&ps.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        eprintln!("{stage} rss_kib={kib}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = stage;
+}
+
 fn measure(side: i32, stride: i32, packed: bool) {
     let (files, desc) = Files::new(side, stride, packed);
     let system = files.open(packed);
@@ -682,6 +1136,7 @@ fn measure(side: i32, stride: i32, packed: bool) {
     assert!(hash.is_some());
     let mut rig = Rig::new(world, *initial);
     let startup = start.elapsed();
+    report_rss("startup");
     let stats = h.stats();
     let far = (side - 1) * stride;
     let mut peers = [
@@ -703,6 +1158,7 @@ fn measure(side: i32, stride: i32, packed: bool) {
     let view = &rig.table.full_terrains[PATH];
     assert!(view.is_loaded_exact(origin, origin[0] + 0.01, origin[2] + 0.01));
     assert!(!view.is_loaded_exact(origin, origin[0] - 0.01, origin[2] + 0.01));
+    report_rss("stable");
     let mut times = Vec::new();
     for _ in 0..256 {
         times.push(rig.tick(&peers));
@@ -721,6 +1177,7 @@ fn measure(side: i32, stride: i32, packed: bool) {
     let unload = rig.tick(&[]);
     assert_eq!(rig.sample_count(), 0);
     assert_eq!(rig.sync.streamed_shape_coords(PATH).count(), 0);
+    report_rss("unloaded");
     let end = h.stats();
     eprintln!(
         "server chunks={} stride={stride} packed={packed} startup={startup:?} startup_ops={} startup_bytes={} window_ops={} window_bytes={} p50={:?} p99={:?} max={:?} unload={unload:?} samples={max_samples} shapes={max_shapes}",

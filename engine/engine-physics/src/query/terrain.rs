@@ -53,9 +53,18 @@ impl Target {
                 self.pose = pose;
                 self.held = None;
             }
-            PhysicsCommand::SetVelocity { velocity, .. } => self.velocity = velocity,
+            PhysicsCommand::SetVelocity { velocity, .. } => {
+                if self.velocity != velocity {
+                    self.held = None;
+                    self.velocity = velocity;
+                }
+            }
             PhysicsCommand::AddImpulse { impulse, .. } if self.mass > 0. => {
-                self.velocity += impulse / self.mass
+                let next = self.velocity + impulse / self.mass;
+                if self.velocity != next {
+                    self.held = None;
+                    self.velocity = next;
+                }
             }
             PhysicsCommand::SetColliderEnabled { enabled, .. } => {
                 self.enabled = enabled;

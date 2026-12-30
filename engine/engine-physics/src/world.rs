@@ -1846,7 +1846,10 @@ impl PhysicsWorld {
                 }
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
-                body.linear_velocity = velocity;
+                if body.linear_velocity != velocity {
+                    body.held_bounds = None;
+                    body.linear_velocity = velocity;
+                }
             }
             PhysicsCommand::AddImpulse { impulse, point, .. } => {
                 if body.kind != BodyKind::Dynamic {
@@ -1858,7 +1861,11 @@ impl PhysicsWorld {
                 let point = point.unwrap_or_else(|| body.center_of_mass_world());
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
+                let previous = (body.linear_velocity, body.angular_velocity);
                 body.apply_impulse(point, impulse);
+                if previous != (body.linear_velocity, body.angular_velocity) {
+                    body.held_bounds = None;
+                }
             }
             PhysicsCommand::AddForce { force, point, .. } => {
                 if body.kind != BodyKind::Dynamic {

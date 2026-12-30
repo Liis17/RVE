@@ -10,7 +10,7 @@ pub(super) fn near(
     origin: ExactPosition,
     point: DVec3,
     margin: f64,
-    mut visit: impl FnMut(ChunkCoord) -> bool,
+    mut visit: impl FnMut(ChunkCoord, bool) -> bool,
 ) {
     let desc = source.desc();
     let at = origin.to_meters();
@@ -23,7 +23,7 @@ pub(super) fn near(
         |c| source.coverage.contains(c),
     )
     .map(|s| s.coord());
-    if owner.is_some_and(&mut visit) {
+    if owner.is_some_and(|c| visit(c, true)) || margin == 0. {
         return;
     }
     let radius = margin.min(CHUNK_CELLS as f64 * desc.cell_size * 2.);
@@ -42,7 +42,7 @@ pub(super) fn near(
     });
     nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     for (_, c) in nearby {
-        if visit(c) {
+        if visit(c, false) {
             break;
         }
     }
@@ -53,15 +53,21 @@ pub(super) struct Plan {
     pub shapes: BTreeSet<Key>,
     pub partial: BTreeSet<Key>,
     pub complete: BTreeSet<Key>,
+    cached: BTreeSet<Key>,
     pub samples: BTreeSet<Key>,
     pub order: Vec<Key>,
     pub overflow: bool,
+    pub mandatory_end: usize,
+    pub centers_end: usize,
     free: usize,
 }
 
 impl Plan {
     fn sample(&mut self, k: Key) {
-        if self.samples.len() < SAMPLES && self.samples.insert(k) && !self.shapes.contains(&k) {
+        if self.samples.len() < SAMPLES
+            && self.samples.insert(k)
+            && (!self.shapes.contains(&k) || self.cached.contains(&k))
+        {
             self.order.push(k);
         }
     }
@@ -74,7 +80,7 @@ impl Plan {
         }
         self.free -= copies;
         self.shapes.insert(k);
-        if !self.samples.contains(&k) {
+        if !self.samples.contains(&k) && !self.cached.contains(&k) {
             self.order.push(k);
         }
         true
@@ -151,6 +157,7 @@ pub(super) fn plan(
             .range((i, ChunkCoord::new(i32::MIN, i32::MIN))..)
             .take_while(|(k, _)| k.0 == i)
         {
+            plan.cached.insert((i, c));
             if count == copies[i] {
                 plan.complete.insert((i, c));
             }
@@ -166,7 +173,6 @@ pub(super) fn plan(
                 plan.free -= count;
                 if count == copies[i] {
                     plan.shapes.insert((i, c));
-                    plan.order.push((i, c));
                 } else {
                     plan.partial.insert((i, c));
                 }
@@ -189,7 +195,6 @@ pub(super) fn plan(
                 plan.free -= extra;
                 plan.partial.remove(&k);
                 plan.shapes.insert(k);
-                plan.order.push(k);
             } else {
                 plan.overflow = true;
             }
@@ -198,34 +203,33 @@ pub(super) fn plan(
         }
     }
 
-    // Nearest samples for each observer and body first. Interleave
-    // subsequent rings by peer and resource instead of filling one path.
-    let mut groups = BTreeMap::<(u32, usize), Vec<Key>>::new();
+    // Shapes already present in the cache (including partial bindings)
+    // never spend a slot ahead of a missing mandatory support.
+    plan.mandatory_end = plan.order.len();
+    let mut centers = Groups::default();
+    let mut neighbors = Groups::default();
     for (i, source) in sources.iter().enumerate() {
+        let side = source.desc().cell_size * CHUNK_CELLS as f64;
         for &(origin, _) in instances[i].values() {
-            let side = source.desc().cell_size * CHUNK_CELLS as f64;
             let mut collect = |peer, point: DVec3| {
-                near(source, origin, point, side + 32., |c| {
-                    let k = (i, c);
-                    if failed.contains(&k) {
+                near(source, origin, point, side + 32., |c, owner| {
+                    let key = (i, c);
+                    if failed.contains(&key) {
                         return false;
                     }
-                    let b = source.revisions[&c].field.bounds.translated(origin);
-                    let d = point - point.clamp(b.min, b.max);
-                    let keep = if resident.contains(&k) || installed.contains_key(&k) {
-                        32.
+                    if owner {
+                        centers.add(peer, key);
                     } else {
-                        0.
-                    };
-                    if d.x.abs().max(d.z.abs()) <= side + keep {
-                        let list = groups.entry((peer, i)).or_default();
-                        if list.len() >= SAMPLES {
-                            return true;
+                        let b = source.revisions[&c].field.bounds.translated(origin);
+                        let d = point - point.clamp(b.min, b.max);
+                        let keep = if resident.contains(&key) || installed.contains_key(&key) {
+                            32.
+                        } else {
+                            0.
+                        };
+                        if d.x.abs().max(d.z.abs()) <= side + keep {
+                            neighbors.add(peer, key);
                         }
-                        if !list.contains(&k) {
-                            list.push(k);
-                        }
-                        return list.len() >= SAMPLES;
                     }
                     false
                 });
@@ -238,15 +242,8 @@ pub(super) fn plan(
             }
         }
     }
-    // Admit a nearby coordinate for each peer/path before allowing a wide
-    // predictive sweep to consume the remaining capacity.
-    for (&(peer, _), group) in &groups {
-        let k = group[0];
-        plan.sample(k);
-        if !plan.overflow && peer != 0 {
-            plan.shape(k, copies[k.0]);
-        }
-    }
+    centers.admit(&mut plan, &copies);
+    plan.centers_end = plan.order.len();
     if !plan.overflow {
         for (i, source) in sources.iter().enumerate() {
             if copies[i] == 0 {
@@ -269,15 +266,45 @@ pub(super) fn plan(
             }
         }
     }
-    let rings = groups.values().map(Vec::len).max().unwrap_or_default();
-    for rank in 1..rings {
-        for (&(peer, _), group) in &groups {
-            let Some(&k) = group.get(rank) else { continue };
-            plan.sample(k);
-            if !plan.overflow && peer != 0 {
-                plan.shape(k, copies[k.0]);
-            }
+    neighbors.admit(&mut plan, &copies);
+    plan
+}
+
+// Choose a stable window, one coordinate per peer each round, rotating the
+// first path between peers. A full window must not churn on an unchanged tick.
+#[derive(Default)]
+pub(super) struct Groups(BTreeMap<u32, BTreeMap<usize, Vec<Key>>>);
+impl Groups {
+    pub(super) fn add(&mut self, peer: u32, k: Key) {
+        let keys = self.0.entry(peer).or_default().entry(k.0).or_default();
+        if keys.len() < SAMPLES && !keys.contains(&k) {
+            keys.push(k);
         }
     }
-    plan
+
+    pub(super) fn admit(self, plan: &mut Plan, copies: &[usize]) {
+        let mut queues = Vec::new();
+        for (offset, (peer, paths)) in self.0.into_iter().enumerate() {
+            let mut paths = paths.into_values().collect::<Vec<_>>();
+            let first = offset % paths.len();
+            paths.rotate_left(first);
+            let rounds = paths.iter().map(Vec::len).max().unwrap_or_default();
+            let mut queue = std::collections::VecDeque::new();
+            for rank in 0..rounds {
+                queue.extend(paths.iter().filter_map(|path| path.get(rank).copied()));
+            }
+            queues.push((peer, queue));
+        }
+        while !queues.is_empty() {
+            queues.retain_mut(|(peer, queue)| {
+                if let Some(k) = queue.pop_front() {
+                    plan.sample(k);
+                    if !plan.overflow && *peer != 0 && !plan.shapes.contains(&k) {
+                        plan.shape(k, copies[k.0]);
+                    }
+                }
+                !queue.is_empty()
+            });
+        }
+    }
 }

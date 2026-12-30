@@ -512,7 +512,7 @@ impl PreparedScene {
             .render_assets
             .terrains
             .values()
-            .any(|t| matches!(t.terrain, Ground::Server(_)))
+            .all(|t| !matches!(t.terrain, Ground::Streaming(_)))
         {
             let terrain = engine_physics::streamed_terrain_digest(
                 &self.world,
@@ -6975,6 +6975,184 @@ distance = 10.0
             }
         }
         panic!("рукопожатие не завершилось");
+    }
+
+    // Route a small fixture through the actual CPU loader and the server
+    // cache, leaving the document and all client inputs unchanged.
+    fn prepare_network_server(resources: &LooseResources) -> PreparedScene {
+        let handle = resources.system.handle();
+        let mut prepared =
+            load_scene(&handle, &resources.assets, "terrain.rvescene", false).unwrap();
+        let path = "island.rveterrain";
+        let terrain = &mut prepared
+            .render_assets
+            .terrains
+            .get_mut(path)
+            .unwrap()
+            .terrain;
+        let physics = engine_physics::PhysicsSceneDesc::from_world(
+            &prepared.world,
+            &[],
+            glam::Vec3::ZERO,
+            60,
+            1,
+        )
+        .unwrap();
+        let mut initial = crate::server_terrain::Startup::new(physics)
+            .prepare(
+                &handle,
+                VirtualPath::parse(path).unwrap(),
+                terrain.desc().clone(),
+                &prepared.world,
+                &|| false,
+            )
+            .unwrap();
+        prepared
+            .physics_shapes
+            .insert_terrain_index(path, initial.source.index.clone());
+        prepared
+            .physics_shapes
+            .set_streamed_chunks(path, std::mem::take(&mut initial.shapes));
+        *terrain = Ground::Server(initial);
+        let (_, sync) = prepared
+            .build_physics(&[], &PhysicsSettings::default())
+            .unwrap();
+        assert_eq!(sync.streamed_shape_coords(path).count(), 0);
+        prepared
+    }
+
+    #[test]
+    fn network_scene_hash_server_matches_client_and_rejects_distant_changes_without_sockets() {
+        let mut terrain = network_terrain();
+        terrain
+            .add_chunk(engine_terrain::ChunkCoord::new(100, 0))
+            .unwrap();
+        let files = network_region_files(&terrain);
+        let project = TempProject::new();
+        for (path, bytes) in &files {
+            project.write(path, bytes);
+        }
+        let resources = LooseResources::new(project.root());
+        let server = prepare_network_server(&resources);
+        let server_hash = server.network_scene_hash_until(&|| false).unwrap();
+        let client_hash = network_hash(&files, true, true).unwrap();
+        assert_eq!(server_hash, client_hash);
+        assert_eq!(handshake(server_hash, client_hash), Ok(()));
+        terrain.set_height_q(25601, 1, 42).unwrap();
+        for (path, bytes) in network_files(&terrain) {
+            project.write(&path, &bytes);
+        }
+        let changed = prepare_network_server(&resources)
+            .network_scene_hash_until(&|| false)
+            .unwrap();
+        assert_ne!(changed, client_hash);
+        assert_eq!(
+            handshake(changed, client_hash),
+            Err("версия сцены не совпадает".to_owned())
+        );
+    }
+
+    #[test]
+    fn terrain_quit_interrupts_scene_read_both_digests_and_the_ready_boundary() {
+        use crate::{headless, pipeline::ScriptControl};
+        let project = TempProject::new();
+        for (path, bytes) in network_files(&network_terrain()) {
+            project.write(&path, &bytes);
+        }
+        let mut resources = LooseResources::new(project.root());
+        let (tx, rx) = flume::unbounded();
+        let gate = Arc::new(headless::Startup::default());
+        let stop: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let gate = gate.clone();
+            Arc::new(move || gate.stopped())
+        };
+        let h = resources
+            .system
+            .handle()
+            .interruptible(&stop)
+            .with_job_hook({
+                let tx = tx.clone();
+                let gate = gate.clone();
+                Arc::new(move |path, stat| {
+                    if !stat && path.ends_with(".rvetchunk") {
+                        headless::read_quit(&b"quit\n"[..], &tx, &gate);
+                    }
+                })
+            });
+        let load = super::load_scene_interruptible(
+            &h,
+            &Assets::with_resources(h.clone()),
+            "terrain.rvescene",
+            false,
+            &PhysicsSettings::default(),
+            &*stop,
+        );
+        assert!(matches!(load, Err(LoadError::Interrupted)));
+        assert!(matches!(rx.try_recv(), Ok(ScriptControl::Shutdown)));
+        assert_eq!(gate.exit_code(2), 0);
+
+        let eager = load_scene(
+            &resources.system.handle(),
+            &resources.assets,
+            "terrain.rvescene",
+            false,
+        )
+        .unwrap();
+        let streamed = prepare_network_server(&resources);
+        for prepared in [&eager, &streamed] {
+            let gate = headless::Startup::default();
+            let calls = Cell::new(0);
+            let cancelled = prepared.network_scene_hash_until(&|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 4 {
+                    headless::read_quit(&b"quit\n"[..], &tx, &gate);
+                }
+                gate.stopped()
+            });
+            assert!(cancelled.unwrap_err().contains("interrupted"));
+            assert_eq!(gate.exit_code(2), 0);
+            assert!(matches!(rx.try_recv(), Ok(ScriptControl::Shutdown)));
+        }
+        for before_ready in [true, false] {
+            let gate = headless::Startup::default();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            ready_tx.send(Ok(())).unwrap();
+            if before_ready {
+                headless::read_quit(&b"quit\n"[..], &tx, &gate);
+            }
+            let result = crate::wait_scripts_ready_with_editor(
+                &ready_rx,
+                &engine_script::ScriptInterruptHandle::new(),
+                std::time::Duration::from_secs(1),
+                std::time::Duration::ZERO,
+                &mut false,
+                Some(|| gate.stopped()),
+            );
+            if before_ready {
+                assert_eq!(result.unwrap_err().0, 0);
+            } else {
+                result.unwrap();
+                headless::read_quit(&b"quit\n"[..], &tx, &gate);
+            }
+            gate.ready(&tx, streamed.render_assets.cpu_table());
+            assert!(matches!(rx.try_recv(), Ok(ScriptControl::Shutdown)));
+            assert!(rx.is_empty());
+        }
+        let gate = headless::Startup::default();
+        gate.ready(&tx, streamed.render_assets.cpu_table());
+        headless::read_quit(&b"quit\n"[..], &tx, &gate);
+        assert!(matches!(rx.try_recv(), Ok(ScriptControl::Background(true))));
+        assert!(matches!(rx.try_recv(), Ok(ScriptControl::Go(_))));
+        assert!(matches!(rx.try_recv(), Ok(ScriptControl::Shutdown)));
+        assert_eq!(
+            crate::finish_failed_start(
+                &mut resources.system,
+                &mut None,
+                gate.exit_code(2),
+                String::new()
+            ),
+            0
+        );
     }
 
     #[test]

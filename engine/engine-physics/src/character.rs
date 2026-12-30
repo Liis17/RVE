@@ -258,10 +258,16 @@ impl CharacterController {
         displacement: Vec3,
     ) -> Result<crate::WorldBounds, CharacterError> {
         let mut reach = collider_bounds(&self.capsule()?, ExactPose::new(origin, Quat::IDENTITY)?)?;
-        reach.min.y -= f64::from(self.snap_distance.max(self.step_height) + self.skin);
+        let down = self.snap_distance.max(self.step_height);
+        let moving = displacement.length_squared() > MOVEMENT_EPSILON_SQUARED;
+        if down > 0. && displacement.y <= 0. {
+            reach.min.y -= f64::from(down + self.skin);
+        } else if !moving {
+            // No cast and no skin at rest. Depenetration checks its own sweep.
+            return Ok(reach);
+        }
         reach.max.y += f64::from(self.step_height);
-        reach = reach.expanded(self.skin);
-        Ok(reach.swept(displacement))
+        Ok(reach.swept(displacement).expanded(self.skin))
     }
 
     /// Moves a capsule while applying script-staged collider enabled states.

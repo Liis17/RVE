@@ -42,12 +42,11 @@ pub(super) fn compute(
     let mut paths = BTreeMap::<String, Vec<Placement>>::new();
     for object in world.objects().iter().filter(|o| o.terrain.is_some()) {
         check()?;
-        let TerrainBodies::Streamed(stream) =
-            terrain_bodies(world, object, cache).map_err(|e| e.to_string())?
+        let Some((_, t)) = terrain_template(world, object, cache).map_err(|e| e.to_string())?
         else {
             continue;
         };
-        let t = stream.template;
+        let path = object.terrain.as_ref().unwrap().terrain.as_str();
         let m = t
             .material
             .unwrap_or_else(|| PhysicsMaterial::from_friction_restitution(0.5, 0.));
@@ -63,27 +62,37 @@ pub(super) fn compute(
         attributes[13] = m.bounce_combine as u8;
         attributes[14..18].copy_from_slice(&t.layer.to_le_bytes());
         attributes[18] = u8::from(world.active_in_hierarchy(object.handle) == Some(true));
-        paths.entry(stream.path).or_default().push(Placement {
+        paths.entry(path.to_owned()).or_default().push(Placement {
             origin: t.origin,
             attributes,
         });
     }
     let mut groups = BTreeMap::<_, (u64, Vec<Run>)>::new();
     for (path, placements) in &paths {
-        let CachedTerrain::Streamed(index) = &cache.terrains[path] else {
-            unreachable!()
-        };
-        for &(coord, _) in index.iter() {
-            check()?;
-            let info =
-                field(path, coord).ok_or_else(|| format!("/{path}: missing field {coord:?}"))?;
-            let (count, runs) = groups.entry(info.hash).or_default();
+        let mut add = |hash, offset| {
+            let (count, runs) = groups.entry(hash).or_default();
             runs.push(Run {
                 start: *count,
-                offset: info.offset,
+                offset,
                 placements,
             });
             *count += placements.len() as u64;
+        };
+        match &cache.terrains[path] {
+            CachedTerrain::Full(chunks) => {
+                for chunk in chunks {
+                    check()?;
+                    add(chunk.field.content_hash(), chunk.offset);
+                }
+            }
+            CachedTerrain::Streamed(index) => {
+                for &(coord, _) in index.iter() {
+                    check()?;
+                    let info = field(path, coord)
+                        .ok_or_else(|| format!("/{path}: missing field {coord:?}"))?;
+                    add(info.hash, info.offset);
+                }
+            }
         }
     }
     if groups.is_empty() {

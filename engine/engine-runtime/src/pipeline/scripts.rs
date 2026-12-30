@@ -219,7 +219,7 @@ pub(crate) fn scripts_thread(
     }
     let mut physics_client = physics_client;
     let mut terrain_worker = None;
-    let mut server_stream = None;
+    let mut server_stream: Option<crate::server_terrain::Stream> = None;
     let mut last_snapshot = None;
     let mut moving = None;
     let mut physics_sync = None;
@@ -714,7 +714,9 @@ pub(crate) fn scripts_thread(
         }
         if scene_switch.committed_generation() != previous_generation {
             moving = None;
-            server_stream = None;
+            if let Some(stream) = server_stream.as_mut() {
+                stream.reset();
+            }
         }
         print_script_events(scripts.drain_events());
         spawned_roots.extend(apply_world_changes(
@@ -792,7 +794,7 @@ pub(crate) fn scripts_thread(
                         sync,
                         last_snapshot.as_deref().expect("initialized physics"),
                         &mut changes,
-                        &commands,
+                        &mut commands,
                         requests,
                         &observers,
                     )
