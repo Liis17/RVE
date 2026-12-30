@@ -1862,15 +1862,8 @@ impl ScriptTransaction {
             (snapshot, overrides)
         };
         overrides = merge_enabled_overrides(overrides);
-        let result = controller
-            .move_capsule_with_enabled_overrides(
-                &snapshot,
-                body,
-                pose,
-                displacement,
-                &[],
-                &overrides,
-            )
+        let (result, blocked) = controller
+            .move_capsule_tracked(&snapshot, body, pose, displacement, &[], &overrides)
             .map_err(|error| error.to_string())?;
         // Точная позиция меняется только на пройденный путь: привычные `f32` далеко округляются.
         let position = position
@@ -1879,11 +1872,8 @@ impl ScriptTransaction {
         if !self.stage_pose(object, local.with_position(position.into())) {
             return Err("could not stage character transform".to_owned());
         }
-        let reach = controller
-            .terrain_reach(pose.position, displacement)
-            .map_err(|e| e.to_string())?;
-        let mask = snapshot.collision_layer_mask(body);
-        if snapshot.pending_regions().overlaps_layers(reach, mask) {
+        if let Some(reach) = blocked {
+            let mask = snapshot.collision_layer_mask(body);
             self.pending_terrain
                 .entry(body)
                 .and_modify(|v| v.0 = v.0.union(reach))

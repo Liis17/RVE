@@ -35,12 +35,20 @@ impl ExactPosition {
 
     // Для сетевого дайджеста сохраняем точное смещение даже в далёком секторе.
     pub(crate) fn append_bytes(self, bytes: &mut Vec<u8>) {
-        for sector in self.sector {
-            bytes.extend_from_slice(&sector.to_le_bytes());
+        bytes.extend_from_slice(&self.digest_bytes());
+    }
+
+    pub(crate) fn digest_bytes(self) -> [u8; 48] {
+        let mut bytes = [0; 48];
+        let words = self
+            .sector
+            .map(i64::to_le_bytes)
+            .into_iter()
+            .chain(self.offset.to_array().map(|v| (v + 0.).to_le_bytes()));
+        for (dst, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            dst.copy_from_slice(&word);
         }
-        for offset in self.offset.to_array() {
-            bytes.extend_from_slice(&(offset + 0.0).to_le_bytes());
-        }
+        bytes
     }
 
     pub fn from_meters(meters: DVec3) -> Self {

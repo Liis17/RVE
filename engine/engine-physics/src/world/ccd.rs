@@ -561,6 +561,28 @@ impl PhysicsWorld {
         Ok(segment)
     }
 
+    // A solver impulse can change the next segment even when gravity and
+    // the incoming velocity predicted no motion. Freeze before finding TOIs
+    // and trigger events, so other bodies see the actual stationary collider.
+    fn guard_terrain_segment(&mut self, dt: f32) -> Result<(), PhysicsWorldError> {
+        if !self.pending_regions.is_empty() {
+            for body in self
+                .bodies
+                .values_mut()
+                .filter(|b| b.is_movable() && b.collider.enabled && !b.sleeping)
+            {
+                let motion = Motion::new(body, dt)?;
+                let turn = (motion.angular_velocity.length() * dt).min(2.) * motion.radius;
+                let bounds = body
+                    .collider_aabb()?
+                    .swept(body.linear_velocity * dt)
+                    .expanded(turn);
+                body.hold_if_pending(bounds, &self.pending_regions, &self.collision_matrix);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn advance_ccd(
         &mut self,
         dt: f32,
@@ -568,6 +590,7 @@ impl PhysicsWorld {
         budget: &mut usize,
     ) -> Result<HashSet<BodyHandle>, PhysicsWorldError> {
         self.drop_lost_bodies(events);
+        self.guard_terrain_segment(dt)?;
         let mut remaining = dt;
         let mut broad = BroadPhase::default();
         let mut stopped = HashSet::new();
@@ -582,6 +605,9 @@ impl PhysicsWorld {
             return Ok(HashSet::new());
         }
         for iteration in 0..=MAX_IMPACTS {
+            if iteration > 0 {
+                self.guard_terrain_segment(remaining)?;
+            }
             let mut segment = self.next_segment(remaining, &mut broad, budget, &stopped)?;
             segment.blocked.extend(stopped);
             let exhausted = iteration == MAX_IMPACTS && !segment.hits.is_empty();

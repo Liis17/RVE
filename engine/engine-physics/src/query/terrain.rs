@@ -16,6 +16,7 @@ struct Target {
     kind: BodyKind,
     layer: u32,
     enabled: bool,
+    held: Option<crate::WorldBounds>,
 }
 
 impl Target {
@@ -29,6 +30,7 @@ impl Target {
             kind: desc.kind,
             layer: desc.layer,
             enabled: desc.collider.enabled,
+            held: None,
         }
     }
     fn existing(c: &QueryCollider) -> Self {
@@ -41,22 +43,35 @@ impl Target {
             kind: c.body_kind,
             layer: c.layer,
             enabled: c.enabled,
+            held: c.held_bounds,
         }
     }
     fn apply(&mut self, command: PhysicsCommand) -> Result<(), GeometryError> {
         match command {
             PhysicsCommand::Teleport { pose, .. }
-            | PhysicsCommand::KinematicTarget { pose, .. } => self.pose = pose,
+            | PhysicsCommand::KinematicTarget { pose, .. } => {
+                self.pose = pose;
+                self.held = None;
+            }
             PhysicsCommand::SetVelocity { velocity, .. } => self.velocity = velocity,
             PhysicsCommand::AddImpulse { impulse, .. } if self.mass > 0. => {
                 self.velocity += impulse / self.mass
             }
-            PhysicsCommand::SetColliderEnabled { enabled, .. } => self.enabled = enabled,
+            PhysicsCommand::SetColliderEnabled { enabled, .. } => {
+                self.enabled = enabled;
+                if !enabled {
+                    self.held = None;
+                }
+            }
             PhysicsCommand::SetCollider { shape, offset, .. } => {
+                self.held = None;
                 self.shape = shape.to_shape()?;
                 self.offset = offset;
             }
             PhysicsCommand::SetBodyProperties { kind, mass, .. } => {
+                if self.kind != kind {
+                    self.held = None;
+                }
                 self.kind = kind;
                 self.mass = mass;
             }
@@ -115,11 +130,14 @@ impl QuerySnapshot {
         for target in targets.into_values().flatten() {
             if target.enabled && target.kind != BodyKind::Static {
                 moving.push(TerrainMotion {
-                    bounds: collider_bounds(&target.shape, target.pose.offset(target.offset))?,
+                    bounds: match target.held {
+                        Some(bounds) => bounds,
+                        None => collider_bounds(&target.shape, target.pose.offset(target.offset))?,
+                    },
                     velocity: target.velocity,
                     mask: collision_mask(&self.collision_matrix, target.layer),
                     dynamic: target.kind == BodyKind::Dynamic,
-                    held: false,
+                    held: target.held.is_some(),
                 });
             }
         }

@@ -21,9 +21,11 @@ use crate::{
     TriMesh, WorldBounds,
 };
 
+mod digest;
 #[cfg(test)]
 mod far_tests;
 mod joints;
+pub use digest::streamed_terrain_digest;
 pub use joints::joint_kind;
 
 pub const MAX_TERRAIN_BODIES: usize = 4096;
@@ -280,7 +282,12 @@ impl PhysicsSceneDesc {
             }
             let pose = desc.pose.offset(desc.collider.offset);
             Some(crate::query::TerrainMotion {
-                bounds: collider_bounds(&desc.collider.shape, pose).ok()?,
+                bounds: match body.character_controller {
+                    Some(controller) => controller
+                        .terrain_reach(desc.pose.position, Vec3::ZERO)
+                        .ok()?,
+                    None => collider_bounds(&desc.collider.shape, pose).ok()?,
+                },
                 velocity: Vec3::ZERO,
                 mask: if layer.is_some() {
                     u32::MAX
@@ -1418,7 +1425,35 @@ pub struct TerrainChunkShape {
     field: Arc<crate::HeightField>,
 }
 
+/// Compact description retained after validation. The hash is of f32
+/// collision geometry, distinct from the navigation height hash.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainFieldInfo {
+    offset: DVec3,
+    hash: [u8; 32],
+    pub bounds: WorldBounds,
+}
+
 impl TerrainChunkShape {
+    pub fn field_info(&self, desc: &TerrainDesc) -> TerrainFieldInfo {
+        let mut bounds =
+            WorldBounds::new(ExactPosition::from_meters(self.offset), self.field.bounds());
+        let [x, z] = chunk_corner(self.coord, desc.cell_size, 1);
+        bounds.max.x = bounds.max.x.max(x);
+        bounds.max.z = bounds.max.z.max(z);
+        // Re-parenting and normalizing sectors changes the order of f64
+        // additions. Include their rounding error even near cancellation.
+        let pad = (self.offset.abs() + bounds.min.abs() + bounds.max.abs() + DVec3::splat(4096.))
+            * (16. * f64::EPSILON);
+        bounds.min -= pad;
+        bounds.max += pad;
+        TerrainFieldInfo {
+            offset: self.offset,
+            hash: self.field.content_hash(),
+            bounds,
+        }
+    }
+
     pub fn from_chunk(chunk: &TerrainChunk, desc: &TerrainDesc) -> Result<Self, PhysicsSceneError> {
         let coord = chunk.coord();
         let [x, z] = chunk_corner(coord, desc.cell_size, 0);
@@ -1445,7 +1480,7 @@ enum CachedTerrain {
     /// Все чанки в памяти: редактор, встроенный Play и сервер.
     Full(Vec<TerrainChunkShape>),
     /// Чанки подгружаются; известны только их области.
-    Streamed(Arc<[(ChunkCoord, WorldBounds)]>),
+    Streamed(Arc<crate::TerrainIndex>),
 }
 
 /// Общие свойства тел всех чанков объекта тирейна.
@@ -1480,7 +1515,7 @@ struct StreamedTerrainObject {
     path: String,
     template: TerrainBodyTemplate,
     /// Области чанков относительно объекта.
-    regions: Arc<[(ChunkCoord, WorldBounds)]>,
+    regions: Arc<crate::TerrainIndex>,
 }
 
 enum TerrainBodies {
@@ -1519,7 +1554,7 @@ impl ShapeCache {
 
     /// Occupancy is known before the first height page arrives.
     pub fn insert_regional_terrain(&mut self, path: &str, desc: &TerrainDesc) {
-        let mut regions: Vec<_> = desc
+        let regions: Vec<_> = desc
             .chunks
             .iter()
             .map(|&c| {
@@ -1534,9 +1569,13 @@ impl ShapeCache {
                 )
             })
             .collect();
-        regions.sort_unstable_by_key(|(c, _)| *c);
+        self.insert_terrain_index(path, Arc::new(crate::TerrainIndex::new(regions)));
+    }
+    /// Server coverage has finite bounds from the first snapshot, even
+    /// after a scene switch clears the graphical range overrides.
+    pub fn insert_terrain_index(&mut self, path: &str, index: Arc<crate::TerrainIndex>) {
         self.terrains
-            .insert(path.to_owned(), CachedTerrain::Streamed(regions.into()));
+            .insert(path.to_owned(), CachedTerrain::Streamed(index));
     }
 
     /// Регистрирует тирейн, чьи чанки придут через `PhysicsSceneSync::insert_terrain_chunks`.
@@ -1559,8 +1598,7 @@ impl ShapeCache {
                 (chunk.coord(), region)
             })
             .collect();
-        self.terrains
-            .insert(path.to_owned(), CachedTerrain::Streamed(regions));
+        self.insert_terrain_index(path, Arc::new(crate::TerrainIndex::new(regions)));
     }
 
     /// Чанки тирейна `path`, загруженные до старта сцены. Кэш хранит их только до
@@ -3212,6 +3250,29 @@ mod tests {
         let mut cache = ShapeCache::default();
         cache.insert_terrain("ground.rveterrain", terrain).unwrap();
         terrain_digest(scene, &cache).unwrap()
+    }
+
+    #[test]
+    fn terrain_digest_bounded_blocks_keep_repeated_records_and_inactive_placements() {
+        for slope in [0, 3] {
+            let scene = terrain_scene_with(
+                5,
+                false,
+                "[[objects]]\nid='active'\nstatic=true\nlayer=4\n[objects.transform]\nposition=[10000000.01,5,-10000000.02]\n[objects.terrain]\nterrain='/ground.rveterrain'\n",
+            );
+            let terrain = terrain_fixture(slope);
+            let cache = streamed_cache(&terrain);
+            let field = |_: &str, c: ChunkCoord| {
+                Some(chunk_shape(&terrain, c.x).field_info(terrain.desc()))
+            };
+            for block in [1, 2, 3, 5, 17] {
+                assert_eq!(
+                    super::digest::compute(&scene, &cache, field, &|| false, block).unwrap(),
+                    digest_of(&scene, &terrain)
+                );
+            }
+            assert!(super::streamed_terrain_digest(&scene, &cache, field, &|| true).is_err());
+        }
     }
 
     #[test]

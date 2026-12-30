@@ -1720,6 +1720,24 @@ impl<L: NetLink> NetworkBridge<L> {
         None
     }
 
+    /// Current authoritative positions for local server streaming. This
+    /// includes owned children even without interest filtering or physics.
+    pub fn terrain_observers<'a>(
+        &'a self,
+        world: &'a World,
+    ) -> impl Iterator<Item = (PeerId, engine_scene::WorldPosition)> + 'a {
+        self.replicas.values().filter_map(move |replica| {
+            let owner = replica.owner?;
+            if !self.is_server()
+                || !self.peers.contains(&owner)
+                || world.active_in_hierarchy(replica.handle) != Some(true)
+            {
+                return None;
+            }
+            Some((owner, world.current_exact_world_position(replica.handle)?))
+        })
+    }
+
     /// Собирает данные значимости за один проход: мировые позиции объектов, корни с предками и
     /// глубиной, наблюдателей и принудительно видимые корни каждого участника.
     fn interest_table(&self, world: &World) -> InterestTable {
