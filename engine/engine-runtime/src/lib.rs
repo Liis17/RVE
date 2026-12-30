@@ -31,6 +31,7 @@ mod prefabs;
 mod profiling;
 mod scene;
 mod scene_switch;
+mod server_terrain;
 mod splash_screen;
 mod terrain_stream;
 
@@ -71,7 +72,7 @@ use pipeline::{
 use prefabs::{RenderResourceRequest, start_prefab_loader};
 use profiling::StartupProfile;
 use rve_play_ipc::PlayerStatus;
-use scene::{PreparedScene, load_scene_with_physics};
+use scene::PreparedScene;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -492,7 +493,17 @@ fn run_from_args(
     };
     // Подготовка сцены, физики, сети и потока скриптов. Без сплешскринов она выполняется сразу,
     // со сплешскринами окно открывается раньше, а подготовка идёт в отдельном потоке.
+    let quit = Arc::new(headless::Startup::default());
+    if headless && let Err(error) = spawn_quit_listener(script_tx.clone(), quit.clone()) {
+        return finish_failed_start(
+            &mut resources,
+            &mut instance_lock,
+            1,
+            format!("не удалось читать команды из stdin: {error}"),
+        );
+    }
     let prepare_game = {
+        let quit = quit.clone();
         let script_tx = script_tx.clone();
         let render_tx = render_tx.clone();
         let interrupt = interrupt.clone();
@@ -525,13 +536,30 @@ fn run_from_args(
                     ));
                 }
             };
-            let mut prepared = match load_scene_with_physics(
-                &resource_handle,
+            let stop: Arc<dyn Fn() -> bool + Send + Sync> = {
+                let gate = quit.clone();
+                Arc::new(move || gate.stopped())
+            };
+            let scene_resources = if headless {
+                resource_handle.interruptible(&stop)
+            } else {
+                resource_handle.clone()
+            };
+            let assets = if headless {
+                Assets::with_resources(scene_resources.clone())
+            } else {
+                assets
+            };
+            let mut prepared = match scene::load_scene_interruptible(
+                &scene_resources,
                 &assets,
                 &scene_path,
                 !headless,
                 &project.physics,
-            ) {
+                &*stop,
+            )
+            .map_err(scene::load_error_text)
+            {
                 Ok(prepared) => prepared,
                 Err(error) => return Err(game_error(2, format!("ошибка загрузки сцены: {error}"))),
             };
@@ -575,12 +603,15 @@ fn run_from_args(
             startup.record("physics build", phase_started.elapsed());
             phase_started = Instant::now();
             let network = if args.network.is_requested() {
-                let scene_hash = match prepared.network_scene_hash() {
+                let scene_hash = match prepared.network_scene_hash_until(&*stop) {
                     Ok(scene_hash) => scene_hash,
                     Err(error) => {
                         return Err(game_error(2, format!("ошибка рельефа сцены: {error}")));
                     }
                 };
+                if stop() {
+                    return Err((0, String::new()));
+                }
                 let plan = match prepare(&args.network, &project, scene_hash, headless) {
                     Ok(plan) => plan,
                     Err(error) => {
@@ -676,11 +707,6 @@ fn run_from_args(
                 }
             };
             let clock: Arc<dyn Clock> = Arc::new(MonotonicClock::new());
-            if headless {
-                // Сервер без render thread работает фоновыми тиками с CPU-данными сцены.
-                let _ = script_tx.send(ScriptControl::Background(true));
-                let _ = script_tx.send(ScriptControl::Go(Box::new(render_assets.cpu_table())));
-            }
             let script_thread = match start_scripts(
                 &mut modules,
                 world,
@@ -779,9 +805,9 @@ fn run_from_args(
                 SCRIPTS_READY_TIMEOUT,
                 SCRIPTS_READY_GRACE,
                 &mut scripts_ready_timed_out,
-                editor_ipc
-                    .as_deref()
-                    .map(|ipc| move || ipc.stop_requested()),
+                (headless || editor_ipc.is_some()).then_some(|| {
+                    stop() || editor_ipc.as_ref().is_some_and(|ipc| ipc.stop_requested())
+                }),
             ) {
                 if code == 0
                     && let Some(ipc) = &editor_ipc
@@ -809,6 +835,11 @@ fn run_from_args(
                 return Err((0, String::new()));
             }
 
+            // Do not start callbacks if quit raced the Ready reply. Shutdown
+            // was already queued by the listener and still runs on_destroy.
+            if headless && !stop() {
+                quit.ready(&script_tx, render_assets.cpu_table());
+            }
             startup.record("scripts ready", phase_started.elapsed());
             Ok(GameReady {
                 modules,
@@ -825,6 +856,7 @@ fn run_from_args(
         let mut ready = match prepare_game() {
             Ok(ready) => ready,
             Err((code, message)) => {
+                let code = quit.exit_code(code);
                 return finish_failed_start(&mut resources, &mut instance_lock, code, message);
             }
         };
@@ -1226,10 +1258,6 @@ fn run_headless(
         move || run_resource_responder(requests, responder_tx, responder_stop),
     ) {
         log::error!("не удалось запустить ответчик ресурсов: {error}");
-        return 1;
-    }
-    if let Err(error) = spawn_quit_listener(script_tx) {
-        log::error!("не удалось читать команды из stdin: {error}");
         return 1;
     }
     let _ = stopped.recv();

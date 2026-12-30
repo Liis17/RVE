@@ -91,6 +91,15 @@ pub struct TerrainMotion {
     pub held: bool,
 }
 
+/// Server demand for a single body after the queued changes. The collider
+/// stays at its current pose while a sweep may extend into pending terrain.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainBodyDemand {
+    pub body: BodyHandle,
+    pub current: WorldBounds,
+    pub motion: TerrainMotion,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryError {
     Geometry(GeometryError),

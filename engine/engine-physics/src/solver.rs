@@ -547,6 +547,8 @@ fn clamp_to_friction_cone(impulse: Vec3, maximum: f32) -> Vec3 {
 pub(crate) fn correct_positions(
     bodies: &mut BTreeMap<BodyHandle, Body>,
     pairs: &BTreeMap<PairKey, ActivePair>,
+    pending: &crate::PendingRegions,
+    matrix: &[u32; crate::PHYSICS_LAYER_COUNT],
 ) {
     for (key, pair) in pairs {
         if pair.kind != PairKind::Collision {
@@ -583,14 +585,16 @@ pub(crate) fn correct_positions(
         if let Some(body) = bodies.get_mut(&BodyHandle(key.first))
             && translation_a != Vec3::ZERO
         {
-            body.pose.position += translation_a;
-            body.mark_pose_changed();
+            let mut pose = body.pose;
+            pose.position += translation_a;
+            body.correct_pose(pose, pending, matrix);
         }
         if let Some(body) = bodies.get_mut(&BodyHandle(key.second))
             && translation_b != Vec3::ZERO
         {
-            body.pose.position += translation_b;
-            body.mark_pose_changed();
+            let mut pose = body.pose;
+            pose.position += translation_b;
+            body.correct_pose(pose, pending, matrix);
         }
     }
 }

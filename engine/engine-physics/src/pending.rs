@@ -26,9 +26,114 @@ impl PartialEq for PendingRegionIndex {
     }
 }
 
+/// Immutable local-space BVH shared between placements, demand queries and
+/// pending-region snapshots. Nodes are in preorder with a skip link.
+#[derive(Debug, PartialEq)]
+pub struct TerrainIndex {
+    cells: Vec<(ChunkCoord, WorldBounds)>,
+    nodes: Vec<Node>,
+}
+#[derive(Debug, PartialEq)]
+struct Node {
+    bounds: WorldBounds,
+    skip: usize,
+    leaf: std::ops::Range<usize>,
+}
+
+impl TerrainIndex {
+    pub fn new(mut cells: Vec<(ChunkCoord, WorldBounds)>) -> Self {
+        fn build(nodes: &mut Vec<Node>, cells: &mut [(ChunkCoord, WorldBounds)], start: usize) {
+            let bounds = cells
+                .iter()
+                .map(|c| c.1)
+                .reduce(WorldBounds::union)
+                .unwrap();
+            let index = nodes.len();
+            nodes.push(Node {
+                bounds,
+                skip: index + 1,
+                leaf: start..start + cells.len(),
+            });
+            if cells.len() > 8 {
+                let size = bounds.max - bounds.min;
+                let axis = if size.x >= size.z { 0 } else { 2 };
+                // Split separated floors before horizontal distance. Otherwise
+                // alternating heights can make every leaf span an empty gap.
+                let mid = bounds.min.y + size.y * 0.5;
+                let split_y = size.y.is_finite()
+                    && size.y > 0.
+                    && cells.iter().all(|(_, b)| b.max.y < mid || b.min.y > mid);
+                let mut half = cells.len() / 2;
+                let mut axis = axis;
+                if split_y {
+                    let below = cells.iter().filter(|(_, b)| b.max.y < mid).count();
+                    if below.min(cells.len() - below) >= cells.len() / 4 {
+                        axis = 1;
+                        half = below;
+                    }
+                } else if size.y.is_finite() && size.y > size[axis] {
+                    axis = 1;
+                }
+                cells.select_nth_unstable_by(half, |a, b| {
+                    a.1.min[axis].total_cmp(&b.1.min[axis]).then(a.0.cmp(&b.0))
+                });
+                let (left, right) = cells.split_at_mut(half);
+                build(nodes, left, start);
+                build(nodes, right, start + half);
+                nodes[index].leaf = 0..0;
+                nodes[index].skip = nodes.len();
+            }
+        }
+        let mut nodes = Vec::new();
+        if !cells.is_empty() {
+            build(&mut nodes, &mut cells, 0);
+        }
+        Self { cells, nodes }
+    }
+    /// Stop on a true callback. Only actual XYZ intersections reach the
+    /// callback, so limits apply after height and occupancy checks.
+    pub fn visit(
+        &self,
+        origin: crate::ExactPosition,
+        bounds: WorldBounds,
+        visit: impl FnMut(ChunkCoord, WorldBounds) -> bool,
+    ) -> bool {
+        self.traverse(origin, bounds, visit, || {})
+    }
+    fn traverse(
+        &self,
+        origin: crate::ExactPosition,
+        bounds: WorldBounds,
+        mut visit: impl FnMut(ChunkCoord, WorldBounds) -> bool,
+        mut on_node: impl FnMut(),
+    ) -> bool {
+        let mut i = 0;
+        while let Some(node) = self.nodes.get(i) {
+            on_node();
+            if !node.bounds.translated(origin).overlaps(bounds) {
+                i = node.skip;
+                continue;
+            }
+            for &(c, local) in &self.cells[node.leaf.clone()] {
+                if local.translated(origin).overlaps(bounds) && visit(c, local) {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (ChunkCoord, WorldBounds)> {
+        self.cells.iter()
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.cells.len()
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct PendingGrid {
-    pub coverage: Arc<[(ChunkCoord, WorldBounds)]>,
+    pub coverage: Arc<TerrainIndex>,
     pub origin: crate::ExactPosition,
     pub layer: u32,
     pub installed: BTreeSet<ChunkCoord>,
@@ -46,26 +151,9 @@ impl PendingGrid {
         Some(rect.translated(self.origin))
     }
     fn overlaps(&self, b: WorldBounds) -> bool {
-        // Compare in world space, with exactly the same outward rounding as regions().
-        let cells = &self.coverage;
-        let mut i = cells.partition_point(|(_, r)| r.translated(self.origin).max.x < b.min.x);
-        while let Some(&(c, r)) = cells.get(i) {
-            if r.translated(self.origin).min.x > b.max.x {
-                break;
-            }
-            let column = &cells[i..];
-            let column = &column[..column.partition_point(|(p, _)| p.x == c.x)];
-            let start = column.partition_point(|(_, r)| r.translated(self.origin).max.z < b.min.z);
-            if column[start..]
-                .iter()
-                .take_while(|(_, r)| r.translated(self.origin).min.z <= b.max.z)
-                .any(|&(p, r)| self.bounds(p, r).is_some_and(|r| r.overlaps(b)))
-            {
-                return true;
-            }
-            i += column.len();
-        }
-        false
+        self.coverage.visit(self.origin, b, |c, r| {
+            self.bounds(c, r).is_some_and(|r| r.overlaps(b))
+        })
     }
 }
 
@@ -147,6 +235,84 @@ mod tests {
     }
 
     #[test]
+    fn terrain_index_filters_height_before_limiting_and_includes_far_seams() {
+        let index = TerrainIndex::new(
+            (0..8192)
+                .map(|x| {
+                    let mut b: WorldBounds = region(x as f32 * 256., 0.).into();
+                    if x == 8000 {
+                        b.min.y = 42.;
+                        b.max.y = 43.;
+                    }
+                    (ChunkCoord::new(x, 0), b)
+                })
+                .collect(),
+        );
+        let origin =
+            crate::ExactPosition::from_meters(glam::DVec3::new(1e7 + 0.01, 0., -1e7 - 0.01));
+        let mut search = index.nodes[0].bounds.translated(origin);
+        search.min.y = 42.;
+        let mut hits = Vec::new();
+        index.visit(origin, search, |c, _| {
+            hits.push(c.x);
+            false
+        });
+        assert_eq!(hits, [8000]);
+        search.min.y = 44.;
+        search.max.y = 45.;
+        let mut visited = 0;
+        assert!(!index.traverse(
+            origin,
+            search,
+            |_, _| panic!("above coverage"),
+            || visited += 1
+        ));
+        assert_eq!(visited, 1);
+        let seam = origin.to_meters() + glam::DVec3::X * 256.;
+        hits.clear();
+        index.visit(
+            origin,
+            WorldBounds {
+                min: seam,
+                max: seam,
+            },
+            |c, _| {
+                hits.push(c.x);
+                false
+            },
+        );
+        hits.sort();
+        assert_eq!(hits, [0, 1]);
+    }
+
+    #[test]
+    fn terrain_index_skips_interleaved_floors_for_a_wide_query() {
+        let index = TerrainIndex::new(
+            (0..8192)
+                .map(|x| {
+                    let mut b: WorldBounds = region(x as f32 * 256., 0.).into();
+                    b.min.y = f64::from(x % 2) * 100.;
+                    b.max.y = b.min.y + 1.;
+                    (ChunkCoord::new(x, 0), b)
+                })
+                .collect(),
+        );
+        let mut gap = index.nodes[0].bounds;
+        gap.min.y = 49.;
+        gap.max.y = 51.;
+        let mut visited = 0;
+        assert!(!index.traverse(
+            crate::ExactPosition::ZERO,
+            gap,
+            |_, _| panic!("between floors"),
+            || visited += 1
+        ));
+        assert!(visited <= 3, "visited {visited} nodes");
+        gap.max.y = 100.;
+        assert!(index.visit(crate::ExactPosition::ZERO, gap, |c, _| c.x == 8191));
+    }
+
+    #[test]
     fn overlap_checks_the_rectangle_and_the_height_range() {
         let pending = PendingRegions::new(vec![
             region(256.0, 0.0).into(),
@@ -219,6 +385,137 @@ mod tests {
 
     fn position(driver: &StepDriver, body: BodyHandle) -> Vec3 {
         driver.world().body_pose(body).unwrap().position
+    }
+
+    #[test]
+    fn terrain_impact_guard_survives_force_and_clears_on_teleport() {
+        use engine_scene::CcdMode;
+        for mode in [CcdMode::Off, CcdMode::On] {
+            let mut a = ball(at(if mode == CcdMode::Off { -1.59 } else { -2.2 }, 2., 2.));
+            let mut b = ball(at(-0.6, 2., 2.));
+            a.ccd = mode;
+            b.ccd = mode;
+            let (mut driver, handles) = pending_driver(vec![a, b]);
+            let body = handles[1];
+            driver
+                .advance_step(
+                    DT,
+                    [PhysicsCommand::SetVelocity {
+                        body: handles[0],
+                        velocity: Vec3::X * if mode == CcdMode::Off { 36. } else { 85. },
+                    }],
+                )
+                .unwrap();
+            assert_eq!(driver.world().body_is_held(body), Some(true), "{mode:?}");
+            assert!(position(&driver, body).x < -0.5);
+            assert!(velocity(&driver, body).x > 1.);
+            let snap = driver.world().query_snapshot().unwrap();
+            let demand = snap
+                .terrain_demand_after(
+                    [],
+                    &[PhysicsCommand::AddForce {
+                        body,
+                        force: Vec3::Y,
+                        point: None,
+                    }],
+                )
+                .unwrap();
+            assert!(demand.iter().any(|m| m.held && m.bounds.max.x >= 0.));
+            let demand = snap
+                .terrain_demand_after(
+                    [],
+                    &[PhysicsCommand::Teleport {
+                        body,
+                        pose: at(-30., 1., 1.).into(),
+                    }],
+                )
+                .unwrap();
+            assert!(demand.iter().any(|m| !m.held && m.bounds.max.x < -25.));
+        }
+    }
+
+    #[test]
+    fn terrain_held_sweep_is_cancelled_by_reversal_but_not_repeated_velocity() {
+        let (mut driver, handles) = pending_driver(vec![ball(at(-0.6, 2., 1.))]);
+        let body = handles[0];
+        let set = |velocity| PhysicsCommand::SetVelocity { body, velocity };
+        driver.advance_step(DT, [set(Vec3::X * 20.)]).unwrap();
+        assert_eq!(driver.world().body_is_held(body), Some(true));
+        let current = velocity(&driver, body);
+        let snap = driver.world().query_snapshot().unwrap();
+        assert!(snap.terrain_demand_after([], &[set(current)]).unwrap()[0].held);
+        driver.advance_step(DT, [set(current)]).unwrap();
+        assert_eq!(driver.world().body_is_held(body), Some(true));
+        let reverse = set(-Vec3::X * 20.);
+        assert!(!snap.terrain_demand_after([], &[reverse]).unwrap()[0].held);
+        driver.advance_step(DT, [reverse]).unwrap();
+        assert_eq!(driver.world().body_is_held(body), Some(false));
+        assert!(position(&driver, body).x < -0.9);
+    }
+
+    #[test]
+    fn terrain_idle_controller_has_no_phantom_skin_probe() {
+        let controller = CharacterController::new(0.25, 0.5, 0., 45., 0., 0.01, 1.).unwrap();
+        let pose = at(1., 2., 1.);
+        let origin = crate::ExactPosition::from_meters(pose.position.as_dvec3());
+        let reach = controller.terrain_reach(origin, Vec3::ZERO).unwrap();
+        let mut below = reach;
+        below.max.y = 1.485;
+        below.min.y = 1.;
+        assert!(reach.min.y > below.max.y);
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world.set_pending_regions(PendingRegions::new(vec![below]));
+        let snapshot = world.query_snapshot().unwrap();
+        let run = |controller: CharacterController, delta| {
+            controller
+                .move_capsule_tracked(&snapshot, BodyHandle(0), pose, delta, &[], &[])
+                .unwrap()
+        };
+        let (idle, request) = run(controller, Vec3::ZERO);
+        assert!(!idle.grounded && request.is_none());
+        assert!(run(controller, -Vec3::Y * 0.01).1.is_some());
+        assert!(
+            run(
+                CharacterController {
+                    snap_distance: 0.2,
+                    ..controller
+                },
+                Vec3::ZERO
+            )
+            .1
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn terrain_character_recovery_cannot_push_through_missing_seam() {
+        let controller = CharacterController::new(0.25, 0.5, 0., 45., 0., 0.01, 1.).unwrap();
+        let pose = at(-0.32, 2., 1.);
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                at(-0.7, 2., 1.),
+            ))
+            .unwrap();
+        let body = BodyHandle(100);
+        let move_once = |world: &PhysicsWorld| {
+            controller
+                .move_capsule_tracked(
+                    &world.query_snapshot().unwrap(),
+                    body,
+                    pose,
+                    Vec3::ZERO,
+                    &[],
+                    &[],
+                )
+                .unwrap()
+        };
+        assert!(move_once(&world).0.translation.x > 0.07);
+        world.set_pending_regions(PendingRegions::new(vec![region(0., 0.).into()]));
+        let (result, request) = move_once(&world);
+        assert_eq!(result.translation, Vec3::ZERO);
+        assert!(request.unwrap().max.x > 0.);
     }
 
     #[test]

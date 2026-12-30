@@ -43,7 +43,7 @@ pub use narrow::{
     GJK_MAX_ITERATIONS, MAX_MANIFOLD_POINTS, MAX_MESH_CANDIDATES, ManifoldCache, NarrowphaseError,
     PairKey, collide, distance,
 };
-pub use pending::PendingRegions;
+pub use pending::{PendingRegions, TerrainIndex};
 pub use position::{ExactPose, ExactPosition, WorldBounds};
 pub use query::{
     ExactRay, MAX_QUERY_CANDIDATES, MAX_SHAPE_CAST_ITERATIONS, QueryBodyState, QueryError,
@@ -53,9 +53,9 @@ pub use ray::{Ray, RayHit, raycast};
 pub use scene::{
     MAX_TERRAIN_BODIES, ModelGeometry, ModelMesh, ObjectWorldTransform, PhysicsSceneBinding,
     PhysicsSceneBody, PhysicsSceneDesc, PhysicsSceneError, PhysicsSceneSync, PhysicsSceneSyncError,
-    ShapeCache, TerrainChunkShape, character_capsule_shape, character_controller_scaled,
-    joint_kind, object_world_transform, primitive_collider_shape, terrain_digest,
-    terrain_digest_with,
+    ShapeCache, TerrainChunkShape, TerrainFieldInfo, character_capsule_shape,
+    character_controller_scaled, joint_kind, object_world_transform, primitive_collider_shape,
+    streamed_terrain_digest, terrain_digest, terrain_digest_with,
 };
 pub use shape::{Aabb, MassProperties, Pose, Shape};
 pub use thread::{

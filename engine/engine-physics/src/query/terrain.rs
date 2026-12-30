@@ -1,6 +1,8 @@
 //! Predict support needs against a single snapshot, before submitting a step.
 //! Handles belong to the physics worker, including across scene replacements.
-use super::{QueryCollider, QuerySnapshot, TerrainMotion, collider_bounds, collision_mask};
+use super::{
+    QueryCollider, QuerySnapshot, TerrainBodyDemand, TerrainMotion, collider_bounds, collision_mask,
+};
 use crate::{
     BodyChange, BodyDesc, BodyHandle, BodyKind, ExactPose, GeometryError, PhysicsCommand, Shape,
 };
@@ -16,6 +18,7 @@ struct Target {
     kind: BodyKind,
     layer: u32,
     enabled: bool,
+    held: Option<crate::WorldBounds>,
 }
 
 impl Target {
@@ -29,6 +32,7 @@ impl Target {
             kind: desc.kind,
             layer: desc.layer,
             enabled: desc.collider.enabled,
+            held: None,
         }
     }
     fn existing(c: &QueryCollider) -> Self {
@@ -41,22 +45,44 @@ impl Target {
             kind: c.body_kind,
             layer: c.layer,
             enabled: c.enabled,
+            held: c.held_bounds,
         }
     }
     fn apply(&mut self, command: PhysicsCommand) -> Result<(), GeometryError> {
         match command {
             PhysicsCommand::Teleport { pose, .. }
-            | PhysicsCommand::KinematicTarget { pose, .. } => self.pose = pose,
-            PhysicsCommand::SetVelocity { velocity, .. } => self.velocity = velocity,
-            PhysicsCommand::AddImpulse { impulse, .. } if self.mass > 0. => {
-                self.velocity += impulse / self.mass
+            | PhysicsCommand::KinematicTarget { pose, .. } => {
+                self.pose = pose;
+                self.held = None;
             }
-            PhysicsCommand::SetColliderEnabled { enabled, .. } => self.enabled = enabled,
+            PhysicsCommand::SetVelocity { velocity, .. } => {
+                if self.velocity != velocity {
+                    self.held = None;
+                    self.velocity = velocity;
+                }
+            }
+            PhysicsCommand::AddImpulse { impulse, .. } if self.mass > 0. => {
+                let next = self.velocity + impulse / self.mass;
+                if self.velocity != next {
+                    self.held = None;
+                    self.velocity = next;
+                }
+            }
+            PhysicsCommand::SetColliderEnabled { enabled, .. } => {
+                self.enabled = enabled;
+                if !enabled {
+                    self.held = None;
+                }
+            }
             PhysicsCommand::SetCollider { shape, offset, .. } => {
+                self.held = None;
                 self.shape = shape.to_shape()?;
                 self.offset = offset;
             }
             PhysicsCommand::SetBodyProperties { kind, mass, .. } => {
+                if self.kind != kind {
+                    self.held = None;
+                }
                 self.kind = kind;
                 self.mass = mass;
             }
@@ -76,6 +102,32 @@ impl QuerySnapshot {
         changes: impl IntoIterator<Item = &'a BodyChange>,
         commands: &[PhysicsCommand],
     ) -> Result<Vec<TerrainMotion>, GeometryError> {
+        self.terrain_demand_after_with_controllers(changes, commands, &[])
+    }
+
+    /// Include the controller's ground probe and step clearance at the
+    /// final pose, even on ticks with no explicit move request.
+    pub fn terrain_demand_after_with_controllers<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a BodyChange>,
+        commands: &[PhysicsCommand],
+        bindings: &[crate::PhysicsSceneBinding],
+    ) -> Result<Vec<TerrainMotion>, GeometryError> {
+        Ok(self
+            .terrain_demand_by_body(changes, commands, bindings)?
+            .into_iter()
+            .map(|d| d.motion)
+            .collect())
+    }
+
+    /// Keep the current collider separate from the required sweep. Stable
+    /// handle order prevents no-op commands from changing a bounded window.
+    pub fn terrain_demand_by_body<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a BodyChange>,
+        commands: &[PhysicsCommand],
+        bindings: &[crate::PhysicsSceneBinding],
+    ) -> Result<Vec<TerrainBodyDemand>, GeometryError> {
         let mut targets = BTreeMap::<BodyHandle, Option<Target>>::new();
         for change in changes {
             match change {
@@ -100,29 +152,67 @@ impl QuerySnapshot {
             }
         }
         let mut moving = Vec::with_capacity(self.dynamic_slots.len());
+        for binding in bindings {
+            let Some(controller) = binding.character_controller else {
+                continue;
+            };
+            let target = targets.entry(binding.body).or_insert_with(|| {
+                self.body_index
+                    .get(&binding.body)
+                    .map(|&i| Target::existing(&self.colliders[i]))
+            });
+            if let Some(t) = target.as_ref().filter(|t| t.enabled) {
+                let bounds = controller
+                    .terrain_reach(t.pose.position, Vec3::ZERO)
+                    .map_err(|_| GeometryError::NonFiniteInput)?;
+                moving.push(TerrainBodyDemand {
+                    body: binding.body,
+                    current: collider_bounds(&t.shape, t.pose.offset(t.offset))?,
+                    motion: TerrainMotion {
+                        bounds,
+                        velocity: t.velocity,
+                        mask: collision_mask(&self.collision_matrix, t.layer),
+                        dynamic: false,
+                        held: false,
+                    },
+                });
+                *target = None;
+            }
+        }
         for &index in &self.dynamic_slots {
             let c = &self.colliders[index];
             if c.enabled && !targets.contains_key(&c.body) {
-                moving.push(TerrainMotion {
-                    bounds: c.held_bounds.unwrap_or(c.bounds),
-                    velocity: c.body_velocity,
-                    mask: collision_mask(&self.collision_matrix, c.layer),
-                    dynamic: c.body_kind == BodyKind::Dynamic,
-                    held: c.held_bounds.is_some(),
+                moving.push(TerrainBodyDemand {
+                    body: c.body,
+                    current: c.bounds,
+                    motion: TerrainMotion {
+                        bounds: c.held_bounds.unwrap_or(c.bounds),
+                        velocity: c.body_velocity,
+                        mask: collision_mask(&self.collision_matrix, c.layer),
+                        dynamic: c.body_kind == BodyKind::Dynamic,
+                        held: c.held_bounds.is_some(),
+                    },
                 });
             }
         }
-        for target in targets.into_values().flatten() {
+        for (body, target) in targets {
+            let Some(target) = target else { continue };
             if target.enabled && target.kind != BodyKind::Static {
-                moving.push(TerrainMotion {
-                    bounds: collider_bounds(&target.shape, target.pose.offset(target.offset))?,
-                    velocity: target.velocity,
-                    mask: collision_mask(&self.collision_matrix, target.layer),
-                    dynamic: target.kind == BodyKind::Dynamic,
-                    held: false,
+                let current = collider_bounds(&target.shape, target.pose.offset(target.offset))?;
+                moving.push(TerrainBodyDemand {
+                    body,
+                    current,
+                    motion: TerrainMotion {
+                        bounds: target.held.unwrap_or(current),
+                        velocity: target.velocity,
+                        mask: collision_mask(&self.collision_matrix, target.layer),
+                        dynamic: target.kind == BodyKind::Dynamic,
+                        held: target.held.is_some(),
+                    },
                 });
             }
         }
+        moving.sort_unstable_by_key(|d| d.body);
         Ok(moving)
     }
 }

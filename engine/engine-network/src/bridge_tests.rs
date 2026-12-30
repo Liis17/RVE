@@ -2313,6 +2313,59 @@ fn centimeter_motion_survives_snapshot_owner_and_lost_state() {
 }
 
 #[test]
+fn terrain_observers_follow_live_peers_children_and_owner_handoff() {
+    let mut s = Session::new();
+    let positions = |s: &Session| {
+        s.server
+            .bridge
+            .terrain_observers(&s.server.world)
+            .collect::<Vec<_>>()
+    };
+    assert!(positions(&s).is_empty());
+    s.connect();
+    s.connect();
+    let a = s.spawn_on_server(CRATE);
+    let child = s
+        .server
+        .world
+        .handle(&format!("{}.lid", s.server.world.object(a).unwrap().id))
+        .unwrap();
+    let b = s.spawn_on_server(CRATE);
+    s.own(child, 1);
+    s.own(b, 2);
+    let point = |x| engine_scene::WorldPosition::from_meters([x, 1., 0.]).unwrap();
+    s.server
+        .world
+        .set_exact_world_position(child, point(1e7 + 0.01))
+        .unwrap();
+    s.server
+        .world
+        .set_exact_world_position(b, point(-1e7 - 0.01))
+        .unwrap();
+    let found = positions(&s);
+    assert_eq!(found.len(), 2);
+    assert!(found.contains(&(1, point(1e7 + 0.01))));
+    assert!(found.contains(&(2, point(-1e7 - 0.01))));
+    s.own(child, 2);
+    assert!(positions(&s).iter().all(|(peer, _)| *peer == 2));
+    s.hub.borrow_mut().stalled.insert(2);
+    let server = &mut s.server;
+    for _ in 0..80 {
+        server.bridge.apply(
+            vec![NetRequest::Send {
+                target: NetTarget::Peer(2),
+                name: "bulk".to_owned(),
+                value: ParamValue::String("x".repeat(60_000)),
+                reliable: true,
+            }],
+            &mut server.world,
+            &mut server.sink,
+        );
+    }
+    assert!(positions(&s).is_empty());
+}
+
+#[test]
 fn far_interest_uses_the_owned_child_and_exact_thresholds() {
     let mut s = Session::with_radius(RADIUS);
     s.connect();

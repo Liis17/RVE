@@ -21,9 +21,11 @@ use crate::{
     TriMesh, WorldBounds,
 };
 
+mod digest;
 #[cfg(test)]
 mod far_tests;
 mod joints;
+pub use digest::streamed_terrain_digest;
 pub use joints::joint_kind;
 
 pub const MAX_TERRAIN_BODIES: usize = 4096;
@@ -280,7 +282,12 @@ impl PhysicsSceneDesc {
             }
             let pose = desc.pose.offset(desc.collider.offset);
             Some(crate::query::TerrainMotion {
-                bounds: collider_bounds(&desc.collider.shape, pose).ok()?,
+                bounds: match body.character_controller {
+                    Some(controller) => controller
+                        .terrain_reach(desc.pose.position, Vec3::ZERO)
+                        .ok()?,
+                    None => collider_bounds(&desc.collider.shape, pose).ok()?,
+                },
                 velocity: Vec3::ZERO,
                 mask: if layer.is_some() {
                     u32::MAX
@@ -644,7 +651,10 @@ impl PhysicsSceneSync {
         let mut requested = HashSet::with_capacity(handles.len());
         let mut staged = Vec::with_capacity(handles.len());
         let mut streamed = Vec::new();
-        let mut terrain_count = self.reserved_terrain_bodies();
+        let reserved = self.reserved_terrain_bodies();
+        let mut terrain_count = reserved;
+        let stream_capacity =
+            MAX_TERRAIN_BODIES.min(crate::MAX_QUERY_CANDIDATES.saturating_sub(self.bindings.len()));
         let mut warnings = Vec::new();
         let mut outside = Vec::new();
         for &object in handles {
@@ -684,7 +694,8 @@ impl PhysicsSceneSync {
                             .get(&terrain.path)
                             .into_iter()
                             .flat_map(BTreeMap::values)
-                            .take(MAX_TERRAIN_BODIES - terrain_count)
+                            // A late activation must not evict a working copy.
+                            .take(stream_capacity.saturating_sub(terrain_count))
                             .map(|chunk| (chunk.coord, terrain.template.body(chunk)))
                             .collect();
                         let chunks: Vec<_> = chunks;
@@ -720,6 +731,20 @@ impl PhysicsSceneSync {
             staged.push((body, world_pose(world, object)?, None));
         }
 
+        let total = self.bindings.len() + staged.len() + reserved;
+        if !streamed.is_empty() && total > crate::MAX_QUERY_CANDIDATES {
+            // An ordinary spawn later in this same batch also needs a slot.
+            // Trim only newly staged streamed copies, never an eager terrain.
+            let objects: HashSet<_> = streamed.iter().map(|(object, _)| *object).collect();
+            let mut excess = total - crate::MAX_QUERY_CANDIDATES;
+            staged.retain(|(body, _, _)| {
+                if excess > 0 && objects.contains(&body.object) {
+                    excess -= 1;
+                    return false;
+                }
+                true
+            });
+        }
         let first = self.next_body;
         let end = first
             .checked_add(staged.len() as u64)
@@ -916,16 +941,29 @@ impl PhysicsSceneSync {
             .filter(|coord| loaded.remove(coord).is_some())
             .copied()
             .collect();
+        self.remove_matching_bindings(|terrain, c, _| terrain.path == path && removed.contains(&c))
+    }
+
+    /// Release individual streamed copies without discarding the shared field.
+    /// The caller can fill these bindings again with replace_terrain_chunks.
+    pub fn remove_terrain_bindings(
+        &mut self,
+        handles: &std::collections::BTreeSet<BodyHandle>,
+    ) -> Vec<BodyChange> {
+        self.remove_matching_bindings(|_, _, body| handles.contains(&body))
+    }
+
+    fn remove_matching_bindings(
+        &mut self,
+        remove: impl Fn(&StreamedTerrainObject, ChunkCoord, BodyHandle) -> bool,
+    ) -> Vec<BodyChange> {
         let mut changes = Vec::new();
         for (object, terrain) in &self.streamed_objects {
             let Some(bindings) = self.terrain_bindings.get_mut(object) else {
                 continue;
             };
-            if terrain.path != path {
-                continue;
-            }
             bindings.retain(|(coord, body)| {
-                let keep = !removed.contains(coord);
+                let keep = !remove(terrain, *coord, *body);
                 if !keep {
                     self.terrain_objects.remove(body);
                     self.removed_bodies.insert(*body, *object);
@@ -938,6 +976,33 @@ impl PhysicsSceneSync {
             changes.push(self.pending_change());
         }
         changes
+    }
+
+    /// Apply committed layer edits to the same placements used to produce
+    /// pending bounds and future bodies. Call after the last residency delta.
+    pub fn sync_streamed_layers(
+        &mut self,
+        world: &World,
+        commands: &mut Vec<PhysicsCommand>,
+    ) -> Option<BodyChange> {
+        let mut changed = false;
+        for (object, terrain) in &mut self.streamed_objects {
+            let Some(o) = world.object(*object) else {
+                continue;
+            };
+            let layer = u32::from(o.layer);
+            if terrain.template.layer == layer {
+                continue;
+            }
+            terrain.template.layer = layer;
+            changed = true;
+            commands.extend(
+                self.terrain_bindings[object]
+                    .iter()
+                    .map(|&(_, body)| PhysicsCommand::SetLayer { body, layer }),
+            );
+        }
+        changed.then(|| self.pending_change())
     }
 
     fn reserved_terrain_bodies(&self) -> usize {
@@ -1416,14 +1481,51 @@ pub struct TerrainChunkShape {
     /// Положение поля высот относительно объекта тирейна.
     offset: DVec3,
     field: Arc<crate::HeightField>,
+    /// The collision mesh rounds offsets to f32. Keep the original extrema
+    /// separately for conservative server bounds, outside the field digest.
+    source_y: [f64; 2],
+}
+
+/// Compact description retained after validation. The hash is of f32
+/// collision geometry, distinct from the navigation height hash.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainFieldInfo {
+    offset: DVec3,
+    hash: [u8; 32],
+    pub bounds: WorldBounds,
 }
 
 impl TerrainChunkShape {
+    pub fn field_info(&self, desc: &TerrainDesc) -> TerrainFieldInfo {
+        let mut bounds =
+            WorldBounds::new(ExactPosition::from_meters(self.offset), self.field.bounds());
+        let [x, z] = chunk_corner(self.coord, desc.cell_size, 1);
+        bounds.min.y = bounds.min.y.min(self.source_y[0]);
+        bounds.max.y = bounds.max.y.max(self.source_y[1]);
+        bounds.max.x = bounds.max.x.max(x);
+        bounds.max.z = bounds.max.z.max(z);
+        // Re-parenting and normalizing sectors changes the order of f64
+        // additions. Include their rounding error even near cancellation.
+        let pad = (self.offset.abs() + bounds.min.abs() + bounds.max.abs() + DVec3::splat(4096.))
+            * (16. * f64::EPSILON);
+        bounds.min -= pad;
+        bounds.max += pad;
+        TerrainFieldInfo {
+            offset: self.offset,
+            hash: self.field.content_hash(),
+            bounds,
+        }
+    }
+
     pub fn from_chunk(chunk: &TerrainChunk, desc: &TerrainDesc) -> Result<Self, PhysicsSceneError> {
         let coord = chunk.coord();
         let [x, z] = chunk_corner(coord, desc.cell_size, 0);
+        let offsets = chunk.height_offsets();
+        let source_y = [offsets.iter().min().unwrap(), offsets.iter().max().unwrap()]
+            .map(|q| (f64::from(chunk.base()) + f64::from(*q)) * desc.height_step);
         Ok(Self {
             coord,
+            source_y,
             offset: DVec3::new(x, f64::from(chunk.base()) * desc.height_step, z),
             field: Arc::new(crate::HeightField::from_chunk(chunk, desc)?),
         })
@@ -1445,7 +1547,7 @@ enum CachedTerrain {
     /// Все чанки в памяти: редактор, встроенный Play и сервер.
     Full(Vec<TerrainChunkShape>),
     /// Чанки подгружаются; известны только их области.
-    Streamed(Arc<[(ChunkCoord, WorldBounds)]>),
+    Streamed(Arc<crate::TerrainIndex>),
 }
 
 /// Общие свойства тел всех чанков объекта тирейна.
@@ -1480,7 +1582,7 @@ struct StreamedTerrainObject {
     path: String,
     template: TerrainBodyTemplate,
     /// Области чанков относительно объекта.
-    regions: Arc<[(ChunkCoord, WorldBounds)]>,
+    regions: Arc<crate::TerrainIndex>,
 }
 
 enum TerrainBodies {
@@ -1519,7 +1621,7 @@ impl ShapeCache {
 
     /// Occupancy is known before the first height page arrives.
     pub fn insert_regional_terrain(&mut self, path: &str, desc: &TerrainDesc) {
-        let mut regions: Vec<_> = desc
+        let regions: Vec<_> = desc
             .chunks
             .iter()
             .map(|&c| {
@@ -1534,9 +1636,13 @@ impl ShapeCache {
                 )
             })
             .collect();
-        regions.sort_unstable_by_key(|(c, _)| *c);
+        self.insert_terrain_index(path, Arc::new(crate::TerrainIndex::new(regions)));
+    }
+    /// Server coverage has finite bounds from the first snapshot, even
+    /// after a scene switch clears the graphical range overrides.
+    pub fn insert_terrain_index(&mut self, path: &str, index: Arc<crate::TerrainIndex>) {
         self.terrains
-            .insert(path.to_owned(), CachedTerrain::Streamed(regions.into()));
+            .insert(path.to_owned(), CachedTerrain::Streamed(index));
     }
 
     /// Регистрирует тирейн, чьи чанки придут через `PhysicsSceneSync::insert_terrain_chunks`.
@@ -1559,8 +1665,7 @@ impl ShapeCache {
                 (chunk.coord(), region)
             })
             .collect();
-        self.terrains
-            .insert(path.to_owned(), CachedTerrain::Streamed(regions));
+        self.insert_terrain_index(path, Arc::new(crate::TerrainIndex::new(regions)));
     }
 
     /// Чанки тирейна `path`, загруженные до старта сцены. Кэш хранит их только до
@@ -1693,15 +1798,15 @@ fn check_terrain_components(object: &WorldObject) -> Result<(), PhysicsSceneErro
     Ok(())
 }
 
-fn terrain_bodies(
+fn terrain_template<'a>(
     world: &World,
     object: &WorldObject,
-    cache: &ShapeCache,
-) -> Result<TerrainBodies, PhysicsSceneError> {
+    cache: &'a ShapeCache,
+) -> Result<Option<(&'a CachedTerrain, TerrainBodyTemplate)>, PhysicsSceneError> {
     check_terrain_components(object)?;
     let terrain = object.terrain.as_ref().expect("terrain object");
     if !terrain.collides {
-        return Ok(TerrainBodies::Full(Vec::new()));
+        return Ok(None);
     }
     let material = match (&terrain.physics_material, terrain.resolved_material) {
         (Some(_), Some(settings)) => Some(physics_material(settings)),
@@ -1721,6 +1826,17 @@ fn terrain_bodies(
         material,
         layer: u32::from(object.layer),
     };
+    Ok(Some((cached, template)))
+}
+
+fn terrain_bodies(
+    world: &World,
+    object: &WorldObject,
+    cache: &ShapeCache,
+) -> Result<TerrainBodies, PhysicsSceneError> {
+    let Some((cached, template)) = terrain_template(world, object, cache)? else {
+        return Ok(TerrainBodies::Full(Vec::new()));
+    };
     Ok(match cached {
         CachedTerrain::Full(chunks) => TerrainBodies::Full(
             chunks
@@ -1729,7 +1845,7 @@ fn terrain_bodies(
                 .collect(),
         ),
         CachedTerrain::Streamed(regions) => TerrainBodies::Streamed(StreamedTerrainObject {
-            path: terrain.terrain.as_str().to_owned(),
+            path: object.terrain.as_ref().unwrap().terrain.as_str().to_owned(),
             template,
             regions: regions.clone(),
         }),
@@ -2837,6 +2953,38 @@ mod tests {
     }
 
     #[test]
+    fn terrain_controller_clearance_tracks_the_command_target_and_activation() {
+        let (scene, sync, driver) = controller_scene();
+        let binding = sync.bindings()[0];
+        let snapshot = driver.world().query_snapshot().unwrap();
+        let start = desc(&scene, &[])
+            .terrain_demand_for_layer(None)
+            .next()
+            .unwrap();
+        let ask = |commands: &[PhysicsCommand]| {
+            snapshot
+                .terrain_demand_after_with_controllers([], commands, sync.bindings())
+                .unwrap()
+        };
+        let still = ask(&[]);
+        assert_eq!(still.len(), 1);
+        assert_eq!(still[0].bounds, start.bounds);
+        let pose = crate::ExactPose::new(Vec3::new(512., 1., 0.), Quat::IDENTITY).unwrap();
+        let mut commands = vec![PhysicsCommand::KinematicTarget {
+            body: binding.body,
+            pose,
+        }];
+        let moved = ask(&commands);
+        assert_eq!(moved[0].bounds.min.y, start.bounds.min.y);
+        assert!(moved[0].bounds.min.x > 511.);
+        commands.push(PhysicsCommand::SetColliderEnabled {
+            body: binding.body,
+            enabled: false,
+        });
+        assert!(ask(&commands).is_empty());
+    }
+
+    #[test]
     fn pitched_character_object_keeps_an_upright_solver_capsule() {
         // Контроллер двигает вертикальную капсулу; solver-коллайдер, с которым сталкиваются
         // dynamic-тела и другие персонажи, не должен наклоняться вместе со взглядом объекта.
@@ -3212,6 +3360,58 @@ mod tests {
         let mut cache = ShapeCache::default();
         cache.insert_terrain("ground.rveterrain", terrain).unwrap();
         terrain_digest(scene, &cache).unwrap()
+    }
+
+    #[test]
+    fn terrain_digest_bounded_blocks_keep_repeated_records_and_inactive_placements() {
+        for slope in [0, 3] {
+            let scene = terrain_scene_with(
+                5,
+                false,
+                "[[objects]]\nid='active'\nstatic=true\nlayer=4\n[objects.transform]\nposition=[10000000.01,5,-10000000.02]\n[objects.terrain]\nterrain='/ground.rveterrain'\n",
+            );
+            let terrain = terrain_fixture(slope);
+            let cache = streamed_cache(&terrain);
+            let field = |_: &str, c: ChunkCoord| {
+                Some(chunk_shape(&terrain, c.x).field_info(terrain.desc()))
+            };
+            let mut eager = ShapeCache::default();
+            eager.insert_terrain(GROUND, &terrain).unwrap();
+            for block in [1, 2, 3, 5, 17] {
+                assert_eq!(
+                    super::digest::compute(
+                        &scene,
+                        &eager,
+                        |_, _| panic!("eager reread"),
+                        &|| false,
+                        block
+                    )
+                    .unwrap(),
+                    digest_of(&scene, &terrain)
+                );
+                assert_eq!(
+                    super::digest::compute(&scene, &cache, field, &|| false, block).unwrap(),
+                    digest_of(&scene, &terrain)
+                );
+            }
+            assert!(super::streamed_terrain_digest(&scene, &cache, field, &|| true).is_err());
+        }
+    }
+
+    #[test]
+    fn terrain_index_includes_both_quantized_and_rounded_heights() {
+        use engine_terrain::{TerrainChunk, TerrainDesc};
+        let mut desc = TerrainDesc::new(vec![]);
+        desc.height_step = 0.1;
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+        chunk.set_height_q(1, 1, 9).unwrap();
+        let shape = super::TerrainChunkShape::from_chunk(&chunk, &desc).unwrap();
+        let bounds = shape.field_info(&desc).bounds;
+        assert!(f64::from(shape.field.bounds().max.y) < 0.9);
+        assert!(bounds.max.y >= 0.9 && bounds.min.y <= 0.);
+        chunk.set_height_q(1, 1, 11).unwrap();
+        let shape = super::TerrainChunkShape::from_chunk(&chunk, &desc).unwrap();
+        assert!(shape.field_info(&desc).bounds.max.y >= f64::from(shape.field.bounds().max.y));
     }
 
     #[test]

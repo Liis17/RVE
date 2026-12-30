@@ -111,6 +111,44 @@ fn is_numeric_query_limit(error: &QueryError) -> bool {
     }
 }
 
+/// Collect the actual swept volumes, including secondary casts that
+/// cannot be predicted from the input displacement (slide, edge, recovery).
+struct MoveQueries<'a> {
+    snapshot: &'a QuerySnapshot,
+    overrides: QueryOverrides<'a>,
+    blocked: std::cell::Cell<Option<crate::WorldBounds>>,
+}
+impl MoveQueries<'_> {
+    fn check(&self, bounds: crate::WorldBounds, mask: u32) -> bool {
+        if self
+            .snapshot
+            .pending_regions()
+            .overlaps_layers(bounds, mask)
+        {
+            self.blocked
+                .set(Some(self.blocked.get().map_or(bounds, |b| b.union(bounds))));
+            return true;
+        }
+        false
+    }
+
+    fn cast(
+        &self,
+        shape: &Shape,
+        pose: ExactPose,
+        delta: Vec3,
+        skin: f32,
+        filter: QueryFilter,
+    ) -> Result<Option<QueryHit>, QueryError> {
+        if !self.snapshot.pending_regions().is_empty() {
+            let bounds = collider_bounds(shape, pose)?.swept(delta).expanded(skin);
+            self.check(bounds, filter.layer_mask);
+        }
+        self.snapshot
+            .shape_cast_with_overrides(shape, pose, delta, skin, filter, self.overrides)
+    }
+}
+
 impl CharacterController {
     pub fn new(
         radius: f32,
@@ -220,8 +258,16 @@ impl CharacterController {
         displacement: Vec3,
     ) -> Result<crate::WorldBounds, CharacterError> {
         let mut reach = collider_bounds(&self.capsule()?, ExactPose::new(origin, Quat::IDENTITY)?)?;
-        reach.min.y -= f64::from(self.snap_distance);
-        Ok(reach.swept(displacement))
+        let down = self.snap_distance.max(self.step_height);
+        let moving = displacement.length_squared() > MOVEMENT_EPSILON_SQUARED;
+        if down > 0. && displacement.y <= 0. {
+            reach.min.y -= f64::from(down + self.skin);
+        } else if !moving {
+            // No cast and no skin at rest. Depenetration checks its own sweep.
+            return Ok(reach);
+        }
+        reach.max.y += f64::from(self.step_height);
+        Ok(reach.swept(displacement).expanded(self.skin))
     }
 
     /// Moves a capsule while applying script-staged collider enabled states.
@@ -234,6 +280,27 @@ impl CharacterController {
         excluded: &[BodyHandle],
         enabled_overrides: &[(BodyHandle, bool)],
     ) -> Result<CharacterMoveResult, CharacterError> {
+        self.move_capsule_tracked(
+            snapshot,
+            body,
+            start_pose,
+            displacement,
+            excluded,
+            enabled_overrides,
+        )
+        .map(|(result, _)| result)
+    }
+
+    /// The optional volume is a request for missing support, never a command to replay the move.
+    pub fn move_capsule_tracked(
+        &self,
+        snapshot: &QuerySnapshot,
+        body: BodyHandle,
+        start_pose: impl Into<ExactPose>,
+        displacement: Vec3,
+        excluded: &[BodyHandle],
+        enabled_overrides: &[(BodyHandle, bool)],
+    ) -> Result<(CharacterMoveResult, Option<crate::WorldBounds>), CharacterError> {
         if !displacement.is_finite() {
             return Err(CharacterError::NonFiniteInput);
         }
@@ -244,22 +311,30 @@ impl CharacterController {
         // Земли под незагруженным чанком ещё нет: персонаж ждёт её на месте. Опора объявляется,
         // чтобы скрипт не накапливал скорость падения за время ожидания.
         let reach = self.terrain_reach(origin, displacement)?;
-        if snapshot
-            .pending_regions()
-            .overlaps_layers(reach, snapshot.collision_layer_mask(body))
-        {
-            return Ok(CharacterMoveResult {
-                translation: Vec3::ZERO,
-                blocked_displacement: displacement,
-                grounded: true,
-                hits: Vec::new(),
-                degraded: false,
-            });
-        }
-        let overrides = QueryOverrides {
-            excluded,
-            enabled: enabled_overrides,
+        let waiting = |bounds| {
+            Ok((
+                CharacterMoveResult {
+                    translation: Vec3::ZERO,
+                    blocked_displacement: displacement,
+                    grounded: true,
+                    hits: Vec::new(),
+                    degraded: false,
+                },
+                Some(bounds),
+            ))
         };
+        let queries = MoveQueries {
+            snapshot,
+            overrides: QueryOverrides {
+                excluded,
+                enabled: enabled_overrides,
+            },
+            blocked: Default::default(),
+        };
+        let overrides = &queries;
+        if queries.check(reach, snapshot.collision_layer_mask(body)) {
+            return waiting(reach);
+        }
         let (recovered, mut degraded) =
             self.depenetrate(snapshot, body, &shape, origin, overrides)?;
         let start_pose = ExactPose::new(recovered, Quat::IDENTITY)?;
@@ -304,13 +379,19 @@ impl CharacterController {
         for hit in &mut movement.hits {
             hit.requested_displacement = displacement;
         }
-        Ok(CharacterMoveResult {
-            translation: movement.position.local(origin),
-            blocked_displacement: movement.blocked_displacement,
-            grounded: movement.grounded,
-            hits: movement.hits,
-            degraded,
-        })
+        if let Some(bounds) = queries.blocked.get() {
+            return waiting(bounds.union(reach));
+        }
+        Ok((
+            CharacterMoveResult {
+                translation: movement.position.local(origin),
+                blocked_displacement: movement.blocked_displacement,
+                grounded: movement.grounded,
+                hits: movement.hits,
+                degraded,
+            },
+            None,
+        ))
     }
 
     /// Computes a dynamic-body push impulse from requested controller velocity.
@@ -347,7 +428,7 @@ impl CharacterController {
         body: BodyHandle,
         shape: &Shape,
         position: ExactPosition,
-        overrides: QueryOverrides<'_>,
+        overrides: &MoveQueries<'_>,
     ) -> Result<(ExactPosition, bool), CharacterError> {
         let filter = QueryFilter {
             ignore: Some(body),
@@ -358,7 +439,8 @@ impl CharacterController {
         for _ in 0..DEPENETRATION_ITERATIONS {
             let pose = ExactPose::new(position, Quat::IDENTITY)?;
             let (normal, depth) =
-                match snapshot.deepest_static_penetration(shape, pose, filter, overrides) {
+                match snapshot.deepest_static_penetration(shape, pose, filter, overrides.overrides)
+                {
                     Ok(Some(penetration)) => penetration,
                     Ok(None) => break,
                     Err(error) if is_numeric_query_limit(&error) => return Ok((position, true)),
@@ -367,7 +449,14 @@ impl CharacterController {
             if depth <= 0.0 {
                 break;
             }
-            position -= normal * (depth + DEPENETRATION_SLOP);
+            let delta = -normal * (depth + DEPENETRATION_SLOP);
+            if overrides.check(
+                collider_bounds(shape, pose)?.swept(delta),
+                filter.layer_mask,
+            ) {
+                break;
+            }
+            position += delta;
         }
         Ok((position, false))
     }
@@ -379,7 +468,7 @@ impl CharacterController {
         shape: &Shape,
         start_pose: ExactPose,
         displacement: Vec3,
-        overrides: QueryOverrides<'_>,
+        overrides: &MoveQueries<'_>,
     ) -> Result<SlideResult, CharacterError> {
         let mut result = SlideResult {
             position: start_pose.position,
@@ -399,9 +488,7 @@ impl CharacterController {
                 break;
             }
             let pose = ExactPose::new(result.position, start_pose.rotation)?;
-            let hit = match snapshot
-                .shape_cast_with_overrides(shape, pose, remaining, self.skin, filter, overrides)
-            {
+            let hit = match overrides.cast(shape, pose, remaining, self.skin, filter) {
                 Ok(Some(hit)) => hit,
                 Ok(None) => {
                     result.position += remaining;
@@ -445,7 +532,7 @@ impl CharacterController {
         shape: &Shape,
         start_pose: ExactPose,
         displacement: Vec3,
-        overrides: QueryOverrides<'_>,
+        overrides: &MoveQueries<'_>,
     ) -> Result<Option<SlideResult>, CharacterError> {
         let horizontal = Vec3::new(displacement.x, 0.0, displacement.z);
         if horizontal.length_squared() <= MOVEMENT_EPSILON_SQUARED {
@@ -457,8 +544,8 @@ impl CharacterController {
             layer_mask: snapshot.collision_layer_mask(body),
         };
         let up = Vec3::Y * self.step_height;
-        if snapshot
-            .shape_cast_with_overrides(shape, start_pose, up, self.skin, filter, overrides)?
+        if overrides
+            .cast(shape, start_pose, up, self.skin, filter)?
             .is_some()
         {
             return Ok(None);
@@ -478,8 +565,7 @@ impl CharacterController {
         };
         let probe = |origin: ExactPosition| -> Result<Option<QueryHit>, CharacterError> {
             let pose = ExactPose::new(origin, start_pose.rotation)?;
-            Ok(snapshot
-                .shape_cast_with_overrides(shape, pose, down, self.skin, filter, overrides)?)
+            Ok(overrides.cast(shape, pose, down, self.skin, filter)?)
         };
         let walkable = |hit: &QueryHit| self.is_walkable(-hit.normal);
         let ground = match probe(stepped.position)? {
@@ -489,14 +575,13 @@ impl CharacterController {
                 // наклонной нормалью. Двигаем капсулу минимально вдоль направления запроса,
                 // не дальше свободного пути и радиуса + skin, и ищем опору заново.
                 let max_extra = self.radius + self.skin;
-                let free = snapshot
-                    .shape_cast_with_overrides(
+                let free = overrides
+                    .cast(
                         shape,
                         ExactPose::new(stepped.position, start_pose.rotation)?,
                         dir * max_extra,
                         self.skin,
                         filter,
-                        overrides,
                     )?
                     .map_or(max_extra, |hit| hit.distance);
                 let mut high = free;
@@ -543,7 +628,7 @@ impl CharacterController {
         rotation: Quat,
         shape: &Shape,
         movement: &mut SlideResult,
-        overrides: QueryOverrides<'_>,
+        overrides: &MoveQueries<'_>,
     ) -> Result<(), CharacterError> {
         if self.snap_distance <= 0.0 && self.step_height <= 0.0 {
             return Ok(());
@@ -555,9 +640,7 @@ impl CharacterController {
             include_triggers: false,
             layer_mask: snapshot.collision_layer_mask(body),
         };
-        let Some(hit) =
-            snapshot.shape_cast_with_overrides(shape, pose, down, self.skin, filter, overrides)?
-        else {
+        let Some(hit) = overrides.cast(shape, pose, down, self.skin, filter)? else {
             return Ok(());
         };
         if self.is_walkable(-hit.normal) {

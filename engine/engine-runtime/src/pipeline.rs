@@ -287,6 +287,7 @@ pub(crate) struct GpuSceneTable {
     pub color_luts: HashMap<String, ColorLutId>,
     /// Полные CPU-ресурсы сервера и пустые манифесты без потока подгрузки.
     pub full_terrains: HashMap<String, engine_script::TerrainSnapshot>,
+    pub server_terrains: Vec<Arc<crate::server_terrain::Source>>,
     /// Один GPU-ресурс на virtual path; объекты сцены ссылаются на общую запись.
     pub terrain_streams: HashMap<TerrainResourceKey, crate::terrain_stream::Seed>,
     pub terrains: HashMap<String, (TerrainResourceKey, TerrainId)>,

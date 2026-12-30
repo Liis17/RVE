@@ -2143,13 +2143,14 @@ name = "CharacterDefault"
     }
 
     #[test]
-    fn auto_character_heavy_default_rechecks_server_limits_on_repeat_preparation() {
-        use engine_terrain::{ChunkCoord, TerrainDesc, TerrainLayer};
+    fn auto_character_heavy_default_rechecks_streamed_chunk_size_on_repeat_preparation() {
+        use engine_terrain::{ChunkCoord, MAX_STREAMED_CHUNK_BYTES, TerrainDesc, TerrainLayer};
 
         let root = character_default_project();
         let library = test_library();
         let mut project = crate::project::prepare_project_with_server(root.path()).unwrap();
-        // The scene grew while the script library was being built. Stop before reading chunks.
+        // The scene grew while the script library was being built. Five placements of
+        // 1024 chunks now require streaming even in a server-only build.
         let assets = root.path().join("Assets");
         let scene = assets.join("scenes/main.rvescene");
         let mut source = fs::read_to_string(&scene).unwrap();
@@ -2164,12 +2165,24 @@ name = "CharacterDefault"
             TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/textures/shared.png")]);
         desc.chunks = (0..1024).map(|x| ChunkCoord::new(x, 0)).collect();
         fs::write(assets.join("large.rveterrain"), desc.to_toml().unwrap()).unwrap();
+        let chunk = "large.chunks/c_0_0.rvetchunk";
+        let path = assets.join(chunk);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(path)
+            .unwrap()
+            .set_len(MAX_STREAMED_CHUNK_BYTES + 1)
+            .unwrap();
         for (with_server, server_only) in [(true, false), (false, true)] {
             let error = project
                 .include_heavy_defaults(&library, with_server, server_only)
                 .unwrap_err();
             assert_eq!(error.exit_code(), 2);
-            assert!(error.to_string().contains("5120"), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(&format!("/{chunk}")), "{error}");
+            assert!(
+                message.contains(&format!("превышает предел {MAX_STREAMED_CHUNK_BYTES} байт")),
+                "{error}"
+            );
         }
     }
 

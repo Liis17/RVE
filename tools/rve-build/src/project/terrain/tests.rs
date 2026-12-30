@@ -242,26 +242,10 @@ fn declared(
 }
 
 #[test]
-fn server_limits_are_checked_before_opening_chunks() {
+fn server_streaming_validates_every_path_past_the_eager_thresholds() {
     let dir = project();
     let root = dir.path();
-    declared(root, 1025, 0, 1, 0, 0);
-    for prepare in [
-        prepare_project_with_server,
-        prepare_project_for_server_build,
-    ] {
-        let error = prepare(root).unwrap_err();
-        assert_eq!(error.exit_code(), 2);
-        assert!(
-            error.to_string().contains("1025") && error.to_string().contains("1024"),
-            "{error}"
-        );
-    }
-    for (chunks, other, active, expected) in [
-        (600, 600, 1, "1200"),
-        (1024, 0, 5, "5120"),
-        (1024, 1, 1, "1025"),
-    ] {
+    for (chunks, other, active) in [(1025, 0, 1), (600, 600, 1), (1024, 0, 5), (1024, 1, 1)] {
         declared(root, chunks, other, active, 0, 0);
         for prepare in [
             prepare_project_for_server_build,
@@ -269,14 +253,8 @@ fn server_limits_are_checked_before_opening_chunks() {
         ] {
             let error = prepare(root).unwrap_err();
             assert_eq!(error.exit_code(), 2);
-            assert!(
-                error.to_string().contains(MAIN) && error.to_string().contains(expected),
-                "{error}"
-            );
+            assert!(error.to_string().contains(".rvetchunk"), "{error}");
         }
-        // The graphical player reaches the deliberately absent second chunk.
-        let error = prepare_project_for_build(root).unwrap_err();
-        assert!(error.to_string().contains(".rvetchunk"), "{error}");
     }
 }
 
@@ -328,6 +306,7 @@ fn exact_server_limits_count_unique_paths_and_only_active_colliding_placements()
                     owners: BTreeSet::new(),
                     size: [2, 2],
                     legacy: false,
+                    server_streamed: false,
                     digest: [0; 32],
                 },
             );
@@ -337,13 +316,16 @@ fn exact_server_limits_count_unique_paths_and_only_active_colliding_placements()
             .unwrap();
         let source = source + &instance(998, MANIFEST, true, true);
         let world = World::from_document(&SceneDocument::parse(MAIN, &source).unwrap()).unwrap();
-        assert_eq!(
-            plans
-                .scene(&vp(MAIN), &world, false, true, &BTreeMap::new())
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
+        assert!(plans.plans.values().all(|p| !p.server_streamed));
+        plans
+            .scene(&vp(MAIN), &world, false, true, &BTreeMap::new())
+            .unwrap();
+        assert!(plans.plans[&vp(MANIFEST)].server_streamed);
+        let eager = World::from_document(&SceneDocument::parse(MAIN, &scene(1)).unwrap()).unwrap();
+        plans
+            .scene(&vp(MAIN), &eager, false, true, &BTreeMap::new())
+            .unwrap();
+        assert!(plans.plans[&vp(MANIFEST)].server_streamed);
         plans
             .scene(&vp(MAIN), &world, true, false, &BTreeMap::new())
             .unwrap();
@@ -378,6 +360,13 @@ fn graphical_builds_bound_streamed_chunk_files_without_restricting_server_decode
     build_project_archives(&server, &out, BuildCompression::default(), None).unwrap();
     let archive = Archive::open_file(out.join("scene-main.rvepak")).unwrap();
     assert!(archive.read_all(&vp(CHUNK)).unwrap() == bytes);
+    declared(root, 1025, 0, 1, 0, 0);
+    let error = prepare_project_for_server_build(root).unwrap_err();
+    assert!(
+        error.to_string().contains(CHUNK) && error.to_string().contains("2097152"),
+        "{error}"
+    );
+    declared(root, 1, 0, 1, 0, 0);
     for prepare in [
         prepare_project_for_check,
         prepare_project_for_build,
@@ -850,6 +839,7 @@ fn repeated_halo_and_navigation_reads_reject_even_valid_bytes_from_a_different_r
         path: &name,
         heights: &mut heights,
         snapshot: &mut snapshot,
+        streamed: true,
         graphical: true,
     };
     let first = reader

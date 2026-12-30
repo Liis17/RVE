@@ -574,6 +574,52 @@ impl Body {
         }
     }
 
+    fn hold_if_pending(
+        &mut self,
+        bounds: WorldBounds,
+        pending: &PendingRegions,
+        matrix: &[u32; PHYSICS_LAYER_COUNT],
+    ) -> bool {
+        if pending.overlaps_layers(bounds, collision_mask(matrix, self.layer)) {
+            self.held = true;
+            self.held_bounds = Some(bounds);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn correct_pose(
+        &mut self,
+        target: ExactPose,
+        pending: &PendingRegions,
+        matrix: &[u32; PHYSICS_LAYER_COUNT],
+    ) {
+        if self.held {
+            return;
+        }
+        if self.kind == BodyKind::Dynamic && self.collider.enabled && !pending.is_empty() {
+            let Ok(start) = self.collider_aabb() else {
+                return;
+            };
+            let Ok(end) =
+                collider_bounds(&self.collider.shape, target.offset(self.collider.offset))
+            else {
+                return;
+            };
+            let mut bounds = start.union(end);
+            if self.pose.rotation != target.rotation {
+                let radius = (start.max - start.min).length()
+                    + (start.center() - self.pose.position.to_meters()).length();
+                bounds = bounds.expanded((radius * 2.) as f32);
+            }
+            if self.hold_if_pending(bounds, pending, matrix) {
+                return;
+            }
+        }
+        self.pose = target;
+        self.mark_pose_changed();
+    }
+
     fn integrate_position(&mut self, dt: f32) {
         if self.kind == BodyKind::Static || self.held || self.sleeping || dt == 0. {
             return;
@@ -1085,7 +1131,10 @@ impl PhysicsWorld {
                     let mask = (0..PHYSICS_LAYER_COUNT as u32)
                         .filter(|&other| layers_collide(&self.collision_matrix, body.layer, other))
                         .fold(0, |m, l| m | (1 << l));
-                    let swept = aabb.swept(velocity * dt);
+                    let swept = body
+                        .held_bounds
+                        .filter(|b| self.pending_regions.overlaps_layers(*b, mask))
+                        .unwrap_or_else(|| aabb.swept(velocity * dt));
                     let blocked = self.pending_regions.overlaps_layers(swept, mask);
                     body.held_bounds = blocked.then_some(swept);
                     blocked
@@ -1151,7 +1200,12 @@ impl PhysicsWorld {
             }
             events.extend(self.refresh_at(Some((&mut budget, &BTreeMap::new())))?);
         }
-        crate::solver::correct_positions(&mut self.bodies, &self.active_pairs);
+        crate::solver::correct_positions(
+            &mut self.bodies,
+            &self.active_pairs,
+            &self.pending_regions,
+            &self.collision_matrix,
+        );
         self.correct_joints();
         self.drop_lost_bodies(&mut events);
         self.update_sleep(dt, &self.islands_for_step());
@@ -1294,8 +1348,7 @@ impl PhysicsWorld {
             self.skipped_pairs += skipped;
             if let Some(pose) = pose {
                 let body = self.bodies.get_mut(&handle).expect("body was corrected");
-                body.pose = pose;
-                body.mark_pose_changed();
+                body.correct_pose(pose, &self.pending_regions, &self.collision_matrix);
             }
         }
     }
@@ -1793,7 +1846,10 @@ impl PhysicsWorld {
                 }
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
-                body.linear_velocity = velocity;
+                if body.linear_velocity != velocity {
+                    body.held_bounds = None;
+                    body.linear_velocity = velocity;
+                }
             }
             PhysicsCommand::AddImpulse { impulse, point, .. } => {
                 if body.kind != BodyKind::Dynamic {
@@ -1805,7 +1861,11 @@ impl PhysicsWorld {
                 let point = point.unwrap_or_else(|| body.center_of_mass_world());
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
+                let previous = (body.linear_velocity, body.angular_velocity);
                 body.apply_impulse(point, impulse);
+                if previous != (body.linear_velocity, body.angular_velocity) {
+                    body.held_bounds = None;
+                }
             }
             PhysicsCommand::AddForce { force, point, .. } => {
                 if body.kind != BodyKind::Dynamic {
@@ -1832,6 +1892,8 @@ impl PhysicsWorld {
                 self.wake_neighbors(handle);
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
+                body.held_bounds = None;
+                body.held = false;
                 body.pose = pose;
                 body.mark_pose_changed();
                 body.kinematic_target = None;
@@ -1845,6 +1907,7 @@ impl PhysicsWorld {
                     self.wake_neighbors(handle);
                     self.wake_body(handle);
                     let body = self.bodies.get_mut(&handle).expect("body was checked");
+                    body.held_bounds = None;
                     body.collider.enabled = enabled;
                     body.pending_refresh = true;
                 }
@@ -1880,6 +1943,7 @@ impl PhysicsWorld {
                 self.wake_neighbors(handle);
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
+                body.held_bounds = None;
                 body.collider = collider;
                 body.inverse_mass = inverse_mass;
                 body.center_of_mass_local = center_of_mass_local;
@@ -1965,6 +2029,9 @@ impl PhysicsWorld {
                 self.wake_neighbors(handle);
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
+                if body.kind != kind {
+                    body.held_bounds = None;
+                }
                 body.kind = kind;
                 body.mass = mass;
                 body.lock_rotation = lock_rotation;
