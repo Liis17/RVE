@@ -2,7 +2,9 @@
 //! scripts advance together, before sending the matching step to the worker.
 use super::*;
 use crate::terrain_edit::pages::{CACHE_PAGES, Pages};
-use engine_physics::{MAX_TERRAIN_BODIES, PhysicsSceneError, TerrainChunkShape, WorldBounds};
+use engine_physics::{
+    BodyKind, ColliderDesc, MAX_TERRAIN_BODIES, PhysicsSceneError, TerrainChunkShape, WorldBounds,
+};
 use engine_scene_render::terrain_stream::PlanInput;
 use engine_terrain::{ChunkCoord, TerrainChunk};
 use std::collections::HashMap;
@@ -14,6 +16,12 @@ type Full = BTreeMap<ChunkCoord, Arc<TerrainChunk>>;
 pub(super) struct Streams {
     paths: BTreeMap<String, Stream>,
     snapshots: Snapshots,
+    colliders: HashMap<ObjectHandle, ColliderDesc>,
+}
+struct Demand {
+    full: BTreeSet<ChunkCoord>,
+    bodies: BTreeSet<ChunkCoord>,
+    priority: Vec<ChunkCoord>,
 }
 struct Stream {
     data: Arc<Pages>,
@@ -32,12 +40,12 @@ impl Stream {
         }
     }
     fn demand(
-        &mut self,
+        &self,
         path: &str,
         world: &World,
         moving: &[Moving],
         capacity: usize,
-    ) -> Result<(BTreeSet<ChunkCoord>, BTreeSet<ChunkCoord>), String> {
+    ) -> Result<Demand, String> {
         let eye = world
             .world_point(world.active_camera())
             .map(|p| p.to_meters());
@@ -68,14 +76,26 @@ impl Stream {
             loaded_full: &|c| self.chunks.contains_key(&c),
             loaded_bodies: &self.bodies,
         });
-        self.near_bodies.clear();
-        self.near_bodies.extend(
-            plan.bodies
-                .iter()
-                .copied()
-                .take(plan.under_count.min(capacity)),
-        );
-        let mut full: BTreeSet<_> = plan.full.into_iter().collect();
+        let priority: Vec<_> = plan
+            .bodies
+            .iter()
+            .copied()
+            .take(plan.under_count.min(capacity))
+            .collect();
+        // A large body may need many heightfields. The script snapshot still
+        // has a bounded working set independent of the physics safety limit.
+        let nearest = cameras.len().min(plan.full.len());
+        let mut full = BTreeSet::new();
+        for &c in plan.full[..nearest]
+            .iter()
+            .chain(&priority)
+            .chain(&plan.full[nearest..])
+        {
+            full.insert(c);
+            if full.len() == capacity {
+                break;
+            }
+        }
         let mut supports = BTreeSet::new();
         if self.collides && !origins.is_empty() {
             let limit = MAX_TERRAIN_BODIES / origins.len();
@@ -89,9 +109,20 @@ impl Stream {
                     .into_iter()
                     .take(capacity.max(plan.under_count).min(limit)),
             );
-            full.extend(&supports);
         }
-        Ok((full, supports))
+        Ok(Demand {
+            full,
+            bodies: supports,
+            priority,
+        })
+    }
+
+    fn support(&self, chunks: &Full, c: ChunkCoord) -> Result<TerrainChunkShape, String> {
+        let chunk = match chunks.get(&c) {
+            Some(chunk) => chunk.clone(),
+            None => self.data.read(c)?,
+        };
+        TerrainChunkShape::from_chunk(&chunk, self.data.desc()).map_err(|e| e.to_string())
     }
 
     fn load(&self, desired: &BTreeSet<ChunkCoord>) -> Result<Arc<Full>, String> {
@@ -145,25 +176,118 @@ impl Streams {
         if self.is_empty() {
             return Ok(());
         }
+        self.colliders = desc
+            .bodies
+            .iter()
+            .map(|b| (b.object, b.desc.collider.clone()))
+            .collect();
         let moving: Vec<_> = desc.moving_bounds().collect();
         let capacity = self.capacity();
         for (path, s) in &mut self.paths {
-            let (desired, bodies) = s.demand(path, world, &moving, capacity)?;
-            s.chunks = s.load(&desired)?;
-            let shapes = bodies
+            let demand = s.demand(path, world, &moving, capacity)?;
+            s.chunks = s.load(&demand.full)?;
+            let shapes = demand
+                .bodies
                 .iter()
-                .map(|c| TerrainChunkShape::from_chunk(&s.chunks[c], s.data.desc()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
+                .map(|&c| s.support(&s.chunks, c))
+                .collect::<Result<Vec<_>, _>>()?;
             if s.collides {
                 cache.set_streamed_chunks(path, shapes);
             }
-            s.bodies = bodies;
+            s.bodies = demand.bodies;
+            s.near_bodies = demand.priority;
             snapshots.insert(path.clone(), s.snapshot());
         }
         self.snapshots = snapshots.clone();
         Ok(())
     }
+    /// The snapshot precedes this frame's spawns, collider edits and
+    /// teleports. Predict the target AABB in the collider's local frame,
+    /// including offsets and rotation. A centre point can lie in a gap.
+    fn step_demand(
+        &mut self,
+        physics: &PlayPhysics,
+        commands: &[PhysicsCommand],
+    ) -> Result<Vec<Moving>, String> {
+        let mut moving: Vec<_> = physics.snapshot.moving_bounds().collect();
+        moving.extend(
+            physics
+                .snapshot
+                .terrain_demand()
+                .filter(|d| d.held)
+                .map(|d| (d.bounds, d.velocity)),
+        );
+        let mut targets = HashMap::new();
+        for change in &physics.changes {
+            match change {
+                BodyChange::Insert { handle, desc } => {
+                    let Some(object) = physics.sync.object_for_body(*handle) else {
+                        continue;
+                    };
+                    self.colliders.insert(object, desc.collider.clone());
+                    if desc.kind != BodyKind::Static {
+                        targets.insert(*handle, (object, desc.pose, glam::Vec3::ZERO));
+                    }
+                }
+                BodyChange::Remove { handle } => {
+                    if let Some(object) = physics.sync.object_for_body(*handle) {
+                        self.colliders.remove(&object);
+                    }
+                    targets.remove(handle);
+                }
+                _ => {}
+            }
+        }
+        for command in commands {
+            let body = command.body();
+            let Some(object) = physics.sync.object_for_body(body) else {
+                continue;
+            };
+            let Some(c) = self.colliders.get_mut(&object) else {
+                continue;
+            };
+            let current = physics.snapshot.body_state(body);
+            if let Some(old) = current {
+                targets
+                    .entry(body)
+                    .or_insert_with(|| (object, old.pose.offset(-c.offset), old.body_velocity));
+            }
+            let Some((_, pose, velocity)) = targets.get_mut(&body) else {
+                continue;
+            };
+            match command {
+                PhysicsCommand::Teleport { pose: to, .. }
+                | PhysicsCommand::KinematicTarget { pose: to, .. } => *pose = *to,
+                PhysicsCommand::SetVelocity { velocity: v, .. } => *velocity = *v,
+                PhysicsCommand::AddImpulse { impulse, .. } => {
+                    if let Some(old) = current
+                        && old.mass > 0.
+                    {
+                        *velocity += *impulse / old.mass;
+                    }
+                }
+                PhysicsCommand::SetColliderEnabled { enabled, .. } => c.enabled = *enabled,
+                PhysicsCommand::SetCollider { shape, offset, .. } => {
+                    c.shape = shape.to_shape().map_err(|e| e.to_string())?;
+                    c.offset = *offset;
+                }
+                _ => {}
+            }
+        }
+        for (object, pose, velocity) in targets.into_values() {
+            let Some(c) = self.colliders.get(&object).filter(|c| c.enabled) else {
+                continue;
+            };
+            let pose = pose.offset(c.offset);
+            let local = c
+                .shape
+                .aabb(pose.local(pose.position))
+                .map_err(|e| e.to_string())?;
+            moving.push((WorldBounds::new(pose.position, local), velocity));
+        }
+        Ok(moving)
+    }
+
     pub fn update(
         &mut self,
         world: &mut World,
@@ -175,51 +299,53 @@ impl Streams {
             return Ok(());
         }
         world.recalculate_world_matrices();
-        let mut moving: Vec<_> = physics.snapshot.moving_bounds().collect();
+        let mut moving = self.step_demand(physics, commands)?;
         moving.extend(
-            host.drain_terrain_requests()
-                .into_iter()
+            host.drain_terrain_controllers(physics.sync.bindings())
+                .into_values()
+                .flatten()
                 .map(|(bounds, _)| (bounds, glam::Vec3::ZERO)),
         );
-        for command in commands {
-            if let PhysicsCommand::Teleport { pose, .. }
-            | PhysicsCommand::KinematicTarget { pose, .. } = command
-            {
-                let p = pose.position.to_meters();
-                moving.push((WorldBounds { min: p, max: p }, glam::Vec3::ZERO));
-            }
-        }
         let capacity = self.capacity();
-        let mut changed = false;
+        let mut updates = Vec::new();
+        let mut staged = None;
+        let mut changes = Vec::new();
         for (path, s) in &mut self.paths {
-            let (desired, bodies) = s.demand(path, world, &moving, capacity)?;
-            if bodies == s.bodies
-                && desired.len() == s.chunks.len()
-                && desired.iter().all(|c| s.chunks.contains_key(c))
+            let demand = s.demand(path, world, &moving, capacity)?;
+            s.near_bodies = demand.priority;
+            if demand.bodies == s.bodies
+                && demand.full.len() == s.chunks.len()
+                && demand.full.iter().all(|c| s.chunks.contains_key(c))
             {
                 continue;
             }
-            let chunks = s.load(&desired)?;
-            let added = bodies
+            let chunks = s.load(&demand.full)?;
+            let added = demand
+                .bodies
                 .difference(&s.bodies)
-                .map(|c| TerrainChunkShape::from_chunk(&chunks[c], s.data.desc()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            let removed: Vec<_> = s.bodies.difference(&bodies).copied().collect();
+                .map(|&c| s.support(&chunks, c))
+                .collect::<Result<Vec<_>, _>>()?;
+            let removed: Vec<_> = s.bodies.difference(&demand.bodies).copied().collect();
             if !added.is_empty() || !removed.is_empty() {
-                physics.changes.extend(
-                    physics
-                        .sync
-                        .replace_terrain_chunks(path, &removed, added, None)
+                let sync = staged.get_or_insert_with(|| physics.sync.clone());
+                changes.extend(
+                    sync.replace_terrain_chunks(path, &removed, added, None)
                         .map_err(|e| format!("{path}: {e}"))?,
                 );
             }
-            s.chunks = chunks;
-            s.bodies = bodies;
-            self.snapshots.insert(path.clone(), s.snapshot());
-            changed = true;
+            updates.push((path, s, chunks, demand.bodies));
         }
-        if changed {
+        // A late failure on another path cannot publish an incomplete step.
+        if let Some(sync) = staged {
+            physics.sync = sync;
+            physics.changes.extend(changes);
+        }
+        if !updates.is_empty() {
+            for (path, s, chunks, bodies) in updates {
+                s.chunks = chunks;
+                s.bodies = bodies;
+                self.snapshots.insert(path.clone(), s.snapshot());
+            }
             host.set_terrains(self.snapshots.clone());
         }
         Ok(())
@@ -343,6 +469,92 @@ mod tests {
             Err(engine_script::TerrainMiss::NotLoaded)
         ));
         play.step(1. / 60.).unwrap();
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_teleport_prepares_the_offset_collider_edge_for_the_same_step() {
+        let files = Files::new(grid(9, 17));
+        let scene=files.open_as(&format!("{SCENE}[[objects]]\nid='wide'\n[objects.transform]\nposition=[0,20,12]\n[objects.collider]\nshape='box'\nhalf_extents=[96,1,2]\noffset=[40,0,0]\n[objects.rigid_body]\nkind='dynamic'\n"));
+        let mut play = session(&scene);
+        let edge = ChunkCoord::new(17, 0);
+        assert!(!play.terrain_streams.paths[PATH].bodies.contains(&edge));
+        let physics = play.physics.as_mut().unwrap();
+        let body = physics
+            .sync
+            .bindings()
+            .iter()
+            .find(|b| b.object == play.world.handle("wide").unwrap())
+            .unwrap()
+            .body;
+        // The centre is in a gap but the offset shape covers the next island.
+        physics.velocities.push(PhysicsCommand::Teleport {
+            body,
+            pose: engine_physics::ExactPose::new(
+                glam::Vec3::new(17. * 256. - 112., 20., 12.),
+                glam::Quat::IDENTITY,
+            )
+            .unwrap(),
+        });
+        play.step(1. / 60.).unwrap();
+        assert_support(&play, edge);
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_colliders_do_not_pin_a_full_script_chunk_for_every_support() {
+        let files = Files::new(grid(9, 1));
+        let scene=files.open_as(&format!("{SCENE}[[objects]]\nid='wide'\n[objects.transform]\nposition=[0,100,0]\n[objects.collider]\nshape='box'\nhalf_extents=[1152,1,1152]\n[objects.rigid_body]\nkind='dynamic'\n"));
+        let play = session(&scene);
+        let data = &play.terrain_streams.paths[PATH];
+        assert_eq!(data.bodies.len(), 81);
+        assert!(data.chunks.len() <= CACHE_PAGES);
+        assert_support(&play, ChunkCoord::new(4, -4));
+        assert!(data.chunks.contains_key(&ChunkCoord::new(0, 0)));
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_late_read_error_keeps_previous_bindings_and_snapshots_for_both_paths() {
+        let files = Files::new(grid(9, 17));
+        let root = &files.assets;
+        let remote = ChunkCoord::new(17, 0);
+        let second = "south.rveterrain";
+        std::fs::copy(root.join(PATH), root.join(second)).unwrap();
+        std::fs::create_dir(root.join("south.chunks")).unwrap();
+        for c in grid(9, 17) {
+            let f = files.chunk(c);
+            std::fs::copy(&f, root.join("south.chunks").join(f.file_name().unwrap())).unwrap();
+        }
+        let scene = files.open_as(&format!(
+            "{SCENE}[[assets]]\npath='/south.rveterrain'\n\
+            [[objects]]\nid='south'\nstatic=true\n[objects.terrain]\nterrain='/south.rveterrain'\n"
+        ));
+        let mut play = session(&scene);
+        let camera = play.world.active_camera();
+        let mut t = play.world.object(camera).unwrap().transform;
+        t.position = glam::Vec3::new(17. * 256. + 10., 10., 10.);
+        play.world.set_local_transform(camera, t).unwrap();
+        std::fs::write(
+            root.join("south.chunks")
+                .join(files.chunk(remote).file_name().unwrap()),
+            b"broken",
+        )
+        .unwrap();
+        let error = play.step(1. / 60.).unwrap_err();
+        assert!(error.contains("south.chunks"), "{error}");
+        assert_support(&play, ChunkCoord::new(0, 0));
+        for path in [PATH, second] {
+            let stream = &play.terrain_streams.paths[path];
+            assert!(!stream.bodies.contains(&remote));
+            assert!(!stream.chunks.contains_key(&remote));
+            assert!(play.terrain_streams.snapshots[path].is_loaded_exact([0.; 3], 10., 10.));
+            assert!(!play.terrain_streams.snapshots[path].is_loaded_exact(
+                [0.; 3],
+                17. * 256. + 10.,
+                10.
+            ));
+        }
         play.stop();
     }
 
