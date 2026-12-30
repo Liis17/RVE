@@ -5324,6 +5324,79 @@ mod tests {
     }
 
     #[test]
+    fn offline_play_pins_unvisited_sources_at_project_start_and_scene_load() {
+        use crate::terrain_edit::streaming_tests::{Files, SCENE, grid};
+        use engine_terrain::{ChunkCoord, TerrainChunk};
+        let files = Files::new(grid(9, 17));
+        let root = files.assets.parent().unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id='game'\nname='Game'\nversion='1'\n[[scenes]]\npath='/main.rvescene'\n[[scenes]]\npath='/next.rvescene'\n",
+        ).unwrap();
+        for scene in ["main.rvescene", "next.rvescene"] {
+            std::fs::write(files.assets.join(scene), SCENE).unwrap();
+        }
+        let project = OpenProject::open(root).unwrap();
+        let PlaySceneSource::ProjectStart(document) = select_play_scene(&project, None).unwrap()
+        else {
+            panic!("starting scene missing")
+        };
+        let doc = document.view().clone();
+        let world = World::from_document(&doc).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs
+            .prepare_terrain_physics(&world, document.terrains())
+            .unwrap();
+        prefabs.render_scene = Some(document);
+        let mut play = PlaySession::start_with_world_and_physics(
+            &doc,
+            world,
+            None,
+            &Default::default(),
+            |_| Ok(String::new()),
+            prefabs,
+            Vec::new(),
+            &Default::default(),
+            engine_audio::AudioConfig {
+                output: false,
+                mono_output: false,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let far = ChunkCoord::new(17, 0);
+        for (initial, replacement) in [(0, 32), (32, 96)] {
+            if initial != 0 {
+                let (next, _) = prepare_play_scene(&project, None, "/next.rvescene").unwrap();
+                play.replace_scene(next).unwrap();
+            }
+            let pages = play
+                .render_scene()
+                .unwrap()
+                .terrain_for_object("earth")
+                .unwrap()
+                .pages()
+                .unwrap()
+                .clone();
+            // No network digest and no full decode for an unvisited Offline chunk.
+            assert!(pages.pinned_source(far).is_none());
+            let mut changed = TerrainChunk::new(far, 0).unwrap();
+            changed.set_height_q(16, 16, replacement).unwrap();
+            files.write(&changed);
+            let world = play.world_mut();
+            let camera = world.active_camera();
+            let mut transform = world.object(camera).unwrap().transform;
+            transform.position = glam::Vec3::new(17. * 256. + 16., 4., 16.);
+            world.set_local_transform(camera, transform).unwrap();
+            play.tick().unwrap();
+            assert_eq!(pages.resident(far).unwrap().height_q(16, 16), Some(initial));
+            assert!(pages.metrics().0 < 10, "Offline must not decode the world");
+        }
+        play.stop();
+    }
+
+    #[test]
     fn play_takes_keys_and_buttons_only_over_game() {
         let scene_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
         let game_rect = scene_rect.translate(vec2(100.0, 0.0));

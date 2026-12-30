@@ -129,6 +129,10 @@ impl VersionFile {
     }
 
     fn append(self: &Arc<Self>, chunk: &TerrainChunk, bytes: &[u8]) -> Result<Arc<Record>, String> {
+        Ok(self.store(bytes)?.verified(chunk))
+    }
+
+    fn store(self: &Arc<Self>, bytes: &[u8]) -> Result<Encoded, String> {
         let offset = self.access(|file| {
             let offset = file.seek(SeekFrom::End(0))?;
             file.write_all(bytes)?;
@@ -136,17 +140,11 @@ impl VersionFile {
         })?;
         #[cfg(test)]
         VERSION_WRITES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        Ok(Arc::new(Record {
+        Ok(Encoded {
             file: self.clone(),
             offset,
             fingerprint: WriteFingerprint::new(bytes),
-            source: TerrainFarSource {
-                file_len: bytes.len() as u64,
-                content_hash: chunk.content_hash(),
-            },
-            heights: chunk.heights_hash(),
-            seams: TerrainSeams::new(chunk),
-        }))
+        })
     }
 
     fn seal(&self) -> Result<(), String> {
@@ -188,17 +186,26 @@ impl Drop for VersionFile {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct Record {
+#[derive(Clone, Debug)]
+struct Encoded {
     file: Arc<VersionFile>,
     offset: u64,
-    pub fingerprint: WriteFingerprint,
-    pub source: TerrainFarSource,
-    pub heights: [u8; 32],
-    seams: TerrainSeams,
+    fingerprint: WriteFingerprint,
 }
 
-impl Record {
+impl Encoded {
+    fn verified(self, chunk: &TerrainChunk) -> Arc<Record> {
+        Arc::new(Record {
+            source: TerrainFarSource {
+                file_len: self.fingerprint.len as u64,
+                content_hash: chunk.content_hash(),
+            },
+            heights: chunk.heights_hash(),
+            seams: TerrainSeams::new(chunk),
+            encoded: self,
+        })
+    }
+
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
         let mut bytes = vec![0; self.fingerprint.len];
         self.file.access(|f| {
@@ -218,10 +225,33 @@ impl Record {
 }
 
 #[derive(Debug)]
+pub(super) struct Record {
+    encoded: Encoded,
+    pub source: TerrainFarSource,
+    pub heights: [u8; 32],
+    seams: TerrainSeams,
+}
+impl Record {
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        self.encoded.bytes()
+    }
+    pub fn fingerprint(&self) -> &WriteFingerprint {
+        &self.encoded.fingerprint
+    }
+}
+
+#[derive(Default, Debug)]
+struct SourceIndex {
+    records: Records,
+    // Raw immutable versions for unvisited Offline Play chunks. They become
+    // records only after decoding, manifest checks and neighbour validation.
+    frozen: BTreeMap<ChunkCoord, Encoded>,
+}
+
+#[derive(Debug)]
 struct Sources {
     manifest: std::sync::RwLock<VirtualPath>,
-    /// Includes only verified records. An RVTF length or timestamp is never a hit.
-    records: Mutex<Records>,
+    index: Mutex<SourceIndex>,
     file: OnceLock<Arc<VersionFile>>,
 }
 
@@ -295,7 +325,7 @@ impl Pages {
             assets: Arc::new(assets.to_owned()),
             sources: Arc::new(Sources {
                 manifest: std::sync::RwLock::new(manifest),
-                records: Mutex::default(),
+                index: Mutex::default(),
                 file: OnceLock::new(),
             }),
             edits: Default::default(),
@@ -363,7 +393,7 @@ impl Pages {
         self.edits
             .get(&c)
             .cloned()
-            .unwrap_or_else(|| self.sources.records.lock().ok()?.get(&c).cloned())
+            .unwrap_or_else(|| self.sources.index.lock().ok()?.records.get(&c).cloned())
     }
     pub fn relocated(&self, manifest: &VirtualPath) {
         // Only unresolved entries follow an acknowledged internal move. The
@@ -381,7 +411,18 @@ impl Pages {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let bytes = read_source(&self.assets, &manifest, c)?;
+        let frozen = self
+            .sources
+            .index
+            .lock()
+            .map_err(|_| "terrain source lock failed")?
+            .frozen
+            .get(&c)
+            .cloned();
+        let bytes = match &frozen {
+            Some(raw) => raw.bytes()?,
+            None => read_source(&self.assets, &manifest, c)?,
+        };
         self.cache.reads.fetch_add(1, Ordering::Relaxed);
         self.cache
             .bytes
@@ -393,17 +434,22 @@ impl Pages {
                 Ok(Arc::new(chunk))
             })
             .map_err(|e| format!("{}: {e}", path.as_str()))?;
-        if self.sources.file.get().is_none() {
-            let _ = self.sources.file.set(VersionFile::create(&self.assets)?);
-        }
-        let record = self.sources.file.get().unwrap().append(&chunk, &bytes)?;
-        let mut records = self
+        let record = match frozen {
+            Some(raw) => raw.verified(&chunk),
+            None => {
+                if self.sources.file.get().is_none() {
+                    let _ = self.sources.file.set(VersionFile::create(&self.assets)?);
+                }
+                self.sources.file.get().unwrap().append(&chunk, &bytes)?
+            }
+        };
+        let mut index = self
             .sources
-            .records
+            .index
             .lock()
             .map_err(|_| "terrain source lock failed")?;
-        if let Some(current) = records.get(&c) {
-            if current.fingerprint != record.fingerprint {
+        if let Some(current) = index.records.get(&c) {
+            if current.fingerprint() != record.fingerprint() {
                 return Err(format!(
                     "{}: terrain source changed during read",
                     path.as_str()
@@ -411,11 +457,22 @@ impl Pages {
             }
             return Ok(current.clone());
         }
+        // A Play snapshot could have completed while this read was in flight.
+        if index
+            .frozen
+            .get(&c)
+            .is_some_and(|raw| &raw.fingerprint != record.fingerprint())
+        {
+            return Err(format!(
+                "{}: terrain source changed during read",
+                path.as_str()
+            ));
+        }
         for n in self.area.neighbors(c) {
             if let Some(other) = self
                 .edits
                 .get(&n)
-                .map_or_else(|| records.get(&n), Option::as_ref)
+                .map_or_else(|| index.records.get(&n), Option::as_ref)
             {
                 record
                     .seams
@@ -423,8 +480,9 @@ impl Pages {
                     .map_err(|e| format!("{}: {e}", path.as_str()))?;
             }
         }
-        records.insert(c, record.clone());
-        drop(records);
+        index.frozen.remove(&c);
+        index.records.insert(c, record.clone());
+        drop(index);
         self.cache.put(record.clone(), chunk);
         Ok(record)
     }
@@ -466,6 +524,67 @@ impl Pages {
         self.contains(c)
             .then(|| self.known(c).and_then(|r| self.cache.get(&r)))?
     }
+    /// Capture the encoded inputs before committing a Play scene. Already
+    /// verified editor, navigation and network snapshots need no copying.
+    /// A failed copy must never expose a partially frozen source index.
+    pub(crate) fn freeze_for_play(&self) -> Result<(), String> {
+        let bytes = self.storage_to_pin(&|| false)?;
+        let manifest = self
+            .sources
+            .manifest
+            .read()
+            .map_err(|_| "terrain manifest lock failed")?
+            .clone();
+        let mut file = None;
+        let mut staged = BTreeMap::new();
+        for &coord in &self.desc().chunks {
+            if self.already_pinned(coord)? {
+                continue;
+            }
+            if file.is_none() {
+                ensure_space(&self.assets, bytes)?;
+                file = Some(VersionFile::create(&self.assets)?);
+            }
+            let bytes = read_source(&self.assets, &manifest, coord)?;
+            staged.insert(coord, file.as_ref().unwrap().store(&bytes)?);
+        }
+        let Some(file) = file else { return Ok(()) };
+        file.seal()?;
+        let mut index = self
+            .sources
+            .index
+            .lock()
+            .map_err(|_| "terrain source lock failed")?;
+        for (&coord, raw) in &staged {
+            let current = index
+                .records
+                .get(&coord)
+                .map(|r| r.fingerprint())
+                .or_else(|| index.frozen.get(&coord).map(|r| &r.fingerprint));
+            if current.is_some_and(|f| f != &raw.fingerprint) {
+                return Err(format!(
+                    "{}: terrain chunk {coord} changed during Play preparation",
+                    manifest.as_str()
+                ));
+            }
+        }
+        staged.retain(|c, _| !index.records.contains_key(c));
+        index.frozen.append(&mut staged);
+        Ok(())
+    }
+
+    fn already_pinned(&self, c: ChunkCoord) -> Result<bool, String> {
+        if let Some(edit) = self.edits.get(&c) {
+            return Ok(edit.is_some());
+        }
+        let index = self
+            .sources
+            .index
+            .lock()
+            .map_err(|_| "terrain source lock failed")?;
+        Ok(index.records.contains_key(&c) || index.frozen.contains_key(&c))
+    }
+
     /// Size hints only. Source identity still comes from decoding and hashing.
     pub(crate) fn storage_to_pin(&self, cancelled: &dyn Fn() -> bool) -> Result<u64, String> {
         let manifest = self
@@ -479,7 +598,7 @@ impl Pages {
             if cancelled() {
                 return Err("terrain generation cancelled".into());
             }
-            if self.known(c).is_some() {
+            if self.already_pinned(c)? {
                 continue;
             }
             let path = TerrainDesc::chunk_path(&manifest, c).map_err(|e| e.to_string())?;
@@ -506,7 +625,7 @@ impl Pages {
                 return Err("terrain snapshot cancelled".into());
             }
             total = total
-                .checked_add(self.record(c)?.fingerprint.len)
+                .checked_add(self.record(c)?.fingerprint().len)
                 .ok_or("terrain version too large")?;
         }
         Ok(total)
@@ -662,12 +781,12 @@ impl VersionWriter {
             return Err("incomplete terrain version".into());
         }
         self.file.seal()?;
-        *self
-            .pages
+        self.pages
             .sources
-            .records
+            .index
             .lock()
-            .map_err(|_| "terrain version lock failed")? = self.records;
+            .map_err(|_| "terrain version lock failed")?
+            .records = self.records;
         Ok(self.pages)
     }
 }
@@ -844,9 +963,10 @@ impl Pages {
         pages.queries = Arc::default();
         let mut records = pages
             .sources
-            .records
+            .index
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .records
             .clone();
         for (coord, record) in std::mem::take(&mut pages.edits) {
             if let Some(record) = record {
@@ -863,13 +983,16 @@ impl Pages {
             .clone();
         pages.sources = Arc::new(Sources {
             manifest: std::sync::RwLock::new(manifest),
-            records: Mutex::new(records),
+            index: Mutex::new(SourceIndex {
+                records,
+                ..Default::default()
+            }),
             file: OnceLock::new(),
         });
     }
 
     pub(super) fn saved_fingerprint(&self, c: ChunkCoord) -> Option<WriteFingerprint> {
-        self.known(c).map(|r| r.fingerprint.clone())
+        self.known(c).map(|r| r.fingerprint().clone())
     }
     pub fn rewrite(
         &self,

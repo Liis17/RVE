@@ -12,6 +12,13 @@ use std::collections::HashMap;
 pub(super) type Snapshots = HashMap<String, engine_script::TerrainSnapshot>;
 type Moving = (WorldBounds, glam::Vec3);
 type Full = BTreeMap<ChunkCoord, Arc<TerrainChunk>>;
+
+#[derive(Clone, Default)]
+struct RecentLeaves {
+    pages: Arc<BTreeMap<ChunkCoord, Arc<engine_terrain::TerrainFarChunk>>>,
+    order: std::collections::VecDeque<ChunkCoord>,
+}
+
 #[derive(Default)]
 pub(super) struct Streams {
     paths: BTreeMap<String, Stream>,
@@ -26,6 +33,7 @@ struct Demand {
 struct Stream {
     data: Arc<Pages>,
     chunks: Arc<Full>,
+    leaves: RecentLeaves,
     bodies: BTreeSet<ChunkCoord>,
     near_bodies: Vec<ChunkCoord>,
     collides: bool,
@@ -36,9 +44,55 @@ impl Stream {
             coverage: self.data.coverage.clone(),
             chunks: self.chunks.clone(),
             stale: Arc::default(),
-            leaves: Arc::default(),
+            leaves: self.leaves.pages.clone(),
         }
     }
+
+    /// Script sampling interpolates the decimated heights and weights of one
+    /// chunk. It never reads the renderer's normal map. Downsample only the
+    /// verified full pages leaving this CPU window, with no extra source I/O.
+    fn evict(&self, next: &Full, capacity: usize) -> Result<RecentLeaves, String> {
+        let mut recent = self.leaves.clone();
+        let mut desc = crate::terrain_edit::pages::header(self.data.desc());
+        desc.chunks.extend(
+            self.chunks
+                .keys()
+                .filter(|c| !next.contains_key(c))
+                .copied(),
+        );
+        if desc.chunks.is_empty() {
+            return Ok(recent);
+        }
+        let sources = desc
+            .chunks
+            .iter()
+            .map(|&coord| {
+                self.data
+                    .pinned_source(coord)
+                    .map(|s| (coord, s))
+                    .ok_or_else(|| format!("missing pinned Play chunk {coord}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let far = engine_terrain::TerrainFar::from_sources(&desc, None, &sources, |c| {
+            Ok(self.chunks[&c].as_ref())
+        })
+        .map_err(|e| e.to_string())?;
+        let leaves = Arc::make_mut(&mut recent.pages);
+        for page in far.chunks() {
+            let c = page.coord();
+            if leaves.insert(c, Arc::new(page.clone())).is_some() {
+                recent.order.retain(|&old| old != c);
+            }
+            recent.order.push_back(c);
+            if recent.order.len() > capacity
+                && let Some(old) = recent.order.pop_front()
+            {
+                leaves.remove(&old);
+            }
+        }
+        Ok(recent)
+    }
+
     fn demand(
         &self,
         path: &str,
@@ -144,6 +198,7 @@ impl Streams {
         let stream = self.paths.entry(path.to_owned()).or_insert_with(|| Stream {
             data: pages.clone(),
             chunks: Arc::default(),
+            leaves: RecentLeaves::default(),
             bodies: BTreeSet::new(),
             near_bodies: Vec::new(),
             collides: false,
@@ -185,6 +240,7 @@ impl Streams {
         let capacity = self.capacity();
         for (path, s) in &mut self.paths {
             let demand = s.demand(path, world, &moving, capacity)?;
+            s.data.freeze_for_play()?;
             s.chunks = s.load(&demand.full)?;
             let shapes = demand
                 .bodies
@@ -333,7 +389,8 @@ impl Streams {
                         .map_err(|e| format!("{path}: {e}"))?,
                 );
             }
-            updates.push((path, s, chunks, demand.bodies));
+            let leaves = s.evict(&chunks, capacity)?;
+            updates.push((path, s, chunks, leaves, demand.bodies));
         }
         // A late failure on another path cannot publish an incomplete step.
         if let Some(sync) = staged {
@@ -341,8 +398,9 @@ impl Streams {
             physics.changes.extend(changes);
         }
         if !updates.is_empty() {
-            for (path, s, chunks, bodies) in updates {
+            for (path, s, chunks, leaves, bodies) in updates {
                 s.chunks = chunks;
+                s.leaves = leaves;
                 s.bodies = bodies;
                 self.snapshots.insert(path.clone(), s.snapshot());
             }
@@ -409,6 +467,105 @@ mod tests {
             navigation: None,
         }
     }
+
+    #[test]
+    fn terrain_script_snapshot_keeps_recent_evictions_until_scene_load() {
+        use engine_script::TerrainMiss;
+        let files = Files::new(grid(9, 17));
+        let scene = files.open();
+        let mut play = session(&scene);
+        let sample = |p: &PlaySession, x, allow| {
+            p.terrain_streams.snapshots[PATH].sample_exact([0.; 3], x, 16., allow)
+        };
+        let away = 17. * 256. + 16.;
+        assert!(!sample(&play, 16., true).unwrap().approximate);
+        assert!(matches!(
+            sample(&play, away, true),
+            Err(TerrainMiss::NotLoaded)
+        ));
+        let camera = play.world.active_camera();
+        let mut t = play.world.object(camera).unwrap().transform;
+        t.position = glam::Vec3::new(away as f32, 4., 16.);
+        play.world.set_local_transform(camera, t).unwrap();
+        play.step(1. / 60.).unwrap();
+        let pages = &play.terrain_streams.paths[PATH].data;
+        let before = pages.lookups();
+        assert!(!sample(&play, away, true).unwrap().approximate);
+        assert!(matches!(
+            sample(&play, 16., false),
+            Err(TerrainMiss::NotLoaded)
+        ));
+        let far = sample(&play, 16., true).unwrap();
+        assert!(far.approximate && far.height == 0.);
+        assert!(matches!(
+            sample(&play, 512., true),
+            Err(TerrainMiss::Outside)
+        ));
+        assert!(matches!(
+            sample(&play, -away + 32., true),
+            Err(TerrainMiss::NotLoaded)
+        ));
+        assert_eq!(pages.lookups(), before, "sampling must not read");
+        t.position.x = 16.;
+        play.world.set_local_transform(camera, t).unwrap();
+        play.step(1. / 60.).unwrap();
+        assert!(!sample(&play, 16., true).unwrap().approximate);
+        assert!(sample(&play, away, true).unwrap().approximate);
+        play.replace_scene(candidate(&scene)).unwrap();
+        assert!(matches!(
+            sample(&play, away, true),
+            Err(TerrainMiss::NotLoaded)
+        ));
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_recent_script_pages_are_bounded_and_track_the_pinned_samples() {
+        let files = Files::new(grid(9, 17));
+        let origin = ChunkCoord::new(0, 0);
+        let mut hill = TerrainChunk::new(origin, 0).unwrap();
+        hill.set_height_q(16, 16, 104).unwrap();
+        hill.set_height_q(17, 16, 201).unwrap();
+        files.write(&hill);
+        let scene = files.open();
+        let step = scene
+            .terrain_for_object("earth")
+            .unwrap()
+            .desc()
+            .height_step;
+        let mut play = session(&scene);
+        let camera = play.world.active_camera();
+        let mut t = play.world.object(camera).unwrap().transform;
+        for (i, coord) in grid(9, 17)
+            .into_iter()
+            .filter(|&c| c != origin)
+            .take(CACHE_PAGES + 1)
+            .enumerate()
+        {
+            t.position = glam::Vec3::new(
+                coord.x as f32 * 256. + 16.,
+                10.,
+                coord.z as f32 * 256. + 16.,
+            );
+            play.world.set_local_transform(camera, t).unwrap();
+            play.step(1. / 60.).unwrap();
+            let stream = &play.terrain_streams.paths[PATH];
+            assert!(stream.leaves.pages.len() <= CACHE_PAGES);
+            if i == 0 {
+                let hit = stream
+                    .snapshot()
+                    .sample_exact([0.; 3], 17., 16., true)
+                    .unwrap();
+                assert!(hit.approximate);
+                assert!((hit.height - 78. * step).abs() < 1e-9);
+            }
+        }
+        let stream = &play.terrain_streams.paths[PATH];
+        assert_eq!(stream.leaves.pages.len(), CACHE_PAGES);
+        assert!(!stream.leaves.pages.contains_key(&origin));
+        play.stop();
+    }
+
     #[test]
     fn terrain_offline_streaming_follows_the_camera_bodies_and_atomic_scene_changes() {
         let files = Files::new(grid(9, 17));
@@ -458,8 +615,11 @@ mod tests {
         );
 
         let broken = Files::new(grid(9, 17));
-        std::fs::remove_file(broken.chunk(origin)).unwrap();
-        assert!(play.replace_scene(candidate(&broken.open())).is_err());
+        // Even a missing unvisited source must abort replacement before
+        // changing the current world or its physics bindings.
+        std::fs::remove_file(broken.chunk(ChunkCoord::new(68, 68))).unwrap();
+        let error = play.replace_scene(candidate(&broken.open())).unwrap_err();
+        assert!(error.contains("land.chunks"), "{error}");
         assert_support(&play, far);
         assert_eq!(surface(&play, false).unwrap().height, hit.height);
         play.replace_scene(candidate(&scene)).unwrap();
@@ -526,6 +686,15 @@ mod tests {
             let f = files.chunk(c);
             std::fs::copy(&f, root.join("south.chunks").join(f.file_name().unwrap())).unwrap();
         }
+        // Freeze this damaged remote chunk as part of the incoming version.
+        // It is validated only on demand. Later writes to Assets cannot fix or
+        // corrupt the scene in progress.
+        std::fs::write(
+            root.join("south.chunks")
+                .join(files.chunk(remote).file_name().unwrap()),
+            b"broken",
+        )
+        .unwrap();
         let scene = files.open_as(&format!(
             "{SCENE}[[assets]]\npath='/south.rveterrain'\n\
             [[objects]]\nid='south'\nstatic=true\n[objects.terrain]\nterrain='/south.rveterrain'\n"
@@ -535,12 +704,6 @@ mod tests {
         let mut t = play.world.object(camera).unwrap().transform;
         t.position = glam::Vec3::new(17. * 256. + 10., 10., 10.);
         play.world.set_local_transform(camera, t).unwrap();
-        std::fs::write(
-            root.join("south.chunks")
-                .join(files.chunk(remote).file_name().unwrap()),
-            b"broken",
-        )
-        .unwrap();
         let error = play.step(1. / 60.).unwrap_err();
         assert!(error.contains("south.chunks"), "{error}");
         assert_support(&play, ChunkCoord::new(0, 0));

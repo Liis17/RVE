@@ -304,7 +304,7 @@ fn prepare(
                 entry.dirty && (entry.disk.requested(c) || !entry.disk_chunks.contains(&c));
             let source = if let Some(p) = entry.pages() {
                 let record = p.record(c)?;
-                if requested && entry.disk.fingerprint(c).as_ref() != Some(&record.fingerprint) {
+                if requested && entry.disk.fingerprint(c).as_ref() != Some(record.fingerprint()) {
                     changed.insert(c);
                 }
                 record.source
