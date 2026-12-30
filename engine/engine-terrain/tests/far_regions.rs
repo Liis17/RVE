@@ -850,3 +850,92 @@ fn source_hierarchy_checks_the_complete_halo_without_loading_neighbor_regions() 
     .unwrap();
     assert_eq!(reads, 1);
 }
+
+#[test]
+fn source_parent_reuse_checks_revision_coverage_materials_and_diagonal_halo() {
+    use engine_terrain::{FarHierarchy, FarTileKey, TerrainFarSource};
+    use std::sync::Arc;
+
+    let leaf = c(-1, -1);
+    let diagonal = c(0, 0);
+    let remote = c(10, 10);
+    let sources = |n| {
+        assert_ne!(n, remote);
+        let (chunk, file_len) = flat(n).unwrap();
+        TerrainFarSource {
+            file_len,
+            content_hash: chunk.content_hash(),
+        }
+    };
+    let d = desc(&[leaf, diagonal, remote]);
+    let coverage = TerrainCoverage::new(&d).unwrap();
+    let begin = || FarHierarchy::begin_snapshot(&coverage, &[[0.; 3]; 2]).unwrap();
+    let mut original = begin();
+    let mut page = original
+        .source_leaf(leaf, None, |n| Ok(sources(n)), |n| Ok(Arc::new(flat(n)?.0)))
+        .unwrap();
+    for level in 1..=4 {
+        page = original
+            .parent(
+                FarTileKey::of(leaf, level).unwrap(),
+                [None, None, None, Some(&page)],
+            )
+            .unwrap();
+    }
+    let mut next = begin();
+    assert!(
+        next.try_reuse_parent(&original, &page, |_| None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        next.try_reuse_parent(&original, &page, |n| {
+            let mut s = sources(n);
+            if n == diagonal {
+                s.content_hash[31] ^= 1;
+            }
+            Some(s)
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(next.validate_source(&flat(leaf).unwrap().0).is_err());
+    let carried = next
+        .try_reuse_parent(&original, &page, |n| Some(sources(n)))
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(carried.revision(), page.revision()));
+    assert!(Arc::ptr_eq(carried.revision(), next.revision()));
+    assert_eq!(carried.rows(), page.rows());
+    assert_eq!(carried.normals(), page.normals());
+    assert_eq!(carried.heights(), page.heights());
+    assert_eq!(carried.rgba(), page.rgba());
+    next.validate_source(&flat(diagonal).unwrap().0).unwrap();
+    let mut foreign = begin();
+    assert!(
+        foreign
+            .try_reuse_parent(&next, &page, |n| Some(sources(n)))
+            .is_err()
+    );
+    let mut tinted = FarHierarchy::begin_snapshot(&coverage, &[[1.; 3]; 2]).unwrap();
+    assert!(
+        tinted
+            .try_reuse_parent(&original, &page, |n| Some(sources(n)))
+            .unwrap()
+            .is_none()
+    );
+    for coords in [
+        vec![leaf],
+        vec![leaf, diagonal, c(-16, -16)],
+        vec![leaf, diagonal, c(-2, 0)],
+    ] {
+        let changed = TerrainCoverage::owned(desc(&coords)).unwrap();
+        let mut other = FarHierarchy::begin_snapshot(&changed, &[[0.; 3]; 2]).unwrap();
+        assert!(
+            other
+                .try_reuse_parent(&original, &page, |n| Some(sources(n)))
+                .unwrap()
+                .is_none()
+        );
+    }
+}

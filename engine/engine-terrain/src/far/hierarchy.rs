@@ -348,6 +348,109 @@ impl<'a> FarHierarchy<'a> {
         Ok(tile)
     }
 
+    /// Copy a source-derived parent into this snapshot without loading full
+    /// descendants. The caller can supply only already verified identities.
+    /// An unknown identity or a changed input is a cache miss, never a pin.
+    pub fn try_reuse_parent(
+        &mut self,
+        previous: &FarHierarchy<'_>,
+        page: &FarTile,
+        mut known: impl FnMut(ChunkCoord) -> Option<TerrainFarSource>,
+    ) -> Result<Option<FarTile>, TerrainError> {
+        if page.key.level == 0
+            || !Arc::ptr_eq(page.revision(), previous.revision())
+            || !self.regions.is_empty()
+            || !previous.regions.is_empty()
+        {
+            return Err(invalid(
+                "expected a parent of the previous source hierarchy",
+            ));
+        }
+        let current = self.description();
+        let old = previous.description();
+        let same = std::ptr::eq(current, old);
+        if self.materials != previous.materials
+            || (!same
+                && (current.cell_size != old.cell_size
+                    || current.height_step != old.height_step
+                    || current.layers != old.layers
+                    || current.foliage_types != old.foliage_types))
+        {
+            return Ok(None);
+        }
+        let side = 1_i32 << page.key.level;
+        let x = page.key.x * side;
+        let z = page.key.z * side;
+        // Expand the exact row masks by one chunk in both axes. The largest
+        // footprint is 18×18. A hole outside this footprint cannot contribute
+        // to any border normal, but a new island *inside* the page matters.
+        let mut halo = [0u32; 18];
+        for (i, &row) in page.rows[..side as usize].iter().enumerate() {
+            let bits = u32::from(row);
+            for mask in &mut halo[i..i + 3] {
+                *mask |= bits | (bits << 1) | (bits << 2);
+            }
+        }
+        if !same {
+            for &c in self
+                .coverage
+                .region_chunks(FarRegionCoord::of(ChunkCoord::new(x, z)))
+            {
+                let (dx, dz) = (c.x - x, c.z - z);
+                if (0..side).contains(&dx)
+                    && (0..side).contains(&dz)
+                    && page.rows[dz as usize] & (1 << dx) == 0
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut pins = Vec::new();
+        for (i, mut mask) in halo.into_iter().enumerate() {
+            while mask != 0 {
+                let c = ChunkCoord::new(x + mask.trailing_zeros() as i32 - 1, z + i as i32 - 1);
+                mask &= mask - 1;
+                let covered = previous.contains(c);
+                if !same && covered != self.contains(c) {
+                    return Ok(None);
+                }
+                if !covered {
+                    continue;
+                }
+                let Some(pin) = previous.sources.get(&c) else {
+                    return Ok(None);
+                };
+                let Some(identity) = known(c) else {
+                    return Ok(None);
+                };
+                if self.sources.get(&c).is_some_and(|s| s.identity != identity) {
+                    return Err(invalid("stale hierarchy source"));
+                }
+                if identity != pin.identity {
+                    return Ok(None);
+                }
+                pins.push((c, pin));
+            }
+        }
+        for (c, pin) in pins {
+            self.sources.entry(c).or_insert_with(|| PinnedSource {
+                identity: pin.identity,
+                validated: pin.validated.clone(),
+            });
+        }
+        Ok(Some(FarTile {
+            sources: None,
+            revision: self.revision.clone(),
+            key: page.key,
+            rows: page.rows,
+            range: page.range,
+            heights: page.heights.clone(),
+            normals: page.normals.clone(),
+            rgba: page.rgba.clone(),
+            leaf: None,
+        }))
+    }
+
     /// Accept a full upload only against the same snapshot as its complete L0 halo.
     pub fn validate_source(&self, chunk: &TerrainChunk) -> Result<(), TerrainError> {
         if self

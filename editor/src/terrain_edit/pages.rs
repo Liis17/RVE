@@ -382,6 +382,10 @@ impl Pages {
         }
         self.known(c).map_or_else(|| self.load_source(c), Ok)
     }
+    pub(crate) fn pinned_source(&self, c: ChunkCoord) -> Option<TerrainFarSource> {
+        self.known(c).map(|record| record.source)
+    }
+
     pub fn source(&self, c: ChunkCoord) -> Result<TerrainFarSource, String> {
         Ok(self.record(c)?.source)
     }

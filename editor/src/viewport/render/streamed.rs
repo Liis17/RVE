@@ -259,13 +259,15 @@ impl Builder {
             .tree
             .as_ref()
             .is_none_or(|t| t.revision != input.request.revision);
-        if new_revision {
-            self.tree = Some(Tree {
+        let previous = if new_revision {
+            self.tree.replace(Tree {
                 revision: input.request.revision,
                 hierarchy: FarHierarchy::begin_snapshot(&input.data.coverage, &input.means)
                     .map_err(|e| e.to_string())?,
-            });
-        }
+            })
+        } else {
+            None
+        };
         let version = self.tree.as_ref().unwrap().hierarchy.revision().clone();
         let loaded = self
             .last
@@ -297,6 +299,21 @@ impl Builder {
             .iter()
             .filter_map(|&(k, f)| f.then_some(key(base(k), 4)))
             .collect();
+        // Replacing a snapshot must not briefly drop visible distant roots.
+        // Preserve the intersection even for affected roots. Their complete
+        // recomputation joins the same atomic packet as the near pages.
+        if previous.is_some() {
+            let shown: BTreeSet<_> = self
+                .last
+                .iter()
+                .filter_map(|&(k, _)| (k.level == 4).then_some(k))
+                .collect();
+            roots.extend(
+                desired
+                    .iter()
+                    .filter_map(|&(k, _)| shown.contains(&k).then_some(k)),
+            );
+        }
         let mut extra = if roots.is_empty() { 2 } else { 0 };
         for &(k, _) in &desired {
             if k.level != 4 || roots.contains(&k) {
@@ -326,6 +343,21 @@ impl Builder {
         let more = desired.len() != all;
         let wanted: BTreeSet<_> = desired.iter().map(|&(k, _)| k).collect();
         self.tiles.retain(|k, _| wanted.contains(k) || k.level == 0);
+        if let Some(old) = previous {
+            let next = &mut self.tree.as_mut().unwrap().hierarchy;
+            for (k, page) in &mut self.tiles {
+                if k.level == 0 || !Arc::ptr_eq(old.hierarchy.revision(), page.revision()) {
+                    continue;
+                }
+                input.check()?;
+                if let Some(reused) = next
+                    .try_reuse_parent(&old.hierarchy, page, |c| input.data.pinned_source(c))
+                    .map_err(|e| e.to_string())?
+                {
+                    *page = Arc::new(reused);
+                }
+            }
+        }
         self.recent.retain(|k| !wanted.contains(k));
         for k in self.tiles.keys().copied() {
             if k.level == 0 && !wanted.contains(&k) && !self.recent.contains(&k) {
@@ -960,6 +992,59 @@ mod tests {
             .unwrap();
         i = input(&mut scene, &[[24., 24.]]);
         assert!(!builder.build(&i).unwrap().unchanged);
+    }
+
+    #[test]
+    fn terrain_view_local_edit_preserves_visible_distant_roots_after_leaf_eviction() {
+        let files = Files::new(grid(9, 17));
+        let mut scene = files.open();
+        let mut i = input(&mut scene, &[[8., 8.]]);
+        i.request.far = 80. * 256. * i.data.desc().cell_size;
+        let mut builder = Builder::default();
+        // Include an already visible second batch, beyond the near chain.
+        let first = builder.build(&i).unwrap();
+        assert!(first.more);
+        builder.installed = true;
+        let shown = builder.build(&i).unwrap();
+        builder.installed = true;
+        let distant = shown
+            .desired
+            .iter()
+            .filter_map(|&(k, _)| {
+                (k.level == 4
+                    && !shown
+                        .desired
+                        .iter()
+                        .any(|&(child, _)| child.level == 0 && key(base(child), 4) == k))
+                .then_some(k)
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(!distant.is_empty());
+        builder
+            .tiles
+            .retain(|k, _| k.level != 0 || !distant.contains(&key(base(*k), 4)));
+        builder.recent.clear();
+        scene
+            .apply_terrain_brush_path(0, brush(Tool::Raise), [[8., 8.]])
+            .unwrap();
+        let mut next = input(&mut scene, &[[8., 8.]]);
+        next.request.far = i.request.far;
+        let updated = builder.build(&next).unwrap();
+        assert!(!Arc::ptr_eq(&updated.version, &shown.version));
+        for k in distant {
+            assert!(
+                updated.desired.contains(&(k, false)),
+                "lost {k:?} on a local edit"
+            );
+            assert!(Arc::ptr_eq(builder.tiles[&k].revision(), &updated.version));
+            assert!(
+                !builder
+                    .tiles
+                    .keys()
+                    .any(|leaf| leaf.level == 0 && key(base(*leaf), 4) == k),
+                "unchanged distant parent should not require decoding evicted leaves"
+            );
+        }
     }
 
     #[test]

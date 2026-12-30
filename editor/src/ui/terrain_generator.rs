@@ -259,12 +259,23 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
             grid.size[0] as f64 * 256.0 * desc.cell_size,
             grid.size[1] as f64 * 256.0 * desc.cell_size
         ));
-        let mut resolved=settings.draft.clone();
-        resolved.grid=Some(grid);
-        if let Ok(cost)=resolved.estimate(std::thread::available_parallelism().map_or(1,usize::from)){
-            ui.label(format!("Working memory ≈ {} MiB · version up to {} MiB",cost.working_bytes.div_ceil(1<<20),cost.version_bytes.div_ceil(1<<20)));
-            if settings.draft.grid.is_none() && cost.chunks>occupied{
-                ui.colored_label(ui.visuals().warn_fg_color,format!("Generate All fills {} gaps and removes 0 chunks. Preview requires an explicit click.",cost.chunks-occupied));
+        let mut resolved = settings.draft.clone();
+        resolved.grid = Some(grid);
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        if let Ok(cost) = resolved.estimate(threads) {
+            ui.label(format!(
+                "Working memory ≈ {} MiB · version up to {} MiB",
+                cost.working_bytes.div_ceil(1 << 20),
+                cost.version_bytes.div_ceil(1 << 20),
+            ));
+            if settings.draft.grid.is_none() && cost.chunks > occupied {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "Generate All fills {} gaps and removes 0 chunks. Click Preview to start.",
+                        cost.chunks - occupied,
+                    ),
+                );
             }
         }
         if let Err(e) = grid.validate() {
@@ -684,8 +695,24 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
         let valid = !matches!(published, GeneratorState::Invalid(_))
             && settings.draft.validate().is_ok() && settings.draft.validate_rules(&desc).is_ok();
         ui.horizontal(|ui| {
-            for (kind, label, useful) in [(Kind::Generate, "Generate All", true), (Kind::Layers, "Apply Layers", occupied>0 && !settings.draft.layers.is_empty()), (Kind::Foliage, "Apply Foliage", occupied>0 && !settings.draft.foliage.is_empty())] {
-                if ui.add_enabled(valid && useful && !importing, egui::Button::new(label)).on_disabled_hover_text(if importing { "Wait for the real-world import to finish." } else { "Valid settings and at least one rule are required for partial application." }).clicked() { apply = Some(kind); }
+            let can_apply_layers = occupied > 0 && !settings.draft.layers.is_empty();
+            let can_apply_foliage = occupied > 0 && !settings.draft.foliage.is_empty();
+            for (kind, label, useful) in [
+                (Kind::Generate, "Generate All", true),
+                (Kind::Layers, "Apply Layers", can_apply_layers),
+                (Kind::Foliage, "Apply Foliage", can_apply_foliage),
+            ] {
+                let reason = if importing {
+                    "Wait for the real-world import to finish."
+                } else {
+                    "Valid settings and at least one rule are required for partial application."
+                };
+                if ui.add_enabled(valid && useful && !importing, egui::Button::new(label))
+                    .on_disabled_hover_text(reason)
+                    .clicked()
+                {
+                    apply = Some(kind);
+                }
             }
         });
         if let Some(entry) = state.scene.as_mut().and_then(|s| s.terrains_mut().iter_mut().find(|e| e.slot() == slot))
@@ -977,9 +1004,15 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                             summary.overwritten
                         ));
                     }
-                    match input.requirements(kind){
-                        Ok((working,staging))=>{ui.label(format!("Estimated working memory {} MiB. Allow up to {} MiB of free space for snapshots and Save.",working.div_ceil(1<<20),staging.div_ceil(1<<20)));},
-                        Err(message)=>error(ui,message),
+                    match input.requirements(kind) {
+                        Ok((working, staging)) => {
+                            ui.label(format!(
+                                "Estimated working memory {} MiB. Allow up to {} MiB of free space for snapshots and Save.",
+                                working.div_ceil(1 << 20),
+                                staging.div_ceil(1 << 20),
+                            ));
+                        }
+                        Err(message) => error(ui, message),
                     }
                     ui.label(
                         "Brush edits in the replaced data will be overwritten. Undo restores them.",
@@ -992,7 +1025,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                     Kind::Generate => "Generate",
                     Kind::Layers => "Apply Layers",
                     Kind::Foliage => "Apply Foliage",
-                    Kind::RemoveLayer(_) | Kind::RemoveFoliage(_) =>"Remove",
+                    Kind::RemoveLayer(_) | Kind::RemoveFoliage(_) => "Remove",
                 };
                 confirm = ui
                     .add_enabled(input.is_ok(), egui::Button::new(label))

@@ -1601,8 +1601,23 @@ fn far_relative_path(manifest_path: &VirtualPath) -> Result<String, String> {
 
 /// Reads the derived far data file; a missing or damaged file is rebuilt by the next Save.
 fn read_far(assets_root: &Path, manifest_path: &VirtualPath) -> Option<TerrainFar> {
+    use std::io::Read;
+    // Canonical v1 stores fewer than 51 KiB per chunk before compression.
+    // Ignore an oversized or linked derivative and rebuild from checked sources.
+    const MAX_BYTES: u64 = engine_terrain::MAX_FAR_CHUNKS as u64 * (64 << 10);
     let path = far_relative_path(manifest_path).ok()?;
-    TerrainFar::decode(&fs::read(assets_root.join(path)).ok()?).ok()
+    let target = checked_target(assets_root, &path).ok()?;
+    let file = fs::File::open(target).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    TerrainFar::decode(&bytes).ok()
 }
 
 fn expected_write_matches(expected: &Option<WriteFingerprint>, path: &Path) -> bool {
@@ -2335,6 +2350,23 @@ id = "camera"
         assert!(entries.apply_edit(&edit, true).is_err());
         assert_eq!(entries.by_slot(slot).unwrap().terrain(), &terrain);
         assert_eq!(entries.by_slot(slot).unwrap().revision(), revision);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terrain_legacy_cache_never_follows_a_link_outside_the_asset_root() {
+        let root = root("far-link");
+        let assets = root.join("Assets");
+        let path = VirtualPath::parse("land.rveterrain").unwrap();
+        let far = assets.join(far_relative_path(&path).unwrap());
+        fs::create_dir_all(far.parent().unwrap()).unwrap();
+        let outside = root.join("foreign");
+        let bytes = far_data(&terrain()).encode().unwrap();
+        fs::write(&outside, &bytes).unwrap();
+        std::os::unix::fs::symlink(&outside, &far).unwrap();
+        assert!(read_far(&assets, &path).is_none());
+        assert_eq!(fs::read(outside).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
