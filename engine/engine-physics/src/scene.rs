@@ -260,6 +260,8 @@ impl PhysicsSceneDesc {
         self.terrain_demand_for_layer(layer)
             .map(|m| (m.bounds, m.velocity))
     }
+    /// With a specific layer, the returned motions are already filtered for
+    /// that placement. Otherwise they carry their world collision masks.
     pub fn terrain_demand_for_layer(
         &self,
         layer: Option<u32>,
@@ -280,7 +282,11 @@ impl PhysicsSceneDesc {
             Some(crate::query::TerrainMotion {
                 bounds: collider_bounds(&desc.collider.shape, pose).ok()?,
                 velocity: Vec3::ZERO,
-                mask: u32::MAX,
+                mask: if layer.is_some() {
+                    u32::MAX
+                } else {
+                    crate::world::collision_mask(&self.collision_matrix, desc.layer)
+                },
                 dynamic: desc.kind == BodyKind::Dynamic,
                 held: false,
             })
@@ -3649,10 +3655,19 @@ mod tests {
         assert_eq!(desc.moving_bounds_for_layer(Some(7)).count(), 0);
         assert_eq!(desc.moving_bounds_for_layer(Some(0)).count(), 2);
         let before = desc.moving_bounds().collect::<Vec<_>>();
+        let masks = desc
+            .terrain_demand_for_layer(None)
+            .map(|m| m.mask)
+            .collect::<Vec<_>>();
         let (driver, _) = desc.build().unwrap();
         let after = driver.world().query_snapshot().unwrap();
         assert_eq!(before.len(), 2);
         assert_eq!(before, after.moving_bounds().collect::<Vec<_>>());
+        assert_eq!(
+            masks,
+            after.terrain_demand().map(|m| m.mask).collect::<Vec<_>>()
+        );
+        assert!(masks.iter().all(|m| m & (1 << 7) == 0));
     }
 
     #[test]

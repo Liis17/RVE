@@ -146,13 +146,61 @@ impl StreamArea {
     }
 
     pub fn plan(&self, input: &PlanInput<'_>) -> Plan {
+        let motions = input.moving.map(|moving| {
+            moving.iter().flat_map(|&(bounds, velocity)| {
+                input
+                    .origins
+                    .iter()
+                    .map(move |&origin| (bounds, velocity, origin))
+            })
+        });
+        self.select(
+            input.cameras,
+            motions,
+            input.capacity,
+            input.loaded_full,
+            input.loaded_bodies,
+        )
+    }
+
+    /// Assemble only body/placement pairs allowed by the collision matrix or
+    /// controller sweep mask. Camera residency is independent of collisions.
+    pub fn plan_with_layers(
+        &self,
+        cameras: &[[f64; 2]],
+        instances: &[([f64; 3], u32)],
+        moving: &[engine_physics::query::TerrainMotion],
+        capacity: usize,
+        loaded_full: &dyn Fn(ChunkCoord) -> bool,
+        loaded_bodies: &BTreeSet<ChunkCoord>,
+    ) -> Plan {
+        let motions = moving.iter().flat_map(|body| {
+            instances.iter().filter_map(move |&(origin, layer)| {
+                (body.mask & 1u32.checked_shl(layer)? != 0).then_some((
+                    body.bounds,
+                    body.velocity,
+                    origin,
+                ))
+            })
+        });
+        self.select(cameras, Some(motions), capacity, loaded_full, loaded_bodies)
+    }
+
+    fn select(
+        &self,
+        cameras: &[[f64; 2]],
+        motions: Option<impl Iterator<Item = (WorldBounds, Vec3, [f64; 3])>>,
+        capacity: usize,
+        loaded_full: &dyn Fn(ChunkCoord) -> bool,
+        loaded_bodies: &BTreeSet<ChunkCoord>,
+    ) -> Plan {
         let mut near = BTreeMap::<ChunkCoord, f64>::new();
-        for &camera in input.cameras {
+        for &camera in cameras {
             self.chunks.nearest(
                 camera,
                 camera,
                 self.keep,
-                input.capacity.saturating_add(1),
+                capacity.saturating_add(1),
                 |coord, distance| {
                     let known = near.entry(coord).or_insert(f64::INFINITY);
                     *known = known.min(distance);
@@ -173,12 +221,11 @@ impl StreamArea {
                 .map(|(_, coord)| coord)
                 .collect::<Vec<_>>()
         };
-        let mut full = region(input.loaded_full);
-        let truncated = full.len() > input.capacity;
-        if input.cameras.len() > 1 {
+        let mut full = region(loaded_full);
+        let truncated = full.len() > capacity;
+        if cameras.len() > 1 {
             // Reserve the nearest chunk of every placement before any second choice.
-            let nearest: BTreeSet<_> = input
-                .cameras
+            let nearest: BTreeSet<_> = cameras
                 .iter()
                 .filter_map(|eye| {
                     full.iter()
@@ -190,36 +237,41 @@ impl StreamArea {
                 .collect();
             full.sort_by_key(|c| !nearest.contains(c));
         }
-        full.truncate(input.capacity);
+        full.truncate(capacity);
 
         let mut under = BTreeSet::new();
         let mut kept = BTreeSet::new();
-        match input.moving {
-            None => kept.clone_from(input.loaded_bodies),
-            Some(moving) => {
-                for (bounds, velocity) in moving {
-                    let WorldBounds { min, max } = bounds.swept(*velocity);
-                    let (min, max) = (min - BODY_MARGIN, max + BODY_MARGIN);
-                    for origin in input.origins {
-                        let min = [min.x - origin[0], min.z - origin[2]];
-                        let max = [max.x - origin[0], max.z - origin[2]];
-                        self.visit(min, max, |coord| {
-                            under.insert(coord);
-                        });
-                        self.visit(
-                            min.map(|axis| axis - self.side),
-                            max.map(|axis| axis + self.side),
-                            |coord| {
-                                if input.loaded_bodies.contains(&coord) {
-                                    kept.insert(coord);
-                                }
-                            },
-                        );
+        if let Some(motions) = motions {
+            let limit = engine_physics::MAX_TERRAIN_BODIES;
+            for (bounds, velocity, origin) in motions {
+                let WorldBounds { min, max } = bounds.swept(velocity);
+                let (min, max) = (min - BODY_MARGIN, max + BODY_MARGIN);
+                let min = [min.x - origin[0], min.z - origin[2]];
+                let max = [max.x - origin[0], max.z - origin[2]];
+                // One extra *distinct* cell distinguishes a full budget from
+                // a truncated query. Never allocate an extra physics body.
+                self.query(min, max, limit + 1, |coord| {
+                    if under.len() <= limit {
+                        under.insert(coord);
                     }
+                });
+                if under.len() > limit {
+                    break;
                 }
+                self.visit(
+                    min.map(|axis| axis - self.side),
+                    max.map(|axis| axis + self.side),
+                    |coord| {
+                        if loaded_bodies.contains(&coord) {
+                            kept.insert(coord);
+                        }
+                    },
+                );
             }
+        } else {
+            kept.clone_from(loaded_bodies);
         }
-        let camera = region(&|coord| input.loaded_bodies.contains(&coord));
+        let camera = region(&|coord| loaded_bodies.contains(&coord));
         let mut seen = BTreeSet::new();
         let under_count = under.len();
         let bodies = under
@@ -794,6 +846,56 @@ mod tests {
         assert!(plan.full.contains(&ChunkCoord::new(0, 0)));
         assert!(plan.full.contains(&ChunkCoord::new(6, 6)));
         assert!(plan.bodies.len() > 5);
+    }
+
+    #[test]
+    fn terrain_motion_distinguishes_full_capacity_from_truncation() {
+        let limit = engine_physics::MAX_TERRAIN_BODIES;
+        for count in [limit, limit + 1, limit + 128] {
+            let mut d = desc(65);
+            d.chunks.truncate(count);
+            let area = StreamArea::new(&d, 480.);
+            let bounds = WorldBounds {
+                min: DVec3::ZERO,
+                max: DVec3::splat(20_000.),
+            };
+            let plan = area.plan(&PlanInput {
+                cameras: &[],
+                origins: &[[0.; 3]],
+                moving: Some(&[(bounds, Vec3::ZERO)]),
+                capacity: 48,
+                loaded_full: &|_| false,
+                loaded_bodies: &BTreeSet::new(),
+            });
+            assert_eq!(plan.under_count, count.min(limit + 1));
+        }
+    }
+
+    #[test]
+    fn terrain_motion_mask_filters_controller_sweeps_without_hiding_camera_demand() {
+        let area = StreamArea::new(&desc(16), 480.);
+        let bounds = WorldBounds {
+            min: DVec3::splat(2590.),
+            max: DVec3::splat(2591.),
+        };
+        let sweep = engine_physics::query::TerrainMotion {
+            bounds,
+            velocity: Vec3::ZERO,
+            mask: 1 << 4,
+            dynamic: false,
+            held: true,
+        };
+        let plan = area.plan_with_layers(
+            &[[10., 10.]],
+            &[([0.; 3], 1), ([768., 0., 0.], 4)],
+            &[sweep],
+            16,
+            &|_| false,
+            &BTreeSet::new(),
+        );
+        assert!(plan.bodies.contains(&ChunkCoord::new(0, 0)));
+        assert!(plan.bodies.contains(&ChunkCoord::new(7, 10)));
+        assert!(!plan.bodies.contains(&ChunkCoord::new(10, 10)));
     }
 
     #[test]

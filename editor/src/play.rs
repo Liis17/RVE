@@ -1192,7 +1192,13 @@ impl PlaySession {
         .map_err(|error| error.to_string())?;
         desc.collision_matrix = physics_settings.collision_matrix.masks;
         world.recalculate_world_matrices();
-        terrain_streams.prepare(&world, &desc, &mut terrain_shapes, &mut script_terrains)?;
+        terrain_streams.prepare(
+            &world,
+            &desc,
+            Vec::new(),
+            &mut terrain_shapes,
+            &mut script_terrains,
+        )?;
         host.set_terrains(script_terrains);
         let (driver, sync) = desc
             .build_with_terrains(&world, &mut terrain_shapes)
@@ -1790,17 +1796,10 @@ impl PlaySession {
             navigation,
         } = scene;
         // Тела новой сцены должны строиться, как при старте: иначе замена отвергается до изменений.
-        let desc = PhysicsSceneDesc::from_world(&world, &model_geometry, glam::Vec3::ZERO, 60, 8)
-            .map_err(|error| error.to_string())?;
+        let mut desc =
+            PhysicsSceneDesc::from_world(&world, &model_geometry, glam::Vec3::ZERO, 60, 8)
+                .map_err(|error| error.to_string())?;
         world.recalculate_world_matrices();
-        prefabs.terrain_streams.prepare(
-            &world,
-            &desc,
-            &mut prefabs.terrain_shapes,
-            &mut prefabs.script_terrains,
-        )?;
-        desc.build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
-            .map_err(|error| error.to_string())?;
         let mut staged_added = None;
         let staged_physics = if let Some(physics) = &self.physics {
             let mut trial = self.world.clone();
@@ -1815,6 +1814,26 @@ impl PlaySession {
                     .map(|error| error.to_string()),
             );
             let mut changes = sync.remove_objects(&replacement.removed);
+            desc.collision_matrix = physics.snapshot.collision_matrix();
+            if !prefabs.terrain_streams.is_empty() {
+                // Use the final camera/placements and the surviving physics
+                // handles. The incoming world's object indices can be reused.
+                trial.recalculate_world_matrices();
+                let retained = physics
+                    .snapshot
+                    .terrain_demand_after(
+                        physics.changes.iter().chain(&changes),
+                        &physics.velocities,
+                    )
+                    .map_err(|e| e.to_string())?;
+                prefabs.terrain_streams.prepare(
+                    &trial,
+                    &desc,
+                    retained,
+                    &mut prefabs.terrain_shapes,
+                    &mut prefabs.script_terrains,
+                )?;
+            }
             let mut shapes = prefabs.terrain_shapes.clone();
             sync.start_streamed_terrains(&mut shapes);
             let mut geometry = physics.geometry.clone();
@@ -1841,8 +1860,17 @@ impl PlaySession {
             staged_added = Some(replacement.added);
             Some((sync, shapes, geometry, changes, warnings))
         } else {
+            prefabs.terrain_streams.prepare(
+                &world,
+                &desc,
+                Vec::new(),
+                &mut prefabs.terrain_shapes,
+                &mut prefabs.script_terrains,
+            )?;
             None
         };
+        desc.build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
+            .map_err(|error| error.to_string())?;
         // Префабы и UI проверяются до любых изменений и применяются только после замены мира.
         let scene_prefabs = self
             .host

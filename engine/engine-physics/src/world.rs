@@ -241,6 +241,15 @@ pub(crate) fn layers_collide(matrix: &[u32; PHYSICS_LAYER_COUNT], first: u32, se
     (matrix[first] >> second) & 1 != 0 && (matrix[second] >> first) & 1 != 0
 }
 
+pub(crate) fn collision_mask(matrix: &[u32; PHYSICS_LAYER_COUNT], layer: u32) -> u32 {
+    if layer as usize >= PHYSICS_LAYER_COUNT {
+        return 0;
+    }
+    (0..PHYSICS_LAYER_COUNT as u32)
+        .filter(|&other| layers_collide(matrix, layer, other))
+        .fold(0, |mask, other| mask | (1 << other))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PhysicsCommand {
     SetVelocity {
@@ -980,6 +989,7 @@ impl PhysicsWorld {
                     body: body.handle,
                     shape: body.collider.shape.clone(),
                     pose: body.collider_pose(),
+                    offset: body.collider.offset,
                     enabled: body.collider.enabled,
                     trigger: body.collider.trigger,
                     body_kind: body.kind,

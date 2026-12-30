@@ -2,15 +2,13 @@
 //! scripts advance together, before sending the matching step to the worker.
 use super::*;
 use crate::terrain_edit::pages::{CACHE_PAGES, Pages};
-use engine_physics::{
-    BodyKind, ColliderDesc, MAX_TERRAIN_BODIES, PhysicsSceneError, TerrainChunkShape, WorldBounds,
-};
-use engine_scene_render::terrain_stream::PlanInput;
+use engine_physics::query::TerrainMotion;
+use engine_physics::{MAX_TERRAIN_BODIES, PhysicsSceneError, TerrainChunkShape};
+use engine_scene_render::terrain_stream::Plan;
 use engine_terrain::{ChunkCoord, TerrainChunk};
 use std::collections::HashMap;
 
 pub(super) type Snapshots = HashMap<String, engine_script::TerrainSnapshot>;
-type Moving = (WorldBounds, glam::Vec3);
 type Full = BTreeMap<ChunkCoord, Arc<TerrainChunk>>;
 
 #[derive(Clone, Default)]
@@ -23,7 +21,11 @@ struct RecentLeaves {
 pub(super) struct Streams {
     paths: BTreeMap<String, Stream>,
     snapshots: Snapshots,
-    colliders: HashMap<ObjectHandle, ColliderDesc>,
+}
+#[derive(Default)]
+struct Placements {
+    cameras: Vec<[f64; 2]>,
+    colliding: Vec<([f64; 3], u32)>,
 }
 struct Demand {
     full: BTreeSet<ChunkCoord>,
@@ -93,84 +95,6 @@ impl Stream {
         Ok(recent)
     }
 
-    fn demand(
-        &self,
-        path: &str,
-        world: &World,
-        moving: &[Moving],
-        capacity: usize,
-    ) -> Result<Demand, String> {
-        let eye = world
-            .world_point(world.active_camera())
-            .map(|p| p.to_meters());
-        let mut origins = Vec::new();
-        let mut cameras = Vec::new();
-        for o in world.objects() {
-            let Some(t) = &o.terrain else {
-                continue;
-            };
-            if t.terrain.as_str() != path || world.active_in_hierarchy(o.handle) != Some(true) {
-                continue;
-            }
-            let Some(origin) = world.world_point(o.handle).map(|p| p.to_meters()) else {
-                continue;
-            };
-            if t.collides {
-                origins.push(origin);
-            }
-            if let Some(eye) = eye {
-                cameras.push([eye[0] - origin[0], eye[2] - origin[2]]);
-            }
-        }
-        let plan = self.data.area.plan(&PlanInput {
-            cameras: &cameras,
-            origins: &origins,
-            moving: Some(moving),
-            capacity,
-            loaded_full: &|c| self.chunks.contains_key(&c),
-            loaded_bodies: &self.bodies,
-        });
-        let priority: Vec<_> = plan
-            .bodies
-            .iter()
-            .copied()
-            .take(plan.under_count.min(capacity))
-            .collect();
-        // A large body may need many heightfields. The script snapshot still
-        // has a bounded working set independent of the physics safety limit.
-        let nearest = cameras.len().min(plan.full.len());
-        let mut full = BTreeSet::new();
-        for &c in plan.full[..nearest]
-            .iter()
-            .chain(&priority)
-            .chain(&plan.full[nearest..])
-        {
-            full.insert(c);
-            if full.len() == capacity {
-                break;
-            }
-        }
-        let mut supports = BTreeSet::new();
-        if self.collides && !origins.is_empty() {
-            let limit = MAX_TERRAIN_BODIES / origins.len();
-            if plan.under_count > limit {
-                return Err(format!(
-                    "{path}: moving bodies require more than {MAX_TERRAIN_BODIES} terrain colliders"
-                ));
-            }
-            supports.extend(
-                plan.bodies
-                    .into_iter()
-                    .take(capacity.max(plan.under_count).min(limit)),
-            );
-        }
-        Ok(Demand {
-            full,
-            bodies: supports,
-            priority,
-        })
-    }
-
     fn support(&self, chunks: &Full, c: ChunkCoord) -> Result<TerrainChunkShape, String> {
         let chunk = match chunks.get(&c) {
             Some(chunk) => chunk.clone(),
@@ -191,6 +115,35 @@ impl Stream {
             );
         }
         Ok(Arc::new(next))
+    }
+}
+impl Demand {
+    fn from_plan(plan: Plan, camera_count: usize, capacity: usize, body_count: usize) -> Self {
+        let priority: Vec<_> = plan
+            .bodies
+            .iter()
+            .copied()
+            .take(plan.under_count.min(capacity))
+            .collect();
+        // A large body may need many heightfields. The script snapshot still
+        // has a bounded working set independent of the physics safety limit.
+        let nearest = camera_count.min(plan.full.len());
+        let mut full = BTreeSet::new();
+        for &c in plan.full[..nearest]
+            .iter()
+            .chain(&priority)
+            .chain(&plan.full[nearest..])
+        {
+            full.insert(c);
+            if full.len() == capacity {
+                break;
+            }
+        }
+        Self {
+            full,
+            bodies: plan.bodies.into_iter().take(body_count).collect(),
+            priority,
+        }
     }
 }
 impl Streams {
@@ -221,25 +174,97 @@ impl Streams {
     fn capacity(&self) -> usize {
         (CACHE_PAGES / self.paths.len().max(1)).max(4)
     }
+    /// Resolve placements once per step. Reserve every mandatory support
+    /// across all paths before spending spare slots near cameras or reading files.
+    fn demands(
+        &self,
+        world: &World,
+        moving: &[TerrainMotion],
+        snapshots: &Snapshots,
+    ) -> Result<Vec<Demand>, String> {
+        let eye = world
+            .world_point(world.active_camera())
+            .map(|p| p.to_meters());
+        let mut placements = BTreeMap::<&str, Placements>::new();
+        let mut available = MAX_TERRAIN_BODIES;
+        let reserve = |left: &mut usize, path: &str, n: usize| -> Result<(), String> {
+            *left = left.checked_sub(n).ok_or_else(|| {
+                format!("{path}: scene requires more than {MAX_TERRAIN_BODIES} terrain colliders")
+            })?;
+            Ok(())
+        };
+        for o in world.objects() {
+            let Some(t) = &o.terrain else {
+                continue;
+            };
+            if world.active_in_hierarchy(o.handle) != Some(true) {
+                continue;
+            }
+            let Some(origin) = world.world_point(o.handle).map(|p| p.to_meters()) else {
+                continue;
+            };
+            let path = t.terrain.as_str();
+            if let Some(engine_script::TerrainSnapshot::Full(full)) = snapshots.get(path) {
+                if t.collides {
+                    reserve(&mut available, path, full.desc().chunks.len())?;
+                }
+                continue;
+            }
+            let p = placements.entry(path).or_default();
+            if t.collides {
+                p.colliding.push((origin, u32::from(o.layer)));
+            }
+            if let Some(eye) = eye {
+                p.cameras.push([eye[0] - origin[0], eye[2] - origin[2]]);
+            }
+        }
+        let capacity = self.capacity();
+        let mut plans = Vec::with_capacity(self.paths.len());
+        for (path, s) in &self.paths {
+            let p = placements.remove(path.as_str()).unwrap_or_default();
+            let plan = s.data.area.plan_with_layers(
+                &p.cameras,
+                &p.colliding,
+                moving,
+                capacity,
+                &|c| s.chunks.contains_key(&c),
+                &s.bodies,
+            );
+            reserve(
+                &mut available,
+                path,
+                plan.under_count.saturating_mul(p.colliding.len()),
+            )?;
+            plans.push((plan, p.cameras.len(), p.colliding.len()));
+        }
+        Ok(plans
+            .into_iter()
+            .map(|(plan, cameras, instances)| {
+                let extra = capacity
+                    .min(plan.bodies.len())
+                    .saturating_sub(plan.under_count)
+                    .min(available.checked_div(instances).unwrap_or(0));
+                available -= extra * instances;
+                let required = plan.under_count;
+                Demand::from_plan(plan, cameras, capacity, required + extra)
+            })
+            .collect())
+    }
+
     pub fn prepare(
         &mut self,
         world: &World,
         desc: &PhysicsSceneDesc,
+        mut moving: Vec<TerrainMotion>,
         cache: &mut ShapeCache,
         snapshots: &mut Snapshots,
     ) -> Result<(), String> {
         if self.is_empty() {
             return Ok(());
         }
-        self.colliders = desc
-            .bodies
-            .iter()
-            .map(|b| (b.object, b.desc.collider.clone()))
-            .collect();
-        let moving: Vec<_> = desc.moving_bounds().collect();
-        let capacity = self.capacity();
-        for (path, s) in &mut self.paths {
-            let demand = s.demand(path, world, &moving, capacity)?;
+        moving.extend(desc.terrain_demand_for_layer(None));
+        let demands = self.demands(world, &moving, snapshots)?;
+        for ((path, s), demand) in self.paths.iter_mut().zip(demands) {
             s.data.freeze_for_play()?;
             s.chunks = s.load(&demand.full)?;
             let shapes = demand
@@ -257,92 +282,6 @@ impl Streams {
         self.snapshots = snapshots.clone();
         Ok(())
     }
-    /// The snapshot precedes this frame's spawns, collider edits and
-    /// teleports. Predict the target AABB in the collider's local frame,
-    /// including offsets and rotation. A centre point can lie in a gap.
-    fn step_demand(
-        &mut self,
-        physics: &PlayPhysics,
-        commands: &[PhysicsCommand],
-    ) -> Result<Vec<Moving>, String> {
-        let mut moving: Vec<_> = physics.snapshot.moving_bounds().collect();
-        moving.extend(
-            physics
-                .snapshot
-                .terrain_demand()
-                .filter(|d| d.held)
-                .map(|d| (d.bounds, d.velocity)),
-        );
-        let mut targets = HashMap::new();
-        for change in &physics.changes {
-            match change {
-                BodyChange::Insert { handle, desc } => {
-                    let Some(object) = physics.sync.object_for_body(*handle) else {
-                        continue;
-                    };
-                    self.colliders.insert(object, desc.collider.clone());
-                    if desc.kind != BodyKind::Static {
-                        targets.insert(*handle, (object, desc.pose, glam::Vec3::ZERO));
-                    }
-                }
-                BodyChange::Remove { handle } => {
-                    if let Some(object) = physics.sync.object_for_body(*handle) {
-                        self.colliders.remove(&object);
-                    }
-                    targets.remove(handle);
-                }
-                _ => {}
-            }
-        }
-        for command in commands {
-            let body = command.body();
-            let Some(object) = physics.sync.object_for_body(body) else {
-                continue;
-            };
-            let Some(c) = self.colliders.get_mut(&object) else {
-                continue;
-            };
-            let current = physics.snapshot.body_state(body);
-            if let Some(old) = current {
-                targets
-                    .entry(body)
-                    .or_insert_with(|| (object, old.pose.offset(-c.offset), old.body_velocity));
-            }
-            let Some((_, pose, velocity)) = targets.get_mut(&body) else {
-                continue;
-            };
-            match command {
-                PhysicsCommand::Teleport { pose: to, .. }
-                | PhysicsCommand::KinematicTarget { pose: to, .. } => *pose = *to,
-                PhysicsCommand::SetVelocity { velocity: v, .. } => *velocity = *v,
-                PhysicsCommand::AddImpulse { impulse, .. } => {
-                    if let Some(old) = current
-                        && old.mass > 0.
-                    {
-                        *velocity += *impulse / old.mass;
-                    }
-                }
-                PhysicsCommand::SetColliderEnabled { enabled, .. } => c.enabled = *enabled,
-                PhysicsCommand::SetCollider { shape, offset, .. } => {
-                    c.shape = shape.to_shape().map_err(|e| e.to_string())?;
-                    c.offset = *offset;
-                }
-                _ => {}
-            }
-        }
-        for (object, pose, velocity) in targets.into_values() {
-            let Some(c) = self.colliders.get(&object).filter(|c| c.enabled) else {
-                continue;
-            };
-            let pose = pose.offset(c.offset);
-            let local = c
-                .shape
-                .aabb(pose.local(pose.position))
-                .map_err(|e| e.to_string())?;
-            moving.push((WorldBounds::new(pose.position, local), velocity));
-        }
-        Ok(moving)
-    }
 
     pub fn update(
         &mut self,
@@ -355,21 +294,31 @@ impl Streams {
             return Ok(());
         }
         world.recalculate_world_matrices();
-        let mut moving = self.step_demand(physics, commands)?;
+        let mut moving = physics
+            .snapshot
+            .terrain_demand_after(&physics.changes, commands)
+            .map_err(|e| e.to_string())?;
         moving.extend(
             host.drain_terrain_controllers(physics.sync.bindings())
                 .into_values()
                 .flatten()
-                .map(|(bounds, _)| (bounds, glam::Vec3::ZERO)),
+                .map(|(bounds, mask)| TerrainMotion {
+                    bounds,
+                    mask,
+                    velocity: glam::Vec3::ZERO,
+                    dynamic: false,
+                    held: true,
+                }),
         );
         let capacity = self.capacity();
         let mut updates = Vec::new();
         let mut staged = None;
         let mut changes = Vec::new();
-        for (path, s) in &mut self.paths {
-            let demand = s.demand(path, world, &moving, capacity)?;
-            s.near_bodies = demand.priority;
+        let demands = self.demands(world, &moving, &self.snapshots)?;
+        let mut insertions = Vec::new();
+        for ((path, s), demand) in self.paths.iter_mut().zip(demands) {
             if demand.bodies == s.bodies
+                && demand.priority == s.near_bodies
                 && demand.full.len() == s.chunks.len()
                 && demand.full.iter().all(|c| s.chunks.contains_key(c))
             {
@@ -382,15 +331,24 @@ impl Streams {
                 .map(|&c| s.support(&chunks, c))
                 .collect::<Result<Vec<_>, _>>()?;
             let removed: Vec<_> = s.bodies.difference(&demand.bodies).copied().collect();
-            if !added.is_empty() || !removed.is_empty() {
+            // Finish all removals on a trial copy before any new insert.
+            // Two paths can exchange the final available body slots.
+            if !removed.is_empty() {
                 let sync = staged.get_or_insert_with(|| physics.sync.clone());
-                changes.extend(
-                    sync.replace_terrain_chunks(path, &removed, added, None)
-                        .map_err(|e| format!("{path}: {e}"))?,
-                );
+                changes.extend(sync.remove_terrain_chunks(path, &removed));
+            }
+            if !added.is_empty() {
+                insertions.push((path, added));
             }
             let leaves = s.evict(&chunks, capacity)?;
-            updates.push((path, s, chunks, leaves, demand.bodies));
+            updates.push((path, s, chunks, leaves, demand));
+        }
+        for (path, added) in insertions {
+            let sync = staged.get_or_insert_with(|| physics.sync.clone());
+            changes.extend(
+                sync.insert_terrain_chunks(path, added)
+                    .map_err(|e| format!("{path}: {e}"))?,
+            );
         }
         // A late failure on another path cannot publish an incomplete step.
         if let Some(sync) = staged {
@@ -398,10 +356,11 @@ impl Streams {
             physics.changes.extend(changes);
         }
         if !updates.is_empty() {
-            for (path, s, chunks, leaves, bodies) in updates {
+            for (path, s, chunks, leaves, demand) in updates {
                 s.chunks = chunks;
                 s.leaves = leaves;
-                s.bodies = bodies;
+                s.bodies = demand.bodies;
+                s.near_bodies = demand.priority;
                 self.snapshots.insert(path.clone(), s.snapshot());
             }
             host.set_terrains(self.snapshots.clone());
@@ -426,6 +385,12 @@ mod tests {
         (world, prefabs)
     }
     fn session(scene: &EditorScene) -> PlaySession {
+        session_with_settings(scene, &PhysicsSettings::default()).unwrap()
+    }
+    fn session_with_settings(
+        scene: &EditorScene,
+        settings: &PhysicsSettings,
+    ) -> Result<PlaySession, String> {
         let (world, prefabs) = prepare(scene);
         PlaySession::start_with_world_and_physics(
             scene.view(),
@@ -435,7 +400,7 @@ mod tests {
             |_| Ok(String::new()),
             prefabs,
             Vec::new(),
-            &PhysicsSettings::default(),
+            settings,
             AudioConfig {
                 output: false,
                 mono_output: false,
@@ -443,7 +408,6 @@ mod tests {
             },
             AnimationBridge::default(),
         )
-        .unwrap()
     }
     fn assert_support(play: &PlaySession, c: ChunkCoord) {
         let ground = play.world.handle("earth").unwrap();
@@ -630,6 +594,251 @@ mod tests {
         ));
         play.step(1. / 60.).unwrap();
         play.stop();
+    }
+
+    fn body(play: &PlaySession, name: &str) -> BodyHandle {
+        let object = play.world.handle(name).unwrap();
+        play.physics
+            .as_ref()
+            .unwrap()
+            .sync
+            .bindings()
+            .iter()
+            .find(|b| b.object == object)
+            .unwrap()
+            .body
+    }
+    fn teleport(play: &mut PlaySession, name: &str, x: f32) {
+        let body = body(play, name);
+        play.physics
+            .as_mut()
+            .unwrap()
+            .velocities
+            .push(PhysicsCommand::Teleport {
+                body,
+                pose: engine_physics::ExactPose::new(
+                    glam::Vec3::new(x, 0.49, 16.),
+                    glam::Quat::IDENTITY,
+                )
+                .unwrap(),
+            });
+    }
+
+    #[test]
+    fn terrain_persistent_moved_collider_has_real_support_on_first_step_after_load() {
+        let files = Files::new(grid(9, 17));
+        let scene = files.open_as(&format!(
+            "{SCENE}[[objects]]
+id='survivor'
+keep_on_load=true
+[objects.transform]
+position=[8,2,16]
+[objects.collider]
+[objects.rigid_body]
+kind='dynamic'
+"
+        ));
+        let mut play = session(&scene);
+        let survivor = body(&play, "survivor");
+        // Runtime edits need not be in the next document.
+        play.physics
+            .as_mut()
+            .unwrap()
+            .velocities
+            .push(PhysicsCommand::SetCollider {
+                body: survivor,
+                shape: engine_physics::PrimitiveShape::Sphere { radius: 0.5 },
+                offset: glam::Vec3::X * 128.,
+            });
+        play.step(1. / 60.).unwrap();
+        play.physics
+            .as_mut()
+            .unwrap()
+            .receive(&mut play.world, &mut play.host)
+            .unwrap();
+        let next = files.open();
+        play.replace_scene(candidate(&next)).unwrap();
+        assert_eq!(body(&play, "survivor"), survivor);
+        let edge = ChunkCoord::new(17, 0);
+        assert!(!play.terrain_streams.paths[PATH].bodies.contains(&edge));
+        let x = 17. * 256. + 16.;
+        teleport(&mut play, "survivor", x - 128.);
+        play.step(1. / 60.).unwrap();
+        assert_support(&play, edge);
+        let physics = play.physics.as_mut().unwrap();
+        physics.receive(&mut play.world, &mut play.host).unwrap();
+        let snapshot = &physics.snapshot;
+        let state = snapshot.body_state(survivor).unwrap();
+        assert_eq!(state.pose.position.to_meters().x, f64::from(x));
+        let ground = play.world.handle("earth").unwrap();
+        let support = physics.sync.terrain_bindings()[&ground]
+            .iter()
+            .find(|(c, _)| *c == edge)
+            .unwrap()
+            .1;
+        let ray =
+            engine_physics::Ray::new(glam::Vec3::new(x, 2., 16.), -glam::Vec3::Y, 4.).unwrap();
+        let hit = snapshot
+            .raycast(
+                &ray,
+                engine_physics::QueryFilter {
+                    ignore: Some(survivor),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.body, support);
+        assert!(
+            state.body_velocity.y > -0.01,
+            "body missed its support: {state:?}"
+        );
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_persistent_controller_is_in_initial_supports_of_replacement() {
+        let files = Files::new(grid(9, 17));
+        let scene = files.open_as(&format!(
+            "{SCENE}[[objects]]
+id='pilot'
+keep_on_load=true
+[objects.transform]
+position=[4368,1,16]
+[objects.character_controller]
+"
+        ));
+        let mut play = session(&scene);
+        let edge = ChunkCoord::new(17, 0);
+        assert_support(&play, edge);
+        play.replace_scene(candidate(&files.open())).unwrap();
+        assert_support(&play, edge);
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_matrix_filters_each_placement_at_start_teleport_and_scene_change() {
+        let files = Files::new(grid(9, 17));
+        let terrain = SCENE.replace("id='earth'", "id='earth'\nlayer=1");
+        let scene = files.open_as(&format!(
+            "{terrain}[[objects]]
+id='translated'
+static=true
+layer=2
+[objects.transform]
+position=[4352,0,0]
+[objects.terrain]
+terrain='/land.rveterrain'
+[[objects]]
+id='crate'
+layer=3
+[objects.transform]
+position=[13072,0.5,16]
+[objects.collider]
+[objects.rigid_body]
+kind='dynamic'
+"
+        ));
+        let mut settings = PhysicsSettings::default();
+        let masks = &mut settings.collision_matrix.masks;
+        masks[3] &= !(1 << 1);
+        masks[1] &= !(1 << 3);
+        for mask in masks.iter_mut() {
+            *mask &= !(1 << 4);
+        }
+        masks[4] = 0;
+        // Layer 1 would require the damaged island at +51. The translated
+        // layer 2 needs local +34 instead. Neither is near the camera.
+        std::fs::write(files.chunk(ChunkCoord::new(51, 0)), b"damaged").unwrap();
+        let mut play = session_with_settings(&scene, &settings).unwrap();
+        let check = |p: &PlaySession| {
+            let s = &p.terrain_streams.paths[PATH];
+            assert!(!s.bodies.contains(&ChunkCoord::new(51, 0)));
+            assert!(s.data.pinned_source(ChunkCoord::new(51, 0)).is_none());
+            assert_support(p, ChunkCoord::new(34, 0));
+            assert_support(p, ChunkCoord::new(0, 0));
+        };
+        check(&play);
+        play.step(1. / 60.).unwrap();
+        check(&play);
+        play.replace_scene(candidate(&scene)).unwrap();
+        check(&play);
+        teleport(&mut play, "crate", -34. * 256. + 16.);
+        play.step(1. / 60.).unwrap();
+        assert_support(&play, ChunkCoord::new(-51, 0));
+        assert!(
+            !play.terrain_streams.paths[PATH]
+                .bodies
+                .contains(&ChunkCoord::new(-34, 0))
+        );
+        let body = body(&play, "crate");
+        play.physics
+            .as_mut()
+            .unwrap()
+            .velocities
+            .push(PhysicsCommand::SetLayer { body, layer: 4 });
+        teleport(&mut play, "crate", 68. * 256. + 16.);
+        play.step(1. / 60.).unwrap();
+        assert!(
+            !play.terrain_streams.paths[PATH]
+                .bodies
+                .contains(&ChunkCoord::new(68, 0))
+        );
+        play.stop();
+    }
+
+    #[test]
+    fn terrain_motion_overflow_precedes_any_page_or_shape_load() {
+        let files = Files::new(Vec::new());
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0,
+            "Ground",
+            "ground.png",
+        )]);
+        desc.chunks = grid(65, 1);
+        std::fs::write(files.assets.join(PATH), desc.to_toml().unwrap()).unwrap();
+        let scene = files.open_as(&format!(
+            "{SCENE}[[objects]]
+id='wide'
+[objects.collider]
+shape='box'
+half_extents=[9000,1,9000]
+[objects.rigid_body]
+kind='kinematic'
+"
+        ));
+        let error = session_with_settings(&scene, &PhysicsSettings::default())
+            .err()
+            .unwrap();
+        assert!(error.contains("4096") && error.contains(PATH), "{error}");
+        let pages = scene.terrain_for_object("earth").unwrap().pages().unwrap();
+        assert_eq!(pages.metrics(), (0, 0, 0));
+        // Two distinct sources can each fit and exceed the combined limit.
+        desc.chunks = grid(46, 1);
+        for path in [PATH, "other.rveterrain"] {
+            std::fs::write(files.assets.join(path), desc.to_toml().unwrap()).unwrap();
+        }
+        let pair = files.open_as(&format!(
+            "{SCENE}[[assets]]
+path='/other.rveterrain'
+[[objects]]
+id='other'
+static=true
+[objects.terrain]
+terrain='/other.rveterrain'
+[[objects]]
+id='wide'
+[objects.collider]
+shape='box'
+half_extents=[9000,1,9000]
+[objects.rigid_body]
+kind='kinematic'
+"
+        ));
+        let error = session_with_settings(&pair, &PhysicsSettings::default())
+            .err()
+            .unwrap();
+        assert!(error.contains("4096"), "{error}");
     }
 
     #[test]
