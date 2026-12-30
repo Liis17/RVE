@@ -255,10 +255,7 @@ pub enum TerrainEdit {
         type_id: u8,
     },
     CreateTerrain {
-        slot: u64,
-        path: String,
-        terrain: TerrainData,
-        created_files: BTreeMap<String, Vec<u8>>,
+        entry: Box<EditorTerrain>,
     },
     AddChunk {
         slot: u64,
@@ -293,8 +290,8 @@ impl TerrainEdit {
             | Self::AddChunk { slot, .. }
             | Self::RemoveChunk { slot, .. }
             | Self::SetManifest { slot, .. }
-            | Self::RemoveLayer { slot, .. }
-            | Self::CreateTerrain { slot, .. } => *slot,
+            | Self::RemoveLayer { slot, .. } => *slot,
+            Self::CreateTerrain { entry } => entry.slot,
         }
     }
 }
@@ -371,6 +368,40 @@ pub enum TerrainPublication<T> {
 }
 
 impl EditorTerrain {
+    pub(crate) fn remap_creation(
+        &mut self,
+        remap: &crate::asset_refs::PathRemap,
+    ) -> Result<bool, String> {
+        let Self {
+            path,
+            terrain,
+            created_files,
+            ..
+        } = self;
+        let mut changed = false;
+        if let Some(mapped) = remap.map_asset_path(path) {
+            *path = mapped;
+            changed = true;
+        }
+        let mut desc = terrain.desc().clone();
+        changed |= remap_terrain_desc_paths(&mut desc, remap);
+        if desc != *terrain.desc() {
+            *terrain = terrain.with_desc(desc)?;
+            changed = true;
+        }
+        let mut remapped_files = BTreeMap::new();
+        let mut files_changed = false;
+        for (path, bytes) in std::mem::take(created_files) {
+            let mapped = remap.map_asset_path(&path).unwrap_or_else(|| path.clone());
+            files_changed |= mapped != path;
+            let path = mapped;
+            remapped_files.insert(path, bytes);
+        }
+        *created_files = remapped_files;
+        changed |= files_changed;
+        Ok(changed)
+    }
+
     pub(crate) fn begin_upload(&mut self) -> engine_render::TerrainUploadGuard {
         self.upload = UploadOwner::default();
         self.upload.0.clone()
@@ -669,52 +700,40 @@ impl EditorTerrains {
         self.by_path.get(path).copied()
     }
 
+    pub fn undo_edit(&mut self, edit: &mut TerrainEdit) -> Result<(), String> {
+        if let TerrainEdit::CreateTerrain { entry } = edit {
+            // The asset may have been saved since creation. Redo must retain
+            // the actual disk baseline even if intervening edits were undone.
+            let current = self
+                .by_slot(entry.slot)
+                .ok_or("terrain slot is not loaded")?;
+            entry.disk = current.disk.clone();
+            entry.disk_chunks = current.disk_chunks.clone();
+            entry.created_files.clone_from(&current.created_files);
+            entry.dirty = current.dirty;
+            entry.saved_generator = current.saved_generator.clone();
+        }
+        self.apply_edit(edit, false)
+    }
+
     pub fn apply_edit(&mut self, edit: &TerrainEdit, forward: bool) -> Result<(), String> {
-        if let TerrainEdit::CreateTerrain {
-            slot,
-            path,
-            terrain,
-            created_files,
-        } = edit
-        {
+        if let TerrainEdit::CreateTerrain { entry } = edit {
+            let slot = entry.slot;
             if forward {
-                if self.by_path.contains_key(path) {
-                    return Err(format!("terrain asset {path} is already loaded"));
+                if self.by_path.contains_key(&entry.path) || self.entries.contains_key(&slot) {
+                    return Err(format!("terrain asset {} is already loaded", entry.path));
                 }
-                let changed_chunks = if terrain.pages().is_some() {
-                    BTreeSet::new()
-                } else {
-                    terrain.desc().chunks.iter().copied().collect()
-                };
-                let revision = self.allocate_revision();
-                self.entries.insert(
-                    *slot,
-                    EditorTerrain {
-                        slot: *slot,
-                        path: path.clone(),
-                        terrain: terrain.clone(),
-                        dirty: !created_files.is_empty(),
-                        revision,
-                        upload: Default::default(),
-                        generation_snapshot: None,
-                        render_error: None,
-                        disk_chunks: Arc::default(),
-                        disk: Disk::new(),
-                        created_files: created_files.clone(),
-                        far_outdated: false,
-                        manifest_render_dirty: true,
-                        changed_chunks,
-                        brush_changes: Default::default(),
-                        generator: GeneratorState::Missing,
-                        saved_generator: GeneratorState::Missing,
-                    },
-                );
-                self.by_path.insert(path.clone(), *slot);
+                let mut restored = entry.as_ref().clone();
+                restored.set_revision(self.allocate_revision());
+                restored.manifest_render_dirty = true;
+                self.by_path.insert(restored.path.clone(), slot);
+                self.entries.insert(slot, restored);
                 self.next_slot = self.next_slot.max(slot.saturating_add(1));
             } else {
-                let Some(entry) = self.entries.remove(slot) else {
-                    return Err(format!("terrain slot {slot} is not loaded"));
-                };
+                let entry = self
+                    .entries
+                    .remove(&slot)
+                    .ok_or_else(|| format!("terrain slot {slot} is not loaded"))?;
                 self.by_path.remove(&entry.path);
             }
             return Ok(());
@@ -785,9 +804,18 @@ impl EditorTerrains {
                         pages.replace(&chunks)?
                     }
                     TerrainEdit::SetManifest { before, after, .. } => {
-                        let desc = if forward { after } else { before };
-                        let data = TerrainData::Paged(pages.clone()).with_desc(desc.clone())?;
-                        data.pages().unwrap().as_ref().clone()
+                        if forward {
+                            let data =
+                                TerrainData::Paged(pages.clone()).with_desc(after.clone())?;
+                            data.pages().unwrap().as_ref().clone()
+                        } else {
+                            // Undo may remove the just-added type. Later edits using
+                            // that type have already been undone in reverse order.
+                            if pages.desc() != after || after.chunks != before.chunks {
+                                return Err("terrain manifest history no longer matches".into());
+                            }
+                            pages.with_desc(before.clone())?
+                        }
                     }
                     TerrainEdit::RemoveLayer {
                         before,
@@ -1025,10 +1053,9 @@ impl EditorTerrains {
 
     pub fn rollback_stroke(&mut self, mut saved: EditorTerrain) {
         let revision = self.allocate_revision();
+        let current = saved.generation_snapshot();
         saved.set_revision(revision);
-        if let Some((_, snapshot)) = saved.generation_snapshot.take() {
-            saved.generation_snapshot = Some((revision, snapshot));
-        }
+        saved.generation_snapshot = current.map(|snapshot| (revision, snapshot));
         saved.manifest_render_dirty = true;
         self.entries.insert(saved.slot, saved);
     }
@@ -1201,28 +1228,6 @@ impl EditorTerrains {
         }
     }
 
-    #[cfg(test)]
-    pub fn affected_by_asset_changes(
-        &mut self,
-        changes: &AssetChanges,
-        assets_root: &Path,
-    ) -> BTreeSet<u64> {
-        if changes.rescan {
-            return self
-                .iter()
-                .filter(|entry| !entry.matches_disk(assets_root))
-                .map(EditorTerrain::slot)
-                .collect();
-        }
-        let mut affected = BTreeSet::new();
-        for path in changes.paths.iter().chain(&changes.directory_paths) {
-            if !self.is_expected_write(path.as_str(), assets_root) {
-                affected.extend(self.touched_by(path.as_str()));
-            }
-        }
-        affected
-    }
-
     pub fn reload(&mut self, slot: u64, assets_root: &Path) -> Result<(), String> {
         let current = self
             .entries
@@ -1250,11 +1255,46 @@ impl EditorTerrains {
         if self.by_path.contains_key(&path) {
             return Err(format!("terrain asset {path} is already loaded"));
         }
-        Ok(TerrainEdit::CreateTerrain {
+        let terrain = terrain.into();
+        let changed_chunks = if terrain.pages().is_some() {
+            BTreeSet::new()
+        } else {
+            terrain.desc().chunks.iter().copied().collect()
+        };
+        let mut entry = EditorTerrain {
             slot: self.next_slot,
             path,
-            terrain: terrain.into(),
+            terrain,
+            dirty: !created_files.is_empty(),
+            revision: 0,
+            upload: Default::default(),
+            generation_snapshot: None,
+            render_error: None,
+            disk_chunks: Arc::default(),
+            disk: Disk::new(),
             created_files,
+            far_outdated: false,
+            manifest_render_dirty: true,
+            changed_chunks,
+            brush_changes: Default::default(),
+            generator: GeneratorState::Missing,
+            saved_generator: GeneratorState::Missing,
+        };
+        // GameObject → Terrain registers the completed creation transaction
+        // before attaching the object. Keep that same proof through Undo/Redo.
+        if !entry.dirty
+            && matches!(
+                self.expected_writes.get(entry.path.trim_start_matches('/')),
+                Some(Some(_))
+            )
+        {
+            let mut disk = Disk::new();
+            disk.accepted(&entry, &self.expected_writes);
+            entry.disk = disk;
+            entry.disk_chunks = Arc::new(entry.desc().chunks.iter().copied().collect());
+        }
+        Ok(TerrainEdit::CreateTerrain {
+            entry: Box::new(entry),
         })
     }
 
@@ -2713,9 +2753,7 @@ id = "camera"
         changes
             .directory_paths
             .insert(VirtualPath::parse("island.chunks").unwrap());
-        let affected = scene
-            .terrains_mut()
-            .affected_by_asset_changes(&changes, &root);
+        let affected = scene.terrains_mut().inspect_changes(&changes, &root).1;
         for slot in affected {
             if !scene.terrains().by_slot(slot).unwrap().is_dirty() {
                 scene.reload_terrain_from_disk(slot, &root).unwrap();

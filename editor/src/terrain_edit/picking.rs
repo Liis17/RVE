@@ -185,9 +185,9 @@ impl EditorTerrain {
         }
         Ok(self.small().unwrap().chunk(c).map(read))
     }
-    pub fn local_height(&self, x: f64, z: f64) -> Result<Option<f64>, String> {
+    pub fn local_height(&self, x: f64, z: f64) -> Poll<Result<Option<f64>, String>> {
         let Some(p) = self.pages() else {
-            return Ok(self.small().unwrap().height_at(x, z));
+            return Poll::Ready(Ok(self.small().unwrap().height_at(x, z)));
         };
         let Some(point) = SurfacePoint::locate_exact(
             [0.; 3],
@@ -197,11 +197,13 @@ impl EditorTerrain {
             self.desc().height_step,
             |c| p.contains(c),
         ) else {
-            return Ok(None);
+            return Poll::Ready(Ok(None));
         };
-        Ok(p.request(point.coord())?
-            .and_then(|chunk| point.exact(&chunk))
-            .map(|surface| surface.height))
+        match p.request(point.coord()) {
+            Ok(Some(chunk)) => Poll::Ready(Ok(point.exact(&chunk).map(|surface| surface.height))),
+            Ok(None) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
     }
     pub fn raycast(&self, origin: DVec3, direction: DVec3, max_t: f64) -> Poll<Answer> {
         if let Some(p) = self.pages() {

@@ -4639,13 +4639,19 @@ fn game_object_terrain_dialog_creates_files_and_one_undoable_object() {
         .insert(VirtualPath::parse("Island.layers").unwrap());
     let root = assets.clone();
     let scene = harness.state.scene.as_mut().unwrap();
-    let affected = scene
-        .terrains_mut()
-        .affected_by_asset_changes(&changes, &root);
+    let affected = scene.terrains_mut().inspect_changes(&changes, &root).1;
     for slot in affected {
         scene.reload_terrain_from_disk(slot, &root).unwrap();
     }
     assert!(scene.can_undo(), "asset-creation events must be suppressed");
+    changes.rescan = true;
+    assert!(
+        scene
+            .terrains_mut()
+            .inspect_changes(&changes, &root)
+            .1
+            .is_empty()
+    );
 
     assert!(harness.scene_mut().undo());
     assert!(
@@ -4708,9 +4714,7 @@ fn project_terrain_creation_registers_writes_before_the_asset_is_loaded() {
     changes
         .directory_paths
         .insert(VirtualPath::parse("Island.chunks").unwrap());
-    let affected = scene
-        .terrains_mut()
-        .affected_by_asset_changes(&changes, &assets);
+    let affected = scene.terrains_mut().inspect_changes(&changes, &assets).1;
     assert!(affected.is_empty());
     assert!(scene.can_undo());
     assert!(scene.undo());

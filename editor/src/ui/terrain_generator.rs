@@ -225,9 +225,18 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
 
         ui.heading("Grid");
 
-        let mut grid=settings.draft.grid.unwrap_or_else(||match bounds{
-            Some((lo,hi))=>Grid{origin:[lo.x,lo.z],size:[hi.x.abs_diff(lo.x).saturating_add(1),hi.z.abs_diff(lo.z).saturating_add(1)]},
-            None=>Grid{origin:[0;2],size:[1;2]},
+        let mut grid = settings.draft.grid.unwrap_or_else(|| match bounds {
+            Some((lo, hi)) => Grid {
+                origin: [lo.x, lo.z],
+                size: [
+                    hi.x.abs_diff(lo.x).saturating_add(1),
+                    hi.z.abs_diff(lo.z).saturating_add(1),
+                ],
+            },
+            None => Grid {
+                origin: [0; 2],
+                size: [1; 2],
+            },
         });
         let previous = grid;
         for (a, axis) in ["X", "Z"].iter().enumerate() {

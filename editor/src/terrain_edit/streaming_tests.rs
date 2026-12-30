@@ -103,6 +103,73 @@ fn evict(scene: &EditorScene) {
     assert_eq!(p.metrics().2, pages::CACHE_PAGES as u64);
 }
 #[test]
+fn terrain_contour_distinguishes_a_gap_pending_and_a_damaged_source() {
+    use std::task::Poll;
+    let files = Files::new(grid(9, 2));
+    let scene = files.open();
+    let entry = scene.terrain_for_object("earth").unwrap();
+    let edge = entry.desc().cell_size * 256.;
+    assert_eq!(entry.local_height(edge * 1.5, 1.), Poll::Ready(Ok(None)));
+    let broken = files.chunk(ChunkCoord::new(2, 0));
+    fs::write(&broken, b"broken").unwrap();
+    for x in [1., edge * 2.5] {
+        assert_eq!(entry.local_height(x, 1.), Poll::Pending);
+        let start = std::time::Instant::now();
+        let result = loop {
+            if let Poll::Ready(value) = entry.local_height(x, 1.) {
+                break value;
+            }
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::yield_now();
+        };
+        if x < edge {
+            assert_eq!(result, Ok(Some(0.)));
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("c_2_0.rvetchunk"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn paged_manifest_additions_undo_across_eviction_and_save() {
+    let files = Files::new(grid(9, 1));
+    let mut scene = files.open();
+    let path = pages(&scene).desc().clone();
+    raise(&mut scene);
+    let raised = corner(&scene);
+    scene
+        .add_terrain_layer_by_path(PATH, TerrainLayer::new(3, "Clay", "clay.png"))
+        .unwrap();
+    let mut with_grass = pages(&scene).desc().clone();
+    with_grass
+        .foliage_types
+        .push(engine_terrain::TerrainFoliageType::new(0, "Grass"));
+    scene
+        .set_terrain_manifest_by_path(PATH, with_grass.clone(), None)
+        .unwrap();
+    assert!(
+        scene
+            .set_terrain_manifest_by_path(PATH, path.clone(), None)
+            .is_err()
+    );
+    evict(&scene);
+    scene.terrains_mut().save_dirty(&files.assets).unwrap();
+    assert!(scene.undo());
+    assert!(pages(&scene).desc().foliage_types.is_empty());
+    assert!(scene.undo());
+    assert_eq!(pages(&scene).desc(), &path);
+    assert_eq!(corner(&scene), raised);
+    assert!(scene.undo());
+    assert_ne!(corner(&scene), raised);
+    for _ in 0..3 {
+        assert!(scene.redo());
+    }
+    assert_eq!(pages(&scene).desc(), &with_grass);
+    assert_eq!(corner(&scene), raised);
+}
+
+#[test]
 fn four_chunk_stroke_survives_eviction_save_undo_redo_and_an_unchanged_rescan() {
     let files = Files::new(grid(9, 1));
     let mut scene = files.open();
@@ -134,7 +201,8 @@ fn four_chunk_stroke_survives_eviction_save_undo_redo_and_an_unchanged_rescan() 
     assert!(
         scene
             .terrains_mut()
-            .affected_by_asset_changes(&rescan, &files.assets)
+            .inspect_changes(&rescan, &files.assets)
+            .1
             .is_empty()
     );
     assert!(scene.undo());

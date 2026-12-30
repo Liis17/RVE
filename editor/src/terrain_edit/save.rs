@@ -103,7 +103,7 @@ impl Disk {
     fn requested(&self, c: ChunkCoord) -> bool {
         self.changed.as_ref().is_none_or(|set| set.contains(&c))
     }
-    fn accepted(
+    pub(super) fn accepted(
         &mut self,
         entry: &EditorTerrain,
         expected: &HashMap<String, Option<WriteFingerprint>>,

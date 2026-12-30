@@ -4663,11 +4663,7 @@ impl WindowHandler for EditorApp {
         }
         self.state.terrain_generate.finish_tracking();
         let geo_import_pending = self.state.terrain_geo_import.needs_poll();
-        let import_scene = match &mut self.state.viewer {
-            Some(viewer) => viewer.scene.as_mut(),
-            None => self.state.scene.as_mut(),
-        };
-        if let Some((level, message)) = self.state.terrain_geo_import.poll(import_scene, playing) {
+        if let Some((level, message)) = self.state.poll_terrain_import(playing) {
             self.state.log.push(level, message);
             self.refresh_tree_only();
         }

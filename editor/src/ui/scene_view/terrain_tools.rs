@@ -70,6 +70,24 @@ fn warn(state: &mut EditorState, warning: String) {
         state.terrain_tools.warning = Some(warning);
     }
 }
+fn wait_for_surface(state: &mut EditorState, ui: &egui::Ui, press: Press, focused: bool) {
+    if (press.pressed || state.terrain_tools.active.is_some())
+        && focused
+        && !press.modifiers.alt
+        && !state.scene_camera_flying
+    {
+        state.terrain_tools.pending = Some(press);
+    }
+    ui.ctx().request_repaint();
+}
+
+fn surface_error(state: &mut EditorState, error: String) {
+    state.scene.as_mut().unwrap().cancel_terrain_stroke();
+    state.terrain_tools.active = None;
+    state.terrain_tools.blocked = true;
+    warn(state, error);
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -274,20 +292,11 @@ pub(super) fn show(
         let hit = match entry.raycast(press.origin, press.direction, 100000.) {
             Poll::Ready(Ok(hit)) => hit,
             Poll::Pending => {
-                if (press.pressed || state.terrain_tools.active.is_some())
-                    && focused
-                    && !press.modifiers.alt
-                    && !state.scene_camera_flying
-                {
-                    state.terrain_tools.pending = Some(press);
-                }
-                ui.ctx().request_repaint();
+                wait_for_surface(state, ui, press, focused);
                 return true;
             }
-            Poll::Ready(Err(e)) => {
-                state.scene.as_mut().unwrap().cancel_terrain_stroke();
-                state.terrain_tools.active = None;
-                warn(state, e);
+            Poll::Ready(Err(error)) => {
+                surface_error(state, error);
                 return true;
             }
         };
@@ -295,11 +304,23 @@ pub(super) fn show(
             state.terrain_tools.hover = Some((slot, hit.coord));
             let hit = hit.point;
             let mut previous = None;
+            let mut loading = false;
             for n in 0..=64 {
                 let angle = n as f64 * std::f64::consts::TAU / 64.;
                 let x = hit.x + angle.cos() * state.terrain_tools.brush.radius;
                 let z = hit.z + angle.sin() * state.terrain_tools.brush.radius;
-                let point = entry.local_height(x, z).ok().flatten().and_then(|y| {
+                let height = match entry.local_height(x, z) {
+                    Poll::Ready(Ok(height)) => height,
+                    Poll::Pending => {
+                        loading = true;
+                        None
+                    }
+                    Poll::Ready(Err(error)) => {
+                        surface_error(state, error);
+                        return true;
+                    }
+                };
+                let point = height.and_then(|y| {
                     to_screen(
                         vp,
                         rect,
@@ -311,6 +332,10 @@ pub(super) fn show(
                         .line_segment([a, b], Stroke::new(2., Color32::YELLOW));
                 }
                 previous = point;
+            }
+            if loading {
+                wait_for_surface(state, ui, press, focused);
+                return true;
             }
             let modifiers = press.modifiers;
             if (down || delayed.is_some() || press.pressed)
@@ -369,10 +394,7 @@ pub(super) fn show(
                                 }
                             }
                             Err(e) => {
-                                warn(state, e);
-                                state.scene.as_mut().unwrap().cancel_terrain_stroke();
-                                state.terrain_tools.active = None;
-                                state.terrain_tools.blocked = true;
+                                surface_error(state, e);
                             }
                         }
                     }

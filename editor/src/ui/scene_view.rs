@@ -894,7 +894,10 @@ fn collect_chunk_markers(
                     sum / *count as f64
                 }
             } else {
-                entry.local_height(center_x, center_z).ok()??
+                let Poll::Ready(Ok(Some(height))) = entry.local_height(center_x, center_z) else {
+                    return None;
+                };
+                height
             };
             let world = (marker.terrain_origin + DVec3::new(center_x, height, center_z)).as_vec3();
             Some(ChunkMarker {
@@ -1946,8 +1949,8 @@ mod tests {
             assert_eq!((hit.distance, hit.coord), (10., ChunkCoord::new(-1, 0)));
             assert!((hit.point.x + 0.125).abs() < 0.0001);
             assert_eq!(
-                entry.local_height(hit.point.x, hit.point.z).unwrap(),
-                Some(0.)
+                entry.local_height(hit.point.x, hit.point.z),
+                Poll::Ready(Ok(Some(0.)))
             );
         }
     }

@@ -1279,11 +1279,11 @@ impl EditorScene {
 
     pub fn undo(&mut self) -> bool {
         self.commit_terrain_stroke();
-        let Some(entry) = self.undo.pop() else {
+        let Some(mut entry) = self.undo.pop() else {
             return false;
         };
-        if let Some(edit) = &entry.terrain_edit
-            && let Err(error) = self.terrains.apply_edit(edit, false)
+        if let Some(edit) = &mut entry.terrain_edit
+            && let Err(error) = self.terrains.undo_edit(edit)
         {
             eprintln!("terrain undo failed: {error}");
             self.undo.push(entry);
@@ -3045,33 +3045,7 @@ fn remap_terrain_edit_paths(
 ) -> Result<bool, String> {
     let mut changed = false;
     match edit {
-        TerrainEdit::CreateTerrain {
-            path,
-            terrain,
-            created_files,
-            ..
-        } => {
-            if let Some(mapped) = remap.map_asset_path(path) {
-                *path = mapped;
-                changed = true;
-            }
-            let mut desc = terrain.desc().clone();
-            changed |= remap_terrain_desc_paths(&mut desc, remap);
-            if desc != *terrain.desc() {
-                *terrain = terrain.with_desc(desc)?;
-                changed = true;
-            }
-            let mut remapped_files = BTreeMap::new();
-            let mut files_changed = false;
-            for (path, bytes) in std::mem::take(created_files) {
-                let mapped = remap.map_asset_path(&path).unwrap_or_else(|| path.clone());
-                files_changed |= mapped != path;
-                let path = mapped;
-                remapped_files.insert(path, bytes);
-            }
-            *created_files = remapped_files;
-            changed |= files_changed;
-        }
+        TerrainEdit::CreateTerrain { entry } => return entry.remap_creation(remap),
         TerrainEdit::SetGenerator { before, after, .. } => {
             changed |= crate::terrain_edit::remap_generator(before, remap);
             changed |= crate::terrain_edit::remap_generator(after, remap);
@@ -5954,6 +5928,58 @@ mod tests {
                 limit,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn terrain_cancel_preserves_only_current_generation_for_the_next_undo() {
+        use crate::terrain_brush::Tool;
+        use std::sync::Arc;
+        for committed in [false, true] {
+            let (mut scene, slot) = stroke_fixture();
+            let generated = scene.terrains.by_slot(slot).unwrap().terrain().clone();
+            generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+            let snapshot = scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .generation_snapshot()
+                .unwrap();
+            let initial = stroke_bytes(&scene, slot);
+            if committed {
+                paint_stroke(&mut scene, slot, Tool::Raise);
+                scene.commit_terrain_stroke();
+            }
+            let expected = stroke_bytes(&scene, slot);
+            assert_eq!(expected != initial, committed);
+            paint_stroke(&mut scene, slot, Tool::Raise);
+            if committed {
+                assert!(
+                    scene
+                        .update_terrain_stroke(stroke_brush(Tool::Raise), [f64::NAN, 0.])
+                        .is_err()
+                );
+            } else {
+                scene.cancel_terrain_stroke();
+                assert!(Arc::ptr_eq(
+                    &snapshot,
+                    &scene
+                        .terrains
+                        .by_slot(slot)
+                        .unwrap()
+                        .generation_snapshot()
+                        .unwrap()
+                ));
+            }
+            assert!(stroke_bytes(&scene, slot) == expected);
+            generate_for_test(&mut scene, slot, generated, usize::MAX);
+            assert!(scene.undo());
+            assert!(
+                stroke_bytes(&scene, slot) == expected,
+                "lost the last completed stroke"
+            );
+            assert!(scene.redo());
+            assert!(stroke_bytes(&scene, slot) == initial);
+        }
     }
 
     #[test]

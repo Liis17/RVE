@@ -182,6 +182,21 @@ pub struct GeoImport {
     last_id: u64,
 }
 
+impl EditorState {
+    pub(crate) fn poll_terrain_import(&mut self, playing: bool) -> Option<(LogLevel, String)> {
+        // Publishing modifies the generator and the scene revision. A writer
+        // that has already committed must accept its disk snapshot first.
+        if self.terrain_saving.is_some() {
+            return None;
+        }
+        let scene = match &mut self.viewer {
+            Some(viewer) => viewer.scene.as_mut(),
+            None => self.scene.as_mut(),
+        };
+        self.terrain_geo_import.poll(scene, playing)
+    }
+}
+
 impl GeoImport {
     pub fn is_running(&self) -> bool {
         self.job.is_some()
@@ -848,6 +863,34 @@ mod tests {
         assert!(f.scene().undo());
         assert!(f.scene().undo());
         assert_eq!(f.generator(), before);
+    }
+
+    #[test]
+    fn terrain_import_waits_for_save_before_publishing_settings() {
+        let mut f = Fixture::new("save");
+        f.start(f.request()).unwrap();
+        let revision = f.scene().revision();
+        f.state.terrain_saving = Some(Arc::new(crate::terrain_edit::SaveControl::default()));
+        while !f
+            .state
+            .terrain_geo_import
+            .job
+            .as_ref()
+            .unwrap()
+            .worker
+            .is_finished()
+        {
+            std::thread::yield_now();
+        }
+        assert!(f.state.poll_terrain_import(false).is_none());
+        assert_eq!(f.scene().revision(), revision);
+        assert!(f.state.terrain_geo_import.needs_poll());
+        f.state.terrain_saving = None;
+        assert!(f.state.poll_terrain_import(false).is_some());
+        assert_ne!(f.scene().revision(), revision);
+        assert!(!f.state.terrain_geo_import.needs_poll());
+        assert!(f.scene().undo());
+        assert_eq!(f.generator(), GeneratorState::Missing);
     }
 
     #[test]
