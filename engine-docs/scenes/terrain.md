@@ -36,9 +36,9 @@ Keep the manifest and every listed source chunk. The editor saves `Assets/terrai
 
 A normal export stores `/terrain/hill.chunks/far/r_<rx>_<rz>.rvetfar` (RVTF v2) for each occupied 16 × 16 region. Divide each signed chunk coordinate by 16 and round down. Chunk [−1, 2] belongs to `r_-1_0.rvetfar`. Empty coverage creates no region files. Each file has a 64-byte header followed by a 120-byte entry per occupied chunk and one independently compressed page per entry. The player reads the header and index together, then requests page ranges as needed.
 
-The builder selects one format for every scene sharing a manifest. It switches that manifest to v1 if any scene exceeds a regional budget. The check accounts for distinct paths including empty terrain, every placement including inactive objects, layer maps, foliage buffers and level distances. The renderer also checks device limits at runtime.
+The builder selects one format for every scene sharing a manifest. For up to 1,024 chunks it switches that manifest to v1 if any scene exceeds a regional budget. Larger terrain requires RVTF v2 in both loose projects and archives. Remove explicit legacy dependencies and reduce placements, layer map sizes or foliage if a regional budget fails. The check accounts for distinct paths including empty terrain, every placement including inactive objects, layer maps, foliage buffers and level distances. The renderer also checks device limits at runtime.
 
-Exact script queries use full chunks. With v2, an approximate query only sees resident L0 pages, up to 64 per terrain snapshot. A distant point may be unavailable even inside coverage. A query never starts a load. To retain approximate coverage of the whole terrain, add the exact legacy path to a scene that declares the manifest. The builder regenerates the file even when it is absent.
+Exact script queries use full chunks. With v2, an approximate query only sees resident L0 pages, up to 64 per terrain snapshot. A distant point may be unavailable even inside coverage. A query never starts a load. For up to 1,024 chunks, to retain approximate coverage of the whole terrain, add the exact legacy path to a scene that declares the manifest. The builder regenerates the file even when it is absent.
 
 ```toml
 [[assets]]
@@ -48,7 +48,7 @@ path = "/terrain/hill.rveterrain"
 path = "/terrain/hill.chunks/far.rvetfar"
 ```
 
-The player gives v1 priority when it exists. For loose projects it can rebuild missing or stale data in memory at startup. Save the terrain in the editor to refresh the derived file. A missing or corrupt required archive region at startup fails scene loading (exit code 2). A later read failure can leave a chunk pending until scene reload. Rebuild a damaged export. See [Lua sampling](../scripting/lua/terrain.md) and [Rust sampling](../scripting/rust/terrain.md).
+At up to 1,024 chunks the player gives v1 priority when it exists and can rebuild missing or stale data in memory at startup in a loose project. Above that size the player ignores stray v1 files, rejects explicit v1 dependencies and requires valid regional data. Save the terrain in the editor to refresh the derived file. A missing or corrupt required archive region at startup fails scene loading (exit code 2). A later read failure can leave a chunk pending until scene reload. Rebuild a damaged export. See [Lua sampling](../scripting/lua/terrain.md) and [Rust sampling](../scripting/rust/terrain.md).
 
 #### Legacy file layout
 
@@ -77,7 +77,7 @@ The optional sibling `.rveterraingen` contains editor-only [generator settings](
 | `version` | integer | required | Format version 2 |
 | `cell_size` | number | 1 | Horizontal spacing 0.25–4 |
 | `height_step` | number | 0.015625 | Positive vertical increment representable as finite f32 |
-| `chunks` | pairs | [] | Up to 1,024 unique signed [x,z] coordinates. Graphical builds require each local coordinate to be in −32,767…32,767. |
+| `chunks` | pairs | [] | Unique signed [x,z] coordinates. Graphical builds require each local coordinate to be in −32,767…32,767. |
 | `layers` | tables | required | 1–32 terrain surfaces |
 | `foliage_types` | tables | [] | Up to 255 types with unique IDs 0–254 |
 | `render` | table | absent | Rendering overrides |
