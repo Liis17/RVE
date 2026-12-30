@@ -257,7 +257,29 @@ impl TerrainFar {
         previous: Option<&Self>,
         sources: &BTreeMap<ChunkCoord, TerrainFarSource>,
     ) -> Result<Self, TerrainError> {
-        let desc = terrain.desc();
+        Self::from_sources(terrain.desc(), previous, sources, |c| {
+            terrain.chunk(c).ok_or(TerrainError::ChunkMissing(c))
+        })
+    }
+
+    /// Incremental v1 rebuild from verified source identities. A hit requires the
+    /// full 3x3 neighborhood to match, including holes and diagonals. At most a
+    /// single neighborhood is borrowed at a time.
+    pub fn from_sources<C: std::borrow::Borrow<TerrainChunk>>(
+        desc: &TerrainDesc,
+        previous: Option<&Self>,
+        sources: &BTreeMap<ChunkCoord, TerrainFarSource>,
+        mut read: impl FnMut(ChunkCoord) -> Result<C, TerrainError>,
+    ) -> Result<Self, TerrainError> {
+        if desc.chunks.len() > MAX_FAR_CHUNKS {
+            return Err(invalid("the chunk count exceeds 1024"));
+        }
+        desc.validate()?;
+        if sources.len() != desc.chunks.len()
+            || !desc.chunks.iter().all(|c| sources.contains_key(c))
+        {
+            return Err(invalid("source coverage mismatch"));
+        }
         let previous = previous
             .filter(|far| far.cell_size == desc.cell_size && far.height_step == desc.height_step);
         let old = |coord| previous.and_then(|far| far.chunk(coord));
@@ -266,7 +288,7 @@ impl TerrainFar {
                 == sources.get(&coord).map(|source| source.content_hash)
         };
         let mut chunks = Vec::with_capacity(desc.chunks.len());
-        for (&coord, chunk) in terrain.chunks() {
+        for &coord in sources.keys() {
             let source = *sources
                 .get(&coord)
                 .ok_or(TerrainError::ChunkMissing(coord))?;
@@ -276,9 +298,20 @@ impl TerrainFar {
                     ..old.clone()
                 },
                 _ => {
-                    let mut far = far_interior(desc, chunk, source);
+                    let mut local = BTreeMap::new();
+                    for c in neighborhood(coord).filter(|c| sources.contains_key(c)) {
+                        let chunk = read(c)?;
+                        if chunk.borrow().coord() != c {
+                            return Err(TerrainError::CoordMismatch {
+                                expected: c,
+                                actual: chunk.borrow().coord(),
+                            });
+                        }
+                        local.insert(c, chunk);
+                    }
+                    let mut far = far_interior(desc, local[&coord].borrow(), source);
                     write_border_normals(desc, &mut far, |coord, x, z| {
-                        terrain.chunk(coord).and_then(|chunk| chunk.height_q(x, z))
+                        local.get(&coord)?.borrow().height_q(x, z)
                     });
                     far
                 }

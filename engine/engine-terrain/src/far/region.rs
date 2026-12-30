@@ -56,6 +56,7 @@ impl TerrainDesc {
 pub struct TerrainCoverage<'a> {
     desc: std::sync::Arc<std::borrow::Cow<'a, TerrainDesc>>,
     coords: std::sync::Arc<[ChunkCoord]>,
+    pub(super) renderable: bool,
 }
 
 impl<'a> TerrainCoverage<'a> {
@@ -73,6 +74,9 @@ impl<'a> TerrainCoverage<'a> {
         let mut coords = desc.chunks.clone().into_boxed_slice();
         coords.sort_unstable_by_key(|&c| (FarRegionCoord::of(c), c));
         Ok(Self {
+            renderable: coords
+                .iter()
+                .all(|c| c.x.unsigned_abs().max(c.z.unsigned_abs()) <= 32767),
             desc: desc.into(),
             coords: coords.into(),
         })
@@ -416,7 +420,7 @@ pub struct FarRegionIndex {
     pub(super) digest: [u8; 32],
     pub(super) steps: [f64; 2],
     entries: Vec<FarRegionEntry>,
-    layers: [bool; 256],
+    pub(super) layers: [bool; 256],
 }
 
 impl FarRegionIndex {

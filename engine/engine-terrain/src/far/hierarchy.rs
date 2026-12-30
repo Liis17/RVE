@@ -108,35 +108,34 @@ impl<'a> FarHierarchy<'a> {
         indices: impl IntoIterator<Item = Result<I, TerrainError>>,
         means: &[[f32; 3]],
     ) -> Result<Self, TerrainError> {
+        let mut result = Self::begin_snapshot(coverage, means)?;
+        for index in indices {
+            let owned = index?;
+            if !result.pin_region(owned.borrow())? {
+                return Err(TerrainError::InvalidRegion);
+            }
+        }
+        if result.regions.len() != coverage.regions().count() {
+            return Err(TerrainError::InvalidRegion);
+        }
+        Ok(result)
+    }
+
+    /// Begin a lazily populated snapshot. The caller owns one immutable set of
+    /// sources. No page, halo or full chunk can be read before its index is pinned.
+    /// Use open for a complete on-disk set (including runtime preflight).
+    pub fn begin_snapshot(
+        coverage: &TerrainCoverage<'a>,
+        means: &[[f32; 3]],
+    ) -> Result<Self, TerrainError> {
+        if !coverage.renderable {
+            return Err(invalid("far hierarchy coordinate outside rendering limits"));
+        }
         let desc = coverage.description();
         if means.len() != desc.layers.len()
             || means.iter().flatten().any(|v| !(0.0..=1.0).contains(v))
         {
             return Err(invalid("invalid hierarchy material averages"));
-        }
-        let mut regions = BTreeMap::new();
-        for index in indices {
-            let owned = index?;
-            let index = owned.borrow();
-            let region = FarRegionCoord::of(index.entries()[0].coord);
-            if index.steps != [desc.cell_size, desc.height_step]
-                || !index
-                    .entries()
-                    .iter()
-                    .map(|e| e.coord)
-                    .eq(coverage.region_chunks(region).iter().copied())
-                || regions.insert(region, index.digest).is_some()
-            {
-                return Err(TerrainError::InvalidRegion);
-            }
-        }
-        for (region, members) in coverage.regions() {
-            for &coord in members {
-                FarTileKey::of(coord, 0)?;
-            }
-            if !regions.contains_key(&region) {
-                return Err(TerrainError::InvalidRegion);
-            }
         }
         let materials = means
             .iter()
@@ -145,10 +144,37 @@ impl<'a> FarHierarchy<'a> {
             .collect();
         Ok(Self {
             coverage: coverage.clone(),
-            regions,
+            regions: BTreeMap::new(),
             materials,
             revision: Arc::new(()),
         })
+    }
+
+    /// Bind a checked region exactly once per revision. Re-reading the same
+    /// index is a no-op. Replacing it requires a fresh snapshot.
+    pub fn pin_region(&mut self, index: &FarRegionIndex) -> Result<bool, TerrainError> {
+        let region = FarRegionCoord::of(index.entries()[0].coord);
+        let desc = self.description();
+        if index.steps != [desc.cell_size, desc.height_step]
+            || !index.entries().iter().map(|e| e.coord).eq(self
+                .coverage
+                .region_chunks(region)
+                .iter()
+                .copied())
+            || index.layers.iter().filter(|v| **v).count() != desc.layers.len()
+            || desc.layers.iter().any(|l| !index.layers[l.id as usize])
+        {
+            return Err(TerrainError::InvalidRegion);
+        }
+        if let Some(old) = self.regions.get(&region) {
+            return if old == &index.digest {
+                Ok(false)
+            } else {
+                Err(invalid("stale far region"))
+            };
+        }
+        self.regions.insert(region, index.digest);
+        Ok(true)
     }
 
     pub fn coverage(&self) -> &TerrainCoverage<'a> {

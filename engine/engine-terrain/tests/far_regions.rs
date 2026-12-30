@@ -682,6 +682,18 @@ fn far_hierarchy_requires_neighbor_and_rejects_mixed_region_revisions() {
         .build_region(region, |c| Ok((TerrainChunk::new(c, 0)?, 1200)))
         .unwrap();
     let replacement = index(&coverage, region, &changed);
+    let mut local = FarHierarchy::begin_snapshot(&coverage, &[[0.; 3]; 2]).unwrap();
+    assert!(local.decode_page(&ib, b, raw).is_err());
+    assert!(local.pin_region(&ib).unwrap());
+    assert!(!local.pin_region(&ib).unwrap());
+    assert!(local.pin_region(&replacement).is_err());
+    assert!(local.pin_region(&ia).unwrap());
+    let current = local.decode_page(&ib, b, raw).unwrap();
+    assert!(local.leaf(&page, |_| Some(&current)).is_err());
+    let mut other = FarHierarchy::begin_snapshot(&coverage, &[[0.; 3]; 2]).unwrap();
+    assert!(other.pin_region(&replacement).unwrap());
+    assert!(other.pin_region(&ib).is_err());
+    assert!(FarHierarchy::new(&coverage, [&ia], &[[0.; 3]; 2]).is_err());
     let original = flat(b).unwrap().0;
     h.validate_full(&ib, &original).unwrap();
     assert!(h.validate_full(&replacement, &original).is_err());

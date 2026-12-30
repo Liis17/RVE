@@ -1,7 +1,7 @@
 use engine_files::VirtualPath;
 use engine_terrain::{
-    CHUNK_CELLS, ChunkCoord, FAR_CHUNK_VERTICES, FAR_VERTEX_STEP, GridRect, Terrain, TerrainDesc,
-    TerrainError, TerrainFar, TerrainFarBuilder, TerrainFarSource, TerrainLayer,
+    CHUNK_CELLS, ChunkCoord, FAR_CHUNK_VERTICES, FAR_VERTEX_STEP, GridRect, Terrain, TerrainChunk,
+    TerrainDesc, TerrainError, TerrainFar, TerrainFarBuilder, TerrainFarSource, TerrainLayer,
 };
 use std::collections::BTreeMap;
 
@@ -347,6 +347,34 @@ fn streaming_builder_rejects_missing_repeated_foreign_and_mismatched_chunks() {
     assert_eq!(
         builder.finish(),
         Err(TerrainError::SeamMismatch { a: left, b: right })
+    );
+}
+
+#[test]
+fn streaming_legacy_rebuild_skips_distant_full_files_and_respects_holes() {
+    let far = ChunkCoord::new(500, -50);
+    let mut t = terrain(&[(-1, 0), (0, 1), (far.x, far.z)]);
+    let previous = full(&t);
+    let same =
+        TerrainFar::from_sources::<TerrainChunk>(t.desc(), Some(&previous), &sources(&t), |_| {
+            panic!("no reads")
+        })
+        .unwrap();
+    assert_eq!(same, previous);
+    t.set_height_q(-3, 4, 100).unwrap();
+    let changed = TerrainFar::from_sources(t.desc(), Some(&previous), &sources(&t), |c| {
+        assert_ne!(c, far);
+        Ok(t.chunk(c).unwrap())
+    })
+    .unwrap();
+    assert_eq!(changed, full(&t));
+    let mut missing = sources(&t);
+    missing.remove(&far);
+    assert!(
+        TerrainFar::from_sources::<TerrainChunk>(t.desc(), Some(&previous), &missing, |_| panic!(
+            "bad coverage"
+        ))
+        .is_err()
     );
 }
 
