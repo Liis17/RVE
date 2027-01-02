@@ -45,15 +45,17 @@ fn decode(path: &Path) -> Result<FakeSource, String> {
 
 #[derive(Default)]
 struct FakeFiles {
-    files: HashMap<String, Vec<u8>>,
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     /// Чтение сообщает сюда начало куска и ждёт разрешения.
     gate: Option<(Sender<u64>, Mutex<Receiver<()>>)>,
 }
 
 impl VideoFiles for FakeFiles {
     fn size(&self, path: &VirtualPath) -> Result<u64, String> {
-        let file = self.files.get(path.as_str());
-        file.map(|bytes| bytes.len() as u64)
+        let files = self.files.lock().unwrap();
+        files
+            .get(path.as_str())
+            .map(|bytes| bytes.len() as u64)
             .ok_or_else(|| "файл не найден".to_owned())
     }
 
@@ -63,7 +65,10 @@ impl VideoFiles for FakeFiles {
             started.send(range.start).unwrap();
             let _ = gate.lock().unwrap().recv();
         }
-        Ok(self.files[path.as_str()][range.start as usize..range.end as usize].to_vec())
+        Ok(
+            self.files.lock().unwrap()[path.as_str()][range.start as usize..range.end as usize]
+                .to_vec(),
+        )
     }
 }
 
@@ -86,6 +91,7 @@ impl VideoOutput for Screen {
 }
 
 struct Rig {
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     player: VideoPlayer,
     opened: Opened,
     screen: Screen,
@@ -96,21 +102,21 @@ impl Rig {
     fn new() -> Self {
         let files = [("a.mp4", CLIP), ("b.mp4", b"b"), ("bad.mp4", b"!")];
         Self::with_files(FakeFiles {
-            files: files
-                .map(|(path, bytes)| (path.to_owned(), bytes.to_vec()))
-                .into(),
+            files: shared(files.map(|(path, bytes)| (path.to_owned(), bytes.to_vec()))),
             gate: None,
         })
     }
 
     fn with_files(files: FakeFiles) -> Self {
         let opened = Opened::default();
+        let contents = Arc::clone(&files.files);
         let log = Arc::clone(&opened);
         let open = move |file: Arc<TempFile>| {
             log.lock().unwrap().push(file.path().to_owned());
             VideoStream::open_with("test-video", file, VideoOptions::default(), decode)
         };
         Self {
+            files: contents,
             player: VideoPlayer::with_opener(Arc::new(files), Box::new(open)),
             opened,
             screen: Screen::default(),
@@ -157,12 +163,24 @@ impl Rig {
     }
 }
 
+fn shared<const N: usize>(files: [(String, Vec<u8>); N]) -> Arc<Mutex<HashMap<String, Vec<u8>>>> {
+    Arc::new(Mutex::new(files.into()))
+}
+
 fn video(key: u64, path: &str) -> VideoRequest {
     VideoRequest {
         key,
         path: VirtualPath::parse(path).unwrap(),
         playing: true,
         looped: true,
+        still: false,
+    }
+}
+
+fn still(key: u64, path: &str) -> VideoRequest {
+    VideoRequest {
+        still: true,
+        ..video(key, path)
     }
 }
 
@@ -257,6 +275,84 @@ fn only_four_videos_run_and_a_freed_place_goes_to_the_next() {
 }
 
 #[test]
+fn stills_show_only_the_first_frame_and_free_the_decoder_for_the_next() {
+    let mut rig = Rig::new();
+    // Больше лимита: каждому видео декодер нужен ненадолго.
+    let mut requests: Vec<_> = (1..=6).map(|key| still(key, "a.mp4")).collect();
+    rig.update(&requests, 0.0);
+    assert!(rig.player.is_loading());
+    rig.until(&requests, 0.0, |rig| !rig.player.is_loading());
+    assert_eq!(rig.screen.shown.len(), 6);
+    assert!(rig.busy().is_empty());
+    for step in 1..100 {
+        rig.update(&requests, f64::from(step));
+        assert!(!rig.player.is_loading());
+    }
+    assert_eq!(rig.screen.history.len(), 6);
+    assert!(rig.screen.shown.values().all(|frame| *frame == (b'a', 0)));
+    assert_eq!(rig.opened.lock().unwrap().len(), 6);
+    assert!(rig.warnings.is_empty());
+    rig.assert_closed(&requests, 100.0);
+
+    // Чужой кадр не остаётся, когда ключ достаётся другому видео.
+    requests[0].path = VirtualPath::parse("b.mp4").unwrap();
+    rig.update(&requests, 100.0);
+    assert!(!rig.screen.shown.contains_key(&1));
+    rig.until_shown(&requests, 100.0, 1, (b'b', 0));
+}
+
+#[test]
+fn only_the_first_frame_counts_as_loading() {
+    let mut rig = Rig::new();
+    let requests: Vec<_> = (1..=5).map(|key| video(key, "a.mp4")).collect();
+    assert!(!rig.player.is_loading());
+    rig.update(&requests, 0.0);
+    assert!(rig.player.is_loading());
+    rig.until(&requests, 0.0, |rig| rig.screen.shown.len() == MAX_VIDEOS);
+    // Пятое ждёт места сколько угодно, остановленная игра из-за него не перерисовывается.
+    assert!(!rig.player.is_loading());
+    let bad = [video(1, "bad.mp4")];
+    rig.until(&bad, 0.0, |rig| !rig.warnings.is_empty());
+    assert!(!rig.player.is_loading());
+}
+
+#[test]
+fn reload_reads_the_changed_file_again_and_recovers_a_broken_one() {
+    let mut rig = Rig::new();
+    for make in [video, still] {
+        let requests = [make(1, "a.mp4"), make(2, "b.mp4")];
+        rig.files
+            .lock()
+            .unwrap()
+            .insert("a.mp4".to_owned(), b"a".to_vec());
+        rig.until(&requests, 0.0, |rig| rig.screen.shown.len() == 2);
+        let opened = rig.opened.lock().unwrap().len();
+        let replace = |rig: &mut Rig, bytes: &[u8]| {
+            rig.files
+                .lock()
+                .unwrap()
+                .insert("a.mp4".to_owned(), bytes.to_vec());
+            rig.player.reload(|path| path.as_str() == "a.mp4");
+            assert!(rig.player.is_loading());
+        };
+        replace(&mut rig, b"c");
+        rig.update(&requests, 0.0);
+        assert_eq!(rig.screen.shown[&1], (b'a', 0), "прежний кадр ждёт нового");
+        rig.until_shown(&requests, 0.0, 1, (b'c', 0));
+        replace(&mut rig, b"!");
+        rig.until(&requests, 0.0, |rig| !rig.warnings.is_empty());
+        assert!(!rig.screen.shown.contains_key(&1));
+        replace(&mut rig, b"d");
+        rig.until_shown(&requests, 0.0, 1, (b'd', 0));
+        assert_eq!(std::mem::take(&mut rig.warnings).len(), 1);
+        // Второй файл не менялся: он не открывается заново.
+        assert_eq!(rig.opened.lock().unwrap().len(), opened + 3);
+        rig.update(&[], 0.0);
+        rig.assert_closed(&[], 0.0);
+    }
+}
+
+#[test]
 fn new_path_replaces_the_video_but_the_old_frame_stays_until_it_is_ready() {
     let mut rig = Rig::new();
     rig.until_shown(&[video(1, "a.mp4")], 0.0, 1, (b'a', 0));
@@ -321,7 +417,7 @@ fn cancelled_read_stops_after_the_current_part() {
     let (release, gate) = channel();
     let size = 3 * READ_BYTES as usize;
     let mut rig = Rig::with_files(FakeFiles {
-        files: HashMap::from([("a.mp4".to_owned(), vec![b'a'; size])]),
+        files: shared([("a.mp4".to_owned(), vec![b'a'; size])]),
         gate: Some((started, Mutex::new(gate))),
     });
     rig.update(&[video(1, "a.mp4")], 0.0);
@@ -341,7 +437,7 @@ fn cancelled_copy_removes_its_file_and_a_full_copy_keeps_every_part() {
     let size = READ_BYTES as usize + 3;
     let bytes: Vec<u8> = (0..size).map(|index| index as u8).collect();
     let files = FakeFiles {
-        files: HashMap::from([("a.mp4".to_owned(), bytes.clone())]),
+        files: shared([("a.mp4".to_owned(), bytes.clone())]),
         gate: None,
     };
     let path = VirtualPath::parse("a.mp4").unwrap();

@@ -79,6 +79,11 @@ impl ProjectorComponent {
             ProjectorSourceKind::None
         }
     }
+
+    /// Файл источника: картинка или видео.
+    pub fn file(&self) -> Option<&VirtualPath> {
+        self.image.as_ref().or(self.video.as_ref())
+    }
 }
 
 /// Вид источника проектора; путь хранит компонент объекта.
@@ -103,6 +108,14 @@ pub struct ProjectorState {
 
 /// Расширения `projector.video`.
 pub const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "m4v", "mov"];
+
+/// Есть ли у пути расширение из [`VIDEO_EXTENSIONS`].
+pub fn is_video_path(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map_or("", |(_, end)| end);
+    VIDEO_EXTENSIONS
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+}
 
 /// Меньший синус угла между лучом и осью «вверх» не задаёт поворот картинки.
 const MIN_UP_SINE: f32 = 1e-3;
@@ -137,11 +150,7 @@ pub(crate) fn validate_projector(
             return error("projector: задайте либо image, либо video".to_owned());
         }
         require_asset_path(source, object_id, assets, video, "projector.video")?;
-        let extension = video.as_str().rsplit_once('.').map_or("", |(_, end)| end);
-        if !VIDEO_EXTENSIONS
-            .iter()
-            .any(|supported| extension.eq_ignore_ascii_case(supported))
-        {
+        if !is_video_path(video.as_str()) {
             return error(format!(
                 "projector.video /{video} должен иметь расширение .mp4, .m4v или .mov"
             ));

@@ -22,3 +22,4 @@ engine-scene = { path = "../engine-scene" }
 engine-terrain = { path = "../engine-terrain" }
 engine-assets = { path = "../engine-assets", default-features = false }
 engine-files = { path = "../engine-files" }
+engine-resources = { path = "../engine-resources" }

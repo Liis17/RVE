@@ -161,6 +161,7 @@ pub use prefab::{
 };
 pub use projector::{
     ProjectorComponent, ProjectorShape, ProjectorSourceKind, ProjectorState, VIDEO_EXTENSIONS,
+    is_video_path,
 };
 pub use world::{
     EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState, LocalPose,

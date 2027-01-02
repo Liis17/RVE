@@ -129,6 +129,8 @@ impl VideoStream {
             .spawn(move || {
                 if let Err(error) = decode(|| open(file.path()), options.max_size, &shown, &sender)
                 {
+                    // Временный путь ничего не говорит пользователю: файл называет вызывающий.
+                    let error = error.replace(&format!("{}: ", file.path().display()), "");
                     let _ = sender.send(Message::Failed(error));
                 }
             })

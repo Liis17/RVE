@@ -6,6 +6,7 @@
 use engine_files::VirtualPath;
 use engine_platform::{TempFile, VideoFrame, VideoOptions, VideoStream};
 use engine_render::Renderer;
+use engine_resources::{ResourceError, ResourceHandle, ResourceRequest};
 use engine_scene::{LocalLightState, ObjectHandle, ProjectorSourceKind, World};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -33,6 +34,8 @@ pub struct VideoRequest {
     pub path: VirtualPath,
     pub playing: bool,
     pub looped: bool,
+    /// Показать только первый кадр и сразу освободить декодер.
+    pub still: bool,
 }
 
 /// Ключ видео проектора. Поколение хендла не даёт новому объекту продолжить чужое видео.
@@ -61,6 +64,7 @@ pub fn video_requests(lights: &[LocalLightState], world: &World) -> Vec<VideoReq
                 path: projector.video.clone()?,
                 playing: projector.playing,
                 looped: projector.looped,
+                still: false,
             })
         })
         .collect()
@@ -71,6 +75,26 @@ pub trait VideoFiles: Send + Sync {
     fn size(&self, path: &VirtualPath) -> Result<u64, String>;
     /// Читает `range` внутри размера файла.
     fn read(&self, path: &VirtualPath, range: Range<u64>) -> Result<Vec<u8>, String>;
+}
+
+/// Очередь ресурсов бывает полна при загрузке сцены: поток чтения ждёт место в ней.
+fn wait<T>(request: impl Fn() -> Result<ResourceRequest<T>, ResourceError>) -> Result<T, String> {
+    loop {
+        match request().and_then(|request| request.wait()) {
+            Err(ResourceError::QueueFull) => std::thread::sleep(Duration::from_millis(10)),
+            result => return result.map_err(|error| error.to_string()),
+        }
+    }
+}
+
+impl VideoFiles for ResourceHandle {
+    fn size(&self, path: &VirtualPath) -> Result<u64, String> {
+        wait(|| self.stat(path)).map(|stat| stat.size)
+    }
+
+    fn read(&self, path: &VirtualPath, range: Range<u64>) -> Result<Vec<u8>, String> {
+        wait(|| self.read_range(path, range.clone()))
+    }
 }
 
 /// Получатель кадров.
@@ -108,7 +132,7 @@ enum State {
         stream: VideoStream,
         position: Duration,
     },
-    /// Ролик без повтора закончился, в рендере остался последний кадр.
+    /// Ролик без повтора закончился или нужен был один кадр: в рендере остался последний.
     Finished,
     Failed,
 }
@@ -182,7 +206,12 @@ impl VideoPlayer {
                 state: State::Waiting,
                 limit_reported: false,
             });
-            let restarted = matches!(clip.state, State::Finished) && request.looped;
+            let restarted =
+                matches!(clip.state, State::Finished) && request.looped && !request.still;
+            if request.still && clip.path != request.path {
+                // В мире редактора удаление объекта сдвигает хендлы: прежний кадр может быть чужим.
+                output.forget(request.key);
+            }
             if clip.path != request.path || restarted {
                 // Прежний кадр остаётся в рендере, пока не готов новый.
                 let state = std::mem::replace(&mut clip.state, State::Waiting);
@@ -215,7 +244,7 @@ impl VideoPlayer {
                         State::Failed
                     }
                 };
-            } else if busy >= MAX_VIDEOS && !clip.limit_reported {
+            } else if busy >= MAX_VIDEOS && !request.still && !clip.limit_reported {
                 clip.limit_reported = true;
                 warnings.push(format!(
                     "видео проектора /{}: уже идут {MAX_VIDEOS} видео, источник ждёт свободного места",
@@ -224,6 +253,29 @@ impl VideoPlayer {
             }
         }
         warnings
+    }
+
+    /// Перечитывает видео, путь которых подходит под `changed`, с начала. Прежний кадр остаётся до
+    /// первого нового.
+    pub fn reload(&mut self, changed: impl Fn(&VirtualPath) -> bool) {
+        for clip in self.clips.values_mut().filter(|clip| changed(&clip.path)) {
+            stop(
+                std::mem::replace(&mut clip.state, State::Waiting),
+                &mut self.closing,
+            );
+        }
+    }
+
+    /// Первый кадр какого-то видео ещё готовится. Ожидание места, занятого идущими видео, не
+    /// считается: оно может не кончиться.
+    pub fn is_loading(&self) -> bool {
+        let busy = self.clips.values().filter(|c| c.state.is_busy()).count();
+        self.clips.values().any(|clip| match &clip.state {
+            State::Waiting => busy < MAX_VIDEOS,
+            State::Reading(_) => true,
+            State::Playing { stream, .. } => stream.generation() == 0,
+            State::Finished | State::Failed => false,
+        })
     }
 }
 
@@ -288,6 +340,10 @@ fn advance(
             }
             if let Some(frame) = stream.take_frame() {
                 output.show(request.key, frame);
+                if request.still {
+                    closing.push(stream.close());
+                    return Ok(State::Finished);
+                }
             }
             if stream.is_finished() {
                 closing.push(stream.close());

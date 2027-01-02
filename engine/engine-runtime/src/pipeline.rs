@@ -30,7 +30,6 @@ use engine_assets::{Model, ModelAnimation};
 #[cfg(feature = "dev-console")]
 use engine_console::CommandLine;
 use engine_core::profile::ProfileBoard;
-use engine_files::VirtualPath;
 use engine_gui::paint::UiPaint;
 use engine_network::SpawnedRoot;
 use engine_physics::{
@@ -50,7 +49,7 @@ use engine_render::{
 use engine_render::{ColorLutId, SkinBinding, SkinId, ViewportId};
 #[cfg(feature = "dev-console")]
 use engine_render::{UiImage, UiPrimitive, UiVertex};
-use engine_resources::{ResourceError, ResourceHandle};
+use engine_resources::ResourceHandle;
 use engine_scene::camera::Camera;
 use engine_scene::light::{
     cascade_view_projections, point_shadow_view_projections, spot_shadow_view_projection,
@@ -60,7 +59,7 @@ use engine_scene::{
     LodSelector, LodSphere, NetMode, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper,
     ViewEye, ViewOrigin, VoiceId, World, WorldPoint, activity_audio_requests,
 };
-use engine_scene_render::projector_video::{VideoFiles, VideoPlayer, VideoRequest, video_requests};
+use engine_scene_render::projector_video::{VideoPlayer, VideoRequest, video_requests};
 use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
 use engine_scene_render::{ParticleCommandQueue, PlacedModel, ProjectorImages, fog_volume};
 #[cfg(feature = "dev-console")]
