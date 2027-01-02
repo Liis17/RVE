@@ -34,6 +34,7 @@ struct LocalLightData {
     vec4 view_position_range;
     vec4 view_direction;
     uvec4 shadow_params;
+    vec4 projector_right;
 };
 
 layout(set = 0, binding = 3, std430) readonly buffer LocalLightBuffer {
@@ -53,6 +54,8 @@ layout(set = 0, binding = 6, std430) readonly buffer LocalShadowMatrixBuffer {
     mat4 matrices[MAX_LOCAL_SHADOW_LAYERS];
 } local_shadow_matrix_buffer;
 layout(set = 0, binding = 7) uniform texture2DArray local_shadow_map;
+// Картинки проекторов; до первой привязана заглушка 1×1.
+layout(set = 0, binding = 9) uniform texture2DArray rve_projector_images;
 
 // Совпадает с упаковкой `FogPlan` в fog.rs.
 struct FogVolume {
@@ -208,7 +211,58 @@ float local_visibility(uint light_index, vec3 position) {
     );
 }
 
-vec3 local_lighting(FogVolume volume, vec3 position, vec3 direction, ivec2 tile) {
+// RVE_PROJECTOR_BEGIN: блок одинаков в mesh.frag и fog.frag.
+// Флаги shadow_params.w; младшие биты — слой картинки + 1, ноль — белый луч.
+const uint RVE_PROJECTOR_LAYER = 255u;
+const uint RVE_PROJECTOR_RECT = 256u;
+
+// xy — точка в плоскости картинки: края при ±1, y вверх; z — расстояние вдоль луча.
+vec3 rve_projector_point(vec3 ray, vec3 forward, vec3 right, vec2 scale) {
+    float depth = dot(ray, forward);
+    vec2 offset = vec2(dot(ray, right), dot(ray, cross(right, forward)));
+    return vec3(offset * scale / max(depth, 1e-6), depth);
+}
+
+// Прямоугольная маска заменяет круговое затухание; edge — начало мягкого края.
+float rve_projector_mask(vec3 point, uint flags, float edge) {
+    if (point.z <= 0.0) {
+        return 0.0;
+    }
+    if ((flags & RVE_PROJECTOR_RECT) == 0u) {
+        return 1.0;
+    }
+    vec2 side = abs(point.xy);
+    if (edge >= 1.0 - 1e-5) {
+        return max(side.x, side.y) <= 1.0 ? 1.0 : 0.0;
+    }
+    vec2 fade = vec2(1.0) - smoothstep(vec2(edge), vec2(1.0), side);
+    return fade.x * fade.y;
+}
+// RVE_PROJECTOR_END
+
+// Множитель света проектора; pixel — ширина пикселя тумана в точке.
+vec3 rve_projector_light(uint light_index, uint flags, vec3 ray, float pixel) {
+    vec4 right = local_light_buffer.lights[light_index].projector_right;
+    vec2 scale = local_light_buffer.lights[light_index].cone_params.zw;
+    vec3 point = rve_projector_point(
+        ray, local_light_buffer.lights[light_index].direction_type.xyz, right.xyz, scale
+    );
+    float mask = rve_projector_mask(point, flags, right.w);
+    uint layer = flags & RVE_PROJECTOR_LAYER;
+    if (mask <= 0.0 || layer == 0u) {
+        return vec3(mask);
+    }
+    float texels = 0.5 * float(textureSize(rve_projector_images, 0).x) * pixel
+        * max(scale.x, scale.y) / max(point.z, 1e-6);
+    vec4 picture = textureLod(
+        sampler2DArray(rve_projector_images, environment_sampler),
+        vec3(point.xy * vec2(0.5, -0.5) + vec2(0.5), float(layer - 1u)),
+        log2(max(texels, 1.0))
+    );
+    return mask * picture.rgb * picture.a;
+}
+
+vec3 local_lighting(FogVolume volume, vec3 position, vec3 direction, ivec2 tile, float pixel) {
     float view_depth = -(frame.view * vec4(position, 1.0)).z;
     float near_depth = frame.cluster_params.x;
     float far_depth = frame.cluster_params.y;
@@ -232,7 +286,8 @@ vec3 local_lighting(FogVolume volume, vec3 position, vec3 direction, ivec2 tile)
         float window = clamp(1.0 - pow(normalized, 4.0), 0.0, 1.0);
         // Нижняя граница расстояния убирает точечную вспышку внутри самого источника.
         float attenuation = window * window / max(distance_squared, 0.05);
-        if (direction_type.w > 0.5) {
+        uint projector = local_light_buffer.lights[light_index].shadow_params.w;
+        if (direction_type.w > 0.5 && (projector & RVE_PROJECTOR_RECT) == 0u) {
             float ray_cosine = dot(-to_light, direction_type.xyz);
             attenuation *= smoothstep(cone.y, max(cone.x, cone.y + 1e-5), ray_cosine);
         }
@@ -242,7 +297,11 @@ vec3 local_lighting(FogVolume volume, vec3 position, vec3 direction, ivec2 tile)
         if (volume.quality.y > 0.5) {
             attenuation *= local_visibility(light_index, position);
         }
-        sum += local_light_buffer.lights[light_index].color_intensity.rgb * attenuation
+        vec3 light_color = local_light_buffer.lights[light_index].color_intensity.rgb;
+        if (projector != 0u) {
+            light_color *= rve_projector_light(light_index, projector, -delta, pixel);
+        }
+        sum += light_color * attenuation
             * phase(dot(direction, to_light), volume.offset_anisotropy.w);
     }
     return sum;
@@ -260,6 +319,9 @@ void main() {
 
     vec3 origin = unproject(ndc, 0.0);
     vec3 direction = normalize(unproject(ndc, 0.5) - origin);
+    // Ширина пикселя тумана на единице расстояния: по ней выбирается уровень картинки проектора.
+    vec2 next_pixel = ndc + vec2(2.0 * float(divisor) / float(size.x), 0.0);
+    float pixel_spread = distance(direction, normalize(unproject(next_pixel, 0.5) - origin));
 
     vec4 world_origin = vec4(origin, 1.0);
     vec3 unit_origin = vec3(
@@ -325,7 +387,9 @@ void main() {
         }
         if (volume.quality.z > 0.5) {
             light += volume.offset_scattering.w
-                * local_lighting(volume, position, direction, tile);
+                * local_lighting(
+                    volume, position, direction, tile, pixel_spread * distance(position, origin)
+                );
         }
         // Аналитический интеграл шага сохраняет энергию при большой оптической толщине.
         float step_transmittance = exp(-density * step_length);

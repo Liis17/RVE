@@ -578,7 +578,7 @@ pub(crate) fn prepare_frame(
     frame: &Frame<'_>,
     render_extent: vk::Extent2D,
 ) -> Result<PreparedFrame, RenderError> {
-    prepare_frame_with_temporal(frame, render_extent, None, None)
+    prepare_frame_with_temporal(frame, render_extent, None, None, &ProjectorSlots::default())
 }
 
 pub(crate) fn prepare_frame_with_temporal(
@@ -586,13 +586,15 @@ pub(crate) fn prepare_frame_with_temporal(
     render_extent: vk::Extent2D,
     temporal: Option<TemporalPlan>,
     previous_wind: Option<(Wind, f64)>,
+    projectors: &ProjectorSlots,
 ) -> Result<PreparedFrame, RenderError> {
     fog::validate_fog_volumes(frame.fog_volumes)?;
     let shadow_requests = index_local_light_shadows(frame.lights, frame.local_light_shadows)?;
     let culling_padding = temporal.map_or([0.0; 2], |plan| {
         [plan.jitter_ndc[0].abs(), plan.jitter_ndc[1].abs()]
     });
-    let lights = select_local_light_entries(frame.camera, frame.lights, culling_padding)?;
+    let lights =
+        select_local_light_entries(frame.camera, frame.lights, culling_padding, projectors)?;
     let (depth_range, cluster_bounds) = match camera_cluster_bounds(frame.camera.projection) {
         Ok(bounds) => bounds,
         // Unlit frames also support clip-space cameras, such as sandbox's triangle.
@@ -614,8 +616,12 @@ pub(crate) fn prepare_frame_with_temporal(
         temporal,
         previous_wind,
     )?;
-    let light_bytes =
-        local_light_bytes_for_selected(&lights, &shadow_plan.assignments, frame.camera.view)?;
+    let light_bytes = local_light_bytes_for_selected(
+        &lights,
+        &shadow_plan.assignments,
+        frame.camera.view,
+        projectors,
+    )?;
     let mut local_shadow_spheres = vec![([0.; 3], 0.); shadow_plan.matrices.len()];
     for (light, slot) in lights.iter().zip(&shadow_plan.assignments) {
         if let Some(slot) = slot {

@@ -176,6 +176,11 @@ pub fn point(world: Mat4, range: f32, selected: bool) -> Vec<Segment> {
     out
 }
 
+/// Угол луча проектора в градусах с тем же пределом, что в рендере и карте теней.
+pub fn projector_angle(degrees: f32) -> f32 {
+    degrees.min((engine_scene::light::SPOT_SHADOW_MAX_FOV * 0.5).to_degrees())
+}
+
 /// Луч spot-света: конус или, если задано `rect_aspect`, пирамида с прямоугольником таких
 /// пропорций, вписанным в окружность конуса.
 pub fn spot(
@@ -395,6 +400,20 @@ mod tests {
         let corner = spot(roll, 10.0, 20.0, 30.0, Some(2.0), true)[8 + 2][0];
         assert!((corner.y / -corner.x - 2.0).abs() < 1e-4, "{corner}");
         assert_eq!(spot(roll, 10.0, 20.0, 30.0, Some(2.0), false).len(), 8);
+    }
+
+    #[test]
+    fn widest_projector_keeps_its_wire() {
+        let outer = projector_angle(90.0);
+        for (aspect, edges) in [(Some(2.0), 8), (None, 28)] {
+            let wire = spot(Mat4::IDENTITY, 10.0, 20.0, outer, aspect, true);
+            assert_eq!(wire.len(), 3 * edges);
+            assert!(wire.iter().flatten().all(|point| point.z <= 0.0));
+            // Обычный конус 90° по-прежнему не рисуется, остаётся внутренний.
+            let plain = spot(Mat4::IDENTITY, 10.0, 20.0, 90.0, aspect, true);
+            assert_eq!(plain.len(), edges);
+        }
+        assert_eq!(projector_angle(30.0), 30.0);
     }
 
     #[test]

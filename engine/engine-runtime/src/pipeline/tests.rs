@@ -995,6 +995,7 @@ impl RenderBackend for FakeBackend {
                     gpu: Vec::new(),
                     particles: Vec::new(),
                     decals: Vec::new(),
+                    projectors: Vec::new(),
                     ribbons: Vec::new(),
                     cpu: prefab.cpu,
                 }))
@@ -1386,7 +1387,7 @@ fn runtime_maps_scene_local_lights_to_renderer_factors_and_cosines() {
             projector: None,
         },
     ];
-    let (mapped, shadow_matrices) = render_local_lights(&scene);
+    let (mapped, shadow_matrices) = render_local_lights(&scene, &Default::default());
     assert_eq!(shadow_matrices.len(), 1);
     assert_eq!(shadow_matrices[0].light_index, 0);
     assert!(matches!(
@@ -1424,7 +1425,8 @@ fn runtime_maps_scene_local_lights_to_renderer_factors_and_cosines() {
         shadows: true,
         projector: None,
     };
-    let (ninety_lights, ninety_shadows) = render_local_lights(&[ninety_degree]);
+    let (ninety_lights, ninety_shadows) =
+        render_local_lights(&[ninety_degree], &Default::default());
     assert!(matches!(
         ninety_lights[0],
         LocalLight::Spot {
@@ -1466,7 +1468,7 @@ range = 10
     )
     .unwrap();
     let mut world = engine_scene::World::from_document(&document).unwrap();
-    let (lights, _) = render_local_lights(&world.build_frame().0.local_lights);
+    let (lights, _) = render_local_lights(&world.build_frame().0.local_lights, &Default::default());
     assert_eq!(lights.len(), 2);
     for light in lights {
         let color_intensity = match light {
@@ -1691,6 +1693,129 @@ fn spawned_decals_use_template_indices_but_keep_scene_order_until_despawn() {
     assert_eq!(snapshot(&gpu), decals[..1]);
     detach_object_render_data(&mut gpu, &[bottom]);
     assert!(snapshot(&gpu).is_empty());
+}
+
+#[test]
+fn projector_prefab_images_follow_spawn_and_despawn_and_dark_lights_keep_indices() {
+    let document = SceneDocument::parse(
+        "scene.rvescene",
+        r#"
+        [[assets]]
+        path = "slide.png"
+        [[objects]]
+        id = "camera"
+        [objects.camera]
+        [[objects]]
+        id = "beam"
+        [objects.transform]
+        position = [1.0, 0.0, 0.0]
+        [objects.spot_light]
+        shadows = true
+        [objects.projector]
+        shape = "rect"
+        image = "slide.png"
+        [[objects]]
+        id = "white"
+        [objects.transform]
+        position = [2.0, 0.0, 0.0]
+        [objects.spot_light]
+        shadows = true
+        [objects.projector]
+        [[objects]]
+        id = "lamp"
+        [objects.transform]
+        position = [3.0, 0.0, 0.0]
+        [objects.point_light]
+        shadows = true
+    "#,
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let beam = world.handle("beam").unwrap();
+    let spawned = SpawnedObject {
+        handle: beam,
+        objects: vec![beam],
+        prefab: "beam.rveprefab".into(),
+        template_index: 0,
+        initial_velocity: None,
+    };
+    let texture = crate::pipeline::fake_texture(4);
+    let mut gpu = GpuSceneTable::default();
+    gpu.projector_templates
+        .insert(spawned.prefab.clone(), vec![(0, texture)]);
+    let mut reported = std::collections::HashSet::new();
+    let mut snapshot = |gpu: &GpuSceneTable| {
+        let mut scene = world.build_frame().0;
+        let warnings = crate::pipeline::drop_dark_projectors(
+            &mut scene,
+            &world,
+            &gpu.projectors,
+            &mut reported,
+        );
+        let snapshot = make_snapshot(
+            scene,
+            &world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::Off,
+        )
+        .unwrap();
+        // Позиции и тени относятся к тем же источникам, что и до пропуска.
+        assert_eq!(
+            snapshot.local_lights.len(),
+            snapshot.local_light_positions.len()
+        );
+        for (light, point) in snapshot
+            .local_lights
+            .iter()
+            .zip(&snapshot.local_light_positions)
+        {
+            let (LocalLight::Point { position, .. } | LocalLight::Spot { position, .. }) = light;
+            assert_eq!(point.in_view(snapshot.origin), Some(*position));
+        }
+        let shadows: Vec<_> = snapshot
+            .local_light_shadows
+            .iter()
+            .map(|shadow| shadow.light_index)
+            .collect();
+        assert_eq!(shadows, Vec::from_iter(0..snapshot.local_lights.len()));
+        assert!(matches!(
+            snapshot.local_light_shadows.last().unwrap().matrices,
+            engine_render::LocalLightShadowMatrices::Point { .. }
+        ));
+        let projectors: Vec<_> = snapshot
+            .local_lights
+            .iter()
+            .filter_map(|light| match light {
+                LocalLight::Spot { projector, .. } => *projector,
+                LocalLight::Point { .. } => None,
+            })
+            .collect();
+        (projectors, warnings)
+    };
+
+    let (dark, warnings) = snapshot(&gpu);
+    assert_eq!(dark.len(), 1, "светит только проектор без картинки");
+    assert_eq!(dark[0].source, None);
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("beam") && warnings[0].contains("/slide.png"),
+        "{warnings:?}"
+    );
+    assert!(snapshot(&gpu).1.is_empty(), "повторного предупреждения нет");
+
+    attach_prefab_material_sources(&mut gpu, &spawned);
+    let (lit, _) = snapshot(&gpu);
+    assert_eq!(lit.len(), 2);
+    assert_eq!(
+        lit[0].source,
+        Some(engine_render::ProjectorSource::Texture(texture))
+    );
+    assert_eq!(lit[0].shape, engine_render::ProjectorShape::Rect);
+    detach_object_render_data(&mut gpu, &[beam]);
+    assert!(gpu.projectors.is_empty());
+    assert_eq!(snapshot(&gpu).0.len(), 1);
 }
 
 #[test]
@@ -3547,6 +3672,7 @@ fn headless_reply_to_a_heavy_upload_materializes_the_spawn() {
         levels: Vec::new(),
         particles: Vec::new(),
         decals: Vec::new(),
+        projectors: Vec::new(),
     };
     harness.reply(crate::headless::resource_reply(loaded));
     harness.update();
@@ -6515,6 +6641,7 @@ fn heavy_ready(token: PrefabToken) -> PrefabReply {
         gpu: Vec::new(),
         particles: Vec::new(),
         decals: Vec::new(),
+        projectors: Vec::new(),
         ribbons: Vec::new(),
         cpu: PrefabCpu {
             animation: Default::default(),
@@ -7106,6 +7233,7 @@ fn prefab_upload_completes_while_the_render_is_paused() {
         levels: Vec::new(),
         particles: Vec::new(),
         decals: Vec::new(),
+        projectors: Vec::new(),
     };
     render
         .resources

@@ -353,6 +353,7 @@ pub(crate) fn scripts_thread(
     // История выбора LOD активной камеры для гистерезиса между кадрами.
     let mut lod_selector = LodSelector::default();
     let mut probe_inputs = ProbeInputs::default();
+    let mut dark_projectors = HashSet::new();
     let mut ribbons = RibbonBuilder::default();
     drop_mismatched_skins(&world, &mut gpu_scene, &animation);
     animation.apply(scripts.drain_animation_requests());
@@ -884,7 +885,15 @@ pub(crate) fn scripts_thread(
             .map(|worker| worker.update(&scene_frame));
         timings.terrain.clone_from(&terrain_output);
         let origin = scene_frame.world_camera.origin();
-        let scene_frame = scene_frame.into_view(origin);
+        let mut scene_frame = scene_frame.into_view(origin);
+        for warning in drop_dark_projectors(
+            &mut scene_frame,
+            &world,
+            &gpu_scene.projectors,
+            &mut dark_projectors,
+        ) {
+            log::warn!("{warning}");
+        }
         let probe_draws = probe_inputs.collect(&scene_frame, &world, &gpu_scene);
         let made = make_snapshot(
             scene_frame,
