@@ -660,15 +660,25 @@ mod tests {
 
     #[test]
     fn full_queue_does_not_keep_the_decoder_after_drop() {
+        struct Endless(Sender<()>);
+        impl FrameSource for Endless {
+            fn duration(&self) -> Duration {
+                ms(10)
+            }
+            fn next_frame(&mut self) -> Result<Option<VideoFrame>, String> {
+                let _ = self.0.send(());
+                Ok(Some(frame(Duration::ZERO, 1, 1, vec![0; 4])))
+            }
+        }
         let file = Arc::new(TempFile::create("clip.mp4").unwrap());
         let path = file.path().to_owned();
-        let stream = VideoStream::open_with("test-video", file, LOOPED, |_| {
-            Ok(FakeSource {
-                clip: clip(30, &[0, 10, 20]),
-                next: 0,
-            })
-        })
-        .unwrap();
+        let (requested, requests) = channel();
+        let open = move |_: &Path| Ok(Endless(requested.clone()));
+        let stream = VideoStream::open_with("test-video", file, LOOPED, open).unwrap();
+        // Длительность и предыдущие кадры заняли всю очередь, этот кадр в неё уже не войдёт.
+        for _ in 0..VIDEO_QUEUE {
+            requests.recv().unwrap();
+        }
         stream.close().join().unwrap();
         assert!(!path.exists());
     }

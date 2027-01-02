@@ -51,7 +51,7 @@ struct FakeFiles {
 }
 
 impl VideoFiles for FakeFiles {
-    fn size(&self, path: &VirtualPath) -> Result<u64, String> {
+    fn size(&self, path: &VirtualPath, _: &AtomicBool) -> Result<u64, String> {
         let files = self.files.lock().unwrap();
         files
             .get(path.as_str())
@@ -59,7 +59,12 @@ impl VideoFiles for FakeFiles {
             .ok_or_else(|| "файл не найден".to_owned())
     }
 
-    fn read(&self, path: &VirtualPath, range: Range<u64>) -> Result<Vec<u8>, String> {
+    fn read(
+        &self,
+        path: &VirtualPath,
+        range: Range<u64>,
+        _: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
         assert!(range.end - range.start <= READ_BYTES);
         if let Some((started, gate)) = &self.gate {
             started.send(range.start).unwrap();
@@ -350,6 +355,40 @@ fn reload_reads_the_changed_file_again_and_recovers_a_broken_one() {
         rig.update(&[], 0.0);
         rig.assert_closed(&[], 0.0);
     }
+}
+
+#[test]
+fn a_finished_video_changed_without_a_free_place_goes_dark() {
+    let mut rig = Rig::new();
+    let mut requests = vec![video(1, "b.mp4")];
+    requests[0].looped = false;
+    rig.until_shown(&requests, 0.0, 1, (b'b', 0));
+    rig.until(&requests, 1.0, |rig| rig.busy().is_empty());
+    requests.extend((2..=5).map(|key| video(key, "a.mp4")));
+    rig.until(&requests, 1.0, |rig| rig.screen.shown.len() == 5);
+    assert!(rig.warnings.is_empty());
+
+    rig.player.reload(|path| path.as_str() == "b.mp4");
+    for _ in 0..100 {
+        rig.update(&requests, 1.0);
+    }
+    assert!(!rig.screen.shown.contains_key(&1));
+    assert_eq!(rig.warnings.len(), 1, "{:?}", rig.warnings);
+    requests.pop();
+    rig.until_shown(&requests, 1.0, 1, (b'b', 0));
+}
+
+#[test]
+fn waiting_for_the_resource_queue_stops_after_cancellation() {
+    let cancelled = AtomicBool::new(false);
+    let attempts = std::cell::Cell::new(0);
+    let result = wait::<u8>(&cancelled, || {
+        attempts.set(attempts.get() + 1);
+        cancelled.store(attempts.get() == 2, Ordering::Relaxed);
+        Err(ResourceError::QueueFull)
+    });
+    assert!(result.is_err());
+    assert_eq!(attempts.get(), 2);
 }
 
 #[test]

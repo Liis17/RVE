@@ -70,16 +70,28 @@ pub fn video_requests(lights: &[LocalLightState], world: &World) -> Vec<VideoReq
         .collect()
 }
 
-/// Файлы проекта. Методы вызываются из фонового потока и могут блокировать его.
+/// Файлы проекта. Методы вызываются из фонового потока и могут блокировать его. После `cancelled`
+/// долгое ожидание прекращается с любой ошибкой.
 pub trait VideoFiles: Send + Sync {
-    fn size(&self, path: &VirtualPath) -> Result<u64, String>;
+    fn size(&self, path: &VirtualPath, cancelled: &AtomicBool) -> Result<u64, String>;
     /// Читает `range` внутри размера файла.
-    fn read(&self, path: &VirtualPath, range: Range<u64>) -> Result<Vec<u8>, String>;
+    fn read(
+        &self,
+        path: &VirtualPath,
+        range: Range<u64>,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, String>;
 }
 
 /// Очередь ресурсов бывает полна при загрузке сцены: поток чтения ждёт место в ней.
-fn wait<T>(request: impl Fn() -> Result<ResourceRequest<T>, ResourceError>) -> Result<T, String> {
+fn wait<T>(
+    cancelled: &AtomicBool,
+    request: impl Fn() -> Result<ResourceRequest<T>, ResourceError>,
+) -> Result<T, String> {
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("чтение отменено".to_owned());
+        }
         match request().and_then(|request| request.wait()) {
             Err(ResourceError::QueueFull) => std::thread::sleep(Duration::from_millis(10)),
             result => return result.map_err(|error| error.to_string()),
@@ -88,12 +100,17 @@ fn wait<T>(request: impl Fn() -> Result<ResourceRequest<T>, ResourceError>) -> R
 }
 
 impl VideoFiles for ResourceHandle {
-    fn size(&self, path: &VirtualPath) -> Result<u64, String> {
-        wait(|| self.stat(path)).map(|stat| stat.size)
+    fn size(&self, path: &VirtualPath, cancelled: &AtomicBool) -> Result<u64, String> {
+        wait(cancelled, || self.stat(path)).map(|stat| stat.size)
     }
 
-    fn read(&self, path: &VirtualPath, range: Range<u64>) -> Result<Vec<u8>, String> {
-        wait(|| self.read_range(path, range.clone()))
+    fn read(
+        &self,
+        path: &VirtualPath,
+        range: Range<u64>,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        wait(cancelled, || self.read_range(path, range.clone()))
     }
 }
 
@@ -244,19 +261,23 @@ impl VideoPlayer {
                         State::Failed
                     }
                 };
-            } else if busy >= MAX_VIDEOS && !request.still && !clip.limit_reported {
-                clip.limit_reported = true;
-                warnings.push(format!(
-                    "видео проектора /{}: уже идут {MAX_VIDEOS} видео, источник ждёт свободного места",
-                    request.path
-                ));
+            } else if busy >= MAX_VIDEOS && !request.still {
+                // Место может не освободиться: прежний кадр заменённого видео не остаётся навсегда.
+                output.forget(request.key);
+                if !clip.limit_reported {
+                    clip.limit_reported = true;
+                    warnings.push(format!(
+                        "видео проектора /{}: уже идут {MAX_VIDEOS} видео, источник ждёт свободного места",
+                        request.path
+                    ));
+                }
             }
         }
         warnings
     }
 
     /// Перечитывает видео, путь которых подходит под `changed`, с начала. Прежний кадр остаётся до
-    /// первого нового.
+    /// первого нового, если для него есть место.
     pub fn reload(&mut self, changed: impl Fn(&VirtualPath) -> bool) {
         for clip in self.clips.values_mut().filter(|clip| changed(&clip.path)) {
             stop(
@@ -385,7 +406,7 @@ fn copy_to_temp(
     path: &VirtualPath,
     cancelled: &AtomicBool,
 ) -> Result<Option<TempFile>, String> {
-    let size = files.size(path)?;
+    let size = files.size(path, cancelled)?;
     let file = TempFile::create(path.as_str())?;
     let mut offset = 0;
     while offset < size {
@@ -393,7 +414,7 @@ fn copy_to_temp(
             return Ok(None);
         }
         let end = size.min(offset + READ_BYTES);
-        file.append(&files.read(path, offset..end)?)?;
+        file.append(&files.read(path, offset..end, cancelled)?)?;
         offset = end;
     }
     Ok(Some(file))
