@@ -639,14 +639,14 @@ fn embed(cage: &SoftCage, first: usize, point: Vec3) -> ([u32; 4], [f32; 4]) {
     (nodes, weights.map(|weight| weight / sum))
 }
 
-struct DisjointSets(Vec<usize>);
+pub(super) struct DisjointSets(Vec<usize>);
 
 impl DisjointSets {
-    fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize) -> Self {
         Self((0..count).collect())
     }
 
-    fn find(&mut self, mut index: usize) -> usize {
+    pub(super) fn find(&mut self, mut index: usize) -> usize {
         while self.0[index] != index {
             self.0[index] = self.0[self.0[index]];
             index = self.0[index];
@@ -655,7 +655,7 @@ impl DisjointSets {
     }
 
     /// Корнем становится меньший номер.
-    fn union(&mut self, first: usize, second: usize) {
+    pub(super) fn union(&mut self, first: usize, second: usize) {
         let (first, second) = (self.find(first), self.find(second));
         self.0[first.max(second)] = first.min(second);
     }

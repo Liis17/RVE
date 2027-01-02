@@ -902,6 +902,180 @@ fn randomly_scrambled_bodies_recover() {
     }
 }
 
+/// Делает шаг и возвращает узлы, которые сдвинуло раскрытие: остальные бит в бит совпадают с шагом
+/// без него.
+fn step_and_find_recovered(body: &mut SoftBody) -> Vec<usize> {
+    let mut plain = body.clone();
+    plain.deform(TICK, GRAVITY);
+    run(body, 1, GRAVITY);
+    (0..body.nodes.len())
+        .filter(|&node| {
+            body.nodes[node] != plain.nodes[node] || body.velocities[node] != plain.velocities[node]
+        })
+        .collect()
+}
+
+#[test]
+fn recovery_of_one_tetrahedron_leaves_the_rest_of_a_spinning_body_alone() {
+    let cage = box_cage(Vec3::splat(0.2), 10);
+    let rest = cage.nodes().to_vec();
+    // Мягкий материал не раскрывается сам за первый же шаг.
+    let settings = SoftBodySettings {
+        young_modulus: 100.0,
+        ..free_settings()
+    };
+    let spin = Vec3::new(0.1, 0.2, -0.05);
+    for point in [Vec3::splat(-0.2), Vec3::ZERO] {
+        let mut body = body(cage.clone(), settings);
+        for (velocity, rest) in body.velocities.iter_mut().zip(&rest) {
+            *velocity = spin.cross(*rest).into();
+        }
+        // Ближайшая к точке вершина одного из ближайших тетраэдров уходит за противоположную грань.
+        let distance = |node: u32| rest[node as usize].distance(point);
+        let mut nodes = *cage
+            .tetrahedra()
+            .iter()
+            .min_by(|first, second| {
+                let total = |nodes: &[u32; 4]| nodes.iter().map(|&node| distance(node)).sum();
+                f32::total_cmp(&total(first), &total(second))
+            })
+            .unwrap();
+        nodes.sort_by(|first, second| distance(*first).total_cmp(&distance(*second)));
+        let [apex, a, b, c] = nodes.map(|node| rest[node as usize]);
+        let normal = (b - a).cross(c - a).normalize();
+        let height = (apex - a).dot(normal);
+        body.nodes[nodes[0] as usize] -= (normal * height * 2.0).extend(0.0);
+        let (_, angular) = momentum(&body);
+
+        let mut recovered = HashSet::new();
+        for tick in 0..120 {
+            let moved = step_and_find_recovered(&mut body);
+            assert!(tick > 0 || !moved.is_empty());
+            recovered.extend(moved);
+        }
+        let reach = recovered
+            .iter()
+            .map(|&node| rest[node].distance(apex))
+            .fold(0.0, f32::max);
+        let (_, angular_after) = momentum(&body);
+        let angular_error = angular_after.distance(angular) / angular.length();
+        let error = shape_error(&body);
+        println!(
+            "{point}: {} of {} nodes within {reach}, angular {angular_error:e}, shape {error:e}",
+            recovered.len(),
+            rest.len()
+        );
+        assert!(reach < cage.cell_size() * 2.5, "{reach}");
+        assert!(angular_error < 5.0e-3, "{angular_error}");
+        assert!(error < 0.02, "{error}");
+    }
+}
+
+/// Жёсткий участок вдавлен в тело так глубоко, что под его краем тетраэдры выворачиваются.
+#[test]
+fn recovery_keeps_a_held_dent() {
+    let cage = box_cage(Vec3::splat(0.2), 10);
+    let rest = cage.nodes().to_vec();
+    let settings = SoftBodySettings {
+        max_displacement: 0.4,
+        gravity_scale: 0.0,
+        ..Default::default()
+    };
+    for (depth, width) in [(0.2, 0.1), (0.25, 0.1), (0.25, 0.06)] {
+        let mut dented = body(cage.clone(), settings);
+        dented.reset_to_targets(ExactPosition::ZERO, &rest).unwrap();
+        let held: Vec<_> = (0..rest.len())
+            .filter(|&node| rest[node].y > 0.2 - 1.0e-4 && rest[node].with_y(0.0).length() < width)
+            .collect();
+        // Тяжёлый узел не сдвигают ни тетраэдры, ни раскрытие.
+        for &node in &held {
+            dented.nodes[node].w *= 1.0e-5;
+        }
+        let mut plain = dented.clone();
+        let hold = |body: &mut SoftBody, tick: usize| {
+            let pressed = depth * (tick as f32 / 20.0).min(1.0);
+            for &node in &held {
+                body.nodes[node] = (Vec3::NEG_Y * pressed).extend(body.nodes[node].w);
+                body.velocities[node] = glam::Vec3A::ZERO;
+            }
+        };
+        let mut recovered = HashSet::new();
+        for tick in 1..=180 {
+            hold(&mut dented, tick);
+            hold(&mut plain, tick);
+            recovered.extend(step_and_find_recovered(&mut dented));
+            plain.deform(TICK, GRAVITY);
+        }
+        let outside: Vec<_> = (0..rest.len())
+            .filter(|node| !recovered.contains(node) && !held.contains(node))
+            .collect();
+        let dent = |body: &SoftBody| {
+            let depths = outside
+                .iter()
+                .map(|&node| body.nodes[node].truncate().length());
+            depths.sum::<f32>()
+        };
+        let kept = dent(&dented) / dent(&plain);
+        let difference = outside
+            .iter()
+            .map(|&node| (dented.nodes[node] - plain.nodes[node]).truncate().length())
+            .fold(0.0, f32::max);
+        // Сжатые у края тетраэдры дрожат и без раскрытия.
+        let speed = |body: &SoftBody| {
+            let mut speeds: Vec<_> = outside
+                .iter()
+                .map(|&node| body.velocities[node].length())
+                .collect();
+            speeds.sort_by(f32::total_cmp);
+            speeds[speeds.len() * 95 / 100]
+        };
+        let shaking = speed(&dented) / speed(&plain);
+        run(&mut dented, 300, GRAVITY);
+        let error = shape_error(&dented);
+        println!(
+            "depth {depth}, width {width}: {} of {} nodes, dent {kept}, difference {difference}, shaking {shaking}, released {error:e}",
+            recovered.len(),
+            rest.len()
+        );
+        assert!(!recovered.is_empty() && recovered.len() < rest.len() / 30);
+        assert!(kept > 0.98, "{kept}");
+        assert!(difference < depth * 0.02, "{difference}");
+        assert!(shaking < 1.6, "{shaking}");
+        assert!(error < 0.02, "{error}");
+    }
+}
+
+#[test]
+fn scrambled_body_returns_to_rotated_targets_with_pinned_nodes() {
+    let (_, cages) = torso_cages(8);
+    let turn = Quat::from_euler(glam::EulerRot::XYZ, 0.7, -1.1, 2.0);
+    let settings = SoftBodySettings {
+        max_displacement: 0.4,
+        ..free_settings()
+    };
+    for cage in cages {
+        let targets: Vec<_> = cage.nodes().iter().map(|&node| turn * node).collect();
+        let mut body = body(cage, settings);
+        body.reset_to_targets(ExactPosition::ZERO, &targets)
+            .unwrap();
+        for (index, node) in body.nodes.iter_mut().enumerate() {
+            if node.w > 0.0 {
+                let hash = |salt: f32| ((index as f32 * 12.9898 + salt).sin() * 43_758.547).fract();
+                *node += Vec3::new(hash(0.0), hash(1.7), hash(3.1)).extend(0.0) * 0.2;
+            }
+        }
+        assert!(!step_and_find_recovered(&mut body).is_empty());
+        run(&mut body, 300, Vec3::ZERO);
+        let error = body
+            .positions()
+            .zip(&targets)
+            .map(|(position, target)| position.distance(*target))
+            .fold(0.0, f32::max);
+        println!("distance to targets {error:e}");
+        assert!(error < 1.0e-3, "{error}");
+    }
+}
+
 /// Лента сложена вдвое: точка нижней ветви ближе к центру второй зоны по прямой, но по поверхности
 /// до первой зоны намного короче.
 #[test]

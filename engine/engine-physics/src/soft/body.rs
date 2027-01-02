@@ -7,6 +7,9 @@ use glam::{DMat4, DVec4, Mat3A, Quat, Vec3, Vec3A, Vec4};
 
 use super::{SoftBodyError, SoftCage};
 use crate::{ExactPose, ExactPosition};
+use recovery::Recovery;
+
+mod recovery;
 
 /// Дальше коэффициент Пуассона делает объёмную связь неразличимо жёсткой для `f32`.
 pub const MAX_SOFT_POISSON_RATIO: f32 = 0.49;
@@ -20,9 +23,6 @@ const MAX_SHEAR_RATIO: f32 = 2.0;
 const MAX_BULK_RATIO: f32 = 32.0;
 /// Тетраэдр, сохранивший меньшую долю объёма, считается вывернутым.
 const INVERTED_VOLUME: f32 = 0.02;
-/// За сколько секунд усилие, собирающее вывернутое тело в форму покоя, доходит до полного. При
-/// задержке сетка успевает раскрыться с самоналожением, которое по тетраэдрам уже не распознать.
-const UNTANGLE_TIME: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SoftBodySettings {
@@ -88,8 +88,9 @@ pub struct SoftBody {
     targets: Option<Targets>,
     started: Vec<Vec3A>,
     prepared_step: f32,
-    /// Сколько секунд подряд в теле есть вывернутые тетраэдры.
-    inverted_time: f32,
+    /// Узлы тетраэдров, вывернутых на последнем микрошаге.
+    inverted: Vec<[u32; 4]>,
+    recovery: Recovery,
 }
 
 /// Смещения целей в начале и в конце шага.
@@ -172,13 +173,14 @@ impl SoftBody {
         Ok(Self {
             velocities: vec![Vec3A::ZERO; nodes.len()],
             started: vec![Vec3A::ZERO; nodes.len()],
+            recovery: Recovery::new(nodes.len()),
             settings,
             elements,
             origin: pose.position,
             nodes,
             targets: None,
             prepared_step: 0.0,
-            inverted_time: 0.0,
+            inverted: Vec::new(),
             cage,
         })
     }
@@ -250,7 +252,7 @@ impl SoftBody {
             *node = target.extend(node.w);
         }
         self.velocities.fill(Vec3A::ZERO);
-        self.inverted_time = 0.0;
+        self.recovery.reset();
         self.targets = Some(Targets {
             previous: current.clone(),
             current,
@@ -297,6 +299,11 @@ impl SoftBody {
     }
 
     fn step(&mut self, dt: f32, gravity: Vec3) {
+        self.deform(dt, gravity);
+        self.recover(dt);
+    }
+
+    pub(super) fn deform(&mut self, dt: f32, gravity: Vec3) {
         self.rebase();
         let settings = self.settings;
         let step = dt / settings.microsteps as f32;
@@ -323,7 +330,6 @@ impl SoftBody {
         let frequency = settings.follow_frequency * std::f32::consts::TAU * step;
         let follow = frequency * frequency / (1.0 + frequency * frequency);
 
-        let mut inverted = false;
         for microstep in 1..=settings.microsteps {
             let fraction = microstep as f32 / settings.microsteps as f32;
             self.predict(step, dt, fraction, impulse, decay);
@@ -335,9 +341,11 @@ impl SoftBody {
                 }
             }
             // Встречные проходы не дают порядку тетраэдров вытянуть форму в одну сторону.
-            inverted = false;
+            self.inverted.clear();
             let mut solve = |element: &Element| {
-                inverted |= element.solve(&mut self.nodes, &self.started, &stiffness);
+                if element.solve(&mut self.nodes, &self.started, &stiffness) {
+                    self.inverted.push(element.nodes);
+                }
             };
             if microstep % 2 == 1 {
                 self.elements.iter().for_each(&mut solve);
@@ -365,57 +373,6 @@ impl SoftBody {
         }
         if let Some(targets) = &mut self.targets {
             targets.previous.copy_from_slice(&targets.current);
-        }
-        self.inverted_time = if inverted {
-            self.inverted_time + dt
-        } else {
-            0.0
-        };
-        if inverted {
-            self.untangle((self.inverted_time / UNTANGLE_TIME).min(1.0));
-        }
-    }
-
-    /// Переносит свободные узлы на долю пути к целям, а без них — к жёстко приложенной форме
-    /// покоя. Упругая сила может удерживать спутанную сетку в равновесии бесконечно; при доле 1
-    /// тело заведомо раскрыто. Скорости сходятся к средней: импульс свободного тела сохраняется,
-    /// вращение гасится.
-    fn untangle(&mut self, fraction: f32) {
-        let rest = &self.cage.nodes;
-        let mut mass = 0.0;
-        let (mut rest_center, mut center, mut velocity) = (Vec3A::ZERO, Vec3A::ZERO, Vec3A::ZERO);
-        let free = self.nodes.iter().zip(rest).zip(&self.velocities);
-        for ((node, &rest), &node_velocity) in free.filter(|((node, _), _)| node.w > 0.0) {
-            let (weight, rest) = (node.w.recip(), Vec3A::from(rest));
-            mass += weight;
-            rest_center += rest * weight;
-            center += (rest + Vec3A::from_vec4(*node)) * weight;
-            velocity += node_velocity * weight;
-        }
-        rest_center /= mass;
-        center /= mass;
-        velocity /= mass;
-        let mut covariance = Mat3A::ZERO;
-        for (node, &rest) in self.nodes.iter().zip(rest).filter(|(node, _)| node.w > 0.0) {
-            let arm = (Vec3A::from(rest) - rest_center) * node.w.recip();
-            let offset = Vec3A::from(rest) + Vec3A::from_vec4(*node) - center;
-            covariance += Mat3A::from_cols(offset * arm.x, offset * arm.y, offset * arm.z);
-        }
-        let rotation = Mat3A::from_quat(closest_rotation(&covariance));
-        for (index, node) in self.nodes.iter_mut().enumerate() {
-            if node.w == 0.0 {
-                continue;
-            }
-            let goal = self.targets.as_ref().map_or_else(
-                || {
-                    let rest = Vec3A::from(rest[index]);
-                    center + rotation * (rest - rest_center) - rest
-                },
-                |targets| targets.current[index],
-            );
-            *node += ((goal - Vec3A::from_vec4(*node)) * fraction).extend(0.0);
-            let node_velocity = &mut self.velocities[index];
-            *node_velocity += (velocity - *node_velocity) * fraction;
         }
     }
 
@@ -557,24 +514,6 @@ impl Element {
         }
         strain < INVERTED_VOLUME - 1.0
     }
-}
-
-/// Поворот, ближайший к матрице. В отличие от полярного разложения годится и для зеркальной, и для
-/// вырожденной: тогда ответ не единственный, но это всегда поворот.
-fn closest_rotation(matrix: &Mat3A) -> Quat {
-    let mut rotation = Quat::IDENTITY;
-    for _ in 0..32 {
-        let axes = Mat3A::from_quat(rotation);
-        let torque = axes.x_axis.cross(matrix.x_axis)
-            + axes.y_axis.cross(matrix.y_axis)
-            + axes.z_axis.cross(matrix.z_axis);
-        let alignment = axes.x_axis.dot(matrix.x_axis)
-            + axes.y_axis.dot(matrix.y_axis)
-            + axes.z_axis.dot(matrix.z_axis);
-        let turn = torque / (alignment.abs() + torque.length() + f32::MIN_POSITIVE);
-        rotation = (Quat::from_scaled_axis(turn.into()) * rotation).normalize();
-    }
-    rotation
 }
 
 /// Один шаг всех тел. Каждое тело считает один поток, поэтому результат не зависит от `threads`.
