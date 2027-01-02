@@ -270,19 +270,25 @@ fn decode<S: FrameSource>(
             return Ok(());
         }
         let mut last = None;
-        // Опоздавший кадр ждёт следующего: последний кадр прохода нужен, даже если опоздал.
+        // Опоздавший кадр ждёт следующего: он не нужен, только если наступил и следующий.
         let (mut late, mut skipped) = (None, 0);
         while let Some(mut frame) = source.next_frame()? {
             last = Some(frame.time);
             frame.time += offset;
             let now = Duration::from_nanos(position.load(Ordering::Relaxed));
-            if frame.time < now && skipped < MAX_SKIPPED {
-                late = Some(frame);
-                skipped += 1;
-                continue;
+            if let Some(late) = late.take() {
+                if frame.time <= now && skipped < MAX_SKIPPED {
+                    skipped += 1;
+                } else {
+                    skipped = 0;
+                    if !send(late) {
+                        return Ok(());
+                    }
+                }
             }
-            (late, skipped) = (None, 0);
-            if !send(frame) {
+            if frame.time < now {
+                late = Some(frame);
+            } else if !send(frame) {
                 return Ok(());
             }
         }
@@ -485,27 +491,33 @@ mod tests {
 
     #[test]
     fn decoder_skips_late_frames_but_keeps_the_last_one_and_never_stalls() {
-        let clip = clip(100, &[0, 10, 20, 30, 40, 50, 60]);
-        let open = move || {
-            Ok(FakeSource {
-                clip: clip.clone(),
-                next: 0,
-            })
+        // Кадры первого прохода при неизменной позиции `now`.
+        let sent = |now| {
+            let clip = clip(100, &[0, 10, 20, 30, 40, 50, 60]);
+            let open = move || {
+                Ok(FakeSource {
+                    clip: clip.clone(),
+                    next: 0,
+                })
+            };
+            let (sender, messages) = sync_channel(1);
+            let position = AtomicU64::new(ms(now).as_nanos() as u64);
+            let thread = std::thread::spawn(move || decode(open, None, &position, &sender));
+            let times: Vec<_> = messages
+                .iter()
+                .take_while(|message| !matches!(message, Message::End(_)))
+                .filter_map(|message| match message {
+                    Message::Frame(frame) => Some(frame.time),
+                    _ => None,
+                })
+                .collect();
+            drop(messages);
+            assert_eq!(thread.join().unwrap(), Ok(()));
+            times
         };
-        let (sender, messages) = sync_channel(1);
-        let position = AtomicU64::new(ms(95).as_nanos() as u64);
-        let thread = std::thread::spawn(move || decode(open, None, &position, &sender));
-        let times: Vec<_> = messages
-            .iter()
-            .take_while(|message| !matches!(message, Message::End(_)))
-            .filter_map(|message| match message {
-                Message::Frame(frame) => Some(frame.time),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(times, [ms(30), ms(60)]);
-        drop(messages);
-        assert_eq!(thread.join().unwrap(), Ok(()));
+        assert_eq!(sent(95), [ms(30), ms(60)]);
+        // Кадр 20 опоздал, но следующий ещё не наступил.
+        assert_eq!(sent(25), [ms(20), ms(30), ms(40), ms(50), ms(60)]);
     }
 
     #[test]
