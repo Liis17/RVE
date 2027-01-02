@@ -3842,9 +3842,9 @@ fn render_scene_frame(
         scene.sync_color_lut(renderer, parts.project, &camera.post, parts.log);
     }
     // Каждый вид получает сцену в координатах около собственного глаза.
-    let scene_world = ViewScene::new(&scene_frame, scene_camera, fog_quality);
-    let game_world = ViewScene::new(&scene_frame, game_camera, fog_quality);
-    let capture_world = capture_camera
+    let mut scene_world = ViewScene::new(&scene_frame, scene_camera, fog_quality);
+    let mut game_world = ViewScene::new(&scene_frame, game_camera, fog_quality);
+    let mut capture_world = capture_camera
         .as_ref()
         .map(|camera| ViewScene::new(&scene_frame, camera.camera, fog_quality));
     let bake_probes = [
@@ -3952,6 +3952,15 @@ fn render_scene_frame(
     } else {
         None
     };
+    let projector_images = scene.projector_images(parts.world);
+    for view in [&mut scene_world, &mut game_world]
+        .into_iter()
+        .chain(capture_world.as_mut())
+    {
+        view.light(&projector_images);
+    }
+    let projector_image_sizes =
+        scene.projector_image_sizes(renderer, parts.world, &projector_images);
     let joint_palettes = scene.joint_palette_refs(parts.world, parts.animation);
     let mut scene_view = scene_size.map(|[width, height]| {
         scene.frame(
@@ -4191,6 +4200,7 @@ fn render_scene_frame(
             }
         }
     }
+    state.projector_image_sizes = projector_image_sizes;
     // Щелчок относится к последней отправленной картинке Scene, пока её не сменит следующая.
     if submitted && let Some(shown) = shown_scene {
         state.shown_scene = Some(shown);
