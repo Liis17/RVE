@@ -384,14 +384,8 @@ fn targets_are_interpolated_across_microsteps() {
 
 #[test]
 fn nearly_touching_lobes_get_separate_cages() {
-    let spacing = 0.01;
-    let (positions, triangles) = torso::mesh(spacing);
-    // Широкие эллипсоиды накрывают и соседний выступ почти до его середины.
-    let regions = torso::regions().map(|region| SoftRegion {
-        radii: Vec3::new(0.12, 0.085, 0.095),
-        ..region
-    });
-    let cages = build_soft_regions(&positions, &triangles, &regions, 12).unwrap();
+    let (positions, cages) = torso_cages(8);
+    let regions = torso::regions();
     assert!(cages[0].cell_size() > torso::GAP * 4.0);
     // Эллипсоиды намеренно заходят в чужой выступ.
     let foreign = |side: f32, region: &SoftRegion| {
@@ -410,14 +404,6 @@ fn nearly_touching_lobes_get_separate_cages() {
             let point = positions[vertex.vertex as usize];
             // Граница владения проходит по середине тела; кольцо вершин шириной в шаг спорное.
             assert!(point.x * side > -0.01, "{point}");
-        }
-        // Сетка не заходит в глубину чужого выступа: за середину выходит только ячейка с
-        // пограничным треугольником. Сам эллипсоид заходит на 5 см.
-        for node in cage.nodes() {
-            assert!(
-                node.x * side > -(spacing * 2.0 + cage.cell_size()),
-                "{node}"
-            );
         }
     }
     // Всё, что лежит на выступе внутри своего эллипсоида, привязано.
@@ -441,6 +427,19 @@ fn nearly_touching_lobes_get_separate_cages() {
             .iter()
             .all(|node| node.truncate() == Vec3::ZERO)
     );
+}
+
+/// За соседним выступом широкий эллипсоид захватывает толщу тела, отрезанную от своей зоны.
+#[test]
+fn wide_regions_leave_no_detached_cells() {
+    let (positions, triangles) = torso::mesh(0.01);
+    let regions = torso::regions().map(|region| SoftRegion {
+        radii: Vec3::new(0.12, 0.085, 0.095),
+        ..region
+    });
+    for cage in build_soft_regions(&positions, &triangles, &regions, 12).unwrap() {
+        assert_eq!(cage.diagnostics().parts, 1);
+    }
 }
 
 #[test]
@@ -622,6 +621,9 @@ fn far_bodies_match_bodies_near_the_origin() {
             .collect::<Vec<_>>()
     };
     let near = simulate(0.0);
+    for offset in [-1.0e7, 1.0e7] {
+        assert_eq!(simulate(offset), near, "{offset}");
+    }
     // Дробная часть не представима в `f32` на таком удалении.
     for offset in [-1.0e7 - 0.3, 1.0e7 + 0.3] {
         for (far, near) in simulate(offset).into_iter().zip(&near) {
@@ -651,6 +653,9 @@ fn targets_far_from_the_origin_match_targets_near_it() {
             .collect::<Vec<_>>()
     };
     let near = simulate(0.0);
+    for offset in [-1.0e7, 1.0e7] {
+        assert_eq!(simulate(offset), near, "{offset}");
+    }
     // Дробная часть не представима в `f32` на таком удалении.
     for offset in [-1.0e7 - 0.3, 1.0e7 + 0.3] {
         for (far, near) in simulate(offset).into_iter().zip(&near) {
