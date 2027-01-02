@@ -555,8 +555,6 @@ pub enum ProjectSettingsSubtab {
 
 impl EditorState {
     /// Размер загруженной картинки проектора; `None`, пока она не готова.
-    // Вызов появится вместе с каркасом прямоугольного луча из соседней ветки.
-    #[allow(dead_code)]
     pub(crate) fn projector_image_size(&self, image: &VirtualPath) -> Option<[u32; 2]> {
         self.projector_image_sizes.get(image.as_str()).copied()
     }
