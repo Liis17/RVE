@@ -239,19 +239,20 @@ fn squashed_body_returns_to_its_shape() {
     }
 }
 
+fn single_tetrahedron() -> SoftCage {
+    let mut cage = box_cage(Vec3::splat(0.05), 2);
+    cage.nodes = vec![Vec3::ZERO, Vec3::X * 0.1, Vec3::Y * 0.1, Vec3::Z * 0.1];
+    cage.softness = vec![1.0; 4];
+    cage.tetrahedra = vec![[0, 1, 2, 3]];
+    cage.fill = vec![1.0];
+    cage
+}
+
 #[test]
 fn inverted_and_collapsed_bodies_recover() {
     let settings = SoftBodySettings {
         damping: 4.0,
         ..free_settings()
-    };
-    let single = || {
-        let mut cage = box_cage(Vec3::splat(0.05), 2);
-        cage.nodes = vec![Vec3::ZERO, Vec3::X * 0.1, Vec3::Y * 0.1, Vec3::Z * 0.1];
-        cage.softness = vec![1.0; 4];
-        cage.tetrahedra = vec![[0, 1, 2, 3]];
-        cage.fill = vec![1.0];
-        cage
     };
     type Deform = fn(Vec3) -> Vec3;
     let cases: [(&str, Deform); 7] = [
@@ -273,7 +274,10 @@ fn inverted_and_collapsed_bodies_recover() {
         }),
     ];
     for (name, position) in cases {
-        for (kind, cage) in [("single", single()), ("box", box_cage(Vec3::splat(0.2), 4))] {
+        for (kind, cage) in [
+            ("single", single_tetrahedron()),
+            ("box", box_cage(Vec3::splat(0.2), 4)),
+        ] {
             let mut body = body(cage, settings);
             place(&mut body, position);
             for _ in 0..300 {
@@ -879,7 +883,8 @@ fn invalid_input_is_reported() {
     );
 }
 
-/// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало.
+/// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало. Последние три
+/// формы застревают, если группа раскрытия не берёт окружённые ею узлы.
 #[test]
 fn randomly_scrambled_bodies_recover() {
     let cage = box_cage(Vec3::splat(0.2), 4);
@@ -887,7 +892,7 @@ fn randomly_scrambled_bodies_recover() {
         damping: 4.0,
         ..free_settings()
     };
-    for seed in 0..40 {
+    for seed in (0..40).chain([87, 166, 396]) {
         let mut body = body(cage.clone(), settings);
         place(&mut body, |rest| {
             let hash = |salt: f32| {
@@ -969,6 +974,62 @@ fn recovery_of_one_tetrahedron_leaves_the_rest_of_a_spinning_body_alone() {
         assert!(angular_error < 5.0e-3, "{angular_error}");
         assert!(error < 0.02, "{error}");
     }
+}
+
+#[test]
+fn recovery_keeps_momentum_of_a_mirrored_spinning_body() {
+    let mut body = body(box_cage(Vec3::splat(0.2), 4), free_settings());
+    let rest = body.cage().nodes().to_vec();
+    let mirrored = |rest: Vec3| rest * Vec3::new(1.0, -1.0, 1.0);
+    place(&mut body, mirrored);
+    for (velocity, &rest) in body.velocities.iter_mut().zip(&rest) {
+        *velocity = Vec3::new(3.0, 5.0, -2.0).cross(mirrored(rest)).into();
+    }
+    let mut active = 0;
+    for _ in 0..30 {
+        let mut plain = body.clone();
+        plain.deform(TICK, GRAVITY);
+        active += usize::from(!step_and_find_recovered(&mut body).is_empty());
+        let (linear, angular) = momentum(&plain);
+        let (linear_after, angular_after) = momentum(&body);
+        let mass: f64 = body
+            .nodes
+            .iter()
+            .map(|node| f64::from(node.w).recip())
+            .sum();
+        assert!(linear_after.distance(linear) / mass < 1.0e-4);
+        let error = angular_after.distance(angular) / angular.length();
+        assert!(error < 1.0e-3, "{error}");
+    }
+    println!("recovery worked for {active} ticks");
+    assert!(active > 1);
+}
+
+/// Закреплённая грань задаёт место формы целей, поэтому вершина идёт к своей цели по прямой.
+#[test]
+fn recovery_leads_to_the_shape_of_deformed_targets() {
+    let mut cage = single_tetrahedron();
+    cage.softness = vec![0.0, 0.0, 0.0, 1.0];
+    let mut targets = cage.nodes().to_vec();
+    targets[3] += Vec3::new(0.06, 0.03, 0.02);
+    let settings = SoftBodySettings {
+        young_modulus: 1.0,
+        follow_frequency: 0.0,
+        max_displacement: 1.0,
+        ..free_settings()
+    };
+    let mut body = body(cage, settings);
+    body.reset_to_targets(ExactPosition::ZERO, &targets)
+        .unwrap();
+    let start = Vec3::new(0.0, 0.0, -0.1);
+    body.nodes[3] = (start - body.cage().nodes()[3]).extend(body.nodes[3].w);
+    run(&mut body, 12, GRAVITY);
+    let way = targets[3] - start;
+    let moved = body.positions().last().unwrap() - start;
+    let aside = moved.reject_from(way).length() / way.length();
+    println!("moved {moved}, aside {aside}");
+    assert!(moved.length() > way.length() * 0.4, "{moved}");
+    assert!(aside < 0.01, "{aside}");
 }
 
 /// Жёсткий участок вдавлен в тело так глубоко, что под его краем тетраэдры выворачиваются.
