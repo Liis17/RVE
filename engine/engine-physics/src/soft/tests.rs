@@ -56,10 +56,10 @@ fn run(body: &mut SoftBody, ticks: usize, gravity: Vec3) {
     }
 }
 
-/// Удлинение столба, подвешенного за верхнюю грань, в долях аналитического ρgL²/2E.
-fn hanging_stretch(poisson_ratio: f32, resolution: u32, microsteps: u32) -> f32 {
-    let young_modulus = 20_000.0;
-    let (width, length) = (0.1, 0.4);
+/// Удлинение столба, подвешенного за верхнюю грань, в долях аналитического ρgL²/2E. Ширина —
+/// четверть длины.
+fn hanging_stretch(length: f32, poisson_ratio: f32, resolution: u32, microsteps: u32) -> f32 {
+    let (width, young_modulus) = (length * 0.25, 20_000.0);
     let mut cage = box_cage(Vec3::new(width, length, width) * 0.5, resolution);
     for (node, softness) in cage.nodes.iter().zip(&mut cage.softness) {
         if node.y > length * 0.5 - 1.0e-4 {
@@ -294,25 +294,32 @@ fn inverted_and_collapsed_bodies_recover() {
     }
 }
 
+/// Допуски измерены. Грубая сетка жёстче теории из-за линейных тетраэдров. Мелкая мягче из-за
+/// одного прохода на микрошаг: ошибка растёт как E·(микрошаг / ячейка)²/ρ.
 #[test]
 fn stiffness_matches_theory_across_resolutions_and_microsteps() {
-    // Допуск измерен: грубая сетка жёстче теории из-за линейных тетраэдров, мелкая мягче из-за
-    // одного прохода на микрошаг.
-    for (poisson_ratio, resolution, microsteps) in [
-        (0.45, 4, 4),
-        (0.45, 8, 4),
-        (0.45, 16, 4),
-        (0.45, 4, 8),
-        (0.45, 8, 8),
-        (0.45, 16, 8),
-        (0.2, 8, 4),
-        (0.2, 8, 8),
+    for (length, poisson_ratio, resolution, microsteps, softest) in [
+        (0.4, 0.45, 4, 4, 1.35),
+        (0.4, 0.45, 8, 4, 1.35),
+        (0.4, 0.45, 16, 4, 1.35),
+        (0.4, 0.45, 4, 8, 1.2),
+        (0.4, 0.45, 8, 8, 1.2),
+        (0.4, 0.45, 16, 8, 1.2),
+        (0.4, 0.2, 8, 4, 1.35),
+        (0.4, 0.2, 8, 8, 1.2),
+        // Масштаб мягкой зоны персонажа: ячейки 24 и 16 мм.
+        (0.192, 0.45, 8, 4, 1.35),
+        (0.192, 0.45, 8, 8, 1.2),
+        (0.192, 0.45, 12, 4, 1.8),
+        (0.192, 0.45, 12, 8, 1.2),
     ] {
-        let ratio = hanging_stretch(poisson_ratio, resolution, microsteps);
-        println!("v={poisson_ratio}, resolution {resolution}, {microsteps} microsteps: {ratio:.3}");
+        let ratio = hanging_stretch(length, poisson_ratio, resolution, microsteps);
+        println!(
+            "L={length}, v={poisson_ratio}, resolution {resolution}, {microsteps} microsteps: {ratio:.3}"
+        );
         assert!(
-            (0.8..=1.4).contains(&ratio),
-            "{poisson_ratio} {resolution} {microsteps}: {ratio}"
+            (0.8..=softest).contains(&ratio),
+            "{length} {poisson_ratio} {resolution} {microsteps}: {ratio}"
         );
     }
 }
@@ -429,16 +436,37 @@ fn nearly_touching_lobes_get_separate_cages() {
     );
 }
 
-/// За соседним выступом широкий эллипсоид захватывает толщу тела, отрезанную от своей зоны.
+/// Сетка не занимает соседний выступ, хотя эллипсоиды заходят в него на 2 и 5 см: за середину
+/// выходит только ячейка с пограничным треугольником.
 #[test]
-fn wide_regions_leave_no_detached_cells() {
-    let (positions, triangles) = torso::mesh(0.01);
-    let regions = torso::regions().map(|region| SoftRegion {
+fn cages_stay_out_of_the_other_lobe() {
+    let spacing = 0.01;
+    let (positions, triangles) = torso::mesh(spacing);
+    let wide = torso::regions().map(|region| SoftRegion {
         radii: Vec3::new(0.12, 0.085, 0.095),
         ..region
     });
-    for cage in build_soft_regions(&positions, &triangles, &regions, 12).unwrap() {
-        assert_eq!(cage.diagnostics().parts, 1);
+    for (regions, resolution) in [(torso::regions(), 8), (wide, 12)] {
+        let cages = build_soft_regions(&positions, &triangles, &regions, resolution).unwrap();
+        for (cage, side) in cages.iter().zip([-1.0, 1.0]) {
+            assert_eq!(cage.diagnostics().parts, 1);
+            let reach = cage
+                .nodes()
+                .iter()
+                .filter(|node| node.z > torso::RADIUS_Z)
+                .map(|node| -node.x * side)
+                .fold(f32::NEG_INFINITY, f32::max);
+            println!("resolution {resolution}, side {side}: reach {reach}");
+            assert!(reach < spacing * 2.0 + cage.cell_size(), "{reach}");
+            // Раздел проходит посередине с точностью до шага модели.
+            let past = cage
+                .vertices()
+                .iter()
+                .map(|vertex| -positions[vertex.vertex as usize].x * side)
+                .fold(f32::NEG_INFINITY, f32::max);
+            println!("resolution {resolution}, side {side}: owned past the middle {past}");
+            assert!(past < spacing, "{past}");
+        }
     }
 }
 

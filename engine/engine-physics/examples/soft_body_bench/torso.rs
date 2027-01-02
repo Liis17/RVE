@@ -7,7 +7,7 @@ use super::{RegionInterior, SoftRegion};
 use glam::{Quat, Vec2, Vec3};
 
 const RADIUS_X: f32 = 0.17;
-const RADIUS_Z: f32 = 0.11;
+pub const RADIUS_Z: f32 = 0.11;
 pub const HEIGHT: f32 = 1.7;
 const LOBE_HEIGHT: f32 = 1.25;
 const LOBE_RADIUS: f32 = 0.065;

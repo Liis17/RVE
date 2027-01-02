@@ -249,19 +249,23 @@ fn assign_owners(surface: &Surface, regions: &[SoftRegion]) -> Vec<u32> {
     }
 
     let mut owners = vec![NO_REGION; count];
-    let mut nearest = vec![f32::INFINITY; count];
+    let mut closest = vec![f32::INFINITY; count];
     for (index, region) in regions.iter().enumerate() {
         let inside: Vec<_> = surface
             .points
             .iter()
             .map(|&point| region.softness(point) > 0.0)
             .collect();
-        let mut seeds: Vec<Option<(f32, usize)>> = vec![None; count];
+        // Начало своей оболочки — у ближайшей точки поверхности, а не у ближайшей вершины: при
+        // редких вершинах ближе может оказаться соседняя часть тела за узким зазором.
+        let nearest = surface.triangles[surface.nearest_triangle(region.center)];
+        let mut seeds: Vec<Option<((bool, f32), usize)>> = vec![None; count];
         for vertex in (0..count).filter(|&vertex| inside[vertex]) {
-            let radius = region.radius_at(surface.points[vertex]);
+            let distance = surface.points[vertex].distance(region.center);
+            let key = (!nearest.contains(&(vertex as u32)), distance);
             let seed = &mut seeds[shells.find(vertex)];
-            if seed.is_none_or(|(best, _)| radius < best) {
-                *seed = Some((radius, vertex));
+            if seed.is_none_or(|(best, _)| key < best) {
+                *seed = Some((key, vertex));
             }
         }
 
@@ -287,8 +291,8 @@ fn assign_owners(surface: &Surface, regions: &[SoftRegion]) -> Vec<u32> {
             }
         }
         for vertex in 0..count {
-            if distances[vertex] < nearest[vertex] {
-                nearest[vertex] = distances[vertex];
+            if distances[vertex] < closest[vertex] {
+                closest[vertex] = distances[vertex];
                 owners[vertex] = index as u32;
             }
         }
@@ -391,7 +395,6 @@ impl Builder<'_> {
             .iter()
             .map(|&vertex| self.vertex_cell(self.surface.points[vertex], &mut fills))
             .collect();
-        self.drop_detached_cells(&cells, &mut fills);
 
         let mut cage = SoftCage {
             nodes: Vec::new(),
@@ -527,7 +530,8 @@ impl Builder<'_> {
         crossed
     }
 
-    /// Треугольник лежит в эллипсоиде, но принадлежит другой зоне или части тела.
+    /// Треугольник целиком принадлежит другой зоне или части тела. Другая зона чужая и вне
+    /// эллипсоида этой: иначе сетка на его краю заняла бы соседний выступ.
     fn is_foreign(&self, triangle: usize) -> bool {
         let Some(region) = self.region else {
             return false;
@@ -536,9 +540,10 @@ impl Builder<'_> {
         corners
             .iter()
             .all(|&corner| self.owners[corner] != self.index)
-            && corners
-                .iter()
-                .any(|&corner| region.softness(self.surface.points[corner]) > 0.0)
+            && corners.iter().any(|&corner| {
+                self.owners[corner] != NO_REGION
+                    || region.softness(self.surface.points[corner]) > 0.0
+            })
     }
 
     /// Задевает ли ячейка эллипсоид. В долях радиусов это расстояние от нуля до коробки.
@@ -563,32 +568,6 @@ impl Builder<'_> {
             fills[index] = MIN_FILL;
             index
         })
-    }
-
-    /// Убирает ячейки, не связанные гранями с вершинами зоны: за чужой частью тела эллипсоид
-    /// оставляет куски, которые ничего не деформируют.
-    fn drop_detached_cells(&self, vertex_cells: &[usize], fills: &mut [f32]) {
-        let mut reached = vec![false; fills.len()];
-        let mut stack = vertex_cells.to_vec();
-        while let Some(index) = stack.pop() {
-            if fills[index] == 0.0 || std::mem::replace(&mut reached[index], true) {
-                continue;
-            }
-            let cell = self.grid.coordinates(index);
-            for axis in UVec3::AXES {
-                if cell.dot(axis) > 0 {
-                    stack.push(self.grid.index(cell - axis));
-                }
-                if (cell + axis).cmplt(self.grid.dims).all() {
-                    stack.push(self.grid.index(cell + axis));
-                }
-            }
-        }
-        for (fill, reached) in fills.iter_mut().zip(reached) {
-            if !reached {
-                *fill = 0.0;
-            }
-        }
     }
 
     /// Создаёт узлы и тетраэдры занятых ячеек; возвращает первый тетраэдр каждой ячейки.
