@@ -32,7 +32,7 @@ Parent: [[Index]]
 | `--camera-settings /путь.camerasettings` | Загружает TOML-настройки проекции и вывода из assets; требует расширение `.camerasettings` |
 | `--post-process /путь.postprocess` | Загружает настройки постобработки из assets; требует расширение `.postprocess`. LUT `color_grading.lut` читается при запуске; ошибка чтения или разбора даёт код 2, см. [[EnginePostProcess]] |
 | `--resize-test` | Запускает сценарий изменения размера и сворачивания/восстановления |
-| `--scene triangle\|cube\|shadows\|materials\|clustered\|particles\|stress\|terrain` | Демонстрационная сцена; по умолчанию `shadows` |
+| `--scene triangle\|cube\|shadows\|materials\|clustered\|particles\|stress\|terrain\|projectors` | Демонстрационная сцена; по умолчанию `shadows` |
 | `--model /путь` (`.fbx`, `.gltf`, `.glb` или `.rvetree`) | Модель FBX, glTF или [[Engine/EngineTree]] из `assets`; сочетание допустимо со сценами `cube`, `shadows` и `materials`, но не с `triangle` |
 | `--texture /путь.png` | PNG из `assets`, заменяющий base-color map всех мешей сцены или модели |
 | `--environment procedural\|/путь.hdr` | Использует procedural sky либо Radiance `.hdr` из `assets` для IBL и skybox; поддерживает end-to-end проверку с `--resize-test` |
@@ -104,6 +104,10 @@ bootstrap для остальных потребителей описаны в [
 ## Сцена particles
 
 `--scene particles` строит процедурную сцену с полом, кубом, источниками с тенями и тремя эмиттерами: аддитивный фонтан с коллизией по depth, альфа-дым с сортировкой и soft particles и меш-обломки, которые вылетают вдоль отрезка, отскакивают и замирают на полу. Сцена нужна для ручной проверки графического пути частиц: `cargo run -p sandbox -- --scene particles --frames 300`, а также варианты с `--render-scale 0.5` и `--resize-test`. Автоматической проверки изображения нет.
+
+## Сцена projectors
+
+`--scene projectors` (`src/projectors.rs`) показывает проекторы с несимметричной картинкой RVE на стене и полу, столб с тенью внутри проекции и объём тумана с флагом `--fog`. Сцена нужна для ручной проверки ориентации, краёв, теней и обоих режимов с bindless и без него.
 
 ## Сцена terrain
 

@@ -10,7 +10,7 @@ Add a `volumetric_fog` [component](../scenes/components.md#volumetric_fog) to an
 
 Animation comes from noise. `wind` moves the billows in world axes, `turbulence` changes their shape and `noise_strength` sets their contrast. With `noise_strength = 0` there are no billows and movement is invisible. `edge_softness` and `height_falloff` still shape the density. Fog follows scene time, so it stops when the time scale is 0.
 
-Fog receives environment light at every quality level. The directional light reaches all levels, its shadows require Medium or High. Point and spot lights illuminate fog only at High.
+Fog receives environment light at every quality level. The directional light reaches all levels, its shadows require Medium or High. Point and spot lights illuminate fog only at High. There a [projector](lighting-and-environment.md#objectsprojector) colors its beam with the picture.
 
 ## Reference
 
