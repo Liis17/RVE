@@ -28,6 +28,8 @@ impl Renderer {
         validate_scene_viewports(scenes.iter().map(|(viewport, _)| *viewport))?;
         self.screen_temporal.state.missed();
         self.miss_unlisted_viewports(scenes);
+        let projector_frames: Vec<&Frame<'_>> = scenes.iter().map(|(_, frame)| *frame).collect();
+        self.assign_projectors(&projector_frames)?;
         let mut prepared_scenes = Vec::with_capacity(scenes.len());
         let mut scene_environment_sets = Vec::with_capacity(scenes.len());
         for (viewport, frame) in scenes {
@@ -71,7 +73,13 @@ impl Renderer {
             );
             let previous_wind = temporal.foliage.previous_wind(plan.reset_history);
             prepared_scenes.push((
-                prepare_frame_with_temporal(frame, render_extent, Some(plan), previous_wind)?,
+                prepare_frame_with_temporal(
+                    frame,
+                    render_extent,
+                    Some(plan),
+                    previous_wind,
+                    &self.projector_slots,
+                )?,
                 plan,
                 None::<String>,
                 0.0_f32,
@@ -132,6 +140,7 @@ impl Renderer {
         self.poll_uploads()?;
         self.flush_frame_uploads()?;
         self.complete_frame_slot(frame_slot);
+        self.fill_projectors()?;
         for ((viewport, frame), (set, _)) in scenes.iter().zip(&mut scene_environment_sets) {
             *set =
                 self.prepare_probes(TemporalViewId::Viewport(*viewport), frame, frame_slot, *set)?;
@@ -456,6 +465,7 @@ impl Renderer {
             .and_then(Option::as_ref)
             .map(|texture| texture.image.view)
             .ok_or(RenderError::InvalidState("белая текстура отсутствует"))?;
+        let projector_view = self.projector_view()?;
         for ((scene, prepared_scene), environment) in scenes
             .iter()
             .zip(&prepared_scenes)
@@ -592,6 +602,7 @@ impl Renderer {
                 .filter(|_| post_frame.plan.ambient_occlusion)
                 .map_or(white_ao_view, |ao| ao.filtered.view);
             write_frame_ao(&device, frame_set, frame_ao_view);
+            write_frame_projectors(&device, frame_set, projector_view);
             if post_frame.plan.bloom_mips > 0 && target.bloom.is_none() {
                 target.bloom = Some(BloomChain::new(
                     &instance,

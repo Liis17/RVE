@@ -2,6 +2,7 @@ mod benchmark;
 mod content;
 mod debug_overlay;
 mod physics;
+mod projectors;
 mod scene;
 mod terrain_scene;
 
@@ -46,7 +47,7 @@ use terrain_scene::{TerrainFarMode, TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--terrain-far all|mixed] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain|projectors] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--terrain-far all|mixed] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -455,6 +456,8 @@ where
 fn fog_volume(scene: Scene, quality: FogQuality) -> FogVolume {
     let (size, density, edge_softness, noise_scale) = if scene == Scene::Terrain {
         ([256.0, 40.0, 256.0], 0.02, 8.0, 16.0)
+    } else if scene == Scene::Projectors {
+        ([14.0, 10.0, 12.0], 0.06, 0.5, 1.5)
     } else {
         ([10.0, 3.0, 10.0], 0.25, 1.0, 1.5)
     };
@@ -839,6 +842,8 @@ struct Sandbox {
     /// LUT цветокоррекции, прочитанная при запуске; загружается в renderer в `init`.
     color_lut_source: Option<CubeLut>,
     color_lut: Option<ColorLutId>,
+    /// Картинка сцены `projectors`.
+    projector_picture: Option<TextureId>,
     present_mode: Option<BootstrapPresentMode>,
     reflex: Option<BootstrapReflexMode>,
     /// Reflex-handle renderer; `None`, если Reflex выключен или не поддержан.
@@ -943,6 +948,7 @@ impl Sandbox {
             post_process: PostProcessSettings::default(),
             color_lut_source: None,
             color_lut: None,
+            projector_picture: None,
             present_mode,
             reflex: None,
             latency: None,
@@ -1217,6 +1223,16 @@ impl WindowHandler for Sandbox {
                     self.failure = Some(error);
                     return false;
                 }
+                if self.content.motion == Scene::Projectors {
+                    let picture = projectors::picture();
+                    match renderer.create_texture(picture.width, picture.height, &picture.rgba) {
+                        Ok(picture) => self.projector_picture = Some(picture),
+                        Err(error) => {
+                            self.failure = Some(format!("ошибка картинки проектора: {error}"));
+                            return false;
+                        }
+                    }
+                }
                 if self.content.motion == Scene::Particles {
                     let (mesh, material, _) = self.meshes[0];
                     let debris = ParticleMeshPart {
@@ -1417,8 +1433,13 @@ impl WindowHandler for Sandbox {
                     (Mat4::IDENTITY, view_projection)
                 }
             });
-        let local_lights = self.content.local_lights();
-        let local_light_shadows = self.content.local_light_shadows();
+        let (local_lights, local_light_shadows) = match self.projector_picture {
+            Some(picture) => projectors::lights(picture),
+            None => (
+                self.content.local_lights(),
+                self.content.local_light_shadows(),
+            ),
+        };
         let terrain_frames = self
             .terrain
             .as_ref()

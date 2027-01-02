@@ -229,6 +229,7 @@ pub(crate) fn validate_local_light(light: LocalLight) -> Result<LocalLight, Rend
             range,
             cos_inner_angle,
             cos_outer_angle,
+            projector,
         } => {
             validate_common(position, color_intensity, range)?;
             if !direction.into_iter().all(f32::is_finite) {
@@ -266,13 +267,25 @@ pub(crate) fn validate_local_light(light: LocalLight) -> Result<LocalLight, Rend
                     "spot light cos angles must satisfy 0 <= cos_outer <= cos_inner <= 1",
                 ));
             }
+            let direction = direction.map(|value| (f64::from(value) / length) as f32);
+            if let Some(SpotProjector { right, .. }) = projector {
+                let dot =
+                    |other: [f32; 3]| (0..3).map(|axis| right[axis] * other[axis]).sum::<f32>();
+                // Отрицание отклоняет и нечисловые значения.
+                if !((dot(right) - 1.0).abs() <= 1e-3 && dot(direction).abs() <= 1e-3) {
+                    return Err(RenderError::InvalidConfig(
+                        "projector right must be a unit vector perpendicular to the spot direction",
+                    ));
+                }
+            }
             Ok(LocalLight::Spot {
                 position,
-                direction: direction.map(|value| (f64::from(value) / length) as f32),
+                direction,
                 color_intensity,
                 range,
                 cos_inner_angle,
                 cos_outer_angle,
+                projector,
             })
         }
     }
@@ -366,13 +379,14 @@ pub(crate) fn local_light_bytes(
             light,
         })
         .collect::<Vec<_>>();
-    local_light_bytes_for_selected(&selected, &[], view)
+    local_light_bytes_for_selected(&selected, &[], view, &ProjectorSlots::default())
 }
 
 pub(crate) fn local_light_bytes_for_selected(
     lights: &[SelectedLocalLight],
     assignments: &[Option<LocalShadowSlot>],
     view: [[f32; 4]; 4],
+    projectors: &ProjectorSlots,
 ) -> Result<Vec<u8>, RenderError> {
     if !lights.is_empty() {
         // Cluster spheres and cones retain world-space radii and angles, so
@@ -433,6 +447,7 @@ pub(crate) fn local_light_bytes_for_selected(
                     ],
                     view_direction: [0.0; 4],
                     shadow_params,
+                    projector_right: [0.0; 4],
                 }
             }
             LocalLight::Spot {
@@ -442,10 +457,11 @@ pub(crate) fn local_light_bytes_for_selected(
                 range,
                 cos_inner_angle,
                 cos_outer_angle,
+                projector,
             } => {
                 let view_position = view_position(view, position)?;
                 let view_direction = view_direction(view, direction)?;
-                GpuLocalLight {
+                let mut packed = GpuLocalLight {
                     position_range: [position[0], position[1], position[2], range],
                     direction_type: [direction[0], direction[1], direction[2], 1.0],
                     color_intensity: [
@@ -463,7 +479,12 @@ pub(crate) fn local_light_bytes_for_selected(
                     ],
                     view_direction: [view_direction[0], view_direction[1], view_direction[2], 0.0],
                     shadow_params,
+                    projector_right: [0.0; 4],
+                };
+                if let Some(projector) = projector {
+                    projectors.pack(projector, &mut packed);
                 }
+                packed
             }
         });
     }

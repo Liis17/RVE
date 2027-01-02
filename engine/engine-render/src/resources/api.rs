@@ -374,7 +374,16 @@ impl Renderer {
         };
         let (image, serial) =
             self.upload_image(storage, levels, w, h, bytes, MipSource::AllLevels)?;
-        let mut texture = self.finish_texture(image, space, serial, slot);
+        let mut texture = self.finish_texture(
+            image,
+            space,
+            vk::Extent2D {
+                width: w,
+                height: h,
+            },
+            serial,
+            slot,
+        );
         texture.reconstruct_z = format == vk::Format::BC5_UNORM_BLOCK;
         self.textures.push(Some(Arc::new(texture)));
         Ok(TextureId(self.textures.len() - 1))
@@ -401,7 +410,13 @@ impl Renderer {
             levels,
             MipSource::AllLevels,
         )?;
-        let texture = self.finish_texture(image, TextureColorSpace::Srgb, upload_serial, slot);
+        let texture = self.finish_texture(
+            image,
+            TextureColorSpace::Srgb,
+            vk::Extent2D { width, height },
+            upload_serial,
+            slot,
+        );
         self.textures.push(Some(Arc::new(texture)));
         Ok(TextureId(self.textures.len() - 1))
     }
@@ -587,6 +602,8 @@ impl Renderer {
             .ok_or_else(unknown)?;
         self.retired
             .retire(RetiredResource::Texture(resource), upload_serial);
+        self.projector_slots
+            .release(ProjectorSource::Texture(texture));
         Ok(())
     }
 

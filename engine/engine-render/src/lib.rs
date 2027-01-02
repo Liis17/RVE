@@ -149,6 +149,7 @@ mod physical_device;
 mod pipelines;
 mod present_fence;
 mod profile;
+mod projectors;
 mod resources;
 mod swapchain;
 mod teardown;
@@ -169,6 +170,7 @@ use present_fence::{
     PRESENT_FENCE_CAPACITY, PresentFences, PresentResultDisposition, classify_present_result,
 };
 pub use profile::*;
+use projectors::*;
 use resources::*;
 use swapchain::*;
 use temporal_views::*;
@@ -311,7 +313,7 @@ const FRAME_UNIFORMS_SIZE: usize =
     (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 16 * size_of::<[f32; 4]>();
 const MATERIAL_UNIFORMS_SIZE: usize = 6 * size_of::<[f32; 4]>();
 const USER_MATERIAL_UNIFORMS_SIZE: usize = 16 * size_of::<[f32; 4]>();
-const LOCAL_LIGHT_GPU_SIZE: usize = 7 * size_of::<[f32; 4]>();
+const LOCAL_LIGHT_GPU_SIZE: usize = 8 * size_of::<[f32; 4]>();
 const LOCAL_SHADOW_MATRIX_BUFFER_SIZE: usize = MAX_LOCAL_SHADOW_LAYERS * size_of::<[[f32; 4]; 4]>();
 const CLUSTER_BOUNDS_GPU_SIZE: usize = 2 * size_of::<[f32; 4]>();
 const CLUSTER_RECORD_GPU_SIZE: usize = size_of::<u32>() * (1 + MAX_CLUSTER_LIGHTS);
@@ -378,6 +380,10 @@ pub struct Renderer {
     /// Hi-Z и тест видимости для occlusion culling видов.
     occlusion_pipelines: Option<OcclusionPipelines>,
     decals: decals::State,
+    projector_slots: ProjectorSlots,
+    /// Картинки проекторов; создаются при первом проекторе с источником.
+    projector_image: Option<DeviceImage>,
+    projector_fallback: Option<DeviceImage>,
     ssr: ssr::State,
     fog_pipelines: Option<FogPipelines>,
     /// 3D-шум тумана; создаётся при первом кадре с объёмами.

@@ -303,6 +303,7 @@ impl Renderer {
                 .image
                 .view,
         );
+        write_frame_projectors(&device, uniforms.set, self.projector_view()?);
         for (index, probe) in probes.iter().enumerate() {
             // Своя точка отсчёта у каждого зонда: далёкий зонд видит ту же геометрию, что и зонд
             // рядом с камерой.
@@ -393,7 +394,8 @@ impl Renderer {
         face: u32,
     ) -> Result<(), RenderError> {
         let previous_decal_views = self.decals.slots[slot].len();
-        let prepared = prepare_frame_with_temporal(frame, EXTENT, None, None)?;
+        let prepared =
+            prepare_frame_with_temporal(frame, EXTENT, None, None, &self.projector_slots)?;
         let terrain = self.prepare_terrain_geometry(
             &[TerrainFrameSource {
                 view: TemporalViewId::Screen,

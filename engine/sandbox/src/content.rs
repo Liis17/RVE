@@ -49,6 +49,16 @@ impl Content {
         if scene == Scene::Materials {
             return Self::material_showcase();
         }
+        if scene == Scene::Projectors {
+            return Self {
+                meshes: crate::projectors::room(),
+                textures: Vec::new(),
+                motion: scene,
+                terrain_camera: TerrainCameraMode::Flyover,
+                fit: Mat4::IDENTITY,
+                copies: scene.copies(),
+            };
+        }
         let (vertices, indices) = scene.mesh();
         let textures = scene.texture().into_iter().collect::<Vec<_>>();
         let mut meshes = vec![Mesh {
@@ -227,6 +237,13 @@ impl Content {
     }
 
     pub fn light(&self, elapsed: f32) -> DirectionalLight {
+        if self.motion == Scene::Projectors {
+            return DirectionalLight {
+                color: [0.0; 3],
+                ambient: [0.05; 3],
+                ..DirectionalLight::default()
+            };
+        }
         if !matches!(
             self.motion,
             Scene::Shadows | Scene::Materials | Scene::Particles | Scene::Stress | Scene::Terrain
@@ -260,6 +277,7 @@ impl Content {
                 range: 8.0,
                 cos_inner_angle: 30.0_f32.to_radians().cos(),
                 cos_outer_angle: 0.0,
+                projector: None,
             }));
             return lights;
         }
@@ -277,6 +295,7 @@ impl Content {
                     range: 320.0,
                     cos_inner_angle: 20.0_f32.to_radians().cos(),
                     cos_outer_angle: 35.0_f32.to_radians().cos(),
+                    projector: None,
                 },
             ];
         }
@@ -299,6 +318,7 @@ impl Content {
                 range: 10.0,
                 cos_inner_angle: 15.0_f32.to_radians().cos(),
                 cos_outer_angle: 27.0_f32.to_radians().cos(),
+                projector: None,
             },
         ]
     }

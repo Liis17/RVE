@@ -640,6 +640,7 @@ pub(crate) fn render_local_lights(
                     range,
                     cos_inner_angle: inner_angle_deg.to_radians().cos().max(0.0),
                     cos_outer_angle: outer_angle_deg.to_radians().cos().max(0.0),
+                    projector: None,
                 });
                 if casts_shadow
                     && let Some(matrix) = spot_shadow_view_projection(

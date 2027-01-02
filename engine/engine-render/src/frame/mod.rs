@@ -578,7 +578,7 @@ pub(crate) fn prepare_frame(
     frame: &Frame<'_>,
     render_extent: vk::Extent2D,
 ) -> Result<PreparedFrame, RenderError> {
-    prepare_frame_with_temporal(frame, render_extent, None, None)
+    prepare_frame_with_temporal(frame, render_extent, None, None, &ProjectorSlots::default())
 }
 
 pub(crate) fn prepare_frame_with_temporal(
@@ -586,6 +586,7 @@ pub(crate) fn prepare_frame_with_temporal(
     render_extent: vk::Extent2D,
     temporal: Option<TemporalPlan>,
     previous_wind: Option<(Wind, f64)>,
+    projectors: &ProjectorSlots,
 ) -> Result<PreparedFrame, RenderError> {
     fog::validate_fog_volumes(frame.fog_volumes)?;
     let shadow_requests = index_local_light_shadows(frame.lights, frame.local_light_shadows)?;
@@ -614,8 +615,12 @@ pub(crate) fn prepare_frame_with_temporal(
         temporal,
         previous_wind,
     )?;
-    let light_bytes =
-        local_light_bytes_for_selected(&lights, &shadow_plan.assignments, frame.camera.view)?;
+    let light_bytes = local_light_bytes_for_selected(
+        &lights,
+        &shadow_plan.assignments,
+        frame.camera.view,
+        projectors,
+    )?;
     let mut local_shadow_spheres = vec![([0.; 3], 0.); shadow_plan.matrices.len()];
     for (light, slot) in lights.iter().zip(&shadow_plan.assignments) {
         if let Some(slot) = slot {
