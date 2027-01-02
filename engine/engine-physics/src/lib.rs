@@ -19,6 +19,7 @@ pub mod query;
 pub mod ray;
 pub mod scene;
 pub mod shape;
+pub mod soft;
 mod solver;
 pub mod thread;
 mod triangles;

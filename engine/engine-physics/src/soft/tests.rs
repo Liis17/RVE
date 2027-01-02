@@ -1,0 +1,841 @@
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use glam::{DVec3, Quat, Vec3};
+
+use super::*;
+use crate::{ExactPose, ExactPosition};
+
+#[allow(dead_code)]
+#[path = "../../examples/soft_body_bench/torso.rs"]
+mod torso;
+
+const TICK: f32 = 1.0 / 60.0;
+const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
+
+fn threads(count: usize) -> NonZeroUsize {
+    NonZeroUsize::new(count).unwrap()
+}
+
+/// Замкнутая коробка с центром в нуле.
+fn box_mesh(half: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let positions = (0..8)
+        .map(|corner| {
+            let sign = |bit: u32| if corner >> bit & 1 == 1 { 1.0 } else { -1.0 };
+            half * Vec3::new(sign(0), sign(1), sign(2))
+        })
+        .collect();
+    let quads = [
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+    ];
+    let triangles = quads
+        .iter()
+        .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+        .collect();
+    (positions, triangles)
+}
+
+fn box_cage(half: Vec3, resolution: u32) -> SoftCage {
+    let (positions, triangles) = box_mesh(half);
+    build_soft_volume(&positions, &triangles, resolution).unwrap()
+}
+
+fn body(cage: SoftCage, settings: SoftBodySettings) -> SoftBody {
+    SoftBody::new(Arc::new(cage), settings, ExactPose::IDENTITY).unwrap()
+}
+
+fn run(body: &mut SoftBody, ticks: usize, gravity: Vec3) {
+    for _ in 0..ticks {
+        step_soft_bodies(std::slice::from_mut(body), TICK, gravity, threads(1)).unwrap();
+    }
+}
+
+/// Удлинение столба, подвешенного за верхнюю грань, в долях аналитического ρgL²/2E.
+fn hanging_stretch(young_modulus: f32, resolution: u32, microsteps: u32) -> f32 {
+    let (width, length) = (0.1, 0.4);
+    let mut cage = box_cage(Vec3::new(width, length, width) * 0.5, resolution);
+    for (node, softness) in cage.nodes.iter().zip(&mut cage.softness) {
+        if node.y > length * 0.5 - 1.0e-4 {
+            *softness = 0.0;
+        }
+    }
+    let settings = SoftBodySettings {
+        young_modulus,
+        damping: 8.0,
+        microsteps,
+        ..Default::default()
+    };
+    let mut body = body(cage, settings);
+    run(&mut body, 300, GRAVITY);
+    let tip: Vec<_> = body
+        .positions()
+        .zip(body.cage().nodes())
+        .filter(|(_, rest)| rest.y < -length * 0.5 + 1.0e-4)
+        .map(|(position, rest)| rest.y - position.y)
+        .collect();
+    let stretch = tip.iter().sum::<f32>() / tip.len() as f32;
+    stretch / (settings.density * -GRAVITY.y * length * length / (2.0 * young_modulus))
+}
+
+/// Наибольшее изменение расстояния между узлами в долях размера тела: сдвиг и поворот не влияют.
+fn shape_error(body: &SoftBody) -> f32 {
+    let rest = body.cage().nodes();
+    let moved: Vec<_> = body.positions().collect();
+    let mut size = 0.0_f32;
+    let mut error = 0.0_f32;
+    for first in 0..rest.len() {
+        for second in 0..first {
+            let length = rest[first].distance(rest[second]);
+            size = size.max(length);
+            error = error.max((moved[first].distance(moved[second]) - length).abs());
+        }
+    }
+    error / size
+}
+
+fn volume(body: &SoftBody) -> f32 {
+    let moved: Vec<_> = body.positions().collect();
+    tetrahedra_volumes(body.cage(), &moved).sum()
+}
+
+fn tetrahedra_volumes<'a>(cage: &'a SoftCage, nodes: &'a [Vec3]) -> impl Iterator<Item = f32> + 'a {
+    cage.tetrahedra().iter().map(|tetrahedron| {
+        let [a, b, c, d] = tetrahedron.map(|node| nodes[node as usize]);
+        (b - a).dot((c - a).cross(d - a)) / 6.0
+    })
+}
+
+/// Импульс и момент импульса относительно начала координат.
+fn momentum(body: &SoftBody) -> (DVec3, DVec3) {
+    let masses = body.nodes.iter().map(|node| f64::from(node.w).recip());
+    body.positions().zip(body.velocities()).zip(masses).fold(
+        (DVec3::ZERO, DVec3::ZERO),
+        |(linear, angular), ((position, velocity), mass)| {
+            let impulse = velocity.as_dvec3() * mass;
+            (
+                linear + impulse,
+                angular + position.as_dvec3().cross(impulse),
+            )
+        },
+    )
+}
+
+fn place(body: &mut SoftBody, position: impl Fn(Vec3) -> Vec3) {
+    let cage = Arc::clone(body.cage());
+    for (node, &rest) in body.nodes.iter_mut().zip(cage.nodes()) {
+        *node = (position(rest) - rest).extend(node.w);
+    }
+}
+
+fn free_settings() -> SoftBodySettings {
+    SoftBodySettings {
+        gravity_scale: 0.0,
+        damping: 0.0,
+        ..Default::default()
+    }
+}
+
+fn sphere_region(center: Vec3, radius: f32) -> SoftRegion {
+    SoftRegion {
+        center,
+        rotation: Quat::IDENTITY,
+        radii: Vec3::splat(radius),
+        falloff: 0.5,
+        interior: RegionInterior::Mesh,
+    }
+}
+
+fn torso_cages(resolution: u32) -> (Vec<Vec3>, Vec<SoftCage>) {
+    let (positions, triangles) = torso::mesh(0.01);
+    let cages = build_soft_regions(&positions, &triangles, &torso::regions(), resolution).unwrap();
+    (positions, cages)
+}
+
+#[test]
+fn rest_with_rest_targets_stays_exactly_zero() {
+    let (_, cages) = torso_cages(8);
+    for cage in cages.into_iter().chain([box_cage(Vec3::splat(0.2), 4)]) {
+        let rest = cage.nodes().to_vec();
+        let mut body = body(cage, free_settings());
+        for _ in 0..300 {
+            body.set_targets(ExactPosition::ZERO, &rest).unwrap();
+            run(&mut body, 1, GRAVITY);
+        }
+        assert!(body.nodes.iter().all(|node| node.truncate() == Vec3::ZERO));
+        assert!(body.velocities().all(|velocity| velocity == Vec3::ZERO));
+    }
+}
+
+#[test]
+fn rotated_rest_pose_does_not_drift() {
+    let pose = ExactPose::new(
+        Vec3::new(3.0, -1.0, 2.0),
+        Quat::from_euler(glam::EulerRot::XYZ, 0.7, -1.1, 2.0),
+    )
+    .unwrap();
+    let cage = Arc::new(box_cage(Vec3::splat(0.2), 6));
+    let mut body = SoftBody::new(cage, free_settings(), pose).unwrap();
+    let start: Vec<_> = body.positions().collect();
+    run(&mut body, 600, GRAVITY);
+    let drift = body
+        .positions()
+        .zip(start)
+        .map(|(now, before)| now.distance(before))
+        .fold(0.0, f32::max);
+    println!("drift {drift:e}");
+    assert!(drift < 1.0e-5, "{drift}");
+}
+
+#[test]
+fn free_body_keeps_momentum_and_volume() {
+    let mut body = body(box_cage(Vec3::new(0.2, 0.1, 0.15), 6), free_settings());
+    let spin = Vec3::new(1.0, 2.0, -0.5);
+    let drift = Vec3::new(0.3, -0.2, 0.1);
+    let rest = body.cage().nodes().to_vec();
+    for (velocity, rest) in body.velocities.iter_mut().zip(&rest) {
+        *velocity = (drift + spin.cross(*rest)).into();
+    }
+    let (linear, angular) = momentum(&body);
+    let initial_volume = volume(&body);
+    let mut worst = 0.0_f32;
+    for _ in 0..120 {
+        run(&mut body, 1, GRAVITY);
+        worst = worst.max((volume(&body) / initial_volume - 1.0).abs());
+    }
+    let (linear_after, angular_after) = momentum(&body);
+    let linear_error = linear_after.distance(linear) / linear.length();
+    // Вклад общего движения в момент вычитается: центр масс начал из нуля.
+    let angular_error = angular_after.distance(angular) / angular.length();
+    println!("volume {worst:e}, linear {linear_error:e}, angular {angular_error:e}");
+    assert!(worst < 0.01, "{worst}");
+    assert!(linear_error < 1.0e-3, "{linear_error}");
+    assert!(angular_error < 0.05, "{angular_error}");
+}
+
+#[test]
+fn squashed_body_returns_to_its_shape() {
+    let settings = SoftBodySettings {
+        damping: 2.0,
+        ..free_settings()
+    };
+    for resolution in [4, 8] {
+        let mut body = body(box_cage(Vec3::splat(0.2), resolution), settings);
+        let rest_volume = volume(&body);
+        place(&mut body, |rest| rest * Vec3::new(1.0, 0.5, 1.0));
+        assert!(shape_error(&body) > 0.2);
+        run(&mut body, 300, GRAVITY);
+        let error = shape_error(&body);
+        println!("resolution {resolution}: shape error {error:e}");
+        assert!(error <= 0.02, "{error}");
+        assert!((volume(&body) / rest_volume - 1.0).abs() < 0.02);
+    }
+}
+
+#[test]
+fn inverted_and_collapsed_bodies_recover() {
+    let settings = SoftBodySettings {
+        damping: 4.0,
+        ..free_settings()
+    };
+    let single = || {
+        let mut cage = box_cage(Vec3::splat(0.05), 2);
+        cage.nodes = vec![Vec3::ZERO, Vec3::X * 0.1, Vec3::Y * 0.1, Vec3::Z * 0.1];
+        cage.softness = vec![1.0; 4];
+        cage.tetrahedra = vec![[0, 1, 2, 3]];
+        cage.fill = vec![1.0];
+        cage
+    };
+    type Deform = fn(Vec3) -> Vec3;
+    let cases: [(&str, Deform); 7] = [
+        ("mirrored", |rest| rest * Vec3::new(1.0, -1.0, 1.0)),
+        ("inside out", |rest| -rest),
+        ("flat", |rest| rest * Vec3::new(1.0, 0.0, 1.0)),
+        ("line", |rest| rest * Vec3::X),
+        ("diagonal line", |rest| {
+            Vec3::ONE * rest.dot(Vec3::new(0.3, 0.4, 0.2))
+        }),
+        ("point", |_| Vec3::splat(0.3)),
+        ("scrambled", |rest| {
+            let hash = |value: f32| (value * 12_345.67).sin() * 0.2;
+            Vec3::new(
+                hash(rest.x + rest.y),
+                hash(rest.y - rest.z),
+                hash(rest.z * 2.0 + rest.x),
+            )
+        }),
+    ];
+    for (name, position) in cases {
+        for (kind, cage) in [("single", single()), ("box", box_cage(Vec3::splat(0.2), 4))] {
+            let mut body = body(cage, settings);
+            place(&mut body, position);
+            for _ in 0..300 {
+                run(&mut body, 1, GRAVITY);
+                assert!(body.positions().all(Vec3::is_finite), "{name} {kind}");
+                assert!(body.velocities().all(Vec3::is_finite), "{name} {kind}");
+            }
+            let moved: Vec<_> = body.positions().collect();
+            let lowest = tetrahedra_volumes(body.cage(), &moved)
+                .zip(tetrahedra_volumes(body.cage(), body.cage().nodes()))
+                .map(|(now, rest)| now / rest)
+                .fold(f32::INFINITY, f32::min);
+            let error = shape_error(&body);
+            println!("{name} {kind}: lowest volume {lowest}, shape error {error:e}");
+            assert!(lowest > 0.9, "{name} {kind}: {lowest}");
+            assert!(error < 0.02, "{name} {kind}: {error}");
+        }
+    }
+}
+
+#[test]
+fn stiffness_matches_theory_across_resolutions_and_microsteps() {
+    // Допуск измерен: грубая сетка жёстче теории из-за линейных тетраэдров, мелкая мягче из-за
+    // одного прохода на микрошаг.
+    for (resolution, microsteps) in [(4, 4), (8, 4), (16, 4), (4, 8), (8, 8), (16, 8)] {
+        let ratio = hanging_stretch(20_000.0, resolution, microsteps);
+        println!("resolution {resolution}, {microsteps} microsteps: {ratio:.3}");
+        assert!(
+            (0.8..=1.4).contains(&ratio),
+            "{resolution} {microsteps}: {ratio}"
+        );
+    }
+}
+
+#[test]
+fn extreme_settings_stay_finite() {
+    for young_modulus in [1.0, 1.0e6, 1.0e9] {
+        for poisson_ratio in [0.0, MAX_SOFT_POISSON_RATIO] {
+            let settings = SoftBodySettings {
+                young_modulus,
+                poisson_ratio,
+                ..free_settings()
+            };
+            let mut body = body(box_cage(Vec3::splat(0.2), 6), settings);
+            place(&mut body, |rest| rest * Vec3::new(1.2, 0.7, 1.0));
+            run(&mut body, 300, GRAVITY);
+            let error = shape_error(&body);
+            println!("E={young_modulus}, v={poisson_ratio}: {error:e}");
+            assert!(error < 0.5, "{young_modulus} {poisson_ratio}: {error}");
+        }
+    }
+}
+
+#[test]
+fn follow_spring_and_displacement_limit_hold_nodes_near_targets() {
+    let cage = box_cage(Vec3::splat(0.2), 4);
+    let rest = cage.nodes().to_vec();
+    for (limit, expected) in [
+        (1.0, 9.81 / (std::f32::consts::TAU * 2.0).powi(2)),
+        (0.02, 0.02),
+    ] {
+        let settings = SoftBodySettings {
+            max_displacement: limit,
+            damping: 6.0,
+            ..Default::default()
+        };
+        let mut body = body(cage.clone(), settings);
+        body.reset_to_targets(ExactPosition::ZERO, &rest).unwrap();
+        run(&mut body, 300, GRAVITY);
+        let sag = body.nodes.iter().map(|node| -node.y).sum::<f32>() / rest.len() as f32;
+        assert!((sag / expected - 1.0).abs() < 0.02, "{sag} {expected}");
+    }
+}
+
+#[test]
+fn targets_are_interpolated_across_microsteps() {
+    let (_, cages) = torso_cages(8);
+    let rest = cages[0].nodes().to_vec();
+    let mut body = body(cages[0].clone(), free_settings());
+    body.reset_to_targets(ExactPosition::ZERO, &rest).unwrap();
+    let speed = Vec3::new(3.0, 0.0, 0.0);
+    for tick in 1..=30 {
+        let origin = ExactPosition::ZERO + speed * TICK * tick as f32;
+        body.set_targets(origin, &rest).unwrap();
+        run(&mut body, 1, Vec3::ZERO);
+        let pinned = body.nodes.iter().zip(body.velocities());
+        for (_, velocity) in pinned.filter(|(node, _)| node.w == 0.0) {
+            assert!(velocity.abs_diff_eq(speed, 1.0e-2), "{velocity}");
+        }
+    }
+    let origin = (ExactPosition::ZERO + speed * 0.5).local(body.origin());
+    for (node, (position, rest)) in body.nodes.iter().zip(body.positions().zip(&rest)) {
+        if node.w == 0.0 {
+            assert!(position.abs_diff_eq(*rest + origin, 1.0e-5));
+        }
+    }
+}
+
+#[test]
+fn nearly_touching_lobes_get_separate_cages() {
+    let (positions, cages) = torso_cages(8);
+    let regions = torso::regions();
+    assert!(cages[0].cell_size() > torso::GAP * 4.0);
+    // Эллипсоиды намеренно заходят в чужой выступ.
+    let foreign = |side: f32, region: &SoftRegion| {
+        positions
+            .iter()
+            .filter(|point| point.x * side > 0.0 && region.softness(**point) > 0.0)
+            .count()
+    };
+    assert!(foreign(1.0, &regions[0]) > 0 && foreign(-1.0, &regions[1]) > 0);
+
+    let mut owned = HashSet::new();
+    for (cage, side) in cages.iter().zip([-1.0, 1.0]) {
+        assert_eq!(cage.diagnostics().parts, 1);
+        for vertex in cage.vertices() {
+            assert!(owned.insert(vertex.vertex), "{vertex:?}");
+            let point = positions[vertex.vertex as usize];
+            // Граница владения проходит по середине тела; кольцо вершин шириной в шаг спорное.
+            assert!(point.x * side > -0.01, "{point}");
+        }
+        // Сетка не заходит в глубину чужого выступа.
+        let reach = cage.nodes().iter().zip(cage.softness());
+        for (node, _) in reach.filter(|(_, softness)| **softness > 0.0) {
+            assert!(node.x * side > -cage.cell_size() * 1.01, "{node}");
+        }
+    }
+    // Всё, что лежит на выступе внутри своего эллипсоида, привязано.
+    for (index, &point) in positions.iter().enumerate() {
+        let region = &regions[usize::from(point.x > 0.0)];
+        if point.x.abs() > 0.01 && region.softness(point) > 0.0 {
+            assert!(owned.contains(&(index as u32)), "{point}");
+        }
+    }
+
+    // Сетки независимы: движение одной не меняет другую.
+    let mut bodies: Vec<_> = cages
+        .iter()
+        .map(|cage| body(cage.clone(), free_settings()))
+        .collect();
+    place(&mut bodies[0], |rest| rest * 1.05);
+    step_soft_bodies(&mut bodies, TICK, GRAVITY, threads(1)).unwrap();
+    assert!(
+        bodies[1]
+            .nodes
+            .iter()
+            .all(|node| node.truncate() == Vec3::ZERO)
+    );
+}
+
+#[test]
+fn separate_shells_inside_one_region_are_both_owned() {
+    let (mut positions, mut triangles) = box_mesh(Vec3::splat(0.1));
+    let (outer, outer_triangles) = box_mesh(Vec3::splat(0.11));
+    triangles.extend(
+        outer_triangles
+            .iter()
+            .map(|triangle| triangle.map(|index| index + 8)),
+    );
+    positions.extend(outer);
+    let region = sphere_region(Vec3::ZERO, 0.3);
+    let cage = &build_soft_regions(&positions, &triangles, &[region], 8).unwrap()[0];
+    assert_eq!(cage.vertices().len(), 16);
+}
+
+#[test]
+fn equal_claims_go_to_the_first_region() {
+    let (positions, triangles) = box_mesh(Vec3::splat(0.1));
+    let region = sphere_region(Vec3::ZERO, 0.3);
+    assert_eq!(
+        build_soft_regions(&positions, &triangles, &[region, region], 6),
+        Err(SoftBodyError::RegionMissesSurface { region: 1 })
+    );
+}
+
+#[test]
+fn embedding_reproduces_rest_positions_and_matches_across_the_seam() {
+    let (positions, cages) = torso_cages(8);
+    let (volume_positions, volume_triangles) = box_mesh(Vec3::new(0.2, 0.1, 0.07));
+    let volume = build_soft_volume(&volume_positions, &volume_triangles, 7).unwrap();
+    assert_eq!(volume.vertices().len(), 8);
+    let mut seam_pairs = 0;
+    let all = cages.iter().map(|cage| (&positions, cage));
+    for (positions, cage) in all.chain([(&volume_positions, &volume)]) {
+        let mut seen = HashMap::new();
+        for vertex in cage.vertices() {
+            let point = positions[vertex.vertex as usize];
+            let sum: Vec3 = vertex
+                .nodes
+                .iter()
+                .zip(vertex.weights)
+                .map(|(&node, weight)| cage.nodes()[node as usize] * weight)
+                .sum();
+            assert!(sum.abs_diff_eq(point, 1.0e-5), "{sum} {point}");
+            assert!(
+                vertex
+                    .weights
+                    .iter()
+                    .all(|weight| (0.0..=1.0).contains(weight))
+            );
+            assert!(vertex.softness > 0.0 && vertex.softness <= 1.0);
+            let embedding = (vertex.nodes, vertex.weights, vertex.softness);
+            if let Some(first) = seen.insert(point.to_array().map(f32::to_bits), embedding) {
+                assert_eq!(first, embedding);
+                seam_pairs += 1;
+            }
+        }
+    }
+    assert!(seam_pairs > 5, "{seam_pairs}");
+}
+
+/// Каждая внутренняя грань общая ровно у двух тетраэдров, а остальные образуют точную границу
+/// коробки: при несовпадении диагоналей граница оказалась бы внутри.
+#[test]
+fn neighbouring_cells_share_face_diagonals() {
+    let half = Vec3::new(0.2, 0.15, 0.1);
+    let cage = box_cage(half, 8);
+    assert!(tetrahedra_volumes(&cage, cage.nodes()).all(|volume| volume > 0.0));
+    let total: f32 = tetrahedra_volumes(&cage, cage.nodes()).sum();
+    assert!((total / (half * 2.0).element_product() - 1.0).abs() < 1.0e-4);
+
+    let mut faces = HashMap::new();
+    for [a, b, c, d] in cage.tetrahedra().iter().copied() {
+        for mut face in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
+            face.sort_unstable();
+            *faces.entry(face).or_insert(0) += 1;
+        }
+    }
+    let mut boundary = 0.0;
+    for (face, count) in faces {
+        assert!(count <= 2);
+        if count == 1 {
+            let [a, b, c] = face.map(|node| cage.nodes()[node as usize]);
+            boundary += (b - a).cross(c - a).length() * 0.5;
+        }
+    }
+    let expected = 8.0 * (half.x * half.y + half.y * half.z + half.z * half.x);
+    assert!(
+        (boundary / expected - 1.0).abs() < 1.0e-3,
+        "{boundary} {expected}"
+    );
+}
+
+#[test]
+fn partly_filled_cells_keep_the_mesh_mass() {
+    // Октаэдр не выровнен по ячейкам: без долей заполнения масса завышена в полтора раза и больше.
+    let radius = 0.2;
+    let positions: Vec<_> = Vec3::AXES
+        .iter()
+        .flat_map(|axis| [*axis, -*axis])
+        .map(|axis| axis * radius)
+        .collect();
+    let triangles = [
+        [0, 2, 4],
+        [2, 1, 4],
+        [1, 3, 4],
+        [3, 0, 4],
+        [2, 0, 5],
+        [1, 2, 5],
+        [3, 1, 5],
+        [0, 3, 5],
+    ];
+    let expected = 4.0 / 3.0 * radius.powi(3);
+    for flip in [false, true] {
+        let triangles = triangles.map(|[a, b, c]| if flip { [a, c, b] } else { [a, b, c] });
+        let cage = build_soft_volume(&positions, &triangles, 10).unwrap();
+        let filled: f32 = tetrahedra_volumes(&cage, cage.nodes())
+            .zip(&cage.fill)
+            .map(|(volume, fill)| volume * fill)
+            .sum();
+        println!("filled volume {}", filled / expected);
+        assert!(
+            (filled / expected - 1.0).abs() < 0.15,
+            "{}",
+            filled / expected
+        );
+    }
+}
+
+#[test]
+fn results_do_not_depend_on_thread_count() {
+    let (_, cages) = torso_cages(6);
+    let simulate = |count: usize| {
+        let mut bodies: Vec<_> = (0..6)
+            .map(|index| body(cages[index % 2].clone(), SoftBodySettings::default()))
+            .collect();
+        for tick in 0..60 {
+            for (index, body) in bodies.iter_mut().enumerate() {
+                let height = 0.05 * (tick as f32 * 0.2 + index as f32).sin();
+                let rest = body.cage().nodes().to_vec();
+                body.set_targets(Vec3::new(0.0, height, 0.0).into(), &rest)
+                    .unwrap();
+            }
+            let workers =
+                body::step_on_workers(&mut bodies, TICK, GRAVITY, threads(count)).unwrap();
+            assert_eq!(workers, count.min(6));
+        }
+        bodies
+            .iter()
+            .flat_map(|body| {
+                body.nodes
+                    .iter()
+                    .map(|node| node.to_array().map(f32::to_bits))
+            })
+            .collect::<Vec<_>>()
+    };
+    let serial = simulate(1);
+    for count in [2, 4, 16] {
+        assert_eq!(simulate(count), serial, "{count} threads");
+    }
+}
+
+#[test]
+fn far_bodies_match_bodies_near_the_origin() {
+    let cage = Arc::new(box_cage(Vec3::splat(0.2), 5));
+    let simulate = |offset: f64| {
+        let start = ExactPosition::from_meters(DVec3::splat(offset));
+        let pose = ExactPose::new(start, Quat::from_rotation_x(0.3)).unwrap();
+        let settings = SoftBodySettings::default();
+        let mut body = SoftBody::new(Arc::clone(&cage), settings, pose).unwrap();
+        // За 3 с падения опора переносится много раз.
+        run(&mut body, 180, GRAVITY + Vec3::X);
+        let shift = body.origin().relative_to(start);
+        assert!(shift.length() > 10.0);
+        body.positions()
+            .map(|node| node.as_dvec3() + shift)
+            .collect::<Vec<_>>()
+    };
+    let near = simulate(0.0);
+    for offset in [-1.0e7, 1.0e7] {
+        assert_eq!(simulate(offset), near, "{offset}");
+    }
+}
+
+#[test]
+fn targets_far_from_the_origin_match_targets_near_it() {
+    let (_, cages) = torso_cages(6);
+    let cage = Arc::new(cages[0].clone());
+    let simulate = |offset: f64| {
+        let start = ExactPosition::from_meters(DVec3::splat(offset));
+        let pose = ExactPose::new(start, Quat::IDENTITY).unwrap();
+        let settings = SoftBodySettings::default();
+        let mut body = SoftBody::new(Arc::clone(&cage), settings, pose).unwrap();
+        for tick in 1..=300 {
+            let moved = start.translated(DVec3::new(f64::from(tick) / 32.0, 0.0, 0.0));
+            body.set_targets(moved, cage.nodes()).unwrap();
+            run(&mut body, 1, GRAVITY);
+        }
+        let shift = body.origin().relative_to(start);
+        assert!(shift.x > 4.0);
+        body.positions()
+            .map(|node| node.as_dvec3() + shift)
+            .collect::<Vec<_>>()
+    };
+    let near = simulate(0.0);
+    for offset in [-1.0e7, 1.0e7] {
+        assert_eq!(simulate(offset), near, "{offset}");
+    }
+}
+
+#[test]
+fn open_surface_needs_an_explicit_ellipsoid() {
+    // Плоский лист: внутренности нет, winding number у поверхности ±0.5.
+    let positions: Vec<_> = (0..81)
+        .map(|index| Vec3::new((index % 9) as f32 - 4.0, 0.0, (index / 9) as f32 - 4.0) * 0.05)
+        .collect();
+    let triangles: Vec<_> = (0..64)
+        .flat_map(|index| {
+            let corner = index / 8 * 9 + index % 8;
+            [
+                [corner, corner + 9, corner + 1],
+                [corner + 1, corner + 9, corner + 10],
+            ]
+        })
+        .collect();
+    let mut region = sphere_region(Vec3::new(0.0, 0.01, 0.0), 0.15);
+    let result = build_soft_regions(&positions, &triangles, &[region], 8);
+    assert!(
+        matches!(
+            result,
+            Err(SoftBodyError::AmbiguousInterior { region: 0 }
+                | SoftBodyError::NoInterior { region: 0 })
+        ),
+        "{result:?}"
+    );
+    region.interior = RegionInterior::Ellipsoid;
+    let cage = &build_soft_regions(&positions, &triangles, &[region], 8).unwrap()[0];
+    assert!(!cage.vertices().is_empty());
+    assert!(cage.softness().contains(&0.0));
+}
+
+#[test]
+fn invalid_input_is_reported() {
+    use SoftBodyError as Error;
+    let (positions, triangles) = box_mesh(Vec3::splat(0.1));
+    let volume = |positions: &[Vec3], triangles: &[[u32; 3]], resolution| {
+        build_soft_volume(positions, triangles, resolution).map(|_| ())
+    };
+    assert_eq!(volume(&[], &[], 4), Err(Error::EmptyMesh));
+    assert_eq!(volume(&positions, &[[0, 0, 1]], 4), Err(Error::EmptyMesh));
+    assert_eq!(
+        volume(&positions, &[[0, 1, 8]], 4),
+        Err(Error::InvalidTriangleIndex)
+    );
+    for resolution in [MIN_SOFT_RESOLUTION - 1, MAX_SOFT_RESOLUTION + 1] {
+        assert_eq!(
+            volume(&positions, &triangles, resolution),
+            Err(Error::InvalidResolution)
+        );
+    }
+    assert_eq!(
+        volume(&positions, &triangles, MAX_SOFT_RESOLUTION),
+        Err(Error::TooManyNodes { region: 0 })
+    );
+    let mut broken = positions.clone();
+    broken[3].y = f32::NAN;
+    assert_eq!(volume(&broken, &triangles, 4), Err(Error::NonFiniteInput));
+    broken[3].y = 1.0e30;
+    assert_eq!(volume(&broken, &triangles, 4), Err(Error::OutsideWorld));
+    assert_eq!(
+        volume(
+            &vec![Vec3::ZERO; MAX_SOFT_INPUT_VERTICES + 1],
+            &triangles,
+            4
+        ),
+        Err(Error::TooManyVertices)
+    );
+    assert_eq!(
+        volume(
+            &positions,
+            &vec![[0, 1, 2]; MAX_SOFT_INPUT_TRIANGLES + 1],
+            4
+        ),
+        Err(Error::TooManyTriangles)
+    );
+
+    let regions = |regions: &[SoftRegion], resolution| {
+        build_soft_regions(&positions, &triangles, regions, resolution).map(|_| ())
+    };
+    let good = sphere_region(Vec3::ZERO, 0.3);
+    assert_eq!(regions(&[], 4), Err(Error::NoRegions));
+    assert_eq!(
+        regions(&vec![good; MAX_SOFT_REGIONS + 1], 4),
+        Err(Error::TooManyRegions)
+    );
+    for bad in [
+        SoftRegion {
+            radii: Vec3::new(0.1, 0.0, 0.1),
+            ..good
+        },
+        SoftRegion {
+            radii: Vec3::splat(f32::NAN),
+            ..good
+        },
+        SoftRegion {
+            center: Vec3::splat(f32::INFINITY),
+            ..good
+        },
+        SoftRegion {
+            rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            ..good
+        },
+        SoftRegion {
+            falloff: 0.0,
+            ..good
+        },
+        SoftRegion {
+            falloff: 1.5,
+            ..good
+        },
+    ] {
+        assert_eq!(
+            regions(&[good, bad], 4),
+            Err(Error::InvalidRegion { region: 1 })
+        );
+    }
+    let missing = sphere_region(Vec3::splat(5.0), 0.3);
+    assert_eq!(
+        regions(&[good, missing], 4),
+        Err(Error::RegionMissesSurface { region: 1 })
+    );
+
+    let cage = Arc::new(box_cage(Vec3::splat(0.1), 2));
+    let defaults = SoftBodySettings::default();
+    for settings in [
+        SoftBodySettings {
+            poisson_ratio: 0.5,
+            ..defaults
+        },
+        SoftBodySettings {
+            poisson_ratio: f32::NAN,
+            ..defaults
+        },
+        SoftBodySettings {
+            young_modulus: 0.0,
+            ..defaults
+        },
+        SoftBodySettings {
+            density: f32::INFINITY,
+            ..defaults
+        },
+        SoftBodySettings {
+            damping: -1.0,
+            ..defaults
+        },
+        SoftBodySettings {
+            microsteps: 0,
+            ..defaults
+        },
+        SoftBodySettings {
+            microsteps: MAX_SOFT_MICROSTEPS + 1,
+            ..defaults
+        },
+    ] {
+        let result = SoftBody::new(Arc::clone(&cage), settings, ExactPose::IDENTITY);
+        assert_eq!(result.err(), Some(Error::InvalidSettings));
+    }
+
+    let mut body = SoftBody::new(cage, defaults, ExactPose::IDENTITY).unwrap();
+    assert_eq!(
+        body.set_targets(ExactPosition::ZERO, &[Vec3::ZERO]),
+        Err(Error::TargetCountMismatch)
+    );
+    let broken = vec![Vec3::NAN; body.nodes.len()];
+    assert_eq!(
+        body.set_targets(ExactPosition::ZERO, &broken),
+        Err(Error::NonFiniteInput)
+    );
+    assert_eq!(
+        body.reset_to_targets(ExactPosition::ZERO, &broken),
+        Err(Error::NonFiniteInput)
+    );
+    let bodies = std::slice::from_mut(&mut body);
+    for dt in [0.0, -1.0, f32::NAN] {
+        assert_eq!(
+            step_soft_bodies(bodies, dt, GRAVITY, threads(1)),
+            Err(Error::InvalidTimeStep)
+        );
+    }
+    assert_eq!(
+        step_soft_bodies(bodies, TICK, Vec3::NAN, threads(1)),
+        Err(Error::NonFiniteInput)
+    );
+}
+
+/// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало.
+#[test]
+fn randomly_scrambled_bodies_recover() {
+    let cage = box_cage(Vec3::splat(0.2), 4);
+    let settings = SoftBodySettings {
+        damping: 4.0,
+        ..free_settings()
+    };
+    for seed in 0..40 {
+        let mut body = body(cage.clone(), settings);
+        place(&mut body, |rest| {
+            let hash = |salt: f32| {
+                let phase = rest.dot(Vec3::new(127.1, 311.7, 74.7)) + salt + seed as f32;
+                (phase.sin() * 43_758.547).fract() * 0.2
+            };
+            Vec3::new(hash(0.0), hash(1.7), hash(3.1))
+        });
+        run(&mut body, 300, GRAVITY);
+        let error = shape_error(&body);
+        assert!(error < 0.02, "seed {seed}: {error}");
+    }
+}
