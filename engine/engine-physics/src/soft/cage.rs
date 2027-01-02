@@ -391,6 +391,7 @@ impl Builder<'_> {
             .iter()
             .map(|&vertex| self.vertex_cell(self.surface.points[vertex], &mut fills))
             .collect();
+        self.drop_detached_cells(&cells, &mut fills);
 
         let mut cage = SoftCage {
             nodes: Vec::new(),
@@ -562,6 +563,32 @@ impl Builder<'_> {
             fills[index] = MIN_FILL;
             index
         })
+    }
+
+    /// Убирает ячейки, не связанные гранями с вершинами зоны: за чужой частью тела эллипсоид
+    /// оставляет куски, которые ничего не деформируют.
+    fn drop_detached_cells(&self, vertex_cells: &[usize], fills: &mut [f32]) {
+        let mut reached = vec![false; fills.len()];
+        let mut stack = vertex_cells.to_vec();
+        while let Some(index) = stack.pop() {
+            if fills[index] == 0.0 || std::mem::replace(&mut reached[index], true) {
+                continue;
+            }
+            let cell = self.grid.coordinates(index);
+            for axis in UVec3::AXES {
+                if cell.dot(axis) > 0 {
+                    stack.push(self.grid.index(cell - axis));
+                }
+                if (cell + axis).cmplt(self.grid.dims).all() {
+                    stack.push(self.grid.index(cell + axis));
+                }
+            }
+        }
+        for (fill, reached) in fills.iter_mut().zip(reached) {
+            if !reached {
+                *fill = 0.0;
+            }
+        }
     }
 
     /// Создаёт узлы и тетраэдры занятых ячеек; возвращает первый тетраэдр каждой ячейки.

@@ -57,7 +57,8 @@ fn run(body: &mut SoftBody, ticks: usize, gravity: Vec3) {
 }
 
 /// Удлинение столба, подвешенного за верхнюю грань, в долях аналитического ρgL²/2E.
-fn hanging_stretch(young_modulus: f32, resolution: u32, microsteps: u32) -> f32 {
+fn hanging_stretch(poisson_ratio: f32, resolution: u32, microsteps: u32) -> f32 {
+    let young_modulus = 20_000.0;
     let (width, length) = (0.1, 0.4);
     let mut cage = box_cage(Vec3::new(width, length, width) * 0.5, resolution);
     for (node, softness) in cage.nodes.iter().zip(&mut cage.softness) {
@@ -67,6 +68,7 @@ fn hanging_stretch(young_modulus: f32, resolution: u32, microsteps: u32) -> f32 
     }
     let settings = SoftBodySettings {
         young_modulus,
+        poisson_ratio,
         damping: 8.0,
         microsteps,
         ..Default::default()
@@ -296,31 +298,41 @@ fn inverted_and_collapsed_bodies_recover() {
 fn stiffness_matches_theory_across_resolutions_and_microsteps() {
     // Допуск измерен: грубая сетка жёстче теории из-за линейных тетраэдров, мелкая мягче из-за
     // одного прохода на микрошаг.
-    for (resolution, microsteps) in [(4, 4), (8, 4), (16, 4), (4, 8), (8, 8), (16, 8)] {
-        let ratio = hanging_stretch(20_000.0, resolution, microsteps);
-        println!("resolution {resolution}, {microsteps} microsteps: {ratio:.3}");
+    for (poisson_ratio, resolution, microsteps) in [
+        (0.45, 4, 4),
+        (0.45, 8, 4),
+        (0.45, 16, 4),
+        (0.45, 4, 8),
+        (0.45, 8, 8),
+        (0.45, 16, 8),
+        (0.2, 8, 4),
+        (0.2, 8, 8),
+    ] {
+        let ratio = hanging_stretch(poisson_ratio, resolution, microsteps);
+        println!("v={poisson_ratio}, resolution {resolution}, {microsteps} microsteps: {ratio:.3}");
         assert!(
             (0.8..=1.4).contains(&ratio),
-            "{resolution} {microsteps}: {ratio}"
+            "{poisson_ratio} {resolution} {microsteps}: {ratio}"
         );
     }
 }
 
 #[test]
-fn extreme_settings_stay_finite() {
-    for young_modulus in [1.0, 1.0e6, 1.0e9] {
+fn stiff_and_incompressible_bodies_return_to_their_shape() {
+    for young_modulus in [1.0e5, 1.0e6, 1.0e9] {
         for poisson_ratio in [0.0, MAX_SOFT_POISSON_RATIO] {
             let settings = SoftBodySettings {
                 young_modulus,
                 poisson_ratio,
+                damping: 2.0,
                 ..free_settings()
             };
-            let mut body = body(box_cage(Vec3::splat(0.2), 6), settings);
+            let mut body = body(box_cage(Vec3::splat(0.2), 8), settings);
             place(&mut body, |rest| rest * Vec3::new(1.2, 0.7, 1.0));
-            run(&mut body, 300, GRAVITY);
+            run(&mut body, 240, GRAVITY);
             let error = shape_error(&body);
             println!("E={young_modulus}, v={poisson_ratio}: {error:e}");
-            assert!(error < 0.5, "{young_modulus} {poisson_ratio}: {error}");
+            assert!(error < 0.02, "{young_modulus} {poisson_ratio}: {error}");
         }
     }
 }
@@ -372,8 +384,14 @@ fn targets_are_interpolated_across_microsteps() {
 
 #[test]
 fn nearly_touching_lobes_get_separate_cages() {
-    let (positions, cages) = torso_cages(8);
-    let regions = torso::regions();
+    let spacing = 0.01;
+    let (positions, triangles) = torso::mesh(spacing);
+    // Широкие эллипсоиды накрывают и соседний выступ почти до его середины.
+    let regions = torso::regions().map(|region| SoftRegion {
+        radii: Vec3::new(0.12, 0.085, 0.095),
+        ..region
+    });
+    let cages = build_soft_regions(&positions, &triangles, &regions, 12).unwrap();
     assert!(cages[0].cell_size() > torso::GAP * 4.0);
     // Эллипсоиды намеренно заходят в чужой выступ.
     let foreign = |side: f32, region: &SoftRegion| {
@@ -393,10 +411,13 @@ fn nearly_touching_lobes_get_separate_cages() {
             // Граница владения проходит по середине тела; кольцо вершин шириной в шаг спорное.
             assert!(point.x * side > -0.01, "{point}");
         }
-        // Сетка не заходит в глубину чужого выступа.
-        let reach = cage.nodes().iter().zip(cage.softness());
-        for (node, _) in reach.filter(|(_, softness)| **softness > 0.0) {
-            assert!(node.x * side > -cage.cell_size() * 1.01, "{node}");
+        // Сетка не заходит в глубину чужого выступа: за середину выходит только ячейка с
+        // пограничным треугольником. Сам эллипсоид заходит на 5 см.
+        for node in cage.nodes() {
+            assert!(
+                node.x * side > -(spacing * 2.0 + cage.cell_size()),
+                "{node}"
+            );
         }
     }
     // Всё, что лежит на выступе внутри своего эллипсоида, привязано.
@@ -601,8 +622,11 @@ fn far_bodies_match_bodies_near_the_origin() {
             .collect::<Vec<_>>()
     };
     let near = simulate(0.0);
-    for offset in [-1.0e7, 1.0e7] {
-        assert_eq!(simulate(offset), near, "{offset}");
+    // Дробная часть не представима в `f32` на таком удалении.
+    for offset in [-1.0e7 - 0.3, 1.0e7 + 0.3] {
+        for (far, near) in simulate(offset).into_iter().zip(&near) {
+            assert!(far.abs_diff_eq(*near, 1.0e-7), "{offset}: {far} {near}");
+        }
     }
 }
 
@@ -627,8 +651,11 @@ fn targets_far_from_the_origin_match_targets_near_it() {
             .collect::<Vec<_>>()
     };
     let near = simulate(0.0);
-    for offset in [-1.0e7, 1.0e7] {
-        assert_eq!(simulate(offset), near, "{offset}");
+    // Дробная часть не представима в `f32` на таком удалении.
+    for offset in [-1.0e7 - 0.3, 1.0e7 + 0.3] {
+        for (far, near) in simulate(offset).into_iter().zip(&near) {
+            assert!(far.abs_diff_eq(*near, 1.0e-7), "{offset}: {far} {near}");
+        }
     }
 }
 
@@ -838,4 +865,39 @@ fn randomly_scrambled_bodies_recover() {
         let error = shape_error(&body);
         assert!(error < 0.02, "seed {seed}: {error}");
     }
+}
+
+/// Лента сложена вдвое: точка нижней ветви ближе к центру второй зоны по прямой, но по поверхности
+/// до первой зоны намного короче.
+#[test]
+fn ownership_follows_the_surface_not_the_straight_line() {
+    let lower = (0..=20).map(|step| Vec3::new(step as f32 * 0.05, 0.0, 0.0));
+    let upper = (0..=20).map(|step| Vec3::new(1.0 - step as f32 * 0.05, 0.0, 0.1));
+    let positions: Vec<_> = lower
+        .chain(upper)
+        .flat_map(|point| [point, point + Vec3::Y * 0.05])
+        .collect();
+    let triangles: Vec<_> = (0..41)
+        .flat_map(|segment| {
+            let corner = segment * 2;
+            [
+                [corner, corner + 1, corner + 2],
+                [corner + 2, corner + 1, corner + 3],
+            ]
+        })
+        .collect();
+    let region = |center| SoftRegion {
+        interior: RegionInterior::Ellipsoid,
+        ..sphere_region(center, 2.0)
+    };
+    let regions = [region(Vec3::ZERO), region(Vec3::new(0.5, 0.0, 0.1))];
+    let cages = build_soft_regions(&positions, &triangles, &regions, 8).unwrap();
+    let point = Vec3::new(0.45, 0.0, 0.0);
+    assert!(point.distance(regions[1].center) < point.distance(regions[0].center) * 0.5);
+    let owns = |cage: &SoftCage| {
+        cage.vertices()
+            .iter()
+            .any(|vertex| positions[vertex.vertex as usize].abs_diff_eq(point, 1.0e-4))
+    };
+    assert!(owns(&cages[0]) && !owns(&cages[1]));
 }
