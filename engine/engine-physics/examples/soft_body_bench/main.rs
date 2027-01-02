@@ -28,6 +28,7 @@ fn percentile(samples: &mut [f64], percentile: f64) -> f64 {
 /// Время тика в миллисекундах вместе с обновлением целей. Персонаж подпрыгивает дважды в секунду.
 fn measure(
     cages: &[Arc<SoftCage>],
+    settings: SoftBodySettings,
     characters: usize,
     threads: usize,
 ) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
@@ -36,7 +37,7 @@ fn measure(
         for cage in cages {
             bodies.push(SoftBody::new(
                 Arc::clone(cage),
-                SoftBodySettings::default(),
+                settings,
                 ExactPose::IDENTITY,
             )?);
         }
@@ -69,17 +70,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (positions, triangles) = torso::mesh(MESH_SPACING);
     let regions = torso::regions();
     println!(
-        "mesh: {} vertices, {} triangles, height {} m, {} regions, {} microsteps",
+        "mesh: {} vertices, {} triangles, height {} m, {} regions",
         positions.len(),
         triangles.len(),
         torso::HEIGHT,
         regions.len(),
-        SoftBodySettings::default().microsteps,
     );
     println!(
-        "resolution | cell, mm | nodes | free | tets | build, ms | characters | threads | p50, ms | p95, ms"
+        "resolution | microsteps | cell, mm | nodes | free | tets | build, ms | characters | threads | p50, ms | p95, ms"
     );
-    for resolution in [6, 8, 10, 12, 16] {
+    let usual = SoftBodySettings::default();
+    let coarse = SoftBodySettings {
+        microsteps: 4,
+        ..usual
+    };
+    for (resolution, settings) in [
+        (6, usual),
+        (8, usual),
+        (10, usual),
+        (10, coarse),
+        (12, usual),
+        (16, usual),
+    ] {
         let mut builds = Vec::new();
         let mut cages = Vec::new();
         for _ in 0..BUILD_RUNS {
@@ -97,9 +109,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .count();
         let tetrahedra: usize = cages.iter().map(|cage| cage.tetrahedra().len()).sum();
         for (characters, threads) in [(1, 1), (1, 2), (4, 1), (4, 4), (16, 1), (16, 4)] {
-            let mut samples = measure(&cages, characters, threads)?;
+            let mut samples = measure(&cages, settings, characters, threads)?;
             println!(
-                "{resolution} | {:.1} | {nodes} | {free} | {tetrahedra} | {build:.1} | {characters} | {threads} | {:.3} | {:.3}",
+                "{resolution} | {} | {:.1} | {nodes} | {free} | {tetrahedra} | {build:.1} | {characters} | {threads} | {:.3} | {:.3}",
+                settings.microsteps,
                 cages[0].cell_size() * 1000.0,
                 percentile(&mut samples, 0.50),
                 percentile(&mut samples, 0.95),

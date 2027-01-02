@@ -41,6 +41,8 @@ pub struct SoftBodySettings {
     pub follow_frequency: f32,
     /// Наибольшее удаление узла от цели, м.
     pub max_displacement: f32,
+    /// Чем их меньше и чем мельче ячейка, тем мягче тело. При E = 20 кПа и ячейках 12–16 мм 8
+    /// микрошагов дают прогиб в 1,2 раза больше теоретического, а 4 — в 1,7–2,1 раза.
     pub microsteps: u32,
 }
 
@@ -54,7 +56,7 @@ impl Default for SoftBodySettings {
             gravity_scale: 1.0,
             follow_frequency: 2.0,
             max_displacement: 0.1,
-            microsteps: 4,
+            microsteps: 8,
         }
     }
 }
