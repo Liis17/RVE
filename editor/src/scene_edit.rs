@@ -93,6 +93,7 @@ pub enum NewObject {
     ReflectionProbe,
     PointLight,
     SpotLight,
+    Projector,
     Environment,
     VolumetricFog,
     Terrain,
@@ -117,6 +118,7 @@ pub enum ComponentKind {
     ReflectionProbe,
     PointLight,
     SpotLight,
+    Projector,
     Environment,
     Collider,
     RigidBody,
@@ -154,6 +156,7 @@ pub enum Component {
     ReflectionProbe(engine_scene::ReflectionProbeComponent),
     PointLight(PointLightComponent),
     SpotLight(SpotLightComponent),
+    Projector(engine_scene::ProjectorComponent),
     Environment(EnvironmentComponent),
     Collider(ColliderComponent),
     RigidBody(RigidBodyComponent),
@@ -191,6 +194,7 @@ impl Component {
             Self::ReflectionProbe(_) => ComponentKind::ReflectionProbe,
             Self::PointLight(_) => ComponentKind::PointLight,
             Self::SpotLight(_) => ComponentKind::SpotLight,
+            Self::Projector(_) => ComponentKind::Projector,
             Self::Environment(_) => ComponentKind::Environment,
             Self::Collider(_) => ComponentKind::Collider,
             Self::RigidBody(_) => ComponentKind::RigidBody,
@@ -229,6 +233,7 @@ impl Component {
             ComponentKind::ReflectionProbe => Self::ReflectionProbe(object.reflection_probe?),
             ComponentKind::PointLight => Self::PointLight(object.point_light?),
             ComponentKind::SpotLight => Self::SpotLight(object.spot_light?),
+            ComponentKind::Projector => Self::Projector(object.projector.clone()?),
             ComponentKind::Environment => Self::Environment(object.environment.clone()?),
             ComponentKind::Collider => Self::Collider(object.collider.clone()?),
             ComponentKind::RigidBody => Self::RigidBody(object.rigid_body?),
@@ -281,6 +286,11 @@ impl Component {
             ComponentKind::ReflectionProbe => Self::ReflectionProbe(default_probe()),
             ComponentKind::PointLight => Self::PointLight(PointLightComponent::default()),
             ComponentKind::SpotLight => Self::SpotLight(SpotLightComponent::default()),
+            // Картинка сохраняется, как текстура частиц.
+            ComponentKind::Projector => Self::Projector(engine_scene::ProjectorComponent {
+                image: object.projector.as_ref()?.image.clone(),
+                ..Default::default()
+            }),
             ComponentKind::Environment => Self::Environment(default_environment()),
             ComponentKind::Collider => Self::Collider(ColliderComponent::default()),
             ComponentKind::RigidBody => Self::RigidBody(RigidBodyComponent::default()),
@@ -369,6 +379,11 @@ impl Component {
             Self::ReflectionProbe(value) => object.reflection_probe = Some(value),
             Self::PointLight(value) => object.point_light = Some(value),
             Self::SpotLight(value) => object.spot_light = Some(value),
+            Self::Projector(value) => {
+                // Проектор без spot-света невалиден, поэтому недостающий свет входит в ту же правку.
+                object.spot_light.get_or_insert_with(projector_light);
+                object.projector = Some(value);
+            }
             Self::Environment(value) => object.environment = Some(value),
             Self::Collider(value) => object.collider = Some(value),
             Self::RigidBody(value) => object.rigid_body = Some(value),
@@ -1543,6 +1558,7 @@ impl EditorScene {
             }
             NewObject::PointLight => ("point_light".to_owned(), "Point Light".to_owned()),
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
+            NewObject::Projector => ("projector".to_owned(), "Projector".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
             NewObject::VolumetricFog => ("fog".to_owned(), "Volumetric Fog".to_owned()),
             NewObject::Terrain | NewObject::Character(_) | NewObject::Primitive(_) => {
@@ -1586,6 +1602,7 @@ impl EditorScene {
                 NewObject::ReflectionProbe => object.reflection_probe = Some(default_probe()),
                 NewObject::PointLight => object.point_light = Some(PointLightComponent::default()),
                 NewObject::SpotLight => object.spot_light = Some(SpotLightComponent::default()),
+                NewObject::Projector => Component::Projector(Default::default()).apply(&mut object),
                 NewObject::Environment => object.environment = Some(default_environment()),
                 NewObject::VolumetricFog => {
                     let fog = engine_scene::VolumetricFogComponent::default();
@@ -2757,6 +2774,15 @@ impl EditorScene {
         })
     }
 
+    /// Удаляет spot-свет объекта вместе с его проектором: без света он невалиден.
+    pub fn remove_spot_light(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.spot_light = None;
+            object.projector = None;
+            Ok(())
+        })
+    }
+
     /// Удаляет сплайн объекта вместе с его лентой: без сплайна она невалидна.
     pub fn remove_spline(&mut self, id: &str) -> Result<(), String> {
         self.edit_object(id, None, |object| {
@@ -3325,6 +3351,14 @@ pub fn default_decal(material: VirtualPath) -> engine_scene::DecalComponent {
     }
 }
 
+/// Spot-свет нового проектора: предметы в луче отбрасывают тени.
+fn projector_light() -> SpotLightComponent {
+    SpotLightComponent {
+        shadows: true,
+        ..SpotLightComponent::default()
+    }
+}
+
 pub fn default_probe() -> engine_scene::ReflectionProbeComponent {
     engine_scene::ReflectionProbeComponent::Box {
         size: [4.; 3],
@@ -3469,6 +3503,13 @@ fn register_object_assets(
         .and_then(|emitter| emitter.texture.as_ref())
     {
         ensure_asset(document, texture);
+    }
+    if let Some(image) = object
+        .projector
+        .as_ref()
+        .and_then(|projector| projector.image.as_ref())
+    {
+        ensure_asset(document, image);
     }
     for material in ribbon_materials(&object.spline_mesh, &object.trail_renderer) {
         ensure_asset(document, material);

@@ -284,7 +284,37 @@ pub enum LocalLight {
         range: f32,
         cos_inner_angle: f32,
         cos_outer_angle: f32,
+        /// Shape and picture of the beam; `None` is a plain round spot.
+        projector: Option<SpotProjector>,
     },
+}
+
+/// Picture of a spot projector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectorSource {
+    /// An sRGB texture of [`Renderer::create_texture_with_color_space`].
+    Texture(TextureId),
+}
+
+/// Cross-section of a projector beam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectorShape {
+    /// The picture covers the circle of the outer cone and is cropped by it.
+    Cone,
+    /// A rectangle with the proportions of the picture, inscribed in the outer cone. Its mask
+    /// replaces the round falloff; the inner and outer angles set the soft edge.
+    Rect,
+}
+
+/// Turns a spot light into a projector. Light is multiplied by linear RGB and alpha of the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotProjector {
+    /// `None` is a white beam with 1:1 proportions.
+    pub source: Option<ProjectorSource>,
+    pub shape: ProjectorShape,
+    /// Right side of the picture when looking along the beam: a unit vector perpendicular to the
+    /// light direction. The top of the picture is `cross(right, direction)`.
+    pub right: [f32; 3],
 }
 
 /// CPU-generated matrices associated with a point or spot light. The renderer

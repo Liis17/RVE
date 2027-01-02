@@ -60,10 +60,10 @@ use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
 use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
 use engine_scene_render::{
-    ParticleCommandQueue, PlacedModel, TerrainChunkBuffers, TerrainImage, TerrainLayerImages,
-    TerrainLayerMaps, create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
-    particle_emitter_desc, terrain_chunk_data, terrain_layer_maps, terrain_publish_group,
-    terrain_publish_regions, terrain_render_desc,
+    ParticleCommandQueue, PlacedModel, ProjectorImages, TerrainChunkBuffers, TerrainImage,
+    TerrainLayerImages, TerrainLayerMaps, create_model_mesh, create_scene_part, model_alpha_mode,
+    model_tree_surface, particle_emitter_desc, terrain_chunk_data, terrain_layer_maps,
+    terrain_publish_group, terrain_publish_regions, terrain_render_desc,
 };
 use engine_terrain::{ChunkCoord, Terrain};
 use glam::{Mat3, Mat4, Vec3};
@@ -1422,7 +1422,6 @@ impl ViewScene {
     ) -> Self {
         let (origin, camera) = camera.view();
         let frame = frame.clone().into_view(origin);
-        let (local_lights, local_light_shadows) = render_local_lights(&frame.local_lights);
         let fog_volumes = frame
             .fog_volumes
             .iter()
@@ -1431,10 +1430,19 @@ impl ViewScene {
         Self {
             camera,
             frame,
-            local_lights,
-            local_light_shadows,
+            local_lights: Vec::new(),
+            local_light_shadows: Vec::new(),
             fog_volumes,
         }
+    }
+
+    /// Готовит локальные источники вида. Вызывается после загрузки текстур кадра: повторная
+    /// загрузка PNG уничтожает прежнюю текстуру.
+    pub fn light(&mut self, images: &ProjectorImages) {
+        // Пока картинка декодируется, источник не светит; об ошибке сообщает загрузка текстуры.
+        engine_scene_render::drop_dark_projectors(&mut self.frame, images);
+        (self.local_lights, self.local_light_shadows) =
+            render_local_lights(&self.frame.local_lights, images);
     }
 
     pub fn origin(&self) -> ViewOrigin {
@@ -1891,21 +1899,15 @@ impl SceneRenderer {
                 }
             }
         }
-        for object in world.objects() {
-            if let Some(path) = object
-                .particle_emitter
-                .as_ref()
-                .and_then(|emitter| emitter.texture.as_ref())
-            {
-                self.sync_texture(
-                    renderer,
-                    project,
-                    log,
-                    path.as_str(),
-                    TextureColorSpace::Srgb,
-                    TextureRole::Color,
-                )?;
-            }
+        for path in color_texture_paths(world) {
+            self.sync_texture(
+                renderer,
+                project,
+                log,
+                path.as_str(),
+                TextureColorSpace::Srgb,
+                TextureRole::Color,
+            )?;
         }
         for object in world.objects() {
             if let Some(path) = object
@@ -2757,6 +2759,17 @@ impl SceneRenderer {
 
     pub fn decals(&self) -> &[engine_render::Decal] {
         &self.decals[Panel::Scene as usize]
+    }
+
+    /// Загруженные картинки проекторов сцены и их размеры по пути без ведущего `/`.
+    pub fn projector_images(
+        &self,
+        renderer: &Renderer,
+        world: &World,
+    ) -> (ProjectorImages, HashMap<String, [u32; 2]>) {
+        projector_images(world, &self.textures, |texture| {
+            renderer.texture_size(texture)
+        })
     }
 
     pub fn probe_asset_revisions(&self) -> [u64; 2] {
@@ -5720,8 +5733,50 @@ fn frame_light(light: &LightState, scene_has_light: bool) -> DirectionalLight {
     }
 }
 
+/// Пути PNG частиц и проекторов мира: их текстуры запрашиваются как sRGB.
+fn color_texture_paths(world: &World) -> impl Iterator<Item = &VirtualPath> {
+    world.objects().iter().flat_map(|object| {
+        let particles = object.particle_emitter.as_ref();
+        let projector = object.projector.as_ref();
+        [
+            particles.and_then(|emitter| emitter.texture.as_ref()),
+            projector.and_then(|projector| projector.image.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+    })
+}
+
+fn projector_images(
+    world: &World,
+    textures: &HashMap<EditorTextureKey, Option<TextureId>>,
+    size: impl Fn(TextureId) -> Option<[u32; 2]>,
+) -> (ProjectorImages, HashMap<String, [u32; 2]>) {
+    let mut images = ProjectorImages::new();
+    let mut sizes = HashMap::new();
+    for object in world.objects() {
+        let Some(path) = object.projector.as_ref().and_then(|p| p.image.as_ref()) else {
+            continue;
+        };
+        let key = (
+            path.as_str().to_owned(),
+            TextureColorSpace::Srgb,
+            TextureRole::Color,
+        );
+        let Some(&Some(texture)) = textures.get(&key) else {
+            continue;
+        };
+        images.insert(object.handle, texture);
+        if let Some(size) = size(texture) {
+            sizes.insert(key.0, size);
+        }
+    }
+    (images, sizes)
+}
+
 pub(crate) fn render_local_lights(
     states: &[LocalLightState],
+    images: &ProjectorImages,
 ) -> (Vec<LocalLight>, Vec<LocalLightShadow>) {
     let mut lights = Vec::with_capacity(states.len());
     let mut shadows = Vec::new();
@@ -5763,6 +5818,7 @@ pub(crate) fn render_local_lights(
                 inner_angle_deg,
                 outer_angle_deg,
                 shadows: casts_shadow,
+                projector,
             } => {
                 lights.push(LocalLight::Spot {
                     position,
@@ -5774,6 +5830,8 @@ pub(crate) fn render_local_lights(
                     range,
                     cos_inner_angle: inner_angle_deg.to_radians().cos().max(0.0),
                     cos_outer_angle: outer_angle_deg.to_radians().cos().max(0.0),
+                    projector: projector
+                        .map(|state| engine_scene_render::spot_projector(state, images)),
                 });
                 if casts_shadow
                     && let Some(matrix) = spot_shadow_view_projection(
@@ -6371,6 +6429,11 @@ mod tests {
     use engine_scene::{
         EnvironmentComponent, LodLevel, PrefabTemplate, ProceduralSkyComponent, SpawnOptions,
     };
+
+    fn fake_texture(value: usize) -> TextureId {
+        // SAFETY: TextureId — обёртка над одним usize; любое значение допустимо для теста.
+        unsafe { std::mem::transmute(value) }
+    }
 
     fn fake_lut(value: usize) -> ColorLutId {
         // SAFETY: ColorLutId — обёртка над одним usize; любое значение допустимо для теста.
@@ -7177,6 +7240,71 @@ distance=10.0
     }
 
     #[test]
+    fn projector_image_is_requested_reloaded_and_keeps_the_light_dark_until_it_is_ready() {
+        let document = engine_scene::SceneDocument::parse(
+            "projector.rvescene",
+            "[[assets]]\npath = \"/img/slide.png\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\nshadows = true\n[objects.projector]\nshape = \"rect\"\nimage = \"/img/slide.png\"\n[[objects]]\nid = \"lamp\"\n[objects.spot_light]\nshadows = true\n",
+        )
+        .unwrap();
+        let mut world = World::from_document(&document).unwrap();
+        let requested: Vec<_> = color_texture_paths(&world).map(|p| p.as_str()).collect();
+        assert_eq!(requested, ["img/slide.png"]);
+
+        let key = (
+            "img/slide.png".to_owned(),
+            TextureColorSpace::Srgb,
+            TextureRole::Color,
+        );
+        let changes = AssetChanges {
+            paths: HashSet::from([VirtualPath::parse("/img/slide.png").unwrap()]),
+            ..AssetChanges::default()
+        };
+        assert_eq!(
+            changed_texture_keys([&key].into_iter(), &changes),
+            std::slice::from_ref(&key)
+        );
+
+        let frame = world.build_frame().0;
+        let lights = |textures: &HashMap<EditorTextureKey, Option<TextureId>>| {
+            let camera = frame.world_camera;
+            let mut view = ViewScene::new(&frame, camera, engine_scene::FogQuality::default());
+            let (images, sizes) = projector_images(&world, textures, |_| Some([512, 256]));
+            assert_eq!(sizes.len(), images.len());
+            view.light(&images);
+            assert_eq!(
+                view.local_lights.len(),
+                view.frame.local_light_positions.len()
+            );
+            (view.local_lights, view.local_light_shadows)
+        };
+        let projector = |light: &LocalLight| match light {
+            LocalLight::Spot { projector, .. } => *projector,
+            LocalLight::Point { .. } => panic!("ожидался spot"),
+        };
+        // Картинка декодируется, затем не читается: светит только обычный spot.
+        for textures in [HashMap::new(), HashMap::from([(key.clone(), None)])] {
+            let (lights, shadows) = lights(&textures);
+            assert_eq!(lights.len(), 1);
+            assert!(projector(&lights[0]).is_none());
+            assert_eq!(shadows.len(), 1);
+            assert_eq!(shadows[0].light_index, 0);
+        }
+        // Повторная загрузка заменяет текстуру: вид берёт новую.
+        for id in [3, 7] {
+            let texture = fake_texture(id);
+            let (lights, shadows) = lights(&HashMap::from([(key.clone(), Some(texture))]));
+            assert_eq!(lights.len(), 2);
+            let projector = projector(&lights[0]).unwrap();
+            assert_eq!(
+                projector.source,
+                Some(engine_render::ProjectorSource::Texture(texture))
+            );
+            assert_eq!(projector.shape, engine_render::ProjectorShape::Rect);
+            assert_eq!(shadows[1].light_index, 1);
+        }
+    }
+
+    #[test]
     fn scene_without_a_light_uses_the_renderer_default_and_no_shadows() {
         let state = LightState::default();
         let light = frame_light(&state, false);
@@ -7248,9 +7376,10 @@ distance=10.0
                 inner_angle_deg: 15.0,
                 outer_angle_deg: 30.0,
                 shadows: false,
+                projector: None,
             },
         ];
-        let (lights, shadow_matrices) = render_local_lights(&states);
+        let (lights, shadow_matrices) = render_local_lights(&states, &ProjectorImages::new());
         assert_eq!(shadow_matrices.len(), 1);
         assert_eq!(shadow_matrices[0].light_index, 0);
         assert!(matches!(
@@ -7285,8 +7414,10 @@ distance=10.0
             inner_angle_deg: 90.0,
             outer_angle_deg: 90.0,
             shadows: true,
+            projector: None,
         };
-        let (ninety_lights, ninety_shadows) = render_local_lights(&[ninety_degree]);
+        let (ninety_lights, ninety_shadows) =
+            render_local_lights(&[ninety_degree], &ProjectorImages::new());
         assert!(matches!(
             ninety_lights[0],
             LocalLight::Spot {
@@ -7328,7 +7459,8 @@ range = 10
         )
         .unwrap();
         let mut world = engine_scene::World::from_document(&document).unwrap();
-        let (lights, _) = render_local_lights(&world.build_frame().0.local_lights);
+        let (lights, _) =
+            render_local_lights(&world.build_frame().0.local_lights, &ProjectorImages::new());
         assert_eq!(lights.len(), 2);
         for light in lights {
             let color_intensity = match light {

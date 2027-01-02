@@ -639,6 +639,15 @@ Numpad в Scene повторяет раскладку Blender. `app.rs` (`numpad
 - Viewport (`viewport/render.rs`): GPU-эмиттеры кэшируются по `ObjectHandle`. Они пересоздаются при изменении компонента или текстуры и удаляются вместе с объектом. Шаг считается по wall-clock между кадрами. В редактировании симулирует Scene view, во время Play — Game view, а пока вкладка Game скрыта — Scene view. Переключение Play перезапускает эмиттеры. Описание эмиттера строит общая с runtime `engine_scene_render::particle_emitter_desc` ([[Engine/EngineScene#Эмиттер частиц]]); текстуру загружает сам viewport.
 - Play: spawn и destroy покрыты тем же diff-ом по `frame.particle_emitters`: новые объекты получают эмиттер, удалённые освобождают его; текстура подгружается из `world.objects()` каждый кадр. Активный `World::mesh_material_path` подготавливается на каждом кадре вместе с материалами слотов, поэтому `set_material` работает и на spawned-объектах.
 
+## Проекторы
+
+Компонент `projector` описан в [[Engine/EngineScene]], рендер картинки — в [[Engine/EngineRender]].
+
+- Создание: GameObject и меню Hierarchy, Add Component, MCP `create_object` и `set_component` с видом `projector`. Если у объекта нет `spot_light`, он добавляется с тенями в той же правке undo; существующий свет не меняется. Удаление Spot Light удаляет и проектор.
+- Инспектор (`show_projector`): форма `Cone`/`Rect` и PNG; выбранная картинка объявляется в `[[assets]]`. Prefab override `OverrideField::Projector` заменяет компонент целиком.
+- Viewport (`viewport/render.rs`): картинка грузится в фоне через `sync_texture`. Пока она не готова, источник в рендер не передаётся. При ошибке hot reload остаётся прежняя картинка.
+- Каркас (`component_wires.rs`, `spot`): конус или пирамида для `rect`. Пропорции берутся из `EditorState::projector_image_sizes` последнего отправленного кадра, без картинки — 1:1. Угол проектора ограничен как в рендере, поэтому каркас виден и при 90°.
+
 ## Объёмный туман
 
 - Создание: GameObject и меню Hierarchy, Add Component, MCP `create_object` с видом `volumetric_fog`. Новый объект ставится на половину высоты бокса, чтобы туман лежал на уровне пола.

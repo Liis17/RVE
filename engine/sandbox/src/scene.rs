@@ -22,6 +22,8 @@ pub enum Scene {
     Stress,
     /// Процедурные чанки CDLOD, материалы terrain и источники теней.
     Terrain,
+    /// Проекторы с картинкой на стене и полу; камера неподвижна.
+    Projectors,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +80,16 @@ const SHADOWS_CAMERA: OrbitCamera = OrbitCamera {
     far: 100.0,
 };
 
+const PROJECTORS_CAMERA: OrbitCamera = OrbitCamera {
+    target: Vec3::new(0.0, 1.8, -1.0),
+    radius: 8.5,
+    height: 2.6,
+    angular_speed: 0.0,
+    fov_narrow: std::f32::consts::FRAC_PI_4,
+    near: 0.1,
+    far: 100.0,
+};
+
 const MATERIALS_CAMERA: OrbitCamera = OrbitCamera {
     target: Vec3::new(0.0, -0.3, 0.0),
     radius: 7.4,
@@ -108,6 +120,7 @@ impl Scene {
             "particles" => Some(Self::Particles),
             "stress" => Some(Self::Stress),
             "terrain" => Some(Self::Terrain),
+            "projectors" => Some(Self::Projectors),
             _ => None,
         }
     }
@@ -120,7 +133,8 @@ impl Scene {
             | Self::Clustered
             | Self::Particles
             | Self::Stress
-            | Self::Terrain => cube_mesh(),
+            | Self::Terrain
+            | Self::Projectors => cube_mesh(),
             Self::Materials => uv_sphere_mesh(Vec3::ZERO, 1.0),
         }
     }
@@ -135,7 +149,7 @@ impl Scene {
             | Self::Particles
             | Self::Stress
             | Self::Terrain => Some(checker_texture()),
-            Self::Materials => None,
+            Self::Materials | Self::Projectors => None,
         }
     }
 
@@ -154,7 +168,8 @@ impl Scene {
             | Self::Clustered
             | Self::Particles
             | Self::Stress
-            | Self::Terrain => self
+            | Self::Terrain
+            | Self::Projectors => self
                 .camera_at(elapsed, settings)
                 .expect("lit sandbox scenes have a camera")
                 .view_projection(width, height),
@@ -185,6 +200,7 @@ impl Scene {
             Self::Materials | Self::Clustered => Some(MATERIALS_CAMERA.camera_at(elapsed)),
             Self::Stress => Some(STRESS_CAMERA.camera_at(elapsed)),
             Self::Terrain => Some(terrain_camera_at(elapsed, settings, terrain_mode)),
+            Self::Projectors => Some(PROJECTORS_CAMERA.camera_at(0.0)),
         }
     }
 
@@ -198,7 +214,7 @@ impl Scene {
             Self::Triangle => Mat4::from_rotation_z(elapsed),
             Self::Cube => cube_model(elapsed),
             Self::Shadows | Self::Clustered | Self::Particles => Mat4::from_rotation_z(elapsed),
-            Self::Materials | Self::Stress | Self::Terrain => Mat4::IDENTITY,
+            Self::Materials | Self::Stress | Self::Terrain | Self::Projectors => Mat4::IDENTITY,
         }
     }
 
@@ -598,6 +614,7 @@ mod tests {
         assert_eq!(Scene::parse("clustered"), Some(Scene::Clustered));
         assert_eq!(Scene::parse("particles"), Some(Scene::Particles));
         assert_eq!(Scene::parse("terrain"), Some(Scene::Terrain));
+        assert_eq!(Scene::parse("projectors"), Some(Scene::Projectors));
         assert_eq!(Scene::parse("Cube"), None);
         assert_eq!(Scene::parse(""), None);
         assert_eq!(Scene::default(), Scene::Shadows);

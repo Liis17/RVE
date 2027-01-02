@@ -483,6 +483,8 @@ pub struct EditorState {
     pub(crate) pending_pick: Option<crate::ui::scene_view::ScenePick>,
     /// Последний отправленный кадр Scene; `None`, пока её картинки нет.
     pub(crate) shown_scene: Option<crate::viewport::render::ShownScene>,
+    /// Размеры загруженных картинок проекторов последнего кадра по пути без ведущего `/`.
+    pub(crate) projector_image_sizes: HashMap<String, [u32; 2]>,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
@@ -668,6 +670,7 @@ impl EditorState {
             placement_preview_bounds: None,
             pending_pick: None,
             shown_scene: None,
+            projector_image_sizes: HashMap::new(),
             scene_material_drag: None,
             placement_preview: None,
             scene_view: SceneViewInfo {

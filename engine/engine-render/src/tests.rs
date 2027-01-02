@@ -13,10 +13,10 @@ use super::{
     MESH_VERTEX_SHADER, Material, MaterialId, MeshId, NO_GRAPHICS_COMPUTE_QUEUE_FAMILY_REASON,
     OFFSCREEN_FORMAT, OUTPUT_FRAGMENT_SHADER, OVERLAY_FRAGMENT_SHADER, OVERLAY_VERTEX_SHADER,
     OverlayVertex, PIPELINE_CACHE_HEADER_SIZE, PUSH_CONSTANTS_SIZE, PipelineCacheIdentity,
-    PresentMode, ProbeInstanceFailure, RenderError, Renderer, RendererConfig, SHADOW_CASCADE_COUNT,
-    SHADOW_FRAGMENT_SHADER, SHADOW_MAP_RESOLUTION, SHADOW_VERTEX_SHADER, SWAPCHAIN_USAGE,
-    TONEMAP_FRAGMENT_SHADER, TemporalBackend, TextureColorSpace, TextureId, Tonemapper,
-    UI_FRAGMENT_SHADER, UI_VERTEX_SHADER, VELOCITY_FORMAT, Vertex, ViewSettings,
+    PresentMode, ProbeInstanceFailure, ProjectorSlots, RenderError, Renderer, RendererConfig,
+    SHADOW_CASCADE_COUNT, SHADOW_FRAGMENT_SHADER, SHADOW_MAP_RESOLUTION, SHADOW_VERTEX_SHADER,
+    SWAPCHAIN_USAGE, TONEMAP_FRAGMENT_SHADER, TemporalBackend, TextureColorSpace, TextureId,
+    Tonemapper, UI_FRAGMENT_SHADER, UI_VERTEX_SHADER, VELOCITY_FORMAT, Vertex, ViewSettings,
     align_upload_offset, best_device_index, check_extensions, classify_acquire_result,
     classify_probe_instance_failure, cluster_device_limit_reasons, cross3, deduplicate_names,
     derivative_tangent_basis, dot3, draw_rasterization_state, effective_view_settings,
@@ -27,16 +27,17 @@ use super::{
     missing_offscreen_format_features, missing_post_format_features,
     missing_texture_format_features, missing_velocity_format_features, normal_matrix,
     offscreen_previous_use, offscreen_sampled_stages, overlay_vertex_bytes,
-    point_shadow_face_index, push_constant_bytes, sampler_anisotropy, scale3, scaled_extent,
-    scene_viewport, select_composite_alpha, select_local_light_entries, select_local_lights,
-    select_local_shadow_slots, select_present_mode, select_surface_extent, select_temporal_backend,
-    shadow_array_limits_suitable, shadow_caster_is_outside, shadow_casters, shadow_layout_source,
-    shadow_subresource_range, skinned_vertex_tangent, texture_format, texture_format_reasons,
-    texture_mip_blit_region, texture_mip_destination_shader_barrier, texture_mip_shader_barrier,
-    texture_mip_source_barrier, texture_staging_size, texture_upload_barrier, timestamp_duration,
-    transform_tangent_normal, transform_vertex_tangent, upload_batch_capacity,
-    upload_batch_flush_required, upload_data_layout, usable_surface_extent, validate_debug_view,
-    validate_draws, validate_material, validate_mesh, validate_overlay, validate_pipeline_cache,
+    point_shadow_face_index, projector_sampler_info, push_constant_bytes, sampler_anisotropy,
+    scale3, scaled_extent, scene_viewport, select_composite_alpha, select_local_light_entries,
+    select_local_lights, select_local_shadow_slots, select_present_mode, select_surface_extent,
+    select_temporal_backend, shadow_array_limits_suitable, shadow_caster_is_outside,
+    shadow_casters, shadow_layout_source, shadow_subresource_range, skinned_vertex_tangent,
+    texture_format, texture_format_reasons, texture_mip_blit_region,
+    texture_mip_destination_shader_barrier, texture_mip_shader_barrier, texture_mip_source_barrier,
+    texture_staging_size, texture_upload_barrier, timestamp_duration, transform_tangent_normal,
+    transform_vertex_tangent, upload_batch_capacity, upload_batch_flush_required,
+    upload_data_layout, usable_surface_extent, validate_debug_view, validate_draws,
+    validate_material, validate_mesh, validate_overlay, validate_pipeline_cache,
     validate_render_scale, validate_texture, validate_view_settings, vertex_bytes,
     vertex_input_attribute_reasons, vertex_tangent_basis,
 };
@@ -459,6 +460,15 @@ fn material_sampler_enables_mip_filtering_and_optional_anisotropy() {
             expected_anisotropy.is_some()
         );
         assert_eq!(info.max_anisotropy, expected_anisotropy.unwrap_or(1.0));
+
+        // Картинка проектора фильтруется так же, но не повторяется за краем.
+        let projector = projector_sampler_info(anisotropy);
+        for mode in [projector.address_mode_u, projector.address_mode_v] {
+            assert_eq!(mode, vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        }
+        assert_eq!(projector.mipmap_mode, info.mipmap_mode);
+        assert_eq!(projector.max_lod, info.max_lod);
+        assert_eq!(projector.max_anisotropy, info.max_anisotropy);
     }
 }
 
@@ -622,7 +632,7 @@ fn cluster_buffers_and_dispatch_fit_the_checked_device_limits() {
     assert_eq!(CLUSTER_BOUNDS_GPU_SIZE, 32);
     assert_eq!(CLUSTER_BOUNDS_BUFFER_SIZE, 110_592);
     assert_eq!(std::mem::size_of::<super::clusters::ClusterBounds>(), 32);
-    assert_eq!(std::mem::size_of::<GpuLocalLight>(), 112);
+    assert_eq!(std::mem::size_of::<GpuLocalLight>(), 128);
 
     let mut limits = vk::PhysicalDeviceLimits {
         max_compute_work_group_invocations: CLUSTER_COMPUTE_LOCAL_SIZE,
@@ -1777,6 +1787,7 @@ fn spot(
         range,
         cos_inner_angle,
         cos_outer_angle,
+        projector: None,
     }
 }
 
@@ -1845,7 +1856,7 @@ fn scaled_camera_view_is_rejected_before_cluster_sphere_packing() {
 
 #[test]
 fn local_light_ssbo_uses_the_tested_std430_layout_and_valid_empty_binding() {
-    assert_eq!(std::mem::size_of::<GpuLocalLight>(), 112);
+    assert_eq!(std::mem::size_of::<GpuLocalLight>(), 128);
     assert_eq!(std::mem::align_of::<GpuLocalLight>(), 16);
     assert_eq!(std::mem::offset_of!(GpuLocalLight, position_range), 0);
     assert_eq!(std::mem::offset_of!(GpuLocalLight, direction_type), 16);
@@ -1854,10 +1865,11 @@ fn local_light_ssbo_uses_the_tested_std430_layout_and_valid_empty_binding() {
     assert_eq!(std::mem::offset_of!(GpuLocalLight, view_position_range), 64);
     assert_eq!(std::mem::offset_of!(GpuLocalLight, view_direction), 80);
     assert_eq!(std::mem::offset_of!(GpuLocalLight, shadow_params), 96);
-    assert_eq!(local_light_bytes(&[], IDENTITY_MATRIX).unwrap().len(), 112);
+    assert_eq!(std::mem::offset_of!(GpuLocalLight, projector_right), 112);
+    assert_eq!(local_light_bytes(&[], IDENTITY_MATRIX).unwrap().len(), 128);
     assert_eq!(
         floats(&local_light_bytes(&[], IDENTITY_MATRIX).unwrap()),
-        [0.0; 28]
+        [0.0; 32]
     );
 
     let packed = local_light_bytes(
@@ -1868,7 +1880,7 @@ fn local_light_ssbo_uses_the_tested_std430_layout_and_valid_empty_binding() {
         IDENTITY_MATRIX,
     )
     .unwrap();
-    assert_eq!(packed.len(), 2 * 112);
+    assert_eq!(packed.len(), 2 * 128);
     let values = floats(&packed);
     assert_eq!(
         &values[0..16],
@@ -1877,14 +1889,14 @@ fn local_light_ssbo_uses_the_tested_std430_layout_and_valid_empty_binding() {
         ]
     );
     assert_eq!(
-        &values[28..44],
+        &values[32..48],
         &[
             8.0, 9.0, 10.0, 11.0, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.8, 0.5, 0.0, 0.0
         ]
     );
     assert_eq!(&values[16..24], &[1.0, 2.0, 3.0, 7.0, 0.0, 0.0, 0.0, 0.0]);
     assert_eq!(
-        &values[44..52],
+        &values[48..56],
         &[8.0, 9.0, 10.0, 11.0, 0.0, 0.0, -1.0, 0.0]
     );
 }
@@ -1964,7 +1976,13 @@ fn local_shadow_flags_follow_light_indices_after_contribution_sort_and_cap() {
         },
     });
     let indexed = index_local_light_shadows(&lights, &requests).unwrap();
-    let selected = select_local_light_entries(camera([0.0; 3]), &lights, [0.0; 2]).unwrap();
+    let selected = select_local_light_entries(
+        camera([0.0; 3]),
+        &lights,
+        [0.0; 2],
+        &ProjectorSlots::default(),
+    )
+    .unwrap();
     assert_eq!(selected.len(), MAX_RENDERED_LIGHTS);
     assert_eq!(selected[0].source_index, MAX_RENDERED_LIGHTS);
     assert_eq!(selected[MAX_RENDERED_LIGHTS - 1].source_index, 1);
@@ -1973,7 +1991,13 @@ fn local_shadow_flags_follow_light_indices_after_contribution_sort_and_cap() {
     assert_eq!(plan.assignments[0].unwrap().layer_base, 0);
     assert!(plan.assignments.iter().skip(1).all(Option::is_none));
     assert_eq!(plan.matrices.len(), 6);
-    let bytes = local_light_bytes_for_selected(&selected, &plan.assignments, IDENTITY).unwrap();
+    let bytes = local_light_bytes_for_selected(
+        &selected,
+        &plan.assignments,
+        IDENTITY,
+        &ProjectorSlots::default(),
+    )
+    .unwrap();
     let first_shadow_params = std::array::from_fn(|index| {
         u32::from_ne_bytes(bytes[96 + index * 4..100 + index * 4].try_into().unwrap())
     });
@@ -2075,15 +2099,20 @@ fn local_shadow_matrix_and_light_layouts_match_all_shader_stages() {
     let fragment = include_str!("../shaders/mesh.frag");
     let compute = include_str!("../shaders/cluster.comp");
     let local_vertex = include_str!("../shaders/shadow.vert");
-    for shader in [fragment, compute] {
-        assert!(shader.contains("uvec4 shadow_params;"));
+    for shader in [fragment, compute, include_str!("../shaders/fog.frag")] {
+        assert!(
+            shader
+                .replace('\r', "")
+                .contains("uvec4 shadow_params;\n    vec4 projector_right;\n};")
+        );
     }
     assert!(fragment.contains("layout(set = 0, binding = 6, std430)"));
     assert!(fragment.contains("layout(set = 0, binding = 7) uniform texture2DArray"));
     assert!(local_vertex.contains("layout(set = 0, binding = 6, std430)"));
     assert!(local_vertex.contains("mat4 matrices[MAX_LOCAL_SHADOW_LAYERS]"));
     assert_eq!(std::mem::offset_of!(GpuLocalLight, shadow_params), 96);
-    assert_eq!(std::mem::size_of::<GpuLocalLight>(), 112);
+    assert_eq!(std::mem::offset_of!(GpuLocalLight, projector_right), 112);
+    assert_eq!(std::mem::size_of::<GpuLocalLight>(), 128);
 }
 
 #[test]
@@ -2105,9 +2134,9 @@ fn local_light_ssbo_preserves_world_shading_data_and_adds_view_space_culling_dat
     let values = floats(&bytes);
     assert_eq!(&values[0..4], &[1.0, 2.0, 3.0, 4.0]);
     assert_eq!(&values[16..20], &[-6.0, 3.0, 4.0, 4.0]);
-    assert_eq!(&values[28..32], &[8.0, 9.0, 10.0, 5.0]);
-    assert_eq!(&values[44..48], &[-13.0, 10.0, 11.0, 5.0]);
-    assert_eq!(&values[48..52], &[0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(&values[32..36], &[8.0, 9.0, 10.0, 5.0]);
+    assert_eq!(&values[48..52], &[-13.0, 10.0, 11.0, 5.0]);
+    assert_eq!(&values[52..56], &[0.0, 1.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -3724,6 +3753,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
         },
         Some(plan),
         Some((previous_wind, 32.0)),
+        &ProjectorSlots::default(),
     )
     .unwrap()
     .uniforms;

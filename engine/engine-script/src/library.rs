@@ -1194,7 +1194,8 @@ mod abi_compat_tests {
                 "joint",
                 "spline",
                 "spline_mesh",
-                "trail_renderer"
+                "trail_renderer",
+                "projector"
             ]
         );
         for name in names {

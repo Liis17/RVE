@@ -108,6 +108,38 @@ outer_angle_deg = 25.0
 range = 18.0
 ```
 
+### `projector`
+
+Shine a picture through the `spot_light` of the same object. The light keeps its color, intensity, range, angles and shadows. An object without `spot_light` fails validation. To mark a surface without light use [`decal`](#decal).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `shape` | "cone" / "rect" | cone | Beam cross-section. `cone` is a round spot, the picture fills it and its corners are cut. `rect` has the proportions of the picture and fits inside the outer cone |
+| `image` | path | absent | Declared `.png`. Without it the beam is white, and `rect` is a square |
+
+The top of the picture faces local +Y. Rotate the object around its local Z to roll the picture.
+
+```toml
+[[assets]]
+path = "/textures/slide.png"
+
+[[objects]]
+id = "projector"
+[objects.transform]
+position = [0.0, 2.0, 5.0]
+[objects.spot_light]
+intensity = 60.0
+range = 12.0
+inner_angle_deg = 24.0
+outer_angle_deg = 25.0
+shadows = true
+[objects.projector]
+shape = "rect"
+image = "/textures/slide.png"
+```
+
+A prefab override replaces the whole component. See [projectors](../rendering/lighting-and-environment.md#objectsprojector) for limits and rendering details.
+
 ### `environment`
 
 Choose exactly one sky source. Only one environment is allowed. See [rendering](../rendering/README.md).

@@ -252,6 +252,9 @@ pub(crate) struct Texture {
     pub(crate) reconstruct_z: bool,
     pub(crate) image: DeviceImage,
     pub(crate) color_space: TextureColorSpace,
+    pub(crate) extent: vk::Extent2D,
+    /// Изображение создано с `TRANSFER_SRC`: его можно копировать в слой проектора.
+    pub(crate) transfer_src: bool,
     pub(crate) upload_serial: u64,
     /// Место в таблице bindless-пути.
     pub(crate) slot: Option<BindlessSlot>,

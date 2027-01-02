@@ -21,10 +21,10 @@ use engine_scene::{
     MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN,
     MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
-    ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
-    SceneObject, ScenePosition, SceneTransform, SplineComponent, SplineKind, SplineMeshComponent,
-    SplinePoint, SpotLightComponent, TrailRendererComponent, TrailSource, acoustic_probes_problem,
-    acoustic_shape_problem,
+    ParamValue, PointLightComponent, ProceduralSkyComponent, ProjectorComponent, ProjectorShape,
+    RigidBodyComponent, RigidBodyKind, SceneObject, ScenePosition, SceneTransform, SplineComponent,
+    SplineKind, SplineMeshComponent, SplinePoint, SpotLightComponent, TrailRendererComponent,
+    TrailSource, acoustic_probes_problem, acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
@@ -414,6 +414,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(light) = object.spot_light {
         show_spot_light(ui, state, id, light);
+    }
+    if let Some(projector) = &object.projector {
+        show_projector(ui, state, id, projector);
     }
     if let Some(audio) = &object.audio_source {
         show_audio_source(ui, state, id, audio);
@@ -5195,14 +5198,91 @@ fn show_spot_light(
         return;
     }
     if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_spot_light(id));
+    }
+    run_menu_action(state, id, ComponentKind::SpotLight, action);
+}
+
+fn show_projector(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    projector: &ProjectorComponent,
+) {
+    let field = OverrideField::Projector;
+    let mut images = vec![String::new()];
+    images.extend(
+        state
+            .assets_of_kind(AssetKind::Texture)
+            .into_iter()
+            .filter(|path| path.to_ascii_lowercase().ends_with(".png")),
+    );
+    let mut value = projector.clone();
+    let mut image_choice = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Projector",
+            icon: component_icon(state, ComponentKind::Projector),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::Projector)),
+        true,
+        |ui| {
+            egui::Grid::new("projector").num_columns(2).show(ui, |ui| {
+                ui.label("Shape");
+                egui::ComboBox::from_id_salt("projector_shape")
+                    .selected_text(projector_shape_label(value.shape))
+                    .show_ui(ui, |ui| {
+                        for shape in [ProjectorShape::Cone, ProjectorShape::Rect] {
+                            ui.selectable_value(
+                                &mut value.shape,
+                                shape,
+                                projector_shape_label(shape),
+                            );
+                        }
+                    });
+                ui.end_row();
+                ui.label("Image")
+                    .on_hover_text("PNG; без картинки луч белый");
+                let current = projector.image.as_ref().map_or("", |path| path.as_str());
+                image_choice = asset_picker(ui, "projector_image", current, &images);
+                ui.end_row();
+            });
+        },
+    );
+    if let Some(path) = image_choice {
+        if path.is_empty() {
+            value.image = None;
+        } else if let Some(image) = parse_path(state, &path) {
+            value.image = Some(image);
+        }
+    }
+    if value != *projector {
+        // set_component объявляет картинку в [[assets]] сцены; прямая правка этого не делает.
+        state.edit_scene(|scene| scene.set_component(id, Component::Projector(value)));
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
         state.edit_scene(|scene| {
             scene.edit_object(id, None, |object| {
-                object.spot_light = None;
+                object.projector = None;
                 Ok(())
             })
         });
     }
-    run_menu_action(state, id, ComponentKind::SpotLight, action);
+    run_menu_action(state, id, ComponentKind::Projector, action);
+}
+
+fn projector_shape_label(shape: ProjectorShape) -> &'static str {
+    match shape {
+        ProjectorShape::Cone => "Cone",
+        ProjectorShape::Rect => "Rect",
+    }
 }
 
 const COLLIDER_SHAPES: [(ColliderShape, &str); 5] = [
@@ -6775,6 +6855,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::DirectionalLight => object.directional_light.is_some(),
         ScriptComponentKind::PointLight => object.point_light.is_some(),
         ScriptComponentKind::SpotLight => object.spot_light.is_some(),
+        ScriptComponentKind::Projector => object.projector.is_some(),
         ScriptComponentKind::Environment => object.environment.is_some(),
         ScriptComponentKind::Collider => object.collider.is_some(),
         ScriptComponentKind::RigidBody => object.rigid_body.is_some(),
@@ -7101,6 +7182,18 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
         if object.spot_light.is_none() && ui.button("Spot Light").clicked() {
             state.edit_scene(|scene| {
                 scene.set_component(id, Component::SpotLight(SpotLightComponent::default()))
+            });
+        }
+        if object.projector.is_none()
+            && ui
+                .button("Projector")
+                .on_hover_text(
+                    "Image in the spot light beam. Adds a Spot Light when the object has none",
+                )
+                .clicked()
+        {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::Projector(ProjectorComponent::default()))
             });
         }
         if object.environment.is_none() {

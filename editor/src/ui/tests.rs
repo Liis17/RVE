@@ -12,6 +12,7 @@ mod far_world;
 mod hierarchy_rows;
 mod material_form;
 mod precise_position;
+mod projector;
 mod spline_tools;
 mod workflow_panels;
 mod workspace_panels;

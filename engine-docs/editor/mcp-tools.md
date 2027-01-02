@@ -347,14 +347,14 @@ Returns `object,origin,source`. **Possible failure** — Unknown ID.
 
 ### get_component
 
-`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer")`
+`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer")`
 
 Get one component from an expanded scene object. Requires `read`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer"` | required |
+| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 
 Returns `id,kind,value`. **Possible failure** — Component absent.
 
@@ -508,13 +508,13 @@ Returns `selection`. **Possible failure** — Unknown ID.
 
 ### create_object
 
-`create_object(kind: "empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"volumetric_fog"/"mesh"/"prefab", parent?: string/null, position?: [number] ×3, model?: string, prefab?: string)`
+`create_object(kind: "empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"volumetric_fog"/"mesh"/"prefab", parent?: string/null, position?: [number] ×3, model?: string, prefab?: string)`
 
-Create one scene object. Mesh and prefab kinds require their respective asset path. Requires `edit_scene`.
+Create one scene object. Mesh and prefab kinds require their respective asset path. A projector is a shadowed spot light with a projector component. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
-| `kind` | `"empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"volumetric_fog"/"mesh"/"prefab"` | required |
+| `kind` | `"empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"volumetric_fog"/"mesh"/"prefab"` | required |
 | `parent` | `string/null` | root |
 | `position` | `[number] ×3` | [0,0,0] |
 | `model` | `string` | required for mesh |
@@ -658,16 +658,16 @@ Returns `id`. **Possible failure** — Malformed vector.
 
 ### set_component
 
-`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer", value: object, merge?: boolean)`
+`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer", value: object, merge?: boolean)`
 
-Merge component JSON over its current value by default, validate, and store one undoable edit. Requires `edit_scene`.
+Merge component JSON over its current value by default, validate, and store one undoable edit. Setting a projector adds a spot_light when the object has none. Requires `edit_scene`.
 
 Create [player and NPC controllers](../scenes/characters.md) in Hierarchy before editing them with this tool. You can add `vision` and `hearing` directly.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
+| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 | `value` | `object` | required |
 | `merge` | `boolean` | true |
 
@@ -679,6 +679,14 @@ Returns `id,kind`. **Possible failure** — Invalid component fields.
 
 ```json
 {"id":23,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"cube\",\"kind\":\"transform\"}","type":"text"}],"structuredContent":{"id":"cube","kind":"transform"}}}
+```
+
+### Projector fields
+
+For `kind: "projector"`, `value` takes `shape` (`"cone"` by default or `"rect"`) and an optional `image`, the virtual path of a PNG. The tool registers the image in the scene assets. With the default merge, `"image": null` clears it and the beam turns white. Color, intensity, range, angles and shadows belong to the `spot_light` of the same object.
+
+```json
+{"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"beam","kind":"projector","value":{"shape":"rect","image":"/img/slide.png"}}}}
 ```
 
 ### Joint fields
@@ -757,14 +765,14 @@ Send the assignment, then read it back. To return to the default material, repla
 
 ### remove_component
 
-`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer")`
+`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer")`
 
-Remove a component using its scene command and validation rules. Requires `edit_scene`.
+Remove a component using its scene command and validation rules. Removing a spot_light also removes the projector. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
+| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer"` | required |
 
 Returns `id,removed`. **Possible failure** — Protected component.
 

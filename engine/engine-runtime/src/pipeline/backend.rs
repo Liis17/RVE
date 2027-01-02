@@ -2,11 +2,12 @@
 
 use super::*;
 
-/// Ресурсы декалей и эмиттеров тяжёлого префаба на render thread.
+/// Ресурсы декалей, проекторов и эмиттеров тяжёлого префаба на render thread.
 #[derive(Default)]
 pub(crate) struct PrefabRenderResources {
     pub(crate) textures: Vec<TextureId>,
     pub(crate) decals: Vec<(usize, engine_scene_render::DecalMaterial)>,
+    pub(crate) projectors: Vec<(usize, TextureId)>,
     /// Отдаются с `PrefabReady` и затем обнуляются.
     pub(crate) descs: Option<Vec<Option<ParticleEmitterDesc>>>,
 }
@@ -483,6 +484,7 @@ impl RenderBackend for VulkanBackend {
             &prefab.material_assets,
             &particles,
             &prefab.decals,
+            &prefab.projectors,
         ) {
             Ok(created) => created,
             Err(error) => {
@@ -512,6 +514,7 @@ impl RenderBackend for VulkanBackend {
                     if let Some(entry) = self.prefab_render_resources.get_mut(&ready.token) {
                         ready.particles = entry.descs.take().unwrap_or_default();
                         ready.decals = std::mem::take(&mut entry.decals);
+                        ready.projectors = std::mem::take(&mut entry.projectors);
                     }
                 }
                 PrefabReply::Failed { token, .. } => {

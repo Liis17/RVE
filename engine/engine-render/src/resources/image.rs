@@ -677,6 +677,13 @@ pub(crate) fn material_sampler_info(anisotropy: Option<f32>) -> vk::SamplerCreat
     info
 }
 
+/// Фильтрация материалов без повтора: край картинки проектора не смешивается с противоположным.
+pub(crate) fn projector_sampler_info(anisotropy: Option<f32>) -> vk::SamplerCreateInfo<'static> {
+    material_sampler_info(anisotropy)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+}
+
 pub(crate) fn sampler_anisotropy(supported: bool, device_limit: f32) -> Option<f32> {
     if supported {
         Some(16.0_f32.min(device_limit))
