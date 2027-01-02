@@ -174,7 +174,11 @@ fn copied_projector_keeps_its_image_through_paste_and_rename() {
 
     let text = objects_to_clipboard(std::slice::from_ref(&source)).unwrap();
     let objects = objects_from_clipboard(&text).unwrap().unwrap();
-    assert_eq!(objects[0].projector, source.projector);
+    let mut other = EditorScene::new_untitled().unwrap();
+    let pasted = other.insert_copies(objects).unwrap();
+    let pasted = other.object(&pasted[0]).unwrap();
+    assert_eq!(pasted.projector, source.projector);
+    assert!(declared(&other, IMAGE));
     let duplicate = scene.duplicate_object(&id).unwrap();
 
     let remap = PathRemap::new("img", "slides");
