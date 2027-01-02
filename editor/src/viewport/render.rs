@@ -58,6 +58,7 @@ use engine_scene::{
 use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
+use engine_scene_render::projector_video::video_key;
 use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
 use engine_scene_render::{
     ParticleCommandQueue, PlacedModel, ProjectorImages, TerrainChunkBuffers, TerrainImage,
@@ -1344,6 +1345,7 @@ pub struct SceneRenderer {
     /// Фоновое декодирование PNG и HDR и корень проекта, для которого оно запущено.
     images: ImageLoader,
     images_root: Option<std::path::PathBuf>,
+    pub projector_videos: super::projector_videos::ProjectorVideos,
     /// Цветовые пространства, в которых ждут декодирования PNG по пути.
     texture_wants: HashMap<String, HashSet<(TextureColorSpace, TextureRole)>>,
     current_environment: Option<(EditorEnvironmentKey, EnvironmentId)>,
@@ -1633,6 +1635,7 @@ impl SceneRenderer {
             billboards: BillboardCache::default(),
             images: ImageLoader::default(),
             images_root: None,
+            projector_videos: Default::default(),
             texture_wants: HashMap::new(),
             texture_revisions: HashMap::new(),
             next_texture_revision: 0,
@@ -1712,6 +1715,7 @@ impl SceneRenderer {
             renderer.destroy_environment(environment)?;
         }
         self.environment_sources.clear();
+        self.projector_videos.clear(renderer);
         self.images_root = None;
         self.texture_wants.clear();
         self.model_dependencies.clear();
@@ -2463,6 +2467,8 @@ impl SceneRenderer {
         if changes.rescan || changes.tree_changed || changes.prefab_paths().next().is_some() {
             self.placement = PlacementCache::default();
         }
+        self.projector_videos
+            .reload(|path| key_matches_changes(changes, path));
         let texture_keys = changed_texture_keys(self.textures.keys(), changes);
         for (path, color_space, role) in &texture_keys {
             self.texture_wants
@@ -2761,15 +2767,18 @@ impl SceneRenderer {
         &self.decals[Panel::Scene as usize]
     }
 
-    /// Загруженные картинки проекторов сцены и их размеры по пути без ведущего `/`.
+    /// Загруженные картинки проекторов сцены и размеры картинок и видео по пути без ведущего `/`.
     pub fn projector_images(
         &self,
         renderer: &Renderer,
         world: &World,
     ) -> (ProjectorImages, HashMap<String, [u32; 2]>) {
-        projector_images(world, &self.textures, |texture| {
-            renderer.texture_size(texture)
-        })
+        projector_images(
+            world,
+            &self.textures,
+            |texture| renderer.texture_size(texture),
+            |video| renderer.projector_video_size(video),
+        )
     }
 
     pub fn probe_asset_revisions(&self) -> [u64; 2] {
@@ -5751,11 +5760,20 @@ fn projector_images(
     world: &World,
     textures: &HashMap<EditorTextureKey, Option<TextureId>>,
     size: impl Fn(TextureId) -> Option<[u32; 2]>,
+    video_size: impl Fn(u64) -> Option<[u32; 2]>,
 ) -> (ProjectorImages, HashMap<String, [u32; 2]>) {
     let mut images = ProjectorImages::new();
     let mut sizes = HashMap::new();
     for object in world.objects() {
-        let Some(path) = object.projector.as_ref().and_then(|p| p.image.as_ref()) else {
+        let Some(projector) = &object.projector else {
+            continue;
+        };
+        if let Some(path) = &projector.video
+            && let Some(size) = video_size(video_key(object.handle))
+        {
+            sizes.insert(path.as_str().to_owned(), size);
+        }
+        let Some(path) = &projector.image else {
             continue;
         };
         let key = (
@@ -7268,7 +7286,8 @@ distance=10.0
         let lights = |textures: &HashMap<EditorTextureKey, Option<TextureId>>| {
             let camera = frame.world_camera;
             let mut view = ViewScene::new(&frame, camera, engine_scene::FogQuality::default());
-            let (images, sizes) = projector_images(&world, textures, |_| Some([512, 256]));
+            let (images, sizes) =
+                projector_images(&world, textures, |_| Some([512, 256]), |_| None);
             assert_eq!(sizes.len(), images.len());
             view.light(&images);
             assert_eq!(

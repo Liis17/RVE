@@ -3535,6 +3535,9 @@ fn render_scene_frame(
     } else {
         WINDOW_CLEAR
     };
+    scene
+        .projector_videos
+        .sync_scene(state.video_scene(), renderer);
     let drawable = |view: crate::state::SceneViewInfo| {
         (view.visible && view.size[0] > 0 && view.size[1] > 0).then_some(view.size)
     };
@@ -3952,7 +3955,16 @@ fn render_scene_frame(
     } else {
         None
     };
-    let (projector_images, projector_image_sizes) = scene.projector_images(renderer, parts.world);
+    for warning in scene.projector_videos.update(
+        parts.project.resource_handle(),
+        &scene_frame.local_lights,
+        parts.world,
+        playing.then_some(scene_time),
+        renderer,
+    ) {
+        parts.log.push(LogLevel::Warn, warning);
+    }
+    let (projector_images, projector_source_sizes) = scene.projector_images(renderer, parts.world);
     for view in [&mut scene_world, &mut game_world]
         .into_iter()
         .chain(capture_world.as_mut())
@@ -4101,7 +4113,10 @@ fn render_scene_frame(
         changed |= parts
             .probes
             .sync_decals(scene.decals(), &scene_frame, parts.world);
-        let waiting = dragging || parts.loader.has_pending() || scene.images_pending();
+        let waiting = dragging
+            || parts.loader.has_pending()
+            || scene.images_pending()
+            || (!playing && scene.projector_videos.is_loading());
         for (i, frame) in [scene_view.as_mut(), game_view.as_mut()]
             .into_iter()
             .enumerate()
@@ -4198,7 +4213,10 @@ fn render_scene_frame(
             }
         }
     }
-    state.projector_image_sizes = projector_image_sizes;
+    // Каркас рисует UI до кадра: новые пропорции луча он покажет только в следующем.
+    let projector_pending = scene.projector_videos.is_loading()
+        || state.projector_source_sizes != projector_source_sizes;
+    state.projector_source_sizes = projector_source_sizes;
     // Щелчок относится к последней отправленной картинке Scene, пока её не сменит следующая.
     if submitted && let Some(shown) = shown_scene {
         state.shown_scene = Some(shown);
@@ -4223,7 +4241,7 @@ fn render_scene_frame(
             .profile
             .record_resources(std::time::Instant::now(), project.resource_stats());
     }
-    result.map(|status| (status, shading_animating))
+    result.map(|status| (status, shading_animating || projector_pending))
 }
 
 /// Примитивы без изображений viewport, которые не рисуются в этом кадре.

@@ -286,11 +286,15 @@ impl Component {
             ComponentKind::ReflectionProbe => Self::ReflectionProbe(default_probe()),
             ComponentKind::PointLight => Self::PointLight(PointLightComponent::default()),
             ComponentKind::SpotLight => Self::SpotLight(SpotLightComponent::default()),
-            // Картинка сохраняется, как текстура частиц.
-            ComponentKind::Projector => Self::Projector(engine_scene::ProjectorComponent {
-                image: object.projector.as_ref()?.image.clone(),
-                ..Default::default()
-            }),
+            // Картинка или видео сохраняется, как текстура частиц.
+            ComponentKind::Projector => {
+                let projector = object.projector.as_ref()?;
+                Self::Projector(engine_scene::ProjectorComponent {
+                    image: projector.image.clone(),
+                    video: projector.video.clone(),
+                    ..Default::default()
+                })
+            }
             ComponentKind::Environment => Self::Environment(default_environment()),
             ComponentKind::Collider => Self::Collider(ColliderComponent::default()),
             ComponentKind::RigidBody => Self::RigidBody(RigidBodyComponent::default()),
@@ -3504,12 +3508,12 @@ fn register_object_assets(
     {
         ensure_asset(document, texture);
     }
-    if let Some(image) = object
+    if let Some(file) = object
         .projector
         .as_ref()
-        .and_then(|projector| projector.image.as_ref())
+        .and_then(|projector| projector.file())
     {
-        ensure_asset(document, image);
+        ensure_asset(document, file);
     }
     for material in ribbon_materials(&object.spline_mesh, &object.trail_renderer) {
         ensure_asset(document, material);

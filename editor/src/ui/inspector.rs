@@ -22,9 +22,10 @@ use engine_scene::{
     MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
     ParamValue, PointLightComponent, ProceduralSkyComponent, ProjectorComponent, ProjectorShape,
-    RigidBodyComponent, RigidBodyKind, SceneObject, ScenePosition, SceneTransform, SplineComponent,
-    SplineKind, SplineMeshComponent, SplinePoint, SpotLightComponent, TrailRendererComponent,
-    TrailSource, acoustic_probes_problem, acoustic_shape_problem,
+    ProjectorSourceKind, RigidBodyComponent, RigidBodyKind, SceneObject, ScenePosition,
+    SceneTransform, SplineComponent, SplineKind, SplineMeshComponent, SplinePoint,
+    SpotLightComponent, TrailRendererComponent, TrailSource, acoustic_probes_problem,
+    acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
@@ -5210,15 +5211,33 @@ fn show_projector(
     projector: &ProjectorComponent,
 ) {
     let field = OverrideField::Projector;
-    let mut images = vec![String::new()];
-    images.extend(
-        state
-            .assets_of_kind(AssetKind::Texture)
-            .into_iter()
-            .filter(|path| path.to_ascii_lowercase().ends_with(".png")),
-    );
+    // Выбранный вид источника без файла в сцене не хранится: его помнит Inspector.
+    let source_id = egui::Id::new(("projector_source", id));
+    let mut source = match projector.source() {
+        ProjectorSourceKind::None => ui
+            .data(|data| data.get_temp(source_id))
+            .unwrap_or(ProjectorSourceKind::None),
+        source => source,
+    };
+    let shown_source = source;
+    let mut files = vec![String::new()];
+    match source {
+        ProjectorSourceKind::None => {}
+        ProjectorSourceKind::Image => files.extend(
+            state
+                .assets_of_kind(AssetKind::Texture)
+                .into_iter()
+                .filter(|path| path.to_ascii_lowercase().ends_with(".png")),
+        ),
+        ProjectorSourceKind::Video => files.extend(
+            state
+                .assets_of_kind(AssetKind::Other)
+                .into_iter()
+                .filter(|path| engine_scene::is_video_path(path)),
+        ),
+    }
     let mut value = projector.clone();
-    let mut image_choice = None;
+    let mut file_choice = None;
     let action = component_header(
         ui,
         HeaderTitle {
@@ -5244,23 +5263,66 @@ fn show_projector(
                         }
                     });
                 ui.end_row();
-                ui.label("Image")
-                    .on_hover_text("PNG; без картинки луч белый");
-                let current = projector.image.as_ref().map_or("", |path| path.as_str());
-                image_choice = asset_picker(ui, "projector_image", current, &images);
+                ui.label("Source")
+                    .on_hover_text("Картинка или видео; без файла луч белый");
+                egui::ComboBox::from_id_salt("projector_source")
+                    .selected_text(projector_source_label(source))
+                    .show_ui(ui, |ui| {
+                        for kind in [
+                            ProjectorSourceKind::None,
+                            ProjectorSourceKind::Image,
+                            ProjectorSourceKind::Video,
+                        ] {
+                            ui.selectable_value(&mut source, kind, projector_source_label(kind));
+                        }
+                    });
+                ui.end_row();
+                if shown_source == ProjectorSourceKind::None {
+                    return;
+                }
+                let current = projector.file().map_or("", |path| path.as_str());
+                if shown_source == ProjectorSourceKind::Image {
+                    ui.label("Image").on_hover_text("PNG");
+                    file_choice = asset_picker(ui, "projector_image", current, &files);
+                    ui.end_row();
+                    return;
+                }
+                ui.label("Video")
+                    .on_hover_text("MP4, M4V или MOV без звука; вне Play виден первый кадр");
+                file_choice = asset_picker(ui, "projector_video", current, &files);
+                ui.end_row();
+                ui.label("Loop")
+                    .on_hover_text("Без повтора остаётся последний кадр");
+                ui.checkbox(&mut value.looped, "");
+                ui.end_row();
+                ui.label("Playing")
+                    .on_hover_text("Выключенное видео стоит на текущем кадре");
+                ui.checkbox(&mut value.playing, "");
                 ui.end_row();
             });
         },
     );
-    if let Some(path) = image_choice {
-        if path.is_empty() {
-            value.image = None;
-        } else if let Some(image) = parse_path(state, &path) {
-            value.image = Some(image);
+    if source != shown_source {
+        value = ProjectorComponent {
+            shape: value.shape,
+            ..Default::default()
+        };
+        ui.data_mut(|data| data.insert_temp(source_id, source));
+    } else if let Some(path) = file_choice {
+        let file = if path.is_empty() {
+            None
+        } else {
+            parse_path(state, &path).or_else(|| projector.file().cloned())
+        };
+        match source {
+            ProjectorSourceKind::Video => value.video = file,
+            _ => value.image = file,
         }
+        // После очистки файла поле остаётся на месте.
+        ui.data_mut(|data| data.insert_temp(source_id, source));
     }
     if value != *projector {
-        // set_component объявляет картинку в [[assets]] сцены; прямая правка этого не делает.
+        // set_component объявляет файл в [[assets]] сцены; прямая правка этого не делает.
         state.edit_scene(|scene| scene.set_component(id, Component::Projector(value)));
     }
     if action == HeaderAction::Revert {
@@ -5282,6 +5344,14 @@ fn projector_shape_label(shape: ProjectorShape) -> &'static str {
     match shape {
         ProjectorShape::Cone => "Cone",
         ProjectorShape::Rect => "Rect",
+    }
+}
+
+fn projector_source_label(source: ProjectorSourceKind) -> &'static str {
+    match source {
+        ProjectorSourceKind::None => "None",
+        ProjectorSourceKind::Image => "Image",
+        ProjectorSourceKind::Video => "Video",
     }
 }
 

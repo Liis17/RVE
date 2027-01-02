@@ -483,8 +483,10 @@ pub struct EditorState {
     pub(crate) pending_pick: Option<crate::ui::scene_view::ScenePick>,
     /// Последний отправленный кадр Scene; `None`, пока её картинки нет.
     pub(crate) shown_scene: Option<crate::viewport::render::ShownScene>,
-    /// Размеры загруженных картинок проекторов последнего кадра по пути без ведущего `/`.
-    pub(crate) projector_image_sizes: HashMap<String, [u32; 2]>,
+    /// Размеры загруженных картинок и видео проекторов последнего кадра по пути без ведущего `/`.
+    pub(crate) projector_source_sizes: HashMap<String, [u32; 2]>,
+    /// Растёт при замене сцены и запуске Play: кадры видео прежнего мира больше не нужны.
+    video_generation: u64,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
@@ -670,7 +672,8 @@ impl EditorState {
             placement_preview_bounds: None,
             pending_pick: None,
             shown_scene: None,
-            projector_image_sizes: HashMap::new(),
+            projector_source_sizes: HashMap::new(),
+            video_generation: 0,
             scene_material_drag: None,
             placement_preview: None,
             scene_view: SceneViewInfo {
@@ -739,6 +742,7 @@ impl EditorState {
     /// Переход в Play-режим: активное переименование в Hierarchy отменяется.
     pub fn enter_play(&mut self, session: PlaySession) {
         self.play = Some(session);
+        self.video_generation += 1;
         self.gizmo_drag = None;
         self.spline_edit = None;
         self.hierarchy_selection = Default::default();
@@ -952,6 +956,12 @@ impl EditorState {
         self.edit_world.as_mut().map(|(_, world)| world)
     }
 
+    /// Мир, которому принадлежат видео проекторов: Play и номер его запуска или сцены.
+    pub fn video_scene(&self) -> Option<(bool, u64)> {
+        let shown = self.project.is_some() && (self.is_playing() || self.scene.is_some());
+        shown.then(|| (self.is_playing(), self.video_generation))
+    }
+
     /// Заимствует всё, что нужно для подготовки кадра сцены.
     pub fn frame_parts(&mut self) -> Option<FrameParts<'_>> {
         self.world_mut()?;
@@ -1104,6 +1114,7 @@ impl EditorState {
     pub fn scene_replaced(&mut self) {
         self.probes = ProbeBakes::default();
         self.edit_world = None;
+        self.video_generation += 1;
         self.camera_settings_error_revision = None;
         self.gizmo_drag = None;
         self.spline_edit = None;
@@ -1718,6 +1729,43 @@ settings = "/cameras/problem.camerasettings"
         assert_eq!(state.probes.status[1].generation, 0);
         state.scene_replaced();
         assert!(state.probes.scene.is_none());
+    }
+
+    #[test]
+    fn projector_videos_do_not_cross_play_or_scene_changes() {
+        let mut state = state_with_scene();
+        assert!(state.video_scene().is_none(), "проект не открыт");
+        let root = std::env::temp_dir().join(format!("rve-video-scene-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let project = crate::new_project::create_project("Video", &root).unwrap();
+        state.project = Some(OpenProject::open(&project).unwrap());
+        let mut seen = vec![state.video_scene().unwrap()];
+        let document = engine_scene::SceneDocument::parse(
+            "play.rvescene",
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        // Второй запуск Play начинается без кадра редактора между ними.
+        for _ in 0..2 {
+            let play = PlaySession::start(&document, None, |_| Ok(String::new())).unwrap();
+            state.enter_play(play);
+            seen.push(state.video_scene().unwrap());
+            state.play = None;
+        }
+        seen.push(state.video_scene().unwrap());
+        // Правка сцены видео не закрывает.
+        let scene = state.scene.as_mut().unwrap();
+        scene
+            .create_object(&crate::scene_edit::NewObject::Empty, None)
+            .unwrap();
+        assert_eq!(seen.last(), state.video_scene().as_ref());
+        state.scene_replaced();
+        seen.push(state.video_scene().unwrap());
+        for (index, scene) in seen.iter().enumerate() {
+            assert!(!seen[..index].contains(scene), "{seen:?}");
+        }
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn state_with_scene() -> EditorState {

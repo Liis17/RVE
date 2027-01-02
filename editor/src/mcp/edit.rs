@@ -61,7 +61,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     ));
     tools.push(ToolSpec::new(
         "set_component",
-        "Merge component JSON over its current value by default, validate, and store one undoable edit. Setting a projector adds a spot_light when the object has none.",
+        "Merge component JSON over its current value by default, validate, and store one undoable edit. Setting a projector adds a spot_light when the object has none. A projector takes one source: image (PNG) or video (MP4, M4V, MOV; loop and playing default to true). To switch the source, set the other field to null in the same call.",
         json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","projector","environment","collider","rigid_body","character_controller","player_controller","npc_controller","vision","hearing","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
@@ -1021,6 +1021,29 @@ mod tests {
         assert!(object(&fixture).projector.unwrap().image.is_none());
         assert!(fixture.state.scene.as_mut().unwrap().undo());
         set("projector", true, json!({"image": "/a.jpg"}), &mut fixture).unwrap_err();
+        let clip = json!({"video": "/img/clip.mp4", "loop": false});
+        set("projector", true, clip, &mut fixture).unwrap_err();
+        let clip = json!({"image": null, "video": "/img/clip.mp4", "loop": false});
+        set("projector", true, clip, &mut fixture).unwrap();
+        let read = json!({"id": id, "kind": "projector"});
+        let read = super::super::read::call(
+            "get_component",
+            &read,
+            &mut fixture.state,
+            engine_mcp::Permissions::default(),
+        )
+        .unwrap();
+        assert_eq!(read["value"]["video"], "/img/clip.mp4", "{read}");
+        assert_eq!(read["value"]["loop"], false, "{read}");
+        set("projector", true, json!({"playing": false}), &mut fixture).unwrap();
+        let projector = object(&fixture).projector.unwrap();
+        assert!(projector.image.is_none() && !projector.looped && !projector.playing);
+        let scene = fixture.state.scene.as_ref().unwrap();
+        let mut assets = scene.document().assets.iter();
+        assert!(assets.any(|a| Some(&a.path) == projector.video.as_ref()));
+        for _ in 0..2 {
+            assert!(fixture.state.scene.as_mut().unwrap().undo());
+        }
         let reset = Component::reset(&object(&fixture), ComponentKind::Projector);
         assert!(matches!(
             reset,
