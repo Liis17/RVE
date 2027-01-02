@@ -1116,6 +1116,57 @@ fn time_step_is_checked_for_every_body_before_any_moves() {
     }
 }
 
+/// Длинные косые треугольники: рамка каждого накрывает всю сетку.
+fn long_diagonals(count: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let positions = (0..count)
+        .flat_map(|index| {
+            let shift = Vec3::new(1.0, -1.0, 0.0) * (index as f32 / count as f32 * 0.1);
+            [
+                Vec3::splat(-1.0) + shift,
+                Vec3::splat(1.0) + shift,
+                Vec3::new(0.1, 0.0, -0.1) - shift,
+            ]
+        })
+        .collect();
+    let triangles = (0..count)
+        .map(|index| [index * 3, index * 3 + 1, index * 3 + 2])
+        .collect();
+    (positions, triangles)
+}
+
+#[test]
+fn build_work_is_bounded() {
+    let (positions, triangles) = long_diagonals(4_000);
+    let region = sphere_region(Vec3::ZERO, 0.9);
+    let error = SoftBodyError::TooComplex { region: 0 };
+    assert_eq!(
+        build_soft_volume(&positions, &triangles, MAX_SOFT_RESOLUTION),
+        Err(error)
+    );
+    assert_eq!(
+        build_soft_regions(&positions, &triangles, &[region], MAX_SOFT_RESOLUTION),
+        Err(error)
+    );
+
+    // Рамки укладываются в предел, но каждая точка близка ко всем треугольникам.
+    assert_eq!(build_soft_volume(&positions, &triangles, 28), Err(error));
+
+    // Обычная плотная модель у предела числа треугольников.
+    let (positions, triangles) = torso::mesh(0.0025);
+    assert!(triangles.len() > 450_000, "{}", triangles.len());
+    let regions = torso::regions().map(|region| SoftRegion {
+        radii: region.radii * Vec3::new(1.0, 0.5, 1.0),
+        ..region
+    });
+    let cages = build_soft_regions(&positions, &triangles, &regions, MAX_SOFT_RESOLUTION);
+    let nodes = cages
+        .unwrap()
+        .iter()
+        .map(|cage| cage.nodes().len())
+        .sum::<usize>();
+    println!("{} triangles, {nodes} nodes", triangles.len());
+}
+
 /// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало. Последние три
 /// формы застревают, если группа раскрытия не берёт окружённые ею узлы.
 #[test]

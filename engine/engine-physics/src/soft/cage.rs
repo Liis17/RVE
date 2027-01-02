@@ -14,6 +14,10 @@ pub const MAX_SOFT_REGIONS: usize = 32;
 pub const MIN_SOFT_RESOLUTION: u32 = 2;
 pub const MAX_SOFT_RESOLUTION: u32 = 48;
 pub const MAX_SOFT_NODES: usize = 32_768;
+/// Предел работы на одну зону: ячейки в рамках треугольников, а при поиске внутренности —
+/// просмотренные узлы дерева и треугольники. Плотной модели у пределов входа хватает половины, а
+/// длинные косые треугольники без предела заняли бы часы.
+pub const MAX_SOFT_BUILD_WORK: u64 = 300_000_000;
 
 /// Winding number, с которого точка считается внутренней. Знак не важен: он зависит от обхода.
 const INSIDE: f64 = 0.5;
@@ -472,7 +476,8 @@ impl Builder<'_> {
         if !ellipsoid && self.surface.is_flat() {
             return Err(SoftBodyError::NoInterior { region });
         }
-        let crossed = self.crossed_cells();
+        self.surface.work.set(0);
+        let crossed = self.crossed_cells()?;
         let (mut inside_cells, mut ambiguous_cells) = (0, 0);
         let mut fills = vec![0.0; grid.len()];
         for (index, fill) in fills.iter_mut().enumerate() {
@@ -480,6 +485,7 @@ impl Builder<'_> {
             if !self.touches_region(local) {
                 continue;
             }
+            self.check_work()?;
             let center = grid.to_model(local);
             let inside = if ellipsoid {
                 true
@@ -518,24 +524,29 @@ impl Builder<'_> {
     }
 
     /// Ячейки, через которые проходит поверхность зоны.
-    fn crossed_cells(&self) -> Vec<bool> {
+    fn crossed_cells(&self) -> Result<Vec<bool>, SoftBodyError> {
         let grid = &self.grid;
         let mut crossed = vec![false; grid.len()];
         // Грань, лежащая на границе ячеек, не должна добавлять пустой слой снаружи.
         let half = Vec3::splat(grid.cell * (0.5 - 1.0e-4));
-        for triangle in 0..self.surface.triangles.len() {
-            let corners = self
-                .surface
-                .corners(triangle)
-                .map(|corner| grid.to_local(corner));
-            let min = corners[0].min(corners[1]).min(corners[2]);
-            let max = corners[0].max(corners[1]).max(corners[2]);
-            if min.cmpgt(-grid.origin).any()
-                || max.cmplt(grid.origin).any()
-                || self.is_foreign(triangle)
-            {
-                continue;
-            }
+        let boxes = || {
+            (0..self.surface.triangles.len()).filter_map(|triangle| {
+                let corners = self
+                    .surface
+                    .corners(triangle)
+                    .map(|corner| grid.to_local(corner));
+                let min = corners[0].min(corners[1]).min(corners[2]);
+                let max = corners[0].max(corners[1]).max(corners[2]);
+                let outside = min.cmpgt(-grid.origin).any() || max.cmplt(grid.origin).any();
+                (!outside && !self.is_foreign(triangle)).then_some((corners, min, max))
+            })
+        };
+        for (_, min, max) in boxes() {
+            let size = grid.cell_at(max) - grid.cell_at(min) + 1;
+            self.surface.add_work(size.element_product() as usize);
+        }
+        self.check_work()?;
+        for (corners, min, max) in boxes() {
             for cell in grid.range(min, max) {
                 let index = grid.index(cell);
                 let center = grid.cell_center(cell);
@@ -546,7 +557,16 @@ impl Builder<'_> {
                 }
             }
         }
-        crossed
+        Ok(crossed)
+    }
+
+    fn check_work(&self) -> Result<(), SoftBodyError> {
+        if self.surface.work.get() > MAX_SOFT_BUILD_WORK {
+            return Err(SoftBodyError::TooComplex {
+                region: self.index as usize,
+            });
+        }
+        Ok(())
     }
 
     /// Треугольник целиком принадлежит другой зоне или части тела. Другая зона чужая и вне

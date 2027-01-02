@@ -1,5 +1,6 @@
 //! Сваренная поверхность модели: обобщённый winding number и ближайший треугольник.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use glam::{DVec3, Vec3};
@@ -23,6 +24,8 @@ pub(super) struct Surface {
     pub(super) welded: Vec<Option<u32>>,
     /// Ближе этого точка неотличима от лежащей на поверхности.
     pub(super) tolerance: f32,
+    /// Сколько узлов дерева, треугольников и ячеек просмотрено для текущей зоны.
+    pub(super) work: Cell<u64>,
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
@@ -103,6 +106,7 @@ impl Surface {
             .fold(0.0, f32::max);
         let mut surface = Self {
             tolerance: farthest * f32::EPSILON * 4.0,
+            work: Cell::new(0),
             points,
             order: (0..triangles.len() as u32).collect(),
             triangles,
@@ -203,14 +207,20 @@ impl Surface {
         index
     }
 
+    pub(super) fn add_work(&self, amount: usize) {
+        self.work.set(self.work.get() + amount as u64);
+    }
+
     /// Обобщённый winding number: 1 внутри замкнутой поверхности, 0 снаружи, у отверстий
     /// меняется плавно.
     pub(super) fn winding(&self, point: Vec3) -> f64 {
         let point = point.as_dvec3();
         let mut total = 0.0;
         let mut stack = vec![0];
+        let mut work = 0;
         while let Some(index) = stack.pop() {
             let node = &self.nodes[index];
+            work += 1;
             let offset = node.center - point;
             let distance = offset.length();
             if distance > node.radius * DIPOLE_DISTANCE {
@@ -218,6 +228,7 @@ impl Surface {
             } else if let Some(second) = node.second {
                 stack.extend([second, index + 1]);
             } else {
+                work += node.end - node.start;
                 for &triangle in &self.order[node.start..node.end] {
                     total += solid_angle(
                         self.corners(triangle as usize)
@@ -226,6 +237,7 @@ impl Surface {
                 }
             }
         }
+        self.add_work(work);
         total / (4.0 * std::f64::consts::PI)
     }
 
@@ -233,8 +245,10 @@ impl Surface {
     pub(super) fn nearest_triangle(&self, point: Vec3) -> (usize, f32) {
         let mut best = (f32::INFINITY, u32::MAX);
         let mut stack = vec![0];
+        let mut work = 0;
         while let Some(index) = stack.pop() {
             let node = &self.nodes[index];
+            work += 1;
             if node.distance_squared(point) > best.0 {
                 continue;
             }
@@ -248,6 +262,7 @@ impl Surface {
                 };
                 stack.extend([far, near]);
             } else {
+                work += node.end - node.start;
                 for &triangle in &self.order[node.start..node.end] {
                     let closest = closest_on_triangle(point, self.corners(triangle as usize));
                     let candidate = (closest.distance_squared(point), triangle);
@@ -257,6 +272,7 @@ impl Surface {
                 }
             }
         }
+        self.add_work(work);
         (best.1 as usize, best.0.sqrt())
     }
 }

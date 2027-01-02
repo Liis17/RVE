@@ -12,9 +12,9 @@ pub use body::{
     MAX_SOFT_MICROSTEPS, MAX_SOFT_POISSON_RATIO, SoftBody, SoftBodySettings, step_soft_bodies,
 };
 pub use cage::{
-    CageDiagnostics, MAX_SOFT_INPUT_TRIANGLES, MAX_SOFT_INPUT_VERTICES, MAX_SOFT_NODES,
-    MAX_SOFT_REGIONS, MAX_SOFT_RESOLUTION, MIN_SOFT_RESOLUTION, RegionInterior, SoftCage,
-    SoftRegion, SoftVertex, build_soft_regions, build_soft_volume,
+    CageDiagnostics, MAX_SOFT_BUILD_WORK, MAX_SOFT_INPUT_TRIANGLES, MAX_SOFT_INPUT_VERTICES,
+    MAX_SOFT_NODES, MAX_SOFT_REGIONS, MAX_SOFT_RESOLUTION, MIN_SOFT_RESOLUTION, RegionInterior,
+    SoftCage, SoftRegion, SoftVertex, build_soft_regions, build_soft_volume,
 };
 
 /// Отказ при построении сетки или расчёте мягкого тела. `region` — номер зоны во входном списке,
@@ -33,6 +33,7 @@ pub enum SoftBodyError {
     InvalidRegion { region: usize },
     RegionMissesSurface { region: usize },
     UnrepresentableGrid { region: usize },
+    TooComplex { region: usize },
     NoInterior { region: usize },
     AmbiguousInterior { region: usize },
     TooManyNodes { region: usize },
@@ -63,6 +64,10 @@ impl fmt::Display for SoftBodyError {
             }
             Self::UnrepresentableGrid { region } => (
                 "cage cells are too small for f32 coordinates at this distance from the model origin",
+                Some(region),
+            ),
+            Self::TooComplex { region } => (
+                "mesh needs too much work: lower the resolution or split large triangles",
                 Some(region),
             ),
             Self::NoInterior { region } => (
