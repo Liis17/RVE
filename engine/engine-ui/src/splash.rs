@@ -10,17 +10,11 @@
 //! играется через `engine_audio::pcm`. Элемент, который не удалось загрузить, пропускается с
 //! предупреждением в журнале: ошибка сплешскрина не мешает запуску игры.
 
-use engine_platform::{VideoFrame, VideoReader, decode_video_audio};
+use engine_platform::{TempFile, VideoFrame, VideoOptions, VideoStream, decode_video_audio};
 use engine_project::{SplashItem, SplashMedia, SplashSequence, SplashSettings};
 use flume::{Receiver, TryRecvError};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-
-/// Кадров видео, которые декодер держит наперёд.
-const VIDEO_QUEUE: usize = 4;
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Изображение элемента: RGBA8 с предумноженной альфой, строки сверху вниз.
 #[derive(Clone, Debug, PartialEq)]
@@ -164,13 +158,13 @@ impl SplashPlayback {
                 [image.width, image.height],
                 item.total_seconds(None),
             ),
-            Media::Video(video) => match (&video.current, video.ready_duration()) {
-                (Some(frame), Some(total)) => (
+            Media::Video(video) => match (video.frame(), video.ready_duration()) {
+                (Some((frame, generation)), Some(total)) => (
                     Some(SplashPixels::Video {
                         width: frame.width,
                         height: frame.height,
                         rgba: &frame.rgba,
-                        generation: video.generation,
+                        generation,
                     }),
                     [frame.width, frame.height],
                     total,
@@ -252,65 +246,49 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
     rgba
 }
 
-enum DecoderMessage {
-    Opened { duration: Duration },
-    Frame(VideoFrame),
-    Failed(String),
-}
-
 /// Видео одного элемента: временный файл, поток декодера и звук.
 struct VideoSlot {
     /// Потоки декодера держат свои копии: файл удаляется после закрытия последнего из них.
     file: Arc<TempFile>,
     mute: bool,
-    frames: Option<Receiver<DecoderMessage>>,
+    stream: Option<VideoStream>,
     audio_rx: Option<Receiver<Result<Option<engine_platform::VideoAudio>, String>>>,
     audio: Option<engine_platform::VideoAudio>,
     playback: Option<engine_audio::pcm::PcmPlayback>,
     audio_started: bool,
-    duration: Option<Duration>,
-    current: Option<VideoFrame>,
-    pending: Option<VideoFrame>,
-    generation: u64,
-    ended: bool,
 }
 
 impl VideoSlot {
     fn new(item: &SplashItem, bytes: &[u8]) -> Result<Self, String> {
+        let file = TempFile::create(&item.path)?;
+        file.append(bytes)?;
         Ok(Self {
-            file: Arc::new(TempFile::write(&item.path, bytes)?),
+            file: Arc::new(file),
             mute: item.mute,
-            frames: None,
+            stream: None,
             audio_rx: None,
             audio: None,
             playback: None,
             audio_started: false,
-            duration: None,
-            current: None,
-            pending: None,
-            generation: 0,
-            ended: false,
         })
     }
 
     fn open(&mut self) -> Result<(), String> {
-        if self.frames.is_some() {
+        if self.stream.is_some() {
             return Ok(());
         }
-        let (frames_tx, frames_rx) = flume::bounded(VIDEO_QUEUE);
-        let file = Arc::clone(&self.file);
-        std::thread::Builder::new()
-            .name("rve-splash-video".to_owned())
-            .spawn(move || decode_frames(&file, &frames_tx))
-            .map_err(|error| format!("поток декодера: {error}"))?;
-        self.frames = Some(frames_rx);
+        self.stream = Some(VideoStream::open(
+            "rve-splash-video",
+            Arc::clone(&self.file),
+            VideoOptions::default(),
+        )?);
         if !self.mute {
             let (audio_tx, audio_rx) = flume::bounded(1);
             let file = Arc::clone(&self.file);
             std::thread::Builder::new()
                 .name("rve-splash-audio".to_owned())
                 .spawn(move || {
-                    let _ = audio_tx.send(decode_video_audio(&file.path));
+                    let _ = audio_tx.send(decode_video_audio(file.path()));
                 })
                 .map_err(|error| format!("поток звука: {error}"))?;
             self.audio_rx = Some(audio_rx);
@@ -318,44 +296,27 @@ impl VideoSlot {
         Ok(())
     }
 
+    /// Текущий кадр и его номер.
+    fn frame(&self) -> Option<(&VideoFrame, u64)> {
+        let stream = self.stream.as_ref()?;
+        Some((stream.frame()?, stream.generation()))
+    }
+
     /// Длительность, когда пришёл первый кадр; до этого время элемента не идёт.
     fn ready_duration(&self) -> Option<f32> {
-        self.current
-            .as_ref()
-            .and(self.duration)
+        let stream = self.stream.as_ref()?;
+        stream
+            .frame()
+            .and(stream.duration())
             .map(|duration| duration.as_secs_f32())
     }
 
     /// Забирает кадры, время которых наступило к `elapsed`, и готовый звук.
     fn poll(&mut self, elapsed: f32) -> Result<(), String> {
-        let Some(frames) = &self.frames else {
+        let Some(stream) = &mut self.stream else {
             return Ok(());
         };
-        loop {
-            if let Some(pending) = &self.pending {
-                if self.current.is_some() && pending.time.as_secs_f32() > elapsed {
-                    break;
-                }
-                self.current = self.pending.take();
-                self.generation += 1;
-                continue;
-            }
-            if self.ended {
-                break;
-            }
-            match frames.try_recv() {
-                Ok(DecoderMessage::Opened { duration }) => self.duration = Some(duration),
-                Ok(DecoderMessage::Frame(frame)) => self.pending = Some(frame),
-                Ok(DecoderMessage::Failed(error)) => return Err(error),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.ended = true;
-                    if self.current.is_none() {
-                        return Err("в видео нет кадров".to_owned());
-                    }
-                }
-            }
-        }
+        stream.poll(Duration::from_secs_f32(elapsed))?;
         if let Some(audio_rx) = &self.audio_rx {
             match audio_rx.try_recv() {
                 Ok(Ok(audio)) => {
@@ -391,62 +352,6 @@ impl VideoSlot {
             Ok(playback) => self.playback = Some(playback),
             Err(error) => log::warn!("звук сплешскрина не запущен: {error}"),
         }
-    }
-}
-
-fn decode_frames(file: &TempFile, frames: &flume::Sender<DecoderMessage>) {
-    let mut reader = match VideoReader::open(&file.path) {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = frames.send(DecoderMessage::Failed(error));
-            return;
-        }
-    };
-    if frames
-        .send(DecoderMessage::Opened {
-            duration: reader.duration(),
-        })
-        .is_err()
-    {
-        return;
-    }
-    loop {
-        let message = match reader.next_frame() {
-            Ok(Some(frame)) => DecoderMessage::Frame(frame),
-            Ok(None) => return,
-            Err(error) => DecoderMessage::Failed(error),
-        };
-        let failed = matches!(message, DecoderMessage::Failed(_));
-        // Ошибка отправки — элемент уже не нужен: поток завершается.
-        if frames.send(message).is_err() || failed {
-            return;
-        }
-    }
-}
-
-/// Временный файл видео; удаляется при drop.
-struct TempFile {
-    path: PathBuf,
-}
-
-impl TempFile {
-    fn write(source: &str, bytes: &[u8]) -> Result<Self, String> {
-        let extension = source
-            .rsplit_once('.')
-            .map_or("mp4", |(_, extension)| extension);
-        let path = std::env::temp_dir().join(format!(
-            "rve-splash-{}-{}.{extension}",
-            std::process::id(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 

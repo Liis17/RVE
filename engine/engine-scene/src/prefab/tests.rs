@@ -1795,3 +1795,47 @@ fn a_load_reports_the_scene_and_only_prefabs_it_does_not_instance() {
     assert_eq!(warnings[0].object_id, "lock");
     assert_eq!(precision_warnings(&near, [], &[]), []);
 }
+
+#[test]
+fn projector_prefab_override_replaces_the_component_and_needs_the_expanded_spot_light() {
+    let assets = "[[assets]]\npath = \"/prefabs/beam.rveprefab\"\n[[assets]]\npath = \"/img/a.png\"\n[[assets]]\npath = \"/img/a.jpg\"\n";
+    let beam = "[[assets]]\npath = \"/img/b.png\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nshape = \"rect\"\nimage = \"/img/b.png\"\n";
+    let lamp = "[[objects]]\nid = \"beam\"\n[objects.spot_light]\n";
+    let instance = format!(
+        "{assets}{CAMERA}[[instances]]\nid = \"stage\"\nprefab = \"/prefabs/beam.rveprefab\"\n"
+    );
+    let overridden = |projector: &str| {
+        format!(
+            "{instance}[[instances.overrides]]\ntarget = \"beam\"\nprojector = {{ {projector} }}\n"
+        )
+    };
+    let library = Library::new(&[("prefabs/beam.rveprefab", beam)]);
+    let projector = |text: &str| {
+        let expanded = library.expand(&scene(text)).unwrap().document;
+        object(&expanded, "stage").projector.clone().unwrap()
+    };
+
+    let inherited = projector(&instance);
+    assert_eq!(inherited.shape, crate::ProjectorShape::Rect);
+    assert_eq!(inherited.image.unwrap().as_str(), "img/b.png");
+    let changed = projector(&overridden("image = \"/img/a.png\""));
+    assert_eq!(changed.shape, crate::ProjectorShape::Cone);
+    assert_eq!(changed.image.unwrap().as_str(), "img/a.png");
+    assert_eq!(projector(&overridden("")), Default::default());
+
+    for (image, expected) in [("/img/a.jpg", ".png"), ("/img/c.png", "[[assets]]")] {
+        let text = overridden(&format!("image = \"{image}\""));
+        let error = SceneDocument::parse("scene.rvescene", &text).unwrap_err();
+        assert!(error.message.contains(expected), "{error}");
+    }
+
+    let other = Library::new(&[("prefabs/beam.rveprefab", lamp)]);
+    let error = other.expand(&scene(&overridden(""))).unwrap_err();
+    assert!(error.message.contains("projector"), "{error}");
+
+    let invalid = lamp.replace("spot_light", "projector");
+    let error = Library::new(&[("prefabs/beam.rveprefab", &invalid)])
+        .expand(&scene(&instance))
+        .unwrap_err();
+    assert!(error.message.contains("spot_light"), "{error}");
+}

@@ -509,6 +509,7 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
         if let Some(shape) = &object.acoustic_shape {
             collected.extend(shape.material.iter().cloned());
         }
+        collected.extend(object.projector.iter().filter_map(|p| p.file().cloned()));
         collected.extend(ribbon_materials(&object.spline_mesh, &object.trail_renderer).cloned());
     }
     for instance in &document.instances {
@@ -536,6 +537,7 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
             if let Some(shape) = &change.acoustic_shape {
                 collected.extend(shape.material.iter().cloned());
             }
+            collected.extend(change.projector.iter().filter_map(|p| p.file().cloned()));
             collected
                 .extend(ribbon_materials(&change.spline_mesh, &change.trail_renderer).cloned());
         }
@@ -628,6 +630,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     }
     if outer.spot_light.is_some() {
         base.spot_light = outer.spot_light;
+    }
+    if outer.projector.is_some() {
+        base.projector = outer.projector.clone();
     }
     if outer.environment.is_some() {
         base.environment = outer.environment.clone();
@@ -731,6 +736,7 @@ pub(super) fn is_empty(change: &PrefabOverride) -> bool {
         && change.directional_light.is_none()
         && change.point_light.is_none()
         && change.spot_light.is_none()
+        && change.projector.is_none()
         && change.environment.is_none()
         && change.collider.is_none()
         && change.rigid_body.is_none()
@@ -836,6 +842,11 @@ pub(crate) fn object_override(
     match (base.spot_light, edited.spot_light) {
         (None, None) => {}
         (Some(from), Some(to)) => change.spot_light = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.projector, &edited.projector) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.projector = (to != from).then(|| to.clone()),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (&base.environment, &edited.environment) {
@@ -1106,6 +1117,7 @@ pub enum OverrideField {
     ReflectionProbe,
     PointLight,
     SpotLight,
+    Projector,
     Environment,
     Collider,
     RigidBody,
@@ -1156,6 +1168,7 @@ impl EditorScene {
             OverrideField::ReflectionProbe => change.reflection_probe.is_some(),
             OverrideField::PointLight => change.point_light.is_some(),
             OverrideField::SpotLight => change.spot_light.is_some(),
+            OverrideField::Projector => change.projector.is_some(),
             OverrideField::Environment => change.environment.is_some(),
             OverrideField::Collider => change.collider.is_some(),
             OverrideField::RigidBody => change.rigid_body.is_some(),
@@ -1218,6 +1231,7 @@ impl EditorScene {
                     OverrideField::ReflectionProbe => change.reflection_probe = None,
                     OverrideField::PointLight => change.point_light = None,
                     OverrideField::SpotLight => change.spot_light = None,
+                    OverrideField::Projector => change.projector = None,
                     OverrideField::Environment => change.environment = None,
                     OverrideField::Collider => change.collider = None,
                     OverrideField::RigidBody => change.rigid_body = None,
@@ -1414,6 +1428,9 @@ fn override_paths(change: &PrefabOverride) -> Vec<VirtualPath> {
         .and_then(|emitter| emitter.texture.clone())
     {
         paths.push(texture);
+    }
+    if let Some(projector) = &change.projector {
+        paths.extend(projector.file().cloned());
     }
     paths.extend(ribbon_materials(&change.spline_mesh, &change.trail_renderer).cloned());
     paths
@@ -3123,6 +3140,86 @@ params = { model = { asset = "/models/base-b.fbx" } }
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projector_override_diffs_merges_and_keeps_its_image() {
+        projector_override(engine_scene::ProjectorComponent {
+            shape: engine_scene::ProjectorShape::Rect,
+            image: Some(path("/img/b.png")),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn projector_override_replaces_an_image_with_a_video() {
+        projector_override(engine_scene::ProjectorComponent {
+            video: Some(path("/img/b.mp4")),
+            looped: false,
+            ..Default::default()
+        });
+    }
+
+    fn projector_override(edited: engine_scene::ProjectorComponent) {
+        let file = edited.file().unwrap().clone();
+        let prefab = "[[assets]]\npath = \"/img/a.png\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nimage = \"/img/a.png\"\n";
+        let base = SceneDocument::parse_prefab("/prefabs/beam.rveprefab", prefab).unwrap();
+        assert!(used_paths(&base).contains(&path("/img/a.png")));
+        let files = Files::with(&[("prefabs/beam.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/beam.rveprefab"), [0.0; 3].into()),
+                None,
+            )
+            .unwrap();
+        scene
+            .set_component("beam", Component::Projector(edited.clone()))
+            .unwrap();
+
+        let change = scene.object_override("beam").unwrap().clone();
+        assert_eq!(change.projector, Some(edited));
+        assert!(!is_empty(&change));
+        assert_eq!(override_paths(&change), vec![file.clone()]);
+        assert!(used_paths(scene.document()).contains(&file));
+        let mut merged = PrefabOverride::default();
+        merge_override(&mut merged, &change);
+        assert_eq!(merged.projector, change.projector);
+        assert!(scene.remove_spot_light("beam").is_err());
+
+        assert!(scene.is_overridden("beam", &OverrideField::Projector));
+        scene
+            .revert_field("beam", &OverrideField::Projector)
+            .unwrap();
+        assert!(!scene.is_overridden("beam", &OverrideField::Projector));
+        let projector = |scene: &EditorScene| scene.object("beam").unwrap().projector.clone();
+        assert_eq!(projector(&scene), base.objects[0].projector);
+        assert!(scene.undo());
+        assert_eq!(projector(&scene), change.projector);
+    }
+
+    #[test]
+    fn prefab_created_from_a_projector_keeps_its_image() {
+        let files = Files::default();
+        let mut scene = scene_with(&files);
+        let id = scene.create_object(&NewObject::Projector, None).unwrap();
+        let projector = engine_scene::ProjectorComponent {
+            shape: engine_scene::ProjectorShape::Rect,
+            image: Some(path("/img/a.png")),
+            ..Default::default()
+        };
+        scene
+            .set_component(&id, Component::Projector(projector.clone()))
+            .unwrap();
+        let prefab = scene
+            .prefab_from_subtree(&id, "/prefabs/beam.rveprefab")
+            .unwrap();
+        files.write("prefabs/beam.rveprefab", &prefab.to_toml().unwrap());
+        scene
+            .replace_with_instance(&id, &path("/prefabs/beam.rveprefab"))
+            .unwrap();
+        assert!(scene.instance(&id).is_some());
+        assert_eq!(scene.object(&id).unwrap().projector, Some(projector));
     }
 
     #[test]

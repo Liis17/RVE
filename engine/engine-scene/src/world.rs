@@ -28,6 +28,7 @@ use crate::physics_material::{resolve_collider_material, resolve_material};
 use crate::position::{ExactCache, ScenePosition};
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
+use crate::projector::{ProjectorComponent, ProjectorState, projector_right};
 use crate::ribbon::{
     SplineMeshComponent, TrailRendererComponent, TrailSource, spline_mesh_problem, trail_problem,
 };
@@ -320,6 +321,7 @@ pub struct WorldObject {
     pub directional_light: Option<DirectionalLightComponent>,
     pub point_light: Option<PointLightComponent>,
     pub spot_light: Option<SpotLightComponent>,
+    pub projector: Option<ProjectorComponent>,
     pub environment: Option<EnvironmentComponent>,
     pub collider: Option<ColliderComponent>,
     pub rigid_body: Option<RigidBodyComponent>,
@@ -418,6 +420,7 @@ pub enum LocalLightState {
         inner_angle_deg: f32,
         outer_angle_deg: f32,
         shadows: bool,
+        projector: Option<ProjectorState>,
     },
 }
 
@@ -2182,6 +2185,13 @@ impl World {
                     local_light_position_from_matrix(matrix),
                     light_direction_from_matrix(matrix),
                 ) {
+                    let object = &self.objects[index];
+                    let projector = object.projector.as_ref().map(|projector| ProjectorState {
+                        object: object.handle,
+                        shape: projector.shape,
+                        source: projector.source(),
+                        right: projector_right(matrix, self.world_rotations[index], direction),
+                    });
                     self.last_valid_local_lights[index].spot = Some((
                         LocalLightState::Spot {
                             position,
@@ -2192,6 +2202,7 @@ impl World {
                             inner_angle_deg: settings.inner_angle_deg,
                             outer_angle_deg: settings.outer_angle_deg,
                             shadows: settings.shadows,
+                            projector,
                         },
                         points[index],
                     ));
@@ -2934,6 +2945,7 @@ fn world_object(
         directional_light: object.directional_light,
         point_light: object.point_light,
         spot_light: object.spot_light,
+        projector: object.projector.clone(),
         environment: object.environment.clone(),
         collider: object.collider.clone(),
         rigid_body: object.rigid_body,

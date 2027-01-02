@@ -433,6 +433,7 @@ fn create_menu(
                 make("Reflection Probe", NewObject::ReflectionProbe),
                 make("Point Light", NewObject::PointLight),
                 make("Spot Light", NewObject::SpotLight),
+                make("Projector", NewObject::Projector),
             ],
         ),
         Group("3D", models),

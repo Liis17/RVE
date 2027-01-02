@@ -98,6 +98,7 @@ mod windows {
             "Lights" | "Point Light" => '\u{ea80}',
             "Directional Light" => '\u{e706}',
             "Spot Light" => '\u{e754}',
+            "Projector" => '\u{e95d}',
             "Volumetric Fog" => '\u{e753}',
             "Environment" => '\u{e774}',
             "3D" | "Cube" | "Create Prefab" => '\u{f158}',

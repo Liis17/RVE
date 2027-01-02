@@ -2,11 +2,12 @@
 
 use super::*;
 
-/// Ресурсы декалей и эмиттеров тяжёлого префаба на render thread.
+/// Ресурсы декалей, проекторов и эмиттеров тяжёлого префаба на render thread.
 #[derive(Default)]
 pub(crate) struct PrefabRenderResources {
     pub(crate) textures: Vec<TextureId>,
     pub(crate) decals: Vec<(usize, engine_scene_render::DecalMaterial)>,
+    pub(crate) projectors: Vec<(usize, TextureId)>,
     /// Отдаются с `PrefabReady` и затем обнуляются.
     pub(crate) descs: Option<Vec<Option<ParticleEmitterDesc>>>,
 }
@@ -157,6 +158,7 @@ pub(crate) struct VulkanBackend {
     pub(crate) screenshots: Option<Receiver<PathBuf>>,
     /// Захваты окна, ждущие readback, и пути их PNG.
     pub(crate) pending_screenshots: Vec<(engine_render::CaptureTicket, PathBuf)>,
+    projector_videos: VideoPlayer,
 }
 
 #[cfg(feature = "dev-console")]
@@ -170,9 +172,11 @@ impl VulkanBackend {
         renderer: Renderer,
         pipeline_cache_path: Option<std::path::PathBuf>,
         debug_view: DebugView,
+        resources: ResourceHandle,
     ) -> Self {
         Self {
             renderer,
+            projector_videos: VideoPlayer::new(Arc::new(resources)),
             probe_revision: 0,
             #[cfg(feature = "dev-console")]
             console_probe_revision: 0,
@@ -209,6 +213,17 @@ impl VulkanBackend {
     pub fn with_screenshots(mut self, screenshots: Receiver<PathBuf>) -> Self {
         self.screenshots = Some(screenshots);
         self
+    }
+
+    /// Двигает видео проекторов и отдаёт их новые кадры в renderer.
+    fn update_projector_videos(&mut self, snapshot: &FrameSnapshot) {
+        for warning in self.projector_videos.update(
+            &snapshot.projector_videos,
+            snapshot.sim_time,
+            &mut self.renderer,
+        ) {
+            log::warn!("{warning}");
+        }
     }
 
     /// Один раз на объект и материал сообщает, что частицы-меши пропускают часть модели.
@@ -483,6 +498,7 @@ impl RenderBackend for VulkanBackend {
             &prefab.material_assets,
             &particles,
             &prefab.decals,
+            &prefab.projectors,
         ) {
             Ok(created) => created,
             Err(error) => {
@@ -512,6 +528,7 @@ impl RenderBackend for VulkanBackend {
                     if let Some(entry) = self.prefab_render_resources.get_mut(&ready.token) {
                         ready.particles = entry.descs.take().unwrap_or_default();
                         ready.decals = std::mem::take(&mut entry.decals);
+                        ready.projectors = std::mem::take(&mut entry.projectors);
                     }
                 }
                 PrefabReply::Failed { token, .. } => {
@@ -723,6 +740,7 @@ impl RenderBackend for VulkanBackend {
         height: u32,
     ) -> Result<FrameOutcome, String> {
         self.queue_screenshots();
+        self.update_projector_videos(snapshot);
         let probes = probe_frame(&mut self.renderer, None, &mut self.probe_revision, snapshot);
         if let Some(output) = &snapshot.terrain_output {
             output.publish(&mut self.renderer, &self.scene_terrains)?;
@@ -915,6 +933,7 @@ impl RenderBackend for VulkanBackend {
             }
         };
 
+        self.update_projector_videos(snapshot);
         let probes = probe_frame(
             &mut self.renderer,
             Some(viewport),

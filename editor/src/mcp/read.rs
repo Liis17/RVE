@@ -363,6 +363,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             (object.reflection_probe.is_some(), "reflection_probe"),
             (object.point_light.is_some(), "point_light"),
             (object.spot_light.is_some(), "spot_light"),
+            (object.projector.is_some(), "projector"),
             (object.environment.is_some(), "environment"),
             (object.collider.is_some(), "collider"),
             (object.rigid_body.is_some(), "rigid_body"),
@@ -416,6 +417,7 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "reflection_probe": object.reflection_probe,
         "point_light": object.point_light,
         "spot_light": object.spot_light,
+        "projector": object.projector,
         "environment": object.environment,
         "collider": object.collider,
         "rigid_body": object.rigid_body,
@@ -504,6 +506,7 @@ fn component_sample() -> SceneObject {
         reflection_probe: Some(crate::scene_edit::default_probe()),
         point_light: Some(PointLightComponent::default()),
         spot_light: Some(SpotLightComponent::default()),
+        projector: Some(engine_scene::ProjectorComponent::default()),
         environment: Some(default_environment()),
         collider: Some(ColliderComponent::default()),
         rigid_body: Some(RigidBodyComponent::default()),
@@ -545,7 +548,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 32] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 33] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -557,6 +560,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 32] {
         (ComponentKind::ReflectionProbe, "reflection_probe"),
         (ComponentKind::PointLight, "point_light"),
         (ComponentKind::SpotLight, "spot_light"),
+        (ComponentKind::Projector, "projector"),
         (ComponentKind::Environment, "environment"),
         (ComponentKind::Collider, "collider"),
         (ComponentKind::RigidBody, "rigid_body"),
@@ -594,6 +598,7 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::ReflectionProbe(value) => serde_json::to_value(value),
         Component::PointLight(value) => serde_json::to_value(value),
         Component::SpotLight(value) => serde_json::to_value(value),
+        Component::Projector(value) => serde_json::to_value(value),
         Component::Environment(value) => serde_json::to_value(value),
         Component::Collider(value) => serde_json::to_value(value),
         Component::RigidBody(value) => serde_json::to_value(value),

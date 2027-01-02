@@ -76,6 +76,7 @@ struct LocalLightData {
     vec4 view_position_range;
     vec4 view_direction;
     uvec4 shadow_params;
+    vec4 projector_right;
 };
 
 layout(set = 0, binding = 3, std430) readonly buffer LocalLightBuffer {
@@ -95,6 +96,9 @@ layout(set = 0, binding = 6, std430) readonly buffer LocalShadowMatrixBuffer {
     mat4 matrices[MAX_LOCAL_SHADOW_LAYERS];
 } local_shadow_matrix_buffer;
 layout(set = 0, binding = 7) uniform texture2DArray local_shadow_map;
+// Картинки проекторов; до первой привязана заглушка 1×1.
+layout(set = 0, binding = 9) uniform texture2DArray rve_projector_images;
+layout(set = 0, binding = 10) uniform sampler rve_projector_sampler;
 #ifndef NO_SCREEN_AO
 // Экранный AO цели; при выключенном эффекте привязана 1×1 белая текстура.
 layout(set = 0, binding = 8) uniform texture2D ao_image;
@@ -1483,11 +1487,67 @@ vec3 rve_project_decals(vec3 albedo, vec3 world_dx, vec3 world_dy) {
 }
 #endif
 
-void main() {
-#ifdef rve_decals
-    vec3 decal_dx = dFdx(in_world_position);
-    vec3 decal_dy = dFdy(in_world_position);
+#ifndef UNLIT
+// RVE_PROJECTOR_BEGIN: блок одинаков в mesh.frag и fog.frag.
+// Флаги shadow_params.w; младшие биты — слой картинки + 1, ноль — белый луч.
+const uint RVE_PROJECTOR_LAYER = 255u;
+const uint RVE_PROJECTOR_RECT = 256u;
+
+// xy — точка в плоскости картинки: края при ±1, y вверх; z — расстояние вдоль луча.
+vec3 rve_projector_point(vec3 ray, vec3 forward, vec3 right, vec2 scale) {
+    float depth = dot(ray, forward);
+    vec2 offset = vec2(dot(ray, right), dot(ray, cross(right, forward)));
+    return vec3(offset * scale / max(depth, 1e-6), depth);
+}
+
+// Прямоугольная маска заменяет круговое затухание; edge — начало мягкого края.
+float rve_projector_mask(vec3 point, uint flags, float edge) {
+    if (point.z <= 0.0) {
+        return 0.0;
+    }
+    if ((flags & RVE_PROJECTOR_RECT) == 0u) {
+        return 1.0;
+    }
+    vec2 side = abs(point.xy);
+    if (edge >= 1.0 - 1e-5) {
+        return max(side.x, side.y) <= 1.0 ? 1.0 : 0.0;
+    }
+    vec2 fade = vec2(1.0) - smoothstep(vec2(edge), vec2(1.0), side);
+    return fade.x * fade.y;
+}
+// RVE_PROJECTOR_END
+
+// Множитель света проектора: маска луча и картинка. Производные — мировой позиции на пиксель.
+vec3 rve_projector_light(LocalLightData light, vec3 ray, vec3 world_dx, vec3 world_dy) {
+    vec3 forward = light.direction_type.xyz;
+    vec3 right = light.projector_right.xyz;
+    vec2 scale = light.cone_params.zw;
+    uint flags = light.shadow_params.w;
+    vec3 point = rve_projector_point(ray, forward, right, scale);
+    float mask = rve_projector_mask(point, flags, light.projector_right.w);
+    uint layer = flags & RVE_PROJECTOR_LAYER;
+    if (mask <= 0.0 || layer == 0u) {
+        return vec3(mask);
+    }
+    vec3 up = cross(right, forward);
+    vec2 to_uv = vec2(0.5, -0.5);
+    vec2 uv_scale = to_uv / max(point.z, 1e-6);
+    vec2 dx = (vec2(dot(world_dx, right), dot(world_dx, up)) * scale
+        - point.xy * dot(world_dx, forward)) * uv_scale;
+    vec2 dy = (vec2(dot(world_dy, right), dot(world_dy, up)) * scale
+        - point.xy * dot(world_dy, forward)) * uv_scale;
+    vec4 picture = textureGrad(
+        sampler2DArray(rve_projector_images, rve_projector_sampler),
+        vec3(point.xy * to_uv + vec2(0.5), float(layer - 1u)), dx, dy
+    );
+    return mask * picture.rgb * picture.a;
+}
 #endif
+
+void main() {
+    // Quad derivatives must run before coverage-dependent branches and discard.
+    vec3 position_dx = dFdx(in_world_position);
+    vec3 position_dy = dFdy(in_world_position);
 #ifdef rve_ssr_mrt
     ssr_normal = vec4(0.0);
     ssr_factor = vec4(0.0);
@@ -1505,15 +1565,10 @@ void main() {
         out_velocity = vec2(0.0);
         return;
     }
-#ifdef RVE_LIT_WATER_FILM
-    // Quad derivatives must run before coverage-dependent branches and alpha discard.
-    vec3 position_dx = dFdx(in_world_position);
-    vec3 position_dy = dFdy(in_world_position);
-#endif
     Surface surface_data = rve_default_surface();
     surface(surface_data);
 #ifdef rve_decals
-    surface_data.albedo = rve_project_decals(surface_data.albedo, decal_dx, decal_dy);
+    surface_data.albedo = rve_project_decals(surface_data.albedo, position_dx, position_dy);
 #endif
 #ifdef FOLIAGE_CARD
     surface_data.normal = normalize(in_normal);
@@ -1695,13 +1750,18 @@ void main() {
             distance_squared,
             local_light.position_range.w
         );
-        if (local_light.direction_type.w > 0.5) {
+        uint projector = local_light.shadow_params.w;
+        if (local_light.direction_type.w > 0.5 && (projector & RVE_PROJECTOR_RECT) == 0u) {
             attenuation *= spot_attenuation(
                 -local_light_direction,
                 local_light.direction_type.xyz,
                 local_light.cone_params.x,
                 local_light.cone_params.y
             );
+        }
+        vec3 light_color = local_light.color_intensity.rgb;
+        if (projector != 0u) {
+            light_color *= rve_projector_light(local_light, -light_delta, position_dx, position_dy);
         }
         direct += direct_brdf(
             local_light_direction,
@@ -1712,7 +1772,7 @@ void main() {
             metallic,
             alpha,
             normal_dot_view, coat_normal, ripple_normal, coverage
-        ) * local_light.color_intensity.rgb * attenuation
+        ) * light_color * attenuation
             * local_shadow_visibility(local_light, geometric_normal, local_light_direction);
     }
     vec3 reflected = reflect(-view, normal);

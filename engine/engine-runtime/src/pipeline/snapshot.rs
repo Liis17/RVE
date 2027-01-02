@@ -407,7 +407,9 @@ pub(crate) fn make_snapshot(
         }
     }
     let environment = resolve_environment_snapshot(scene.environment.as_ref(), gpu_scene)?;
-    let (local_lights, local_light_shadows) = render_local_lights(&scene.local_lights);
+    let (local_lights, local_light_shadows) =
+        render_local_lights(&scene.local_lights, &gpu_scene.projectors);
+    let projector_videos = video_requests(&scene.local_lights, world);
     let particles = scene
         .particle_emitters
         .iter()
@@ -442,6 +444,7 @@ pub(crate) fn make_snapshot(
         local_lights,
         local_light_shadows,
         local_light_positions: scene.local_light_positions,
+        projector_videos,
         environment,
         draws,
         particles,
@@ -586,8 +589,31 @@ pub(crate) fn screen_shader_time(sim_time: f64) -> f32 {
     sim_time.rem_euclid(3600.0) as f32
 }
 
+/// Убирает из кадра проекторы без готовой картинки. Возвращает предупреждения об объектах, о
+/// которых ещё не сообщалось.
+pub(crate) fn drop_dark_projectors(
+    scene: &mut engine_scene::SceneFrame,
+    world: &World,
+    images: &ProjectorImages,
+    reported: &mut HashSet<ObjectHandle>,
+) -> Vec<String> {
+    engine_scene_render::drop_dark_projectors(scene, images)
+        .into_iter()
+        .filter(|object| reported.insert(*object))
+        .filter_map(|object| {
+            let object = world.object(object)?;
+            let image = object.projector.as_ref()?.image.as_ref()?;
+            Some(format!(
+                "{}: картинка проектора /{image} не загружена, источник не светит",
+                object.id
+            ))
+        })
+        .collect()
+}
+
 pub(crate) fn render_local_lights(
     states: &[LocalLightState],
+    images: &ProjectorImages,
 ) -> (Vec<LocalLight>, Vec<LocalLightShadow>) {
     let mut lights = Vec::with_capacity(states.len());
     let mut shadows = Vec::new();
@@ -629,6 +655,7 @@ pub(crate) fn render_local_lights(
                 inner_angle_deg,
                 outer_angle_deg,
                 shadows: casts_shadow,
+                projector,
             } => {
                 lights.push(LocalLight::Spot {
                     position,
@@ -640,6 +667,8 @@ pub(crate) fn render_local_lights(
                     range,
                     cos_inner_angle: inner_angle_deg.to_radians().cos().max(0.0),
                     cos_outer_angle: outer_angle_deg.to_radians().cos().max(0.0),
+                    projector: projector
+                        .map(|state| engine_scene_render::spot_projector(state, images)),
                 });
                 if casts_shadow
                     && let Some(matrix) = spot_shadow_view_projection(

@@ -1131,6 +1131,7 @@ fn draw_component_wires(
         rect.width() / rect.height().max(1.0)
     };
     let viewing = state.viewer.is_some();
+    let source_sizes = std::mem::take(&mut state.projector_source_sizes);
     let Some(world) = state.world_mut() else {
         return;
     };
@@ -1224,18 +1225,35 @@ fn draw_component_wires(
             draw(wires::point(matrix, light.range, is_selected), light_color);
         }
         if let Some(light) = object.spot_light {
+            // Без картинки или видео и до их загрузки луч квадратный.
+            let rect_aspect = object
+                .projector
+                .as_ref()
+                .filter(|projector| projector.shape == engine_scene::ProjectorShape::Rect)
+                .map(|projector| {
+                    projector
+                        .file()
+                        .and_then(|file| source_sizes.get(file.as_str()))
+                        .map_or(1.0, |&[width, height]| width as f32 / height as f32)
+                });
+            let mut angles = [light.inner_angle_deg, light.outer_angle_deg];
+            if object.projector.is_some() {
+                angles = angles.map(wires::projector_angle);
+            }
             draw(
                 wires::spot(
                     matrix,
                     light.range,
-                    light.inner_angle_deg,
-                    light.outer_angle_deg,
+                    angles[0],
+                    angles[1],
+                    rect_aspect,
                     is_selected,
                 ),
                 light_color,
             );
         }
     }
+    state.projector_source_sizes = source_sizes;
 }
 
 fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, rect: Rect) {

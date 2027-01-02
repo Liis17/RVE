@@ -352,6 +352,7 @@ fn show_menus(
                 ("Reflection Probe", NewObject::ReflectionProbe),
                 ("Point Light", NewObject::PointLight),
                 ("Spot Light", NewObject::SpotLight),
+                ("Projector", NewObject::Projector),
                 ("Volumetric Fog", NewObject::VolumetricFog),
                 ("Terrain", NewObject::Terrain),
             ];

@@ -18,6 +18,7 @@ pub(crate) use upscale::*;
 pub(crate) fn record_frame(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
+    projector_uploads: &[ProjectorUpload],
     target: &mut FrameTarget,
     shadow_image: &DeviceImage,
     shadow_layout: &mut vk::ImageLayout,
@@ -46,6 +47,7 @@ pub(crate) fn record_frame(
     present_copies: &[SwapchainCopy],
 ) -> Result<Option<TemporalResolveOutcome>, RenderError> {
     begin_command_buffer(device, command_buffer, output_marks.map(|marks| marks.pool))?;
+    record_projector_uploads(device, command_buffer, projector_uploads);
     if let Some(record) = skin {
         skin::record_skin(device, command_buffer, record);
     }

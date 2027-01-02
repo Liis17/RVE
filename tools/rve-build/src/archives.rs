@@ -149,6 +149,10 @@ pub(crate) fn build_project_archives(
                 required.insert(path.clone());
             }
         }
+        // Видео уже сжато: повторное сжатие только замедляет сборку и чтение частями.
+        if engine_scene::is_video_path(path.as_str()) {
+            input.codec = Some(Codec::None);
+        }
         if project.snapshot.regions.contains(path) {
             input.chunk_size = Some(32 * 1024);
         }
@@ -1058,6 +1062,157 @@ material = "/stamp.rvemat"
                 .any(|path| path.as_str().starts_with("rve/lit/v1/scene-main/")
                     && path.as_str().ends_with(".ktx2"))
         );
+    }
+
+    #[test]
+    fn projector_images_of_a_scene_prefab_and_override_are_packed_and_readable() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-projector-scene").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            r#"
+[[assets]]
+path = "/models/shared.fbx"
+[[assets]]
+path = "/textures/wall.png"
+[[assets]]
+path = "/textures/override.png"
+[[assets]]
+path = "/prefabs/beam.rveprefab"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "wall"
+[objects.mesh_renderer]
+model = "/models/shared.fbx"
+texture = "/textures/wall.png"
+[[objects]]
+id = "projector"
+[objects.spot_light]
+[objects.projector]
+image = "/textures/wall.png"
+[[instances]]
+id = "first"
+prefab = "/prefabs/beam.rveprefab"
+[[instances]]
+id = "second"
+prefab = "/prefabs/beam.rveprefab"
+[[instances.overrides]]
+target = "beam"
+projector = { shape = "rect", image = "/textures/override.png" }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            assets.join("prefabs/beam.rveprefab"),
+            "[[assets]]\npath = \"/textures/beam.png\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nimage = \"/textures/beam.png\"\n",
+        )
+        .unwrap();
+        // Картинка проектора и материала одна: сборка кладёт и исходный PNG, и сжатую карту Lit.
+        let images = ["wall", "beam", "override"];
+        for (index, name) in images.into_iter().enumerate() {
+            let color = [40 + index as u8, 90, 200, 255];
+            write_png(&assets.join(format!("textures/{name}.png")), 8, 4, color);
+        }
+        let project = prepare_project(root.path()).unwrap();
+        let out = root.path().join("out");
+        build_project_archives(&project, &out, BuildCompression::default(), None).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: out,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let packed = Assets::with_resources(resources.handle());
+        let source = Assets::new(&assets);
+        for name in images {
+            let path = format!("/textures/{name}.png");
+            assert_eq!(
+                packed.load_texture(&path).unwrap(),
+                source.load_texture(&path).unwrap()
+            );
+            assert_eq!(
+                packed.lit_manifest(&path, usize::MAX).unwrap().is_some(),
+                name == "wall",
+                "{path}"
+            );
+        }
+        resources.shutdown().unwrap();
+    }
+
+    #[test]
+    fn projector_videos_are_packed_without_compression_and_read_in_parts() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-projector-video").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            r#"
+[[assets]]
+path = "/video/scene.mp4"
+[[assets]]
+path = "/video/override.MOV"
+[[assets]]
+path = "/prefabs/beam.rveprefab"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "projector"
+[objects.spot_light]
+[objects.projector]
+video = "/video/scene.mp4"
+[[instances]]
+id = "first"
+prefab = "/prefabs/beam.rveprefab"
+[[instances]]
+id = "second"
+prefab = "/prefabs/beam.rveprefab"
+[[instances.overrides]]
+target = "beam"
+projector = { video = "/video/override.MOV", loop = false }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            assets.join("prefabs/beam.rveprefab"),
+            "[[assets]]\npath = \"/video/prefab.m4v\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nvideo = \"/video/prefab.m4v\"\n",
+        )
+        .unwrap();
+        // Больше двух блоков архива; содержимое легко сжимается, поэтому кодек виден.
+        let bytes: Vec<u8> = (0..600_000).map(|index| (index / 1000) as u8).collect();
+        fs::create_dir_all(assets.join("video")).unwrap();
+        let videos = ["scene.mp4", "prefab.m4v", "override.MOV"];
+        for (index, name) in videos.into_iter().enumerate() {
+            let mut bytes = bytes.clone();
+            bytes[0] = index as u8 + 1;
+            fs::write(assets.join("video").join(name), bytes).unwrap();
+        }
+        let project = prepare_project(root.path()).unwrap();
+        let out = root.path().join("out");
+        build_project_archives(&project, &out, BuildCompression::default(), None).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: out.clone(),
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let handle = resources.handle();
+        for (index, name) in videos.into_iter().enumerate() {
+            let path = VirtualPath::parse(&format!("/video/{name}")).unwrap();
+            let archive = &project.assignments[&path];
+            let packed = Archive::open_file(out.join(format!("{archive}.rvepak"))).unwrap();
+            assert_eq!(packed.stat(&path).unwrap().codec, Codec::None, "{name}");
+            let size = handle.stat(&path).unwrap().wait().unwrap().size;
+            assert_eq!(size, bytes.len() as u64);
+            let part = handle.read_range(&path, 250_000..530_000).unwrap();
+            assert!(part.wait().unwrap() == bytes[250_000..530_000], "{name}");
+            let head = handle.read_range(&path, 0..1).unwrap().wait().unwrap();
+            assert_eq!(head, [index as u8 + 1]);
+        }
+        resources.shutdown().unwrap();
     }
 
     #[test]

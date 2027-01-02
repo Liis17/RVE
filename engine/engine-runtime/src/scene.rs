@@ -25,9 +25,9 @@ use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
     AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, LodMode, LodSphere,
     MIX_SNAPSHOT_EXTENSION, MaterialAlphaMode, MaterialAsset, MaterialOverride, MeshRenderer,
-    ObjectHandle, ParticleEmitterComponent, PrefabTemplate, SceneDocument, SceneError, ShaderAsset,
-    ShaderColorSpace, ShaderLighting, ShaderPropertyKind, SoundEventCatalog, TextureFallback,
-    World, expand, precision_warnings,
+    ObjectHandle, ParticleEmitterComponent, PrefabTemplate, ProjectorComponent, SceneDocument,
+    SceneError, ShaderAsset, ShaderColorSpace, ShaderLighting, ShaderPropertyKind,
+    SoundEventCatalog, TextureFallback, World, expand, precision_warnings,
 };
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
 use engine_scene_render::billboard::Billboard;
@@ -132,6 +132,10 @@ pub(crate) struct PreparedRenderAssets {
     pub prefab_particles: BTreeMap<String, Vec<Option<ParticleSource>>>,
     pub decals: Vec<(ObjectHandle, DecalSource)>,
     pub prefab_decals: BTreeMap<String, Vec<(usize, DecalSource)>>,
+    /// Пути картинок проекторов сцены; без графики списки пусты.
+    pub projectors: Vec<(ObjectHandle, String)>,
+    /// Картинки проекторов быстрых префабов по пути и номеру объекта шаблона.
+    pub prefab_projectors: BTreeMap<String, Vec<(usize, String)>>,
     /// Материалы лент объектов сцены.
     pub ribbons: Vec<(ObjectHandle, RibbonPaths)>,
     /// Материалы лент быстрых префабов по пути, см. [`template_ribbon_paths`].
@@ -985,6 +989,7 @@ fn prepare_scene_with_loaders_interruptible(
     };
     let mut objects = Vec::new();
     let mut particles = Vec::new();
+    let mut projectors = Vec::new();
     for object in world.objects() {
         check_scene_interrupted(interrupted)?;
         let parts = ObjectParts {
@@ -1012,6 +1017,14 @@ fn prepare_scene_with_loaders_interruptible(
         )? {
             particles.push((object.handle, source));
         }
+        if let Some(image) = set.add_projector_interruptible(
+            scene_path,
+            object.projector.as_ref(),
+            &mut load_texture,
+            interrupted,
+        )? {
+            projectors.push((object.handle, image));
+        }
     }
     let ribbons = world
         .objects()
@@ -1023,11 +1036,13 @@ fn prepare_scene_with_loaders_interruptible(
         .collect();
     let mut prefab_objects = BTreeMap::new();
     let mut prefab_particles = BTreeMap::new();
+    let mut prefab_projectors = BTreeMap::new();
     let mut prefab_ribbons = BTreeMap::new();
     for (path, template) in &prefabs.templates {
         let mut levels = Vec::with_capacity(template.objects().len());
         let mut emitters = Vec::with_capacity(template.objects().len());
-        for object in template.objects() {
+        let mut images = Vec::new();
+        for (index, object) in template.objects().iter().enumerate() {
             check_scene_interrupted(interrupted)?;
             let parts = ObjectParts {
                 environment: object.environment.as_ref(),
@@ -1050,9 +1065,18 @@ fn prepare_scene_with_loaders_interruptible(
                 &mut load_texture,
                 interrupted,
             )?);
+            if let Some(image) = set.add_projector_interruptible(
+                scene_path,
+                object.projector.as_ref(),
+                &mut load_texture,
+                interrupted,
+            )? {
+                images.push((index, image));
+            }
         }
         prefab_objects.insert(path.clone(), levels);
         prefab_particles.insert(path.clone(), emitters);
+        prefab_projectors.insert(path.clone(), images);
         let ribbons = template_ribbon_paths(template);
         if !ribbons.is_empty() {
             prefab_ribbons.insert(path.clone(), ribbons);
@@ -1198,6 +1222,8 @@ fn prepare_scene_with_loaders_interruptible(
             prefab_particles,
             decals,
             prefab_decals,
+            projectors,
+            prefab_projectors,
             ribbons,
             prefab_ribbons,
             ui_images: BTreeMap::new(),
@@ -2010,9 +2036,46 @@ impl RenderAssetSet {
             .texture
             .as_ref()
             .map(|path| path.as_str().to_owned());
-        if let Some(path) = &texture
-            && let std::collections::hash_map::Entry::Vacant(entry) =
-                self.textures.entry(path.clone())
+        if let Some(path) = &texture {
+            self.add_texture(scene_path, path, load_texture, interrupted)?;
+        }
+        Ok(Some(ParticleSource {
+            emitter: emitter.clone(),
+            texture,
+        }))
+    }
+
+    /// Загружает картинку проектора и возвращает её путь. Без графики файл не читается.
+    fn add_projector_interruptible(
+        &mut self,
+        scene_path: &str,
+        projector: Option<&ProjectorComponent>,
+        load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, LoadError> {
+        let Some(image) = projector.and_then(|projector| projector.image.as_ref()) else {
+            return Ok(None);
+        };
+        if !self.graphical {
+            return Ok(None);
+        }
+        if interrupted() {
+            return Err(LoadError::Interrupted);
+        }
+        let path = image.as_str().to_owned();
+        self.add_texture(scene_path, &path, load_texture, interrupted)?;
+        Ok(Some(path))
+    }
+
+    fn add_texture(
+        &mut self,
+        scene_path: &str,
+        path: &str,
+        load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<(), LoadError> {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.textures.entry(path.to_owned())
         {
             let data = load_texture(entry.key())
                 .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
@@ -2021,10 +2084,7 @@ impl RenderAssetSet {
             }
             entry.insert(data);
         }
-        Ok(Some(ParticleSource {
-            emitter: emitter.clone(),
-            texture,
-        }))
+        Ok(())
     }
 
     fn load_surface_assets_interruptible(
@@ -2854,6 +2914,7 @@ pub(crate) struct PreparedTemplate {
     /// Эмиттеры объектов шаблона; элемент `i` относится к объекту `i`.
     pub particles: Vec<Option<ParticleSource>>,
     pub decals: Vec<(usize, DecalSource)>,
+    pub projectors: Vec<(usize, String)>,
     pub sources: BTreeMap<String, String>,
     /// `.rveui` шаблона и их ассеты: регистрируются в скриптах и загружаются в GPU при `PrefabReady`.
     pub ui: PreparedUi,
@@ -2877,13 +2938,14 @@ pub(crate) fn prepare_template(
     };
     let mut levels = Vec::with_capacity(template.objects().len());
     let mut particles = Vec::with_capacity(template.objects().len());
+    let mut projectors = Vec::new();
     let mut load_texture =
         |path: &str| assets.load_texture(path).map_err(|error| error.to_string());
     let prefab_error = |error| match error {
         LoadError::Interrupted => STOPPED.to_owned(),
         LoadError::Failed(message) => message,
     };
-    for object in template.objects() {
+    for (index, object) in template.objects().iter().enumerate() {
         if stop() {
             return Err(STOPPED.to_owned());
         }
@@ -2914,6 +2976,12 @@ pub(crate) fn prepare_template(
             )
             .map_err(prefab_error)?,
         );
+        if let Some(image) = set
+            .add_projector_interruptible(label, object.projector.as_ref(), &mut load_texture, stop)
+            .map_err(prefab_error)?
+        {
+            projectors.push((index, image));
+        }
     }
     if stop() {
         return Err(STOPPED.to_owned());
@@ -2980,6 +3048,7 @@ pub(crate) fn prepare_template(
         levels,
         particles,
         decals,
+        projectors,
         sources,
         ui,
         normal_chains,
@@ -3519,6 +3588,24 @@ pub(crate) fn upload_scene(
             }
             table.decal_templates.insert(path.clone(), decals);
         }
+        for (object, path) in &assets.projectors {
+            let texture = color_texture(renderer, material_assets, &mut texture_cache, path)?;
+            scene_texture_dependencies.insert(texture);
+            table.texture_owners.insert(*object, cache_owner);
+            table.projectors.insert(*object, texture);
+        }
+        for (path, images) in &assets.prefab_projectors {
+            let mut textures = Vec::with_capacity(images.len());
+            for (index, image) in images {
+                let texture = color_texture(renderer, material_assets, &mut texture_cache, image)?;
+                scene_texture_dependencies.insert(texture);
+                table
+                    .template_texture_owners
+                    .insert(path.clone(), cache_owner);
+                textures.push((*index, texture));
+            }
+            table.projector_templates.insert(path.clone(), textures);
+        }
         for (handle, source) in &assets.particles {
             let desc = particle_desc(renderer, material_assets, &mut texture_cache, source)?;
             if let Some(texture) = desc.texture {
@@ -3745,27 +3832,37 @@ pub(crate) fn particle_desc(
     texture_cache: &mut GpuTextureCache<TextureId>,
     source: &ParticleSource,
 ) -> Result<ParticleEmitterDesc, RenderError> {
-    let texture = match &source.texture {
-        Some(path) => {
-            let data = assets.textures.get(path).ok_or(RenderError::InvalidState(
-                "CPU-текстура частиц отсутствует в таблице GPU-ресурсов",
-            ))?;
-            Some(get_or_insert_gpu(
-                &mut texture_cache.scene,
-                (path.clone(), TextureColorSpace::Srgb, TextureRole::Color),
-                || {
-                    renderer.create_texture_with_color_space(
-                        data.width,
-                        data.height,
-                        &data.rgba,
-                        TextureColorSpace::Srgb,
-                    )
-                },
-            )?)
-        }
-        None => None,
-    };
+    let texture = source
+        .texture
+        .as_ref()
+        .map(|path| color_texture(renderer, assets, texture_cache, path))
+        .transpose()?;
     Ok(particle_emitter_desc(&source.emitter, texture))
+}
+
+fn color_texture_key(path: &str) -> (String, TextureColorSpace, TextureRole) {
+    (path.to_owned(), TextureColorSpace::Srgb, TextureRole::Color)
+}
+
+/// sRGB-текстура из PNG для частиц и проекторов, общая для всех объектов с этим путём. Сжатая
+/// Lit-текстура того же PNG лежит в кэше отдельно.
+pub(crate) fn color_texture(
+    renderer: &mut Renderer,
+    assets: MaterialAssetView<'_>,
+    texture_cache: &mut GpuTextureCache<TextureId>,
+    path: &str,
+) -> Result<TextureId, RenderError> {
+    let data = assets.textures.get(path).ok_or(RenderError::InvalidState(
+        "CPU-текстура отсутствует в таблице GPU-ресурсов",
+    ))?;
+    get_or_insert_gpu(&mut texture_cache.scene, color_texture_key(path), || {
+        renderer.create_texture_with_color_space(
+            data.width,
+            data.height,
+            &data.rgba,
+            TextureColorSpace::Srgb,
+        )
+    })
 }
 
 /// Уровни LOD объекта. Без замены материала и текстуры переиспользуются меши модели; иначе для
@@ -5717,6 +5814,180 @@ distance = 10.0
         assert_eq!(material.texture_scale, 2.0);
         assert_eq!(material.texture.as_deref(), Some("paint.png"));
         assert!(prepared.render_assets.textures.contains_key("paint.png"));
+    }
+
+    const PROJECTORS: &str = r#"
+        [[assets]]
+        path = "/slide.png"
+        [[objects]]
+        id = "left"
+        [objects.spot_light]
+        [objects.projector]
+        image = "/slide.png"
+        [[objects]]
+        id = "right"
+        [objects.spot_light]
+        [objects.projector]
+        shape = "rect"
+        image = "/slide.png"
+        [[objects]]
+        id = "white"
+        [objects.spot_light]
+        [objects.projector]
+    "#;
+
+    /// Готовит [`PROJECTORS`] и возвращает число декодирований PNG.
+    fn prepare_projectors(
+        project: &TempProject,
+        graphical: bool,
+    ) -> (Result<PreparedScene, LoadError>, usize) {
+        let resources = LooseResources::new(project.root());
+        let text = format!("{PROJECTORS}{CAMERA_SCENE}");
+        let document = SceneDocument::parse("scene.rvescene", &text).unwrap();
+        let mut decoded = 0;
+        let prepared = prepare_scene_with_loaders_interruptible(
+            &resources.system.handle(),
+            &resources.assets,
+            "scene.rvescene",
+            World::from_document(&document).unwrap(),
+            PreparedPrefabs::default(),
+            [0; 32],
+            graphical,
+            &PhysicsSettings::default(),
+            &|| false,
+            |_| unreachable!("сцена без моделей"),
+            |path| {
+                decoded += 1;
+                resources
+                    .assets
+                    .load_texture(path)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        (prepared, decoded)
+    }
+
+    #[test]
+    fn two_projectors_share_one_image_and_a_headless_scene_never_reads_it() {
+        let project = TempProject::new();
+        let (prepared, decoded) = prepare_projectors(&project, false);
+        let assets = prepared.unwrap().render_assets;
+        assert_eq!(decoded, 0);
+        assert!(assets.projectors.is_empty() && assets.textures.is_empty());
+
+        for broken in [None, Some(b"not a png")] {
+            if let Some(bytes) = broken {
+                project.write("slide.png", bytes);
+            }
+            let Err(LoadError::Failed(error)) = prepare_projectors(&project, true).0 else {
+                panic!("сцена с непригодной картинкой не загружается, как и с текстурой частиц");
+            };
+            assert!(error.contains("slide.png"), "{error}");
+        }
+
+        project.write("slide.png", PNG_1X1);
+        let (prepared, decoded) = prepare_projectors(&project, true);
+        let prepared = prepared.unwrap();
+        assert_eq!(decoded, 1);
+        let image = |id: &str| (prepared.world.handle(id).unwrap(), "slide.png".to_owned());
+        assert_eq!(
+            prepared.render_assets.projectors,
+            [image("left"), image("right")]
+        );
+    }
+
+    #[test]
+    fn projector_video_is_not_read_with_the_scene_and_a_missing_file_does_not_reject_it() {
+        let project = TempProject::new();
+        let resources = LooseResources::new(project.root());
+        let text = format!(
+            "[[assets]]\npath = \"/clip.mp4\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nvideo = \"/clip.mp4\"\n{CAMERA_SCENE}"
+        );
+        project.write("scene.rvescene", text.as_bytes());
+        for broken in [None, Some(b"not a video")] {
+            if let Some(bytes) = broken {
+                project.write("clip.mp4", bytes);
+            }
+            for graphical in [false, true] {
+                let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hook = Arc::clone(&read);
+                let handle =
+                    resources
+                        .system
+                        .handle()
+                        .with_job_hook(Arc::new(move |path: &str, _| {
+                            if path.ends_with("clip.mp4") {
+                                hook.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }));
+                let assets = Assets::with_resources(handle.clone());
+                let prepared = load_scene(&handle, &assets, "scene.rvescene", graphical).unwrap();
+                assert!(prepared.world.handle("beam").is_some());
+                assert!(!read.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[test]
+    fn projector_texture_is_cached_once_and_apart_from_the_cooked_material() {
+        let mut cache = GpuTextureCache::<usize>::default();
+        let mut created = 0;
+        let mut create = || {
+            created += 1;
+            Ok(created)
+        };
+        let material = get_or_insert_gpu(&mut cache.cooked, [7; 32], &mut create).unwrap();
+        let mut projector = || {
+            get_or_insert_gpu(
+                &mut cache.scene,
+                super::color_texture_key("slide.png"),
+                &mut create,
+            )
+            .unwrap()
+        };
+        let first = projector();
+        assert_eq!(first, projector());
+        assert_ne!(first, material);
+        assert_eq!(created, 2);
+    }
+
+    #[test]
+    fn prefab_projector_keeps_the_child_index_and_headless_skips_the_image() {
+        let project = TempProject::new();
+        let template =
+            PrefabTemplate::load(&VirtualPath::parse("beam.rveprefab").unwrap(), &mut |_| {
+                Ok(r#"
+                [[assets]]
+                path = "slide.png"
+                [[objects]]
+                id = "root"
+                [[objects]]
+                id = "child"
+                parent = "root"
+                [objects.spot_light]
+                [objects.projector]
+                image = "slide.png"
+            "#
+                .into())
+            })
+            .unwrap();
+        let prepare = |graphical| {
+            let resources = LooseResources::new(project.root());
+            super::prepare_template(
+                &resources.system.handle(),
+                &resources.assets,
+                "beam",
+                &template,
+                graphical,
+                &|| false,
+            )
+        };
+        assert!(prepare(false).unwrap().projectors.is_empty());
+        assert!(prepare(true).err().unwrap().contains("slide.png"));
+        project.write("slide.png", PNG_1X1);
+        let prepared = prepare(true).unwrap();
+        assert_eq!(prepared.projectors, [(1, "slide.png".to_owned())]);
+        assert!(prepared.textures.contains_key("slide.png"));
     }
 
     #[test]

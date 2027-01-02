@@ -73,6 +73,11 @@ impl Renderer {
             ao_pipelines: None,
             occlusion_pipelines: None,
             decals: Default::default(),
+            projector_slots: Default::default(),
+            projector_videos: Default::default(),
+            projector_fills: Vec::new(),
+            projector_image: None,
+            projector_fallback: None,
             ssr: Default::default(),
             fog_pipelines: None,
             fog_noise: None,
@@ -110,6 +115,7 @@ impl Renderer {
             post_descriptor_pool: None,
             frame_uniforms: Vec::new(),
             sampler: None,
+            projector_sampler: None,
             builtin_user_uniform: None,
             post_sampler: None,
             shadow_sampler: None,
@@ -677,6 +683,7 @@ impl Renderer {
         self.create_frame_resources()?;
         self.create_shadow_resources()?;
         self.create_descriptor_resources()?;
+        self.create_projector_fallback()?;
         self.create_terrain_set_layout()?;
         self.create_cluster_pipeline()?;
         self.create_skin_pipeline()?;

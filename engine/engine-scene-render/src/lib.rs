@@ -7,12 +7,15 @@
 use engine_render::{
     FogQuality as RenderFogQuality, FogVolume, ParticleBlend, ParticleBurst, ParticleCollision,
     ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook,
-    ParticleRenderMode as RenderParticleMode, ParticleShape, ParticleSizeKey, TextureId,
+    ParticleRenderMode as RenderParticleMode, ParticleShape, ParticleSizeKey, ProjectorSource,
+    SpotProjector, TextureId,
 };
 use engine_scene::{
-    FogQuality, FogQualityMode, FogVolumeInstance, ParticleBlendMode, ParticleEmitterComponent,
-    ParticleRenderMode, ParticleShapeComponent, ViewOrigin, WorldPoint,
+    FogQuality, FogQualityMode, FogVolumeInstance, LocalLightState, ObjectHandle,
+    ParticleBlendMode, ParticleEmitterComponent, ParticleRenderMode, ParticleShapeComponent,
+    ProjectorShape, ProjectorSourceKind, ProjectorState, SceneFrame, ViewOrigin, WorldPoint,
 };
+use std::collections::HashMap;
 
 pub mod billboard;
 pub mod character;
@@ -22,6 +25,7 @@ pub mod foliage;
 pub mod leaves;
 mod model;
 mod particle_commands;
+pub mod projector_video;
 pub mod ribbon;
 mod terrain;
 pub mod terrain_stream;
@@ -82,6 +86,65 @@ pub fn decal(
         texture_scale: material.texture_scale,
         layer_mask: instance.decal.layer_mask,
         is_static: instance.is_static,
+    }
+}
+
+/// Картинки проекторов по объектам; без записи картинка ещё не загружена или сломана.
+pub type ProjectorImages = HashMap<ObjectHandle, TextureId>;
+
+/// Убирает из кадра источники проекторов, картинка которых не готова: вместо неё светил бы белый
+/// луч. Видео без кадра гасит сам рендер. Позиции источников остаются согласованы с ними по индексам. Возвращает объекты убранных.
+pub fn drop_dark_projectors(frame: &mut SceneFrame, images: &ProjectorImages) -> Vec<ObjectHandle> {
+    let dark_object = |light: &LocalLightState| match light {
+        LocalLightState::Spot {
+            projector: Some(projector),
+            ..
+        } if projector.source == ProjectorSourceKind::Image
+            && !images.contains_key(&projector.object) =>
+        {
+            Some(projector.object)
+        }
+        _ => None,
+    };
+    let mut dark = Vec::new();
+    if !frame
+        .local_lights
+        .iter()
+        .any(|light| dark_object(light).is_some())
+    {
+        return dark;
+    }
+    let positions = std::mem::take(&mut frame.local_light_positions);
+    let lights = std::mem::take(&mut frame.local_lights);
+    for (light, position) in lights.into_iter().zip(positions) {
+        if let Some(object) = dark_object(&light) {
+            dark.push(object);
+            continue;
+        }
+        frame.local_lights.push(light);
+        frame.local_light_positions.push(position);
+    }
+    dark
+}
+
+/// Проектор источника кадра, из которого [`drop_dark_projectors`] убрал неготовые картинки.
+pub fn spot_projector(state: ProjectorState, images: &ProjectorImages) -> SpotProjector {
+    SpotProjector {
+        source: match state.source {
+            ProjectorSourceKind::None => None,
+            ProjectorSourceKind::Image => images
+                .get(&state.object)
+                .copied()
+                .map(ProjectorSource::Texture),
+            ProjectorSourceKind::Video => Some(ProjectorSource::Video(projector_video::video_key(
+                state.object,
+            ))),
+        },
+        shape: match state.shape {
+            ProjectorShape::Cone => engine_render::ProjectorShape::Cone,
+            ProjectorShape::Rect => engine_render::ProjectorShape::Rect,
+        },
+        right: state.right,
     }
 }
 
