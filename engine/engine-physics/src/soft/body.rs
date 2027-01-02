@@ -354,12 +354,7 @@ impl SoftBody {
             }
             if let Some(targets) = &self.targets {
                 for (node, target) in self.nodes.iter_mut().zip(targets.at(fraction)) {
-                    let offset = Vec3A::from_vec4(*node) - target;
-                    if offset.length_squared() > settings.max_displacement.powi(2) {
-                        let limited =
-                            target + offset.normalize_or_zero() * settings.max_displacement;
-                        *node = limited.extend(node.w);
-                    }
+                    limit_displacement(node, target, settings.max_displacement);
                 }
             }
             for ((velocity, node), started) in self
@@ -398,6 +393,14 @@ impl SoftBody {
             };
             *node = moved.extend(node.w);
         }
+    }
+}
+
+/// Возвращает узел, ушедший от цели дальше предела, на предел.
+fn limit_displacement(node: &mut Vec4, target: Vec3A, limit: f32) {
+    let offset = Vec3A::from_vec4(*node) - target;
+    if offset.length_squared() > limit.powi(2) {
+        *node = (target + offset.normalize_or_zero() * limit).extend(node.w);
     }
 }
 

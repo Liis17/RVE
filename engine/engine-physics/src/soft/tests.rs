@@ -1005,6 +1005,44 @@ fn recovery_keeps_momentum_of_a_mirrored_spinning_body() {
     assert!(active > 1);
 }
 
+/// Группа, вывернутая у самого предела, поворачивается к своей форме и не должна выйти за него.
+#[test]
+fn recovery_respects_the_displacement_limit() {
+    let settings = SoftBodySettings {
+        young_modulus: 1.0,
+        follow_frequency: 0.0,
+        ..free_settings()
+    };
+    let limit = settings.max_displacement;
+    let rest = single_tetrahedron().nodes().to_vec();
+    let mut active = 0;
+    let mut farthest = 0.0_f32;
+    for seed in 0..200 {
+        let mut body = body(single_tetrahedron(), settings);
+        body.reset_to_targets(ExactPosition::ZERO, &rest).unwrap();
+        let random = |index: usize| {
+            let hash = |salt: f32| {
+                ((index as f32 * 12.9898 + seed as f32 + salt).sin() * 43_758.547).fract()
+            };
+            Vec3::new(hash(0.0), hash(1.7), hash(3.1))
+        };
+        let shift = random(4).normalize() * limit;
+        for (index, node) in body.nodes.iter_mut().enumerate() {
+            let offset = shift + random(index) * limit;
+            *node = offset.clamp_length_max(limit).extend(node.w);
+        }
+        for _ in 0..30 {
+            active += usize::from(!step_and_find_recovered(&mut body).is_empty());
+            for (position, target) in body.positions().zip(&rest) {
+                farthest = farthest.max(position.distance(*target));
+            }
+        }
+    }
+    println!("recovery worked for {active} ticks, farthest {farthest}");
+    assert!(active > 0);
+    assert!(farthest < limit + 1.0e-6, "{farthest}");
+}
+
 /// Закреплённая грань задаёт место формы целей, поэтому вершина идёт к своей цели по прямой.
 #[test]
 fn recovery_leads_to_the_shape_of_deformed_targets() {

@@ -2,7 +2,7 @@
 
 use glam::{Mat3A, Quat, Vec3A};
 
-use super::SoftBody;
+use super::{SoftBody, limit_displacement};
 use crate::soft::cage::DisjointSets;
 
 /// За сколько секунд усилие доходит до полного. При задержке начала сетка успевает раскрыться с
@@ -182,6 +182,10 @@ impl SoftBody {
             if inverse_mass > 0.0 {
                 let rest = Vec3A::from(self.cage.nodes[node]);
                 self.nodes[node] = (center + point.position - rest).extend(inverse_mass);
+                if let Some(targets) = &self.targets {
+                    let limit = self.settings.max_displacement;
+                    limit_displacement(&mut self.nodes[node], targets.current[node], limit);
+                }
                 self.velocities[node] = velocity + point.velocity + spin.cross(point.position);
             }
         }
