@@ -13,7 +13,8 @@ Parent: [[Index]]
 | `engine/engine-platform/Cargo.toml`, `engine/engine-platform/src/lib.rs`, `src/cache.rs` | Зависимости по целевой ОС, user/cache paths и атомарные pipeline-cache/save записи |
 | `engine/engine-platform-windows/src/lib.rs`, `src/instance.rs` | Windows: системный Vulkan loader, Win32 surface, user-data path/replacement, системный диалог и singleton IPC |
 | `engine/engine-platform-macos/src/lib.rs`, `src/instance.rs` | macOS: bundled Vulkan loader/ICD, MoltenVK portability, Metal surface, Application Support path/replacement, диалог и singleton IPC |
-| `engine/engine-platform-windows/src/video.rs`, `engine/engine-platform-macos/src/video.rs` | Системное декодирование видео сплешскринов: Media Foundation и AVFoundation |
+| `engine/engine-platform-windows/src/video.rs`, `engine/engine-platform-macos/src/video.rs` | Системное декодирование видео: Media Foundation и AVFoundation |
+| `engine/engine-platform/src/video.rs` | Общее покадровое воспроизведение видео: временный файл, поток декодера, очередь кадров, цикл и уменьшение кадра |
 
 ## Публичный интерфейс
 
@@ -28,7 +29,15 @@ Parent: [[Index]]
 - `user_data_dir()` возвращает `%APPDATA%` на Windows (с fallback на `%USERPROFILE%/AppData/Roaming`) или `$HOME/Library/Application Support` на macOS. `save_data_path(developer, app)` добавляет `<safe-developer>/<safe-app-name>/save.toml`; этот путь использует runtime для пользовательских скриптовых сохранений. Пустой или отсутствующий developer сохраняет прежний путь `RVE/<safe-app-name>`.
 - `screenshots_dir(developer, app)` возвращает `user_data_dir()/<safe-developer>/<safe-app-name>/Screenshots` — папку скриншотов F12 и `rve.window.screenshot()` без пути; developer пустой или отсутствует — `RVE`.
 - `read_pipeline_cache(path)` считает отсутствующий файл пустым кэшем. `write_pipeline_cache(path, bytes)` и `write_user_data_atomically(path, bytes)` пишут и sync-ят соседний временный файл до платформенной замены: POSIX `rename` на macOS, `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` на Windows. Ошибка записи или замены оставляет предыдущий файл на месте.
-- `VideoReader::open(path)` открывает видеофайл системным декодером; `size`, `duration` и `next_frame` отдают кадры `VideoFrame` в RGBA со временем показа. `decode_video_audio(path)` декодирует звуковую дорожку целиком в `VideoAudio` (float-сэмплы, частота, каналы) или возвращает `None`, если дорожки нет. Windows использует Media Foundation Source Reader с преобразованием в RGB32 и COM/MF-инициализацией на потоке вызова, macOS — `AVAssetReader` с выходом BGRA и LPCM float. Потребитель — показ сплешскринов ([[Engine/SplashScreens]]).
+- `VideoReader::open(path)` открывает видеофайл системным декодером; `size`, `duration` и `next_frame` отдают кадры `VideoFrame` в RGBA со временем показа. `decode_video_audio(path)` декодирует звуковую дорожку целиком в `VideoAudio` (float-сэмплы, частота, каналы) или возвращает `None`, если дорожки нет. Windows использует Media Foundation Source Reader с преобразованием в RGB32 и COM/MF-инициализацией на потоке вызова, macOS — `AVAssetReader` с выходом BGRA и LPCM float. Кадры читает `VideoStream`, звук — показ сплешскринов ([[Engine/SplashScreens]]).
+- `TempFile::create(source)` создаёт пустой временный файл `rve-splash-<pid>-<id>` с расширением источника, `append` дописывает его частями и закрывает после каждой. Файл удаляется с последним `Arc`.
+- `VideoStream::open(thread_name, file, VideoOptions { looped, max_size })` запускает поток декодера с очередью в 4 кадра; файл к этому моменту должен быть записан полностью. Временем управляет вызывающий:
+  - `poll(position)` переходит к последнему наступившему кадру и возвращает `true`, если он сменился. Первый кадр отдаётся сразу, отставшие пропускаются. Позиция не убывает; пауза — неизменная позиция. Ошибка возвращается один раз, последний кадр остаётся.
+  - `frame`, `generation` и `duration` отдают кадр, его номер и длительность одного прохода. `is_finished` — новых кадров не будет.
+  - При цикле позиция и `VideoFrame::time` растут дальше длительности: проход сдвигается на `max(длительность, время последнего кадра)`. Декодер всегда сам открывает файл заново и читает следующий проход наперёд, а показывать ли его, решает `poll`. Поэтому `set_looped` действует до самого конца ролика независимо от опережения декодера. Закончившийся ролик нужно открыть заново.
+  - `max_size` уменьшает кадр в потоке декодера усреднением по площади (в sRGB-значениях) с сохранением пропорций.
+  - Ролик без кадров или с нулевой длительностью — ошибка.
+  - Drop не ждёт поток: тот завершается на закрытой очереди, закрывает декодер и отпускает файл.
 - `enumerate_required_extensions` и unsafe `create_surface` реэкспортируются из ash-window. Surface требует соответствующих instance extensions, живых window/display handles и соблюдения порядка уничтожения: surface перед instance и loader. Renderer удерживает `Arc` окна и владеет surface.
 
 ## Зависимости и ограничения
