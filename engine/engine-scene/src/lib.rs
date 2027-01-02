@@ -30,6 +30,7 @@ pub mod physics_material;
 pub mod position;
 pub mod post_process;
 pub mod prefab;
+pub mod projector;
 pub mod ribbon;
 pub mod shader_asset;
 pub mod sound_asset;
@@ -158,6 +159,7 @@ pub use prefab::{
     PrefabInstance, PrefabOverride, PrefabTemplate, TransformOverride, apply_override, expand,
     expand_without_overrides, precision_warnings,
 };
+pub use projector::{ProjectorComponent, ProjectorShape, ProjectorState};
 pub use world::{
     EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState, LocalPose,
     LocalTransform, LodSelector, LodSphere, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance,

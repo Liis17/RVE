@@ -701,6 +701,7 @@ fn component_present(object: &WorldObject, kind: &ComponentKind) -> bool {
         ComponentKind::DirectionalLight => object.directional_light.is_some(),
         ComponentKind::PointLight => object.point_light.is_some(),
         ComponentKind::SpotLight => object.spot_light.is_some(),
+        ComponentKind::Projector => object.projector.is_some(),
         ComponentKind::Environment => object.environment.is_some(),
         ComponentKind::Collider => object.collider.is_some(),
         ComponentKind::RigidBody => object.rigid_body.is_some(),

@@ -1383,6 +1383,7 @@ fn runtime_maps_scene_local_lights_to_renderer_factors_and_cosines() {
             inner_angle_deg: 10.0,
             outer_angle_deg: 25.0,
             shadows: false,
+            projector: None,
         },
     ];
     let (mapped, shadow_matrices) = render_local_lights(&scene);
@@ -1421,6 +1422,7 @@ fn runtime_maps_scene_local_lights_to_renderer_factors_and_cosines() {
         inner_angle_deg: 90.0,
         outer_angle_deg: 90.0,
         shadows: true,
+        projector: None,
     };
     let (ninety_lights, ninety_shadows) = render_local_lights(&[ninety_degree]);
     assert!(matches!(

@@ -26,6 +26,7 @@ use crate::particles::{
 use crate::physics_material::PhysicsMaterialSettings;
 use crate::position::{PositionParts, ScenePosition, position_from_fields, position_to_fields};
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
+use crate::projector::{ProjectorComponent, validate_projector, validate_projector_light};
 use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
 use crate::ribbon::{SplineMeshComponent, TrailRendererComponent, validate_object_ribbons};
 use crate::spline::{SplineComponent, spline_problem};
@@ -507,6 +508,10 @@ impl SceneDocument {
             if let Some(light) = &object.spot_light {
                 validate_spot_light(source, object, light)?;
             }
+            if let Some(projector) = &object.projector {
+                validate_projector(source, &object.id, &asset_paths, projector)?;
+                validate_projector_light(source, object)?;
+            }
             if let Some(environment) = &object.environment {
                 environment_count += 1;
                 validate_environment(source, &object.id, &asset_paths, environment)?;
@@ -881,6 +886,8 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spot_light: Option<SpotLightComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projector: Option<ProjectorComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<EnvironmentComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider: Option<ColliderComponent>,
@@ -953,6 +960,7 @@ impl Default for SceneObject {
             directional_light: None,
             point_light: None,
             spot_light: None,
+            projector: None,
             environment: None,
             collider: None,
             rigid_body: None,

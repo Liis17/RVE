@@ -33,6 +33,7 @@ use crate::network::{
 use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
 use crate::physics_material::resolve_collider_material;
 use crate::position::ScenePosition;
+use crate::projector::{ProjectorComponent, validate_projector};
 use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
 use crate::ribbon::{
     SplineMeshComponent, TrailRendererComponent, validate_spline_mesh, validate_trail_renderer,
@@ -94,6 +95,8 @@ pub struct PrefabOverride {
     pub point_light: Option<PointLightComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spot_light: Option<SpotLightComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projector: Option<ProjectorComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider: Option<ColliderComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +356,13 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override spot_light: у объекта нет spot_light")?;
         *target = light;
+    }
+    if let Some(projector) = &change.projector {
+        let target = object
+            .projector
+            .as_mut()
+            .ok_or("override projector: у объекта нет projector")?;
+        *target = projector.clone();
     }
     if let Some(collider) = change.collider.clone() {
         let target = object
@@ -1002,6 +1012,9 @@ pub(crate) fn validate_instances(
             }
             if let Some(trail) = &change.trail_renderer {
                 validate_trail_renderer(source, id, assets, trail)?;
+            }
+            if let Some(projector) = &change.projector {
+                validate_projector(source, id, assets, projector)?;
             }
             if let Some(environment) = &change.environment {
                 validate_environment(source, id, assets, environment)?;

@@ -5763,6 +5763,7 @@ pub(crate) fn render_local_lights(
                 inner_angle_deg,
                 outer_angle_deg,
                 shadows: casts_shadow,
+                ..
             } => {
                 lights.push(LocalLight::Spot {
                     position,
@@ -7249,6 +7250,7 @@ distance=10.0
                 inner_angle_deg: 15.0,
                 outer_angle_deg: 30.0,
                 shadows: false,
+                projector: None,
             },
         ];
         let (lights, shadow_matrices) = render_local_lights(&states);
@@ -7286,6 +7288,7 @@ distance=10.0
             inner_angle_deg: 90.0,
             outer_angle_deg: 90.0,
             shadows: true,
+            projector: None,
         };
         let (ninety_lights, ninety_shadows) = render_local_lights(&[ninety_degree]);
         assert!(matches!(

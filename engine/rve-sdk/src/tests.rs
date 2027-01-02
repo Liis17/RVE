@@ -3382,7 +3382,7 @@ fn lifecycle_descriptor_fields_follow_the_ui_event_in_abi_v17() {
 fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
     use std::mem::{offset_of, size_of};
     assert_eq!(
-        crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 7..],
+        crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 8..],
         [
             "acoustic_shape",
             "acoustic_probes",
@@ -3390,7 +3390,8 @@ fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
             "joint",
             "spline",
             "spline_mesh",
-            "trail_renderer"
+            "trail_renderer",
+            "projector"
         ]
     );
     assert_eq!(
