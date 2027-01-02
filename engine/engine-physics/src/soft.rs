@@ -79,7 +79,10 @@ impl fmt::Display for SoftBodyError {
                 Some(region),
             ),
             Self::InvalidSettings => ("soft body settings are out of range", None),
-            Self::InvalidTimeStep => ("time step must be positive and finite", None),
+            Self::InvalidTimeStep => (
+                "time step is out of range for the number of microsteps",
+                None,
+            ),
             Self::TargetCountMismatch => ("soft body requires one target per cage node", None),
         };
         match region {

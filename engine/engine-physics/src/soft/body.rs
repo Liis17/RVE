@@ -14,6 +14,8 @@ mod recovery;
 /// Дальше коэффициент Пуассона делает объёмную связь неразличимо жёсткой для `f32`.
 pub const MAX_SOFT_POISSON_RATIO: f32 = 0.49;
 pub const MAX_SOFT_MICROSTEPS: u32 = 32;
+/// Допустимая длина микрошага, с: вне этих границ квадраты шага и скорости теряют точность в `f32`.
+const MICROSTEP_RANGE: std::ops::RangeInclusive<f32> = 1.0e-6..=1.0;
 
 /// Тело, ушедшее дальше от своей опоры, переносит её на целое число метров.
 const REBASE_DISTANCE: f32 = 4.0;
@@ -71,6 +73,10 @@ impl SoftBodySettings {
             && (0.0..=1.0e3).contains(&self.follow_frequency)
             && (1.0e-5..=1.0e4).contains(&self.max_displacement)
             && (1..=MAX_SOFT_MICROSTEPS).contains(&self.microsteps)
+    }
+
+    fn microstep(&self, dt: f32) -> f32 {
+        dt / self.microsteps as f32
     }
 }
 
@@ -306,7 +312,7 @@ impl SoftBody {
     pub(super) fn deform(&mut self, dt: f32, gravity: Vec3) {
         self.rebase();
         let settings = self.settings;
-        let step = dt / settings.microsteps as f32;
+        let step = settings.microstep(dt);
         // Жёстче этого один проход не разрешает волну длиной в ячейку, и тело сминается.
         let cell = self.cage.cell_size();
         let limit = settings.density * (cell / step).powi(2);
@@ -520,6 +526,7 @@ impl Element {
 }
 
 /// Один шаг всех тел. Каждое тело считает один поток, поэтому результат не зависит от `threads`.
+/// Микрошаг каждого тела должен длиться от 1 мкс до 1 с. При ошибке не меняется ни одно тело.
 pub fn step_soft_bodies(
     bodies: &mut [SoftBody],
     dt: f32,
@@ -536,7 +543,12 @@ pub(super) fn step_on_workers(
     gravity: Vec3,
     threads: NonZeroUsize,
 ) -> Result<usize, SoftBodyError> {
-    if !dt.is_finite() || dt <= 0.0 {
+    if !dt.is_finite()
+        || dt <= 0.0
+        || bodies
+            .iter()
+            .any(|body| !MICROSTEP_RANGE.contains(&body.settings.microstep(dt)))
+    {
         return Err(SoftBodyError::InvalidTimeStep);
     }
     if !gravity.is_finite() {

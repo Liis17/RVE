@@ -1069,6 +1069,53 @@ fn degenerate_triangles_do_not_change_the_cage() {
     }
 }
 
+/// Ошибка шага обнаруживается до расчёта, и не меняется ни одно тело.
+#[test]
+fn time_step_is_checked_for_every_body_before_any_moves() {
+    let make = |microsteps: u32| {
+        let settings = SoftBodySettings {
+            microsteps,
+            ..Default::default()
+        };
+        let mut body = body(box_cage(Vec3::splat(0.1), 2), settings);
+        place(&mut body, |rest| rest * 1.1);
+        body
+    };
+    for count in [1, 2] {
+        // При длинном шаге не подходит первое тело, при коротком — второе.
+        for dt in [f32::from_bits(1), 1.0e-20, 1.5e-6, 10.0, 1.0e20, f32::MAX] {
+            let mut bodies = [make(1), make(8)];
+            let before = bodies.each_ref().map(|body| body.nodes.clone());
+            assert_eq!(
+                step_soft_bodies(&mut bodies, dt, GRAVITY, threads(count)),
+                Err(SoftBodyError::InvalidTimeStep),
+                "{dt:e}"
+            );
+            assert_eq!(bodies.each_ref().map(|body| body.nodes.clone()), before);
+        }
+    }
+    for dt in [1.0e-6, 1.0] {
+        for (half, density, young_modulus) in [
+            (1.0e-4, 1.0, 1.0e9),
+            (0.1, 1.0e3, 2.0e4),
+            (1.0e3, 1.0e5, 1.0),
+        ] {
+            let settings = SoftBodySettings {
+                density,
+                young_modulus,
+                microsteps: 1,
+                ..Default::default()
+            };
+            let mut body = body(box_cage(Vec3::splat(half), 4), settings);
+            for _ in 0..100 {
+                step_soft_bodies(std::slice::from_mut(&mut body), dt, GRAVITY, threads(1)).unwrap();
+            }
+            assert!(body.positions().all(Vec3::is_finite), "{dt} {half}");
+            assert!(body.velocities().all(Vec3::is_finite), "{dt} {half}");
+        }
+    }
+}
+
 /// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало. Последние три
 /// формы застревают, если группа раскрытия не берёт окружённые ею узлы.
 #[test]
