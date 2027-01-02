@@ -38,6 +38,7 @@ impl Renderer {
         validate_frame_ui(frame.ui)?;
         self.validate_screen_shaders(&frame.view.screen_shaders)?;
         self.validate_color_lut(&frame.view.post)?;
+        self.assign_projectors(&[frame])?;
         let view = effective_view_settings(frame.view, frame.debug_view);
         self.miss_unlisted_viewports(&[]);
         let output_extent = self
@@ -69,8 +70,13 @@ impl Renderer {
             .screen_temporal
             .foliage
             .previous_wind(temporal_plan.reset_history);
-        let prepared =
-            prepare_frame_with_temporal(frame, render_extent, Some(temporal_plan), previous_wind)?;
+        let prepared = prepare_frame_with_temporal(
+            frame,
+            render_extent,
+            Some(temporal_plan),
+            previous_wind,
+            &self.projector_slots,
+        )?;
         let (mut environment_set, skybox) = self.environment_set_for(frame.environment)?;
         if self.output_extent.width == 0 || self.output_extent.height == 0 {
             self.screen_temporal.state.missed();
@@ -115,6 +121,7 @@ impl Renderer {
         self.poll_uploads()?;
         self.flush_frame_uploads()?;
         self.complete_frame_slot(frame_slot);
+        self.fill_projectors()?;
         environment_set =
             self.prepare_probes(TemporalViewId::Screen, frame, frame_slot, environment_set)?;
         if frame.view.post.ssr_requested(frame.debug_view) {
@@ -277,6 +284,7 @@ impl Renderer {
             .and_then(Option::as_ref)
             .map(|texture| texture.image.view)
             .ok_or(RenderError::InvalidState("белая текстура отсутствует"))?;
+        let projector_view = self.projector_view()?;
         let bloom_pipelines = self.bloom_pipelines;
         let exposure_layout = self
             .exposure_pipelines
@@ -553,6 +561,7 @@ impl Renderer {
             .filter(|_| post_frame.plan.ambient_occlusion)
             .map_or(white_ao_view, |ao| ao.filtered.view);
         write_frame_ao(&device, frame_set, frame_ao_view);
+        write_frame_projectors(&device, frame_set, projector_view);
         if post_frame.plan.motion_blur || post_frame.plan.depth_of_field {
             let filter_extent = if view.anti_aliasing.is_temporal() {
                 output_extent

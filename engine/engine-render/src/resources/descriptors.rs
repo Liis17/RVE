@@ -2,6 +2,9 @@
 
 use crate::*;
 
+/// Изображения набора кадра: две карты теней, экранный AO и картинки проекторов.
+pub(crate) const FRAME_SET_IMAGES: u32 = 4;
+
 impl Renderer {
     /// Создаёт общие layout-ы и per-frame uniform-буферы с дескрипторами shadow map.
     pub(crate) fn create_descriptor_resources(&mut self) -> Result<(), RenderError> {
@@ -56,7 +59,19 @@ impl Renderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(9)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
+        debug_assert_eq!(
+            frame_bindings
+                .iter()
+                .filter(|binding| binding.descriptor_type == vk::DescriptorType::SAMPLED_IMAGE)
+                .count(),
+            FRAME_SET_IMAGES as usize
+        );
         let frame_layout_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(&frame_bindings);
         // SAFETY: bindings match frame, clustered-light, and local-shadow shaders.
@@ -246,7 +261,7 @@ impl Renderer {
                 .descriptor_count(self.frames.len() as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count((self.frames.len() * 3) as u32),
+                .descriptor_count(self.frames.len() as u32 * FRAME_SET_IMAGES),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(self.frames.len() as u32),
@@ -257,7 +272,7 @@ impl Renderer {
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(self.frames.len() as u32)
             .pool_sizes(&pool_sizes);
-        // SAFETY: each set uses one uniform, two images, one sampler, and four storage buffers.
+        // SAFETY: each set uses one uniform, FRAME_SET_IMAGES images, one sampler, and four storage buffers.
         let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }?;
         self.frame_descriptor_pool = Some(pool);
         let layouts = vec![self.frame_set_layout()?; self.frames.len()];
@@ -365,12 +380,30 @@ impl Renderer {
 #[allow(clippy::too_many_arguments)]
 /// Привязывает экранный AO цели к binding 8 набора кадра; вызывается каждый кадр до записи.
 pub(crate) fn write_frame_ao(device: &ash::Device, set: vk::DescriptorSet, view: vk::ImageView) {
+    write_frame_image(device, set, 8, view);
+}
+
+/// Привязывает картинки проекторов к binding 9 набора кадра; вызывается там же, где AO.
+pub(crate) fn write_frame_projectors(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    view: vk::ImageView,
+) {
+    write_frame_image(device, set, 9, view);
+}
+
+fn write_frame_image(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    binding: u32,
+    view: vk::ImageView,
+) {
     let image_info = [vk::DescriptorImageInfo::default()
         .image_view(view)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
     let writes = [vk::WriteDescriptorSet::default()
         .dst_set(set)
-        .dst_binding(8)
+        .dst_binding(binding)
         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
         .image_info(&image_info)];
     // SAFETY: the set and view are alive and the set is not used by in-flight work.

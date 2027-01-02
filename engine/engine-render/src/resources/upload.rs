@@ -38,7 +38,11 @@ impl Renderer {
                     rgba,
                     MipSource::BaseLevel,
                 )?;
-                Ok(self.finish_texture(image, color_space, upload_serial, slot))
+                let extent = vk::Extent2D { width, height };
+                let mut texture =
+                    self.finish_texture(image, color_space, extent, upload_serial, slot);
+                texture.transfer_src = true;
+                Ok(texture)
             }
             TextureRole::Normal => {
                 self.upload_mip_chain(&NormalMipChain::build(width, height, rgba)?)
@@ -60,7 +64,17 @@ impl Renderer {
             chain.data(),
             MipSource::AllLevels,
         )?;
-        Ok(self.finish_texture(image, TextureColorSpace::Linear, upload_serial, slot))
+        let extent = vk::Extent2D {
+            width: chain.width(),
+            height: chain.height(),
+        };
+        Ok(self.finish_texture(
+            image,
+            TextureColorSpace::Linear,
+            extent,
+            upload_serial,
+            slot,
+        ))
     }
 
     /// Место в таблице текстур занимается до загрузки: переполнение не должно её начинать.
@@ -75,6 +89,7 @@ impl Renderer {
         &self,
         image: DeviceImage,
         color_space: TextureColorSpace,
+        extent: vk::Extent2D,
         upload_serial: u64,
         slot: Option<BindlessSlot>,
     ) -> Texture {
@@ -85,6 +100,8 @@ impl Renderer {
             reconstruct_z: false,
             image,
             color_space,
+            extent,
+            transfer_src: false,
             upload_serial,
             slot,
         }

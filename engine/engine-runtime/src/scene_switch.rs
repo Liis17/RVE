@@ -411,7 +411,7 @@ pub(crate) struct SceneGpuIds {
     pub color_luts: HashSet<ColorLutId>,
     pub terrains: HashSet<TerrainResourceKey>,
     pub ui_scene_owners: HashSet<u64>,
-    /// Scene generations that own cached particle and decal textures.
+    /// Scene generations that own cached particle, decal and projector textures.
     pub cache_owners: HashSet<u64>,
 }
 
@@ -794,6 +794,8 @@ impl SceneSwitch {
         }
         gpu.by_object.extend(rekey(&mut table.by_object, &handles));
         gpu.decals.extend(rekey(&mut table.decals, &handles));
+        gpu.projectors
+            .extend(rekey(&mut table.projectors, &handles));
         gpu.material_sources
             .extend(rekey(&mut table.material_sources, &handles));
         gpu.skin_instances
@@ -817,6 +819,7 @@ impl SceneSwitch {
         // входят в `live` и освобождаются ниже.
         retain_resident(&mut gpu.prefabs, &mut table.prefabs);
         retain_resident(&mut gpu.decal_templates, &mut table.decal_templates);
+        retain_resident(&mut gpu.projector_templates, &mut table.projector_templates);
         retain_resident(&mut gpu.particle_templates, &mut table.particle_templates);
         retain_resident(
             &mut gpu.template_texture_owners,
@@ -1914,6 +1917,59 @@ return Script
             .flat_map(|ids| ids.cache_owners)
             .collect::<Vec<_>>();
         assert_eq!(released, vec![42]);
+    }
+
+    #[test]
+    fn projector_images_follow_their_objects_and_a_failed_switch_releases_only_the_new_ones() {
+        let mut rig = Rig::new();
+        let player = rig.world.handle("player").unwrap();
+        let enemy = rig.world.handle("enemy").unwrap();
+        let [kept, left, new] = [1, 2, 3].map(crate::pipeline::fake_texture);
+        let mut gpu = GpuSceneTable::default();
+        gpu.projectors.extend([(player, kept), (enemy, left)]);
+        gpu.texture_owners.extend([(player, 41), (enemy, 42)]);
+        rig.adopt_gpu(gpu);
+        let upload = |rig: &Rig, path: &str, object: &str| {
+            let (scene, _) = rig.loader.prepare(path, &|| false, None).unwrap();
+            let handle = scene.world.handle(object).unwrap();
+            let mut table = GpuSceneTable::default();
+            table.projectors.insert(handle, new);
+            table.texture_owners.insert(handle, 43);
+            table
+                .projector_templates
+                .insert("x".to_owned(), vec![(0, new)]);
+            table.template_texture_owners.insert("x".to_owned(), 43);
+            table
+        };
+        let owners = |rig: &Rig| {
+            rig.released()
+                .into_iter()
+                .flat_map(|ids| ids.cache_owners)
+                .collect::<Vec<_>>()
+        };
+
+        let clash = "levels/clash.rvescene";
+        let table = upload(&rig, clash, "player");
+        rig.load_with_table(clash, table).unwrap();
+        assert_eq!(rig.commit().len(), 1);
+        assert_eq!(
+            rig.gpu.projectors,
+            HashMap::from([(player, kept), (enemy, left)])
+        );
+        assert!(rig.gpu.projector_templates.is_empty());
+        assert_eq!(owners(&rig), [43]);
+
+        let next = "levels/b.rvescene";
+        let table = upload(&rig, next, "boss");
+        rig.load_with_table(next, table).unwrap();
+        assert!(rig.commit().is_empty());
+        let boss = rig.world.handle("boss").unwrap();
+        assert_eq!(
+            rig.gpu.projectors,
+            HashMap::from([(player, kept), (boss, new)])
+        );
+        assert_eq!(rig.gpu.projector_templates["x"], [(0, new)]);
+        assert_eq!(owners(&rig), [42]);
     }
 
     #[test]

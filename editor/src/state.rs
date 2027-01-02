@@ -483,6 +483,8 @@ pub struct EditorState {
     pub(crate) pending_pick: Option<crate::ui::scene_view::ScenePick>,
     /// Последний отправленный кадр Scene; `None`, пока её картинки нет.
     pub(crate) shown_scene: Option<crate::viewport::render::ShownScene>,
+    /// Размеры картинок проекторов последнего кадра, см. [`Self::projector_image_size`].
+    pub(crate) projector_image_sizes: HashMap<String, [u32; 2]>,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
@@ -552,6 +554,13 @@ pub enum ProjectSettingsSubtab {
 }
 
 impl EditorState {
+    /// Размер загруженной картинки проектора; `None`, пока она не готова.
+    // Вызов появится вместе с каркасом прямоугольного луча из соседней ветки.
+    #[allow(dead_code)]
+    pub(crate) fn projector_image_size(&self, image: &VirtualPath) -> Option<[u32; 2]> {
+        self.projector_image_sizes.get(image.as_str()).copied()
+    }
+
     #[cfg(test)]
     pub fn finish_terrain_job_for_tests(&mut self) {
         self.terrain_generate
@@ -668,6 +677,7 @@ impl EditorState {
             placement_preview_bounds: None,
             pending_pick: None,
             shown_scene: None,
+            projector_image_sizes: HashMap::new(),
             scene_material_drag: None,
             placement_preview: None,
             scene_view: SceneViewInfo {

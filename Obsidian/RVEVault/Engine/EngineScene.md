@@ -89,7 +89,7 @@ Parent: [[Index]]
 - `name` — заменяется; пустая строка явно очищает унаследованное имя;
 - `transform` — частично, по заданным полям;
 - mesh_renderer — model/texture заменяются, materials заменяет весь список per-part слотов, а поля material (факторы, alpha mode/cutoff, двусторонность и карты) сливаются по отдельности;
-- `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `player_controller`, `npc_controller`, `vision`, `hearing`, `joint`, `spline`, `spline_mesh`, `trail_renderer` — заменяются целиком;
+- `camera`, `directional_light`, `point_light`, `spot_light`, `projector`, `environment`, `collider`, `rigid_body`, `character_controller`, `player_controller`, `npc_controller`, `vision`, `hearing`, `joint`, `spline`, `spline_mesh`, `trail_renderer` — заменяются целиком;
 - `lite_params` по пути скрипта и `heavy_params` по имени — слияние ключей.
 
 Ссылки `ParamValue::Object` внутри префаба указывают только на объекты этого префаба; ссылка на внешний объект отклоняется. При раскрытии ссылки из самого префаба получают итоговый id экземпляра. Ссылки, заданные в overrides, остаются в контексте документа экземпляра: они могут адресовать внешний объект или полный id вроде `inst.child`. При `World::spawn` ссылки на объекты шаблона переназначаются на созданные id. `joint.connected` подчиняется тем же правилам: внутри префаба — только его объекты, в override экземпляра — контекст документа экземпляра.
@@ -309,6 +309,12 @@ Parent: [[Index]]
 `layer_mask` (u32, по умолчанию все биты) выбирает слои приёмников. Ноль отключает воздействие. Для слоя 31 нужен бит `0x80000000`. `MeshInstance.layer` и `TerrainInstance.layer` передают текущий слой объекта в каждом кадре, включая изменения после загрузки.
 
 `MaterialAsset::resolve_decal` поддерживает встроенный Lit. Цвет задают `base_color` и `base_color_texture`, частоту повторения — `texture_scales.base_color_texture`. Покрытие равно альфе текстуры или единице без карты. Пользовательский шейдер и неверные типы этих свойств дают ошибку. [[RveBuild]] проверяет материал и упаковывает его зависимости через общий путь Lit, даже если на материал ссылается только декаль.
+
+## Проекторы
+
+Необязательная таблица `[objects.projector]` (`engine/engine-scene/src/projector.rs`) задаёт `ProjectorComponent` и требует `spot_light` на том же объекте. Зависимость проверяется после раскрытия префаба, override заменяет компонент целиком. `shape = "cone" | "rect"` (по умолчанию `cone`), `image` — необязательный `.png` из `[[assets]]`. Цвет, дальность, углы и тени остаются в `spot_light`.
+
+`LocalLightState::Spot.projector` содержит `ProjectorState`: объект, форму, признак `has_image` и единичный вектор `right` («вправо по картинке»). Путь остаётся в компоненте. Верх картинки — ось Y объекта, `right` получен векторным произведением, поэтому отрицательный масштаб не зеркалит картинку.
 
 ## Зонды отражений
 

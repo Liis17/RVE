@@ -3,13 +3,14 @@
 use super::*;
 use engine_scene::world::ParticleCommand;
 
-/// Создаёт текстуры эмиттеров и декалей тяжёлого префаба и их описания. Объекты с одним путём текстуры
+/// Создаёт текстуры эмиттеров, декалей и проекторов тяжёлого префаба и их описания. Объекты с одним путём текстуры
 /// делят её. При ошибке созданные текстуры уничтожаются.
 pub(crate) fn create_prefab_render_resources(
     renderer: &mut Renderer,
     assets: &PreparedMaterialAssets,
     particles: &[Option<ParticleSource>],
     decals: &[(usize, crate::scene::DecalSource)],
+    projectors: &[(usize, String)],
 ) -> Result<PrefabRenderResources, RenderError> {
     let mut out = PrefabRenderResources::default();
     let mut cache = crate::scene::GpuTextureCache::default();
@@ -28,6 +29,10 @@ pub(crate) fn create_prefab_render_resources(
         for (index, source) in decals {
             out.decals
                 .push((*index, source.upload(renderer, view, &mut cache)?));
+        }
+        for (index, path) in projectors {
+            let texture = crate::scene::color_texture(renderer, view, &mut cache, path)?;
+            out.projectors.push((*index, texture));
         }
         Ok(())
     })();

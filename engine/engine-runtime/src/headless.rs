@@ -27,6 +27,7 @@ pub(crate) fn resource_reply(prefab: LoadedPrefab) -> PrefabReply {
         gpu: Vec::new(),
         particles: Vec::new(),
         decals: Vec::new(),
+        projectors: Vec::new(),
         ribbons: Vec::new(),
         cpu,
     }))
@@ -178,6 +179,7 @@ mod tests {
             levels: Vec::new(),
             particles: Vec::new(),
             decals: Vec::new(),
+            projectors: Vec::new(),
         }
     }
 

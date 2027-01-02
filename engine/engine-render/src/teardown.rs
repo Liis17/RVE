@@ -84,6 +84,8 @@ impl Drop for Renderer {
         self.builtin_user_uniform.take();
         self.surface_shaders.clear();
         self.textures.clear();
+        self.projector_image.take();
+        self.projector_fallback.take();
         self.color_luts.clear();
         // Материалы и текстуры вернули свои места; набор уничтожается до sampler и layout.
         self.bindless.take();
@@ -350,6 +352,8 @@ impl Renderer {
         leak_option!(local_shadow_image);
         leak_vec!(meshes);
         leak_vec!(textures);
+        leak_option!(projector_image);
+        leak_option!(projector_fallback);
         leak_vec!(materials);
         leak_vec!(surface_shaders);
         leak_vec!(ui_textures);
