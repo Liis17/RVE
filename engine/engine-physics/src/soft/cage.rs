@@ -6,7 +6,7 @@ use std::collections::BinaryHeap;
 use glam::{Mat3, Quat, UVec3, Vec3};
 
 use super::SoftBodyError;
-use super::surface::{Surface, triangle_crosses_box};
+use super::surface::{MAX_COORDINATE, Surface, triangle_crosses_box};
 
 pub const MAX_SOFT_INPUT_VERTICES: usize = 262_144;
 pub const MAX_SOFT_INPUT_TRIANGLES: usize = 524_288;
@@ -21,6 +21,11 @@ const INSIDE: f64 = 0.5;
 const AMBIGUITY: f64 = 0.2;
 /// Меньшая доля заполнения сделала бы узлы поверхности слишком лёгкими для контактов.
 const MIN_FILL: f32 = 0.125;
+/// Мельче этого объём тетраэдра и обратная матрица его рёбер теряют точность в `f32`.
+const MIN_CELL: f32 = 1.0e-6;
+/// Во сколько раз ячейка крупнее шага `f32` у самой дальней координаты сетки. Тогда округление
+/// узлов не меняет форму ячейки больше чем на доли процента.
+const CELL_PRECISION: f32 = 256.0;
 const NO_REGION: u32 = u32::MAX;
 
 /// Пять тетраэдров ячейки; биты номера угла — смещения по x, y и z. Соседние ячейки берут
@@ -77,6 +82,7 @@ impl SoftRegion {
 
     fn is_valid(&self) -> bool {
         self.center.is_finite()
+            && self.center.abs().max_element() <= MAX_COORDINATE
             && self.rotation.is_finite()
             && self.rotation.is_normalized()
             && self.radii.is_finite()
@@ -178,7 +184,8 @@ pub fn build_soft_volume(
             Quat::IDENTITY,
             (max - min) * 0.5,
             resolution,
-        ),
+        )
+        .ok_or(SoftBodyError::UnrepresentableGrid { region: 0 })?,
     }
     .build(0)
 }
@@ -218,7 +225,8 @@ pub fn build_soft_regions(
                 owners: &owners,
                 index: index as u32,
                 region: Some(region),
-                grid: Grid::new(region.center, region.rotation, region.radii, resolution),
+                grid: Grid::new(region.center, region.rotation, region.radii, resolution)
+                    .ok_or(SoftBodyError::UnrepresentableGrid { region: index })?,
             }
             .build(skipped)
         })
@@ -310,19 +318,24 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(center: Vec3, rotation: Quat, half: Vec3, resolution: u32) -> Self {
+    /// `None`, если `f32` не различает узлы такой сетки в координатах модели.
+    fn new(center: Vec3, rotation: Quat, half: Vec3, resolution: u32) -> Option<Self> {
         let cell = half.max_element() * 2.0 / resolution as f32;
+        let farthest = center.abs().max_element() + half.length();
+        if cell < MIN_CELL.max(farthest * f32::EPSILON * CELL_PRECISION) {
+            return None;
+        }
         let dims = (half * 2.0 / cell - 1.0e-3)
             .ceil()
             .as_uvec3()
             .max(UVec3::ONE);
-        Self {
+        Some(Self {
             center,
             rotation,
             cell,
             dims,
             origin: dims.as_vec3() * cell * -0.5,
-        }
+        })
     }
 
     fn to_local(&self, point: Vec3) -> Vec3 {

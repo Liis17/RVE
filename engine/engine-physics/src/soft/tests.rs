@@ -883,6 +883,79 @@ fn invalid_input_is_reported() {
     );
 }
 
+/// Сетка вдали от начала координат либо годна для расчёта, либо отвергнута до обращения матриц.
+#[test]
+fn every_built_cage_has_finite_volumes_and_weights() {
+    let (positions, triangles) = box_mesh(Vec3::ONE);
+    let distant: Vec<_> = positions
+        .iter()
+        .map(|&point| point * 0.01 + Vec3::X * 9.0e4)
+        .collect();
+    assert_eq!(
+        build_soft_volume(&distant, &triangles, 8),
+        Err(SoftBodyError::UnrepresentableGrid { region: 0 })
+    );
+    let mut rejected = 0;
+    for half in [1.0e-20, 1.0e-5, 0.01, 1.0, 1.0e3] {
+        for far in [0.0, 1.0, 30.0, 1.0e3, 9.0e4] {
+            for resolution in [2, 8] {
+                let moved: Vec<_> = positions
+                    .iter()
+                    .map(|&point| point * half + Vec3::X * far)
+                    .collect();
+                let region = SoftRegion {
+                    radii: Vec3::splat((half * 2.0).clamp(1.0e-4, 1.0e4)),
+                    rotation: Quat::from_rotation_z(0.4),
+                    ..sphere_region(Vec3::X * far, 1.0)
+                };
+                let built = [
+                    build_soft_volume(&moved, &triangles, resolution),
+                    build_soft_regions(&moved, &triangles, &[region], resolution)
+                        .map(|mut cages| cages.remove(0)),
+                ];
+                for result in built {
+                    let cage = match result {
+                        Ok(cage) => cage,
+                        Err(error) => {
+                            rejected += i32::from(matches!(
+                                error,
+                                SoftBodyError::UnrepresentableGrid { .. }
+                            ));
+                            continue;
+                        }
+                    };
+                    let case = format!("half {half}, far {far}, resolution {resolution}");
+                    let cell = cage.cell_size().powi(3) / 6.0;
+                    for volume in tetrahedra_volumes(&cage, cage.nodes()) {
+                        assert!(
+                            volume.is_finite() && volume > cell * 0.9,
+                            "{case}: {volume}"
+                        );
+                    }
+                    for vertex in cage.vertices() {
+                        assert!(
+                            vertex.weights.iter().all(|weight| weight.is_finite()),
+                            "{case}"
+                        );
+                    }
+                    let mut body = body(cage, free_settings());
+                    run(&mut body, 1, Vec3::ZERO);
+                    assert!(body.positions().all(Vec3::is_finite), "{case}");
+                }
+            }
+        }
+    }
+    assert!(rejected > 0);
+
+    for center in [1.1e5, 1.0e30, f32::MAX] {
+        let region = sphere_region(Vec3::splat(center), 1.0);
+        assert_eq!(
+            build_soft_regions(&positions, &triangles, &[region], 8),
+            Err(SoftBodyError::InvalidRegion { region: 0 })
+        );
+    }
+}
+
 /// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало. Последние три
 /// формы застревают, если группа раскрытия не берёт окружённые ею узлы.
 #[test]

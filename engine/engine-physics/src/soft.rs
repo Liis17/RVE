@@ -32,6 +32,7 @@ pub enum SoftBodyError {
     TooManyRegions,
     InvalidRegion { region: usize },
     RegionMissesSurface { region: usize },
+    UnrepresentableGrid { region: usize },
     NoInterior { region: usize },
     AmbiguousInterior { region: usize },
     TooManyNodes { region: usize },
@@ -60,6 +61,10 @@ impl fmt::Display for SoftBodyError {
             Self::RegionMissesSurface { region } => {
                 ("region does not own any surface vertex", Some(region))
             }
+            Self::UnrepresentableGrid { region } => (
+                "cage cells are too small for f32 coordinates at this distance from the model origin",
+                Some(region),
+            ),
             Self::NoInterior { region } => (
                 "mesh has no interior here: raise the resolution or use the ellipsoid interior",
                 Some(region),

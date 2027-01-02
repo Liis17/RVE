@@ -12,7 +12,7 @@ const LEAF_TRIANGLES: usize = 8;
 /// Дальше стольких радиусов группа треугольников заменяется диполем.
 const DIPOLE_DISTANCE: f64 = 3.0;
 /// Граница координат модели в метрах: дальше `f32` не различает сантиметры.
-const MAX_COORDINATE: f32 = 1.0e5;
+pub(super) const MAX_COORDINATE: f32 = 1.0e5;
 
 pub(super) struct Surface {
     /// Уникальные позиции в порядке первого появления.
