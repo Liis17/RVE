@@ -1,6 +1,5 @@
 //! Сваренная поверхность модели: обобщённый winding number и ближайший треугольник.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use glam::{DVec3, Vec3};
@@ -15,11 +14,12 @@ const DIPOLE_DISTANCE: f64 = 3.0;
 pub(super) const MAX_COORDINATE: f32 = 1.0e5;
 
 pub(super) struct Surface {
-    /// Уникальные позиции в порядке первого появления.
+    /// Уникальные позиции вершин из `triangles` в порядке первого появления.
     pub(super) points: Vec<Vec3>,
     /// Невырожденные треугольники по индексам `points` без повторов с тем же обходом.
     pub(super) triangles: Vec<[u32; 3]>,
-    /// Точка каждой исходной вершины; `None`, если вершины нет ни в одном треугольнике.
+    /// Точка каждой исходной вершины; `None`, если вершины нет ни в одном треугольнике. Вершина
+    /// одних вырожденных треугольников получает точку, только если совпадает с одной из `points`.
     pub(super) welded: Vec<Option<u32>>,
     /// Ближе этого точка неотличима от лежащей на поверхности.
     pub(super) tolerance: f32,
@@ -58,34 +58,40 @@ impl Surface {
             return Err(SoftBodyError::OutsideWorld);
         }
 
+        // `+ 0.0` сводит −0 к +0.
+        let key = |point: Vec3| point.to_array().map(|value| (value + 0.0).to_bits());
         let mut points = Vec::new();
-        let mut welded = vec![None; positions.len()];
         let mut seen = HashMap::new();
         let mut triangles = Vec::with_capacity(indices.len());
         let mut unique = HashSet::new();
         for triangle in indices {
-            let mut corners = [0; 3];
-            for (corner, &index) in corners.iter_mut().zip(triangle) {
-                let point = *positions
-                    .get(index as usize)
-                    .ok_or(SoftBodyError::InvalidTriangleIndex)?;
-                // `+ 0.0` сводит −0 к +0.
-                *corner = match seen.entry(point.to_array().map(|value| (value + 0.0).to_bits())) {
-                    Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        points.push(point);
-                        *entry.insert(points.len() as u32 - 1)
-                    }
-                };
-                welded[index as usize] = Some(*corner);
+            if triangle
+                .iter()
+                .any(|&index| index as usize >= positions.len())
+            {
+                return Err(SoftBodyError::InvalidTriangleIndex);
             }
-            let [a, b, c] = corners.map(|corner| points[corner as usize].as_dvec3());
+            let corners = triangle.map(|index| positions[index as usize]);
+            let [a, b, c] = corners.map(Vec3::as_dvec3);
+            if (b - a).cross(c - a) == DVec3::ZERO {
+                continue;
+            }
+            let corners = corners.map(|point| {
+                *seen.entry(key(point)).or_insert_with(|| {
+                    points.push(point);
+                    points.len() as u32 - 1
+                })
+            });
             // Повторная грань удвоила бы winding number, и лист без толщины сошёл бы за тело.
             let first = (0..3).min_by_key(|&corner| corners[corner]).unwrap_or(0);
-            let same_side = [0, 1, 2].map(|corner| corners[(first + corner) % 3]);
-            if (b - a).cross(c - a) != DVec3::ZERO && unique.insert(same_side) {
+            if unique.insert([0, 1, 2].map(|corner| corners[(first + corner) % 3])) {
                 triangles.push(corners);
             }
+        }
+        let mut welded = vec![None; positions.len()];
+        for &index in indices.iter().flatten() {
+            let index = index as usize;
+            welded[index] = seen.get(&key(positions[index])).copied();
         }
         if triangles.is_empty() {
             return Err(SoftBodyError::EmptyMesh);

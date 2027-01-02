@@ -1039,6 +1039,36 @@ fn surfaces_without_thickness_are_rejected() {
     }
 }
 
+/// Вырожденный треугольник не влияет на сетку, но его вершина в занятой точке модели привязана.
+#[test]
+fn degenerate_triangles_do_not_change_the_cage() {
+    let (mut positions, mut triangles) = box_mesh(Vec3::splat(0.1));
+    let region = sphere_region(Vec3::ZERO, 0.3);
+    let volume = build_soft_volume(&positions, &triangles, 4).unwrap();
+    let zone = build_soft_regions(&positions, &triangles, &[region], 4).unwrap();
+    positions.extend([Vec3::splat(10.0), positions[3], Vec3::ZERO]);
+    triangles.extend([[8, 8, 8], [9, 9, 3], [10, 10, 0]]);
+    triangles.rotate_right(3);
+    let with_extra = build_soft_volume(&positions, &triangles, 4).unwrap();
+    let zone_with_extra = build_soft_regions(&positions, &triangles, &[region], 4).unwrap();
+    for (clean, extra) in [(&volume, &with_extra), (&zone[0], &zone_with_extra[0])] {
+        assert_eq!(clean.nodes(), extra.nodes());
+        assert_eq!(clean.tetrahedra(), extra.tetrahedra());
+        assert_eq!(clean.diagnostics(), extra.diagnostics());
+        assert_eq!(&extra.vertices()[..8], clean.vertices());
+        let [twin] = extra.vertices()[8..] else {
+            panic!("{:?}", &extra.vertices()[8..]);
+        };
+        assert_eq!(
+            twin,
+            SoftVertex {
+                vertex: 9,
+                ..clean.vertices()[3]
+            }
+        );
+    }
+}
+
 /// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало. Последние три
 /// формы застревают, если группа раскрытия не берёт окружённые ею узлы.
 #[test]
