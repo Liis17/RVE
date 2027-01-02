@@ -976,6 +976,16 @@ fn surfaces_without_thickness_are_rejected() {
         .collect();
     let back: Vec<_> = front.iter().map(|&[a, b, c]| [a, c, b]).collect();
     let bent: Vec<_> = sheet.iter().copied().map(bend).collect();
+    // Средняя полка ступени проходит через центры ячеек.
+    let step: Vec<_> = [(0.0, -0.25), (0.25, 0.0), (0.75, 0.0), (1.0, 0.25)]
+        .into_iter()
+        .flat_map(|(x, z)| [Vec3::new(x, 0.0, z), Vec3::new(x, 1.0, z)])
+        .collect();
+    let step_sides: Vec<_> = [0, 2, 4]
+        .into_iter()
+        .flat_map(|a| [[a, a + 2, a + 1], [a + 1, a + 2, a + 3]])
+        .flat_map(|[a, b, c]| [[a, b, c], [a, c, b]])
+        .collect();
     let single = vec![[0, 1, 2], [1, 3, 2]];
     let crossed_diagonals = vec![[0, 1, 2], [1, 3, 2], [0, 1, 3], [0, 3, 2]];
     let meshes = [
@@ -991,6 +1001,7 @@ fn surfaces_without_thickness_are_rejected() {
             sheet,
             [front.clone(), front.clone()].concat(),
         ),
+        ("step, two sides", step, step_sides),
         ("bent", bent.clone(), front.clone()),
         (
             "bent, two sides",
@@ -1136,19 +1147,19 @@ fn long_diagonals(count: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
 
 #[test]
 fn build_work_is_bounded() {
-    let (positions, triangles) = long_diagonals(4_000);
-    let region = sphere_region(Vec3::ZERO, 0.9);
     let error = SoftBodyError::TooComplex { region: 0 };
-    assert_eq!(
-        build_soft_volume(&positions, &triangles, MAX_SOFT_RESOLUTION),
-        Err(error)
-    );
+    // Одних рамок хватает для отказа: поиск внутренности до предела бы не дошёл.
+    let (positions, triangles) = long_diagonals(2_800);
+    let region = SoftRegion {
+        interior: RegionInterior::Ellipsoid,
+        ..sphere_region(Vec3::ZERO, 0.9)
+    };
     assert_eq!(
         build_soft_regions(&positions, &triangles, &[region], MAX_SOFT_RESOLUTION),
         Err(error)
     );
-
-    // Рамки укладываются в предел, но каждая точка близка ко всем треугольникам.
+    // Здесь рамки укладываются в предел, но каждая точка близка ко всем треугольникам.
+    let (positions, triangles) = long_diagonals(4_000);
     assert_eq!(build_soft_volume(&positions, &triangles, 28), Err(error));
 
     // Обычная плотная модель у предела числа треугольников.
