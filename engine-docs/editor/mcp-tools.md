@@ -660,7 +660,7 @@ Returns `id`. **Possible failure** — Malformed vector.
 
 `set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"projector"/"environment"/"collider"/"rigid_body"/"character_controller"/"player_controller"/"npc_controller"/"vision"/"hearing"/"joint"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"/"spline"/"spline_mesh"/"trail_renderer", value: object, merge?: boolean)`
 
-Merge component JSON over its current value by default, validate, and store one undoable edit. Setting a projector adds a spot_light when the object has none. Requires `edit_scene`.
+Merge component JSON over its current value by default, validate, and store one undoable edit. Setting a projector adds a spot_light when the object has none. A projector takes one source: image (PNG) or video (MP4, M4V, MOV; loop and playing default to true). To switch the source, set the other field to null in the same call. Requires `edit_scene`.
 
 Create [player and NPC controllers](../scenes/characters.md) in Hierarchy before editing them with this tool. You can add `vision` and `hearing` directly.
 
@@ -683,10 +683,11 @@ Returns `id,kind`. **Possible failure** — Invalid component fields.
 
 ### Projector fields
 
-For `kind: "projector"`, `value` takes `shape` (`"cone"` by default or `"rect"`) and an optional `image`, the virtual path of a PNG. The tool registers the image in the scene assets. With the default merge, `"image": null` clears it and the beam turns white. Color, intensity, range, angles and shadows belong to the `spot_light` of the same object.
+For `kind: "projector"`, `value` takes `shape` (`"cone"` by default or `"rect"`) and one optional source: `image`, the virtual path of a PNG, or `video`, the path of an MP4, M4V or MOV file. `loop` and `playing` control the video and default to `true`. The tool registers the file in the scene assets. With the default merge, `null` clears a source and the beam turns white. To replace a picture with a video, clear `image` in the same call, otherwise validation fails. Color, intensity, range, angles and shadows belong to the `spot_light` of the same object.
 
 ```json
 {"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"beam","kind":"projector","value":{"shape":"rect","image":"/img/slide.png"}}}}
+{"jsonrpc":"2.0","id":115,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"beam","kind":"projector","value":{"image":null,"video":"/video/clip.mp4","loop":false}}}}
 ```
 
 ### Joint fields

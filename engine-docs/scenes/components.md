@@ -110,12 +110,15 @@ range = 18.0
 
 ### `projector`
 
-Shine a picture through the `spot_light` of the same object. The light keeps its color, intensity, range, angles and shadows. An object without `spot_light` fails validation. To mark a surface without light use [`decal`](#decal).
+Shine a picture or a video through the `spot_light` of the same object. The light keeps its color, intensity, range, angles and shadows. An object without `spot_light` fails validation. To mark a surface without light use [`decal`](#decal).
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `shape` | "cone" / "rect" | cone | Beam cross-section. `cone` is a round spot, the picture fills it and its corners are cut. `rect` has the proportions of the picture and fits inside the outer cone |
-| `image` | path | absent | Declared `.png`. Without it the beam is white, and `rect` is a square |
+| `shape` | "cone" / "rect" | cone | Beam cross-section. `cone` is a round spot, the picture fills it and its corners are cut. `rect` has the proportions of the picture or video and fits inside the outer cone |
+| `image` | path | absent | Declared `.png`. Without `image` and `video` the beam is white, and `rect` is a square |
+| `video` | path | absent | Declared `.mp4`, `.m4v` or `.mov`, played without sound. Cannot be combined with `image` |
+| `loop` | bool | true | Repeat the video. With `false` the last frame stays |
+| `playing` | bool | true | Run the video. With `false` it stands on the current frame, at first on the opening one |
 
 The top of the picture faces local +Y. Rotate the object around its local Z to roll the picture.
 
@@ -136,6 +139,15 @@ shadows = true
 [objects.projector]
 shape = "rect"
 image = "/textures/slide.png"
+```
+
+To play a video, declare the file and set `video` instead of `image`:
+
+```toml
+[objects.projector]
+shape = "rect"
+video = "/video/clip.mp4"
+loop = false
 ```
 
 A prefab override replaces the whole component. See [projectors](../rendering/lighting-and-environment.md#objectsprojector) for limits and rendering details.

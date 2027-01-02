@@ -50,21 +50,35 @@ Aims along transformed −Z. Shadows consume one layer.
 
 ### `[objects.projector]`
 
-Turns the spot light of the same object into a picture projector.
+Turns the spot light of the same object into a projector of a picture or a video.
 
 | Field | Type | Default | Limits and purpose |
 |---|---|---|---|
-| shape | "cone" / "rect" | cone | Round spot or a rectangle with the proportions of the picture, inscribed in the outer cone |
-| image | string | absent | Declared virtual PNG path. Without it the beam is white |
+| shape | "cone" / "rect" | cone | Round spot or a rectangle with the proportions of the picture or video, inscribed in the outer cone |
+| image | string | absent | Declared virtual PNG path. Without `image` and `video` the beam is white |
+| video | string | absent | Declared virtual `.mp4`, `.m4v` or `.mov` path. Cannot be combined with `image` |
+| loop | bool | true | Repeat the video. With `false` the last frame stays |
+| playing | bool | true | Run the video. With `false` it stands on the current frame |
 
 - **Color.** The light is multiplied by the RGB of the picture and by its alpha. Black and transparent pixels give no light. Overlapping projections add up.
 - **Soft edge.** The inner and outer angles set it for both shapes. In `rect` the rectangle replaces the round falloff. Keep the angles close for a sharp frame.
 - **Widest beam.** Cone angles of a projector stop at about 89.7 degrees, the limit of shadow coverage.
 - **Resolution.** Every picture is resampled to 1024 × 1024 pixels.
-- **Limit.** Up to 8 different pictures light the scene at once. Every active projector counts, including those out of view. Projectors with the same file share one picture. The light of a ninth picture is off and the log shows one warning.
+- **Limit.** Up to 8 different sources light the scene at once. Every active projector counts, including those out of view. Projectors with the same PNG share one picture, every video counts separately. The light of a ninth source is off and the log shows one warning.
 - **Loading.** A missing or broken PNG stops the scene or prefab from loading, like a particle texture. In the editor the beam stays dark until the PNG is ready. A broken file leaves an error in Console, and a picture loaded before it stays in use.
 - **Reflection probes.** A capture includes the projected pictures. Moving a projector does not start a new capture.
 - **Fog.** The picture is visible in [volumetric fog](volumetric-fog.md) at High quality.
+
+Video follows the same rules with these differences:
+
+- **Codecs.** The operating system decodes the file: Media Foundation on Windows, AVFoundation on macOS. Supported codecs depend on the system. H.264 in MP4 is the safe choice.
+- **Sound.** There is none. Play a separate clip with an [audio source](../scenes/components.md#audio_source).
+- **Time.** Videos run in simulation time, so `rve.time.scale` and a game pause affect them. Every projector plays on its own, even with a shared file. Deactivating the object stops the video, and it starts over after activation.
+- **Editor.** Outside Play every video shows its first frame. A video file changed on disk is read again.
+- **Limit.** Up to 4 videos run at once. The next one stays dark until a place is free, and the log shows one warning. Videos take their places from the same 8 sources as pictures. A finished video without `loop` needs no place among the 4.
+- **Resolution.** Frames larger than 1024 pixels on the longer side are reduced to that size.
+- **Frame rate.** Up to 1080p at 30 frames per second is recommended. Files at 1080p60 may skip frames.
+- **Errors.** Unlike a PNG, a missing or broken video does not stop the scene from loading. Its beam stays dark and the log shows one warning with the path. The beam is also dark until the first frame is ready.
 
 ### `[objects.environment]`
 
