@@ -5195,12 +5195,7 @@ fn show_spot_light(
         return;
     }
     if action == HeaderAction::Remove {
-        state.edit_scene(|scene| {
-            scene.edit_object(id, None, |object| {
-                object.spot_light = None;
-                Ok(())
-            })
-        });
+        state.edit_scene(|scene| scene.remove_spot_light(id));
     }
     run_menu_action(state, id, ComponentKind::SpotLight, action);
 }
@@ -6775,6 +6770,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::DirectionalLight => object.directional_light.is_some(),
         ScriptComponentKind::PointLight => object.point_light.is_some(),
         ScriptComponentKind::SpotLight => object.spot_light.is_some(),
+        ScriptComponentKind::Projector => object.projector.is_some(),
         ScriptComponentKind::Environment => object.environment.is_some(),
         ScriptComponentKind::Collider => object.collider.is_some(),
         ScriptComponentKind::RigidBody => object.rigid_body.is_some(),

@@ -629,6 +629,7 @@ pub(crate) fn render_local_lights(
                 inner_angle_deg,
                 outer_angle_deg,
                 shadows: casts_shadow,
+                ..
             } => {
                 lights.push(LocalLight::Spot {
                     position,
