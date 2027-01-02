@@ -60,7 +60,7 @@ use engine_scene::{
     ViewEye, ViewOrigin, VoiceId, World, WorldPoint, activity_audio_requests,
 };
 use engine_scene_render::ribbon::{RibbonBuilder, RibbonGeometry, RibbonMaterials};
-use engine_scene_render::{ParticleCommandQueue, PlacedModel, fog_volume};
+use engine_scene_render::{ParticleCommandQueue, PlacedModel, ProjectorImages, fog_volume};
 #[cfg(feature = "dev-console")]
 use engine_script::CommandError;
 use engine_script::{
@@ -242,6 +242,9 @@ pub(crate) struct GpuSceneTable {
     pub by_object: HashMap<ObjectHandle, GpuLevels>,
     pub decals: HashMap<ObjectHandle, engine_scene_render::DecalMaterial>,
     pub decal_templates: HashMap<String, Vec<(usize, engine_scene_render::DecalMaterial)>>,
+    /// Картинки проекторов по объектам и по номеру объекта шаблона.
+    pub projectors: ProjectorImages,
+    pub projector_templates: HashMap<String, Vec<(usize, TextureId)>>,
     /// CPU material sources for scene objects and objects spawned from prefab templates.
     pub material_sources: HashMap<ObjectHandle, ObjectModel>,
     /// CPU material sources by object index for fast and loaded heavy prefabs.
@@ -255,9 +258,9 @@ pub(crate) struct GpuSceneTable {
     pub particles: HashMap<ObjectHandle, ParticleEmitterId>,
     /// Описания эмиттеров быстрых префабов по пути. Элемент `i` относится к объекту шаблона `i`.
     pub particle_templates: HashMap<String, Vec<Option<ParticleEmitterDesc>>>,
-    /// Scene cache owners for particle and decal textures retained by active scene objects.
+    /// Scene cache owners for particle, decal and projector textures retained by active scene objects.
     pub texture_owners: HashMap<ObjectHandle, u64>,
-    /// Scene cache owners for particle and decal textures retained by resident fast-prefab templates.
+    /// Scene cache owners for particle, decal and projector textures retained by resident fast-prefab templates.
     pub template_texture_owners: HashMap<String, u64>,
     /// Материалы лент объектов сцены и spawn-объектов.
     pub ribbons: HashMap<ObjectHandle, RibbonMaterials>,
@@ -672,6 +675,12 @@ pub(crate) enum ScriptStartupError {
     Physics(String),
     Network(String),
     Panic(String),
+}
+
+#[cfg(test)]
+pub(crate) fn fake_texture(value: usize) -> TextureId {
+    // SAFETY: TextureId — обёртка над одним usize; любое значение допустимо для теста.
+    unsafe { std::mem::transmute(value) }
 }
 
 #[cfg(test)]

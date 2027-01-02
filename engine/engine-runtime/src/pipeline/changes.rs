@@ -255,6 +255,7 @@ pub(crate) fn apply_prefab_requests(
                 gpu_scene.prefabs.remove(path);
                 gpu_scene.particle_templates.remove(path);
                 gpu_scene.decal_templates.remove(path);
+                gpu_scene.projector_templates.remove(path);
                 gpu_scene.ribbon_templates.remove(path);
                 gpu_scene.material_templates.remove(path);
                 gpu_scene.prefab_tokens.remove(path);

@@ -612,6 +612,12 @@ impl Renderer {
         self.max_texture_size
     }
 
+    /// Pixel size of a live texture; `None` for an unknown or destroyed one.
+    pub fn texture_size(&self, texture: TextureId) -> Option<[u32; 2]> {
+        let extent = self.textures.get(texture.0)?.as_ref()?.extent;
+        Some([extent.width, extent.height])
+    }
+
     /// Записывает UI-текстуру RGBA8 в upload batch: предумноженный цвет в гамма-пространстве, строки сверху вниз.
     /// Ошибка отправки batch может вернуться из следующего resource API или кадра.
     pub fn create_ui_texture(
