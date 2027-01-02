@@ -354,6 +354,24 @@ mod tests {
     }
 
     #[test]
+    fn projector_video_is_explained_by_its_scene() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-explain-projector").unwrap();
+        project(root.path(), &["/scenes/main.rvescene"], None);
+        let extra = "[[assets]]\npath = \"/video/clip.mp4\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nvideo = \"/video/clip.mp4\"\n";
+        scene(root.path(), "main", extra);
+        asset(root.path(), "video/clip.mp4", "video");
+        let text = explain(root.path(), "/video/clip.mp4");
+        assert!(
+            text.starts_with("/video/clip.mp4 → архив scene-main\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/scenes/main.rvescene → /video/clip.mp4"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn explains_the_chain_through_an_instanced_prefab_and_a_single_scene() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-explain-chain").unwrap();
         project(root.path(), &["/scenes/main.rvescene"], None);
