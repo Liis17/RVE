@@ -1,7 +1,7 @@
 //! Сваренная поверхность модели: обобщённый winding number и ближайший треугольник.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use glam::{DVec3, Vec3};
 
@@ -17,10 +17,12 @@ pub(super) const MAX_COORDINATE: f32 = 1.0e5;
 pub(super) struct Surface {
     /// Уникальные позиции в порядке первого появления.
     pub(super) points: Vec<Vec3>,
-    /// Невырожденные треугольники по индексам `points`.
+    /// Невырожденные треугольники по индексам `points` без повторов с тем же обходом.
     pub(super) triangles: Vec<[u32; 3]>,
     /// Точка каждой исходной вершины; `None`, если вершины нет ни в одном треугольнике.
     pub(super) welded: Vec<Option<u32>>,
+    /// Ближе этого точка неотличима от лежащей на поверхности.
+    pub(super) tolerance: f32,
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
@@ -60,6 +62,7 @@ impl Surface {
         let mut welded = vec![None; positions.len()];
         let mut seen = HashMap::new();
         let mut triangles = Vec::with_capacity(indices.len());
+        let mut unique = HashSet::new();
         for triangle in indices {
             let mut corners = [0; 3];
             for (corner, &index) in corners.iter_mut().zip(triangle) {
@@ -77,7 +80,10 @@ impl Surface {
                 welded[index as usize] = Some(*corner);
             }
             let [a, b, c] = corners.map(|corner| points[corner as usize].as_dvec3());
-            if (b - a).cross(c - a) != DVec3::ZERO {
+            // Повторная грань удвоила бы winding number, и лист без толщины сошёл бы за тело.
+            let first = (0..3).min_by_key(|&corner| corners[corner]).unwrap_or(0);
+            let same_side = [0, 1, 2].map(|corner| corners[(first + corner) % 3]);
+            if (b - a).cross(c - a) != DVec3::ZERO && unique.insert(same_side) {
                 triangles.push(corners);
             }
         }
@@ -85,7 +91,12 @@ impl Surface {
             return Err(SoftBodyError::EmptyMesh);
         }
 
+        let farthest = points
+            .iter()
+            .map(|point: &Vec3| point.abs().max_element())
+            .fold(0.0, f32::max);
         let mut surface = Self {
+            tolerance: farthest * f32::EPSILON * 4.0,
             points,
             order: (0..triangles.len() as u32).collect(),
             triangles,
@@ -94,6 +105,37 @@ impl Surface {
         };
         surface.build_node(0, surface.order.len());
         Ok(surface)
+    }
+
+    /// Лежат ли все точки в одной плоскости. Её нормаль усредняется по треугольникам, повёрнутым
+    /// в сторону наибольшего, поэтому обход и округление мелких треугольников не мешают.
+    pub(super) fn is_flat(&self) -> bool {
+        let normals: Vec<_> = (0..self.triangles.len())
+            .map(|triangle| {
+                let [a, b, c] = self.corners(triangle).map(Vec3::as_dvec3);
+                (b - a).cross(c - a)
+            })
+            .collect();
+        let largest = normals.iter().copied().fold(DVec3::ZERO, |best, normal| {
+            if normal.length_squared() > best.length_squared() {
+                normal
+            } else {
+                best
+            }
+        });
+        let normal = normals
+            .iter()
+            .map(|normal| normal * normal.dot(largest).signum())
+            .sum::<DVec3>()
+            .normalize();
+        let (low, high) = self
+            .points
+            .iter()
+            .map(|point| point.as_dvec3().dot(normal))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), depth| {
+                (low.min(depth), high.max(depth))
+            });
+        high - low <= f64::from(self.tolerance)
     }
 
     pub(super) fn corners(&self, triangle: usize) -> [Vec3; 3] {
@@ -181,8 +223,8 @@ impl Surface {
         total / (4.0 * std::f64::consts::PI)
     }
 
-    /// Ближайший к точке треугольник; при равенстве — с меньшим номером.
-    pub(super) fn nearest_triangle(&self, point: Vec3) -> usize {
+    /// Ближайший к точке треугольник (при равенстве — с меньшим номером) и расстояние до него.
+    pub(super) fn nearest_triangle(&self, point: Vec3) -> (usize, f32) {
         let mut best = (f32::INFINITY, u32::MAX);
         let mut stack = vec![0];
         while let Some(index) = stack.pop() {
@@ -209,7 +251,7 @@ impl Surface {
                 }
             }
         }
-        best.1 as usize
+        (best.1 as usize, best.0.sqrt())
     }
 }
 

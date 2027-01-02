@@ -266,7 +266,7 @@ fn assign_owners(surface: &Surface, regions: &[SoftRegion]) -> Vec<u32> {
             .collect();
         // Начало своей оболочки — у ближайшей точки поверхности, а не у ближайшей вершины: при
         // редких вершинах ближе может оказаться соседняя часть тела за узким зазором.
-        let nearest = surface.triangles[surface.nearest_triangle(region.center)];
+        let nearest = surface.triangles[surface.nearest_triangle(region.center).0];
         let mut seeds: Vec<Option<((bool, f32), usize)>> = vec![None; count];
         for vertex in (0..count).filter(|&vertex| inside[vertex]) {
             let distance = surface.points[vertex].distance(region.center);
@@ -465,10 +465,14 @@ impl Builder<'_> {
     /// Доля каждой ячейки, занятая этой зоной (0 — ячейки нет), и число спорных ячеек.
     fn fill_cells(&self) -> Result<(Vec<f32>, usize), SoftBodyError> {
         let grid = &self.grid;
-        let crossed = self.crossed_cells();
+        let region = self.index as usize;
         let ellipsoid = self
             .region
             .is_some_and(|region| region.interior == RegionInterior::Ellipsoid);
+        if !ellipsoid && self.surface.is_flat() {
+            return Err(SoftBodyError::NoInterior { region });
+        }
+        let crossed = self.crossed_cells();
         let (mut inside_cells, mut ambiguous_cells) = (0, 0);
         let mut fills = vec![0.0; grid.len()];
         for (index, fill) in fills.iter_mut().enumerate() {
@@ -483,7 +487,10 @@ impl Builder<'_> {
                 let winding = self.surface.winding(center).abs();
                 if !crossed[index] && (winding - INSIDE).abs() < AMBIGUITY {
                     ambiguous_cells += 1;
-                } else if winding > INSIDE {
+                } else if winding > INSIDE + AMBIGUITY
+                    && self.surface.nearest_triangle(center).1 > self.surface.tolerance
+                {
+                    // У листа без толщины winding number около 0,5, а на нём самом случаен.
                     inside_cells += 1;
                 }
                 winding > INSIDE
@@ -497,11 +504,10 @@ impl Builder<'_> {
                     })
                     .count();
                 *fill = (samples as f32 / 8.0).max(MIN_FILL);
-            } else if inside && !self.is_foreign(self.surface.nearest_triangle(center)) {
+            } else if inside && !self.is_foreign(self.surface.nearest_triangle(center).0) {
                 *fill = 1.0;
             }
         }
-        let region = self.index as usize;
         if !ellipsoid && ambiguous_cells > inside_cells {
             return Err(SoftBodyError::AmbiguousInterior { region });
         }

@@ -956,6 +956,89 @@ fn every_built_cage_has_finite_volumes_and_weights() {
     }
 }
 
+/// Поверхность без толщины не даёт внутренности ни при каком разрешении, даже если центры ячеек
+/// лежат точно на ней.
+#[test]
+fn surfaces_without_thickness_are_rejected() {
+    let square = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::X + Vec3::Y];
+    let bend = |point: Vec3| point + Vec3::Z * 0.05 * (point.x * std::f32::consts::PI).sin();
+    let sheet: Vec<_> = (0..81)
+        .map(|index| Vec3::new((index % 9) as f32, (index / 9) as f32, 0.0) / 8.0)
+        .collect();
+    let front: Vec<_> = (0..64)
+        .flat_map(|index| {
+            let corner = index / 8 * 9 + index % 8;
+            [
+                [corner, corner + 1, corner + 9],
+                [corner + 1, corner + 10, corner + 9],
+            ]
+        })
+        .collect();
+    let back: Vec<_> = front.iter().map(|&[a, b, c]| [a, c, b]).collect();
+    let bent: Vec<_> = sheet.iter().copied().map(bend).collect();
+    let single = vec![[0, 1, 2], [1, 3, 2]];
+    let crossed_diagonals = vec![[0, 1, 2], [1, 3, 2], [0, 1, 3], [0, 3, 2]];
+    let meshes = [
+        ("square", square.to_vec(), single),
+        ("two tessellations", square.to_vec(), crossed_diagonals),
+        (
+            "two sides",
+            sheet.clone(),
+            [front.clone(), back.clone()].concat(),
+        ),
+        (
+            "same side twice",
+            sheet,
+            [front.clone(), front.clone()].concat(),
+        ),
+        ("bent", bent.clone(), front.clone()),
+        (
+            "bent, two sides",
+            bent.clone(),
+            [front.clone(), back].concat(),
+        ),
+        (
+            "bent, same side twice",
+            bent,
+            [front.clone(), front].concat(),
+        ),
+    ];
+    for (name, positions, triangles) in meshes {
+        for turn in [
+            Quat::IDENTITY,
+            Quat::from_rotation_y(0.7),
+            Quat::from_rotation_x(-1.1),
+        ] {
+            let turned: Vec<_> = positions.iter().map(|&point| turn * point).collect();
+            let region = sphere_region(turn * Vec3::new(0.5, 0.5, 0.0), 0.8);
+            for resolution in 2..=16 {
+                let volume = build_soft_volume(&turned, &triangles, resolution).err();
+                let zone = build_soft_regions(&turned, &triangles, &[region], resolution).err();
+                for error in [volume, zone] {
+                    assert!(
+                        matches!(
+                            error,
+                            Some(
+                                SoftBodyError::NoInterior { .. }
+                                    | SoftBodyError::AmbiguousInterior { .. }
+                            )
+                        ),
+                        "{name} {turn} {resolution}: {error:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    for thickness in [0.1, 1.0e-3, 1.0e-5] {
+        let (positions, triangles) = box_mesh(Vec3::new(0.5, 0.5, thickness * 0.5));
+        for resolution in 2..=16 {
+            let cage = build_soft_volume(&positions, &triangles, resolution).unwrap();
+            assert_eq!(cage.vertices().len(), 8, "{thickness} {resolution}");
+        }
+    }
+}
+
 /// Спутанная сетка может застрять в равновесии, поэтому одной удачной формы мало. Последние три
 /// формы застревают, если группа раскрытия не берёт окружённые ею узлы.
 #[test]
