@@ -93,6 +93,7 @@ pub enum NewObject {
     ReflectionProbe,
     PointLight,
     SpotLight,
+    Projector,
     Environment,
     VolumetricFog,
     Terrain,
@@ -378,7 +379,11 @@ impl Component {
             Self::ReflectionProbe(value) => object.reflection_probe = Some(value),
             Self::PointLight(value) => object.point_light = Some(value),
             Self::SpotLight(value) => object.spot_light = Some(value),
-            Self::Projector(value) => object.projector = Some(value),
+            Self::Projector(value) => {
+                // Проектор без spot-света невалиден, поэтому недостающий свет входит в ту же правку.
+                object.spot_light.get_or_insert_with(projector_light);
+                object.projector = Some(value);
+            }
             Self::Environment(value) => object.environment = Some(value),
             Self::Collider(value) => object.collider = Some(value),
             Self::RigidBody(value) => object.rigid_body = Some(value),
@@ -1553,6 +1558,7 @@ impl EditorScene {
             }
             NewObject::PointLight => ("point_light".to_owned(), "Point Light".to_owned()),
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
+            NewObject::Projector => ("projector".to_owned(), "Projector".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
             NewObject::VolumetricFog => ("fog".to_owned(), "Volumetric Fog".to_owned()),
             NewObject::Terrain | NewObject::Character(_) | NewObject::Primitive(_) => {
@@ -1596,6 +1602,7 @@ impl EditorScene {
                 NewObject::ReflectionProbe => object.reflection_probe = Some(default_probe()),
                 NewObject::PointLight => object.point_light = Some(PointLightComponent::default()),
                 NewObject::SpotLight => object.spot_light = Some(SpotLightComponent::default()),
+                NewObject::Projector => Component::Projector(Default::default()).apply(&mut object),
                 NewObject::Environment => object.environment = Some(default_environment()),
                 NewObject::VolumetricFog => {
                     let fog = engine_scene::VolumetricFogComponent::default();
@@ -3341,6 +3348,14 @@ pub fn default_decal(material: VirtualPath) -> engine_scene::DecalComponent {
         material,
         order: 0,
         layer_mask: u32::MAX,
+    }
+}
+
+/// Spot-свет нового проектора: предметы в луче отбрасывают тени.
+fn projector_light() -> SpotLightComponent {
+    SpotLightComponent {
+        shadows: true,
+        ..SpotLightComponent::default()
     }
 }
 

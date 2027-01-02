@@ -23,8 +23,8 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     ));
     tools.push(ToolSpec::new(
         "create_object",
-        "Create one scene object. Mesh and prefab kinds require their respective asset path.",
-        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","reflection_probe","spot_light","environment","volumetric_fog","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
+        "Create one scene object. Mesh and prefab kinds require their respective asset path. A projector is a shadowed spot light with a projector component.",
+        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","reflection_probe","spot_light","projector","environment","volumetric_fog","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -61,7 +61,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     ));
     tools.push(ToolSpec::new(
         "set_component",
-        "Merge component JSON over its current value by default, validate, and store one undoable edit.",
+        "Merge component JSON over its current value by default, validate, and store one undoable edit. Setting a projector adds a spot_light when the object has none.",
         json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","projector","environment","collider","rigid_body","character_controller","player_controller","npc_controller","vision","hearing","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
@@ -81,7 +81,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     ));
     tools.push(ToolSpec::new(
         "remove_component",
-        "Remove a component using its scene command and validation rules.",
+        "Remove a component using its scene command and validation rules. Removing a spot_light also removes the projector.",
         json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","decal","reflection_probe","spot_light","projector","environment","collider","rigid_body","character_controller","player_controller","npc_controller","vision","hearing","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
@@ -186,6 +186,7 @@ fn create_object(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         "reflection_probe" => NewObject::ReflectionProbe,
         "point_light" => NewObject::PointLight,
         "spot_light" => NewObject::SpotLight,
+        "projector" => NewObject::Projector,
         "environment" => NewObject::Environment,
         "volumetric_fog" => NewObject::VolumetricFog,
         "mesh" => NewObject::Mesh(
@@ -960,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn projector_needs_a_spot_light_and_is_removed_with_it() {
+    fn projector_adds_its_spot_light_and_is_removed_with_it() {
         let mut fixture = TempProject::new();
         let created = call(
             "create_object",
@@ -987,9 +988,13 @@ mod tests {
                 &mut fixture.state,
             )
         };
-        let error = set("projector", false, json!({}), &mut fixture).unwrap_err();
-        assert!(error.contains("spot_light"), "{error}");
-        set("spot_light", false, json!({}), &mut fixture).unwrap();
+        set("projector", false, json!({}), &mut fixture).unwrap();
+        assert!(object(&fixture).projector.is_some());
+        assert!(object(&fixture).spot_light.unwrap().shadows);
+        assert!(fixture.state.scene.as_mut().unwrap().undo());
+        assert!(object(&fixture).projector.is_none() && object(&fixture).spot_light.is_none());
+        let light = json!({"intensity": 7.0});
+        set("spot_light", false, light, &mut fixture).unwrap();
         set(
             "projector",
             false,
@@ -1003,6 +1008,17 @@ mod tests {
             image: Some(engine_files::VirtualPath::parse("/img/slide.png").unwrap()),
         };
         assert_eq!(object(&fixture).projector, Some(expected.clone()));
+        assert_eq!(object(&fixture).spot_light.unwrap().intensity, 7.0);
+        let scene = fixture.state.scene.as_ref().unwrap();
+        let assets = &scene.document().assets;
+        assert!(
+            assets
+                .iter()
+                .any(|a| Some(&a.path) == expected.image.as_ref())
+        );
+        set("projector", true, json!({"image": null}), &mut fixture).unwrap();
+        assert!(object(&fixture).projector.unwrap().image.is_none());
+        assert!(fixture.state.scene.as_mut().unwrap().undo());
         set("projector", true, json!({"image": "/a.jpg"}), &mut fixture).unwrap_err();
         let reset = Component::reset(&object(&fixture), ComponentKind::Projector);
         assert!(matches!(
@@ -1019,6 +1035,12 @@ mod tests {
         assert!(object(&fixture).projector.is_none() && object(&fixture).spot_light.is_none());
         assert!(fixture.state.scene.as_mut().unwrap().undo());
         assert_eq!(object(&fixture).projector, Some(expected));
+
+        let created = json!({"kind": "projector"});
+        let created = call("create_object", &created, &mut fixture.state).unwrap();
+        let scene = fixture.state.scene.as_ref().unwrap();
+        let created = scene.object(created["id"].as_str().unwrap()).unwrap();
+        assert!(created.projector.is_some() && created.spot_light.unwrap().shadows);
     }
 
     #[test]

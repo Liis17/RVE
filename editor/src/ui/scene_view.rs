@@ -1224,12 +1224,19 @@ fn draw_component_wires(
             draw(wires::point(matrix, light.range, is_selected), light_color);
         }
         if let Some(light) = object.spot_light {
+            // Пропорции картинки пока не известны: прямоугольник рисуется как 1:1.
+            let rect_aspect = object
+                .projector
+                .as_ref()
+                .filter(|projector| projector.shape == engine_scene::ProjectorShape::Rect)
+                .map(|_| 1.0);
             draw(
                 wires::spot(
                     matrix,
                     light.range,
                     light.inner_angle_deg,
                     light.outer_angle_deg,
+                    rect_aspect,
                     is_selected,
                 ),
                 light_color,

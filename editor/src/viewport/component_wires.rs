@@ -1,7 +1,7 @@
 //! Нередактируемые каркасы компонентов в панели Scene.
 use crate::viewport::colliders::Segment;
 use engine_scene::ProjectionSettings;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 const STEPS: usize = 24;
 
@@ -176,7 +176,16 @@ pub fn point(world: Mat4, range: f32, selected: bool) -> Vec<Segment> {
     out
 }
 
-pub fn spot(world: Mat4, range: f32, inner: f32, outer: f32, selected: bool) -> Vec<Segment> {
+/// Луч spot-света: конус или, если задано `rect_aspect`, пирамида с прямоугольником таких
+/// пропорций, вписанным в окружность конуса.
+pub fn spot(
+    world: Mat4,
+    range: f32,
+    inner: f32,
+    outer: f32,
+    rect_aspect: Option<f32>,
+    selected: bool,
+) -> Vec<Segment> {
     let Some(b) = Basis::new(world) else {
         return Vec::new();
     };
@@ -196,9 +205,20 @@ pub fn spot(world: Mat4, range: f32, inner: f32, outer: f32, selected: bool) -> 
         }
         // Runtime range is measured from the light position, not along its axis.
         let (s, c) = angle.to_radians().sin_cos();
-        let points = circle(b.origin + b.front * (r * c), b.right, b.up, r * s);
+        let points = match rect_aspect {
+            Some(aspect) => {
+                let corner = Vec2::new(aspect, 1.0).normalize() * (r * s);
+                b.quad(r * c, corner.x, corner.y).to_vec()
+            }
+            None => circle(b.origin + b.front * (r * c), b.right, b.up, r * s).to_vec(),
+        };
         loop_edges(&points, &mut out);
-        out.extend((0..STEPS).step_by(STEPS / 4).map(|i| [b.origin, points[i]]));
+        out.extend(
+            points
+                .iter()
+                .step_by(points.len() / 4)
+                .map(|p| [b.origin, *p]),
+        );
     }
     out
 }
@@ -344,9 +364,71 @@ mod tests {
                 .flatten()
                 .all(|p| (p.length() - 10.0).abs() < 1e-5)
         );
-        let cone = spot(m, 10.0, 20.0, 30.0, true);
+        let cone = spot(m, 10.0, 20.0, 30.0, None, true);
         assert_eq!(cone.len(), 84);
         assert!((cone[28][0].x + 10.0 * 30_f32.to_radians().cos()).abs() < 1e-5);
         assert!((cone[28][0].length() - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rect_beam_keeps_its_aspect_on_the_cone_circle_and_rolls_with_the_object() {
+        let (sin, cos) = 30_f32.to_radians().sin_cos();
+        for aspect in [2.0, 1.0, 0.5] {
+            let wire = spot(Mat4::IDENTITY, 10.0, 20.0, 30.0, Some(aspect), true);
+            assert_eq!(wire.len(), 3 * 8);
+            // Второй прямоугольник — внешний на полной дальности, третий — внутренний.
+            let corner = wire[8 + 2][0];
+            assert!((corner.x / corner.y - aspect).abs() < 1e-4, "{corner}");
+            assert!((corner.truncate().length() - 10.0 * sin).abs() < 1e-4);
+            assert!((corner.z + 10.0 * cos).abs() < 1e-4);
+            let inner = wire[16 + 2][0];
+            assert!((inner.x / inner.y - aspect).abs() < 1e-4, "{inner}");
+            let radius = 10.0 * 20_f32.to_radians().sin();
+            assert!((inner.truncate().length() - radius).abs() < 1e-4);
+            assert!(
+                wire[8 + 4..16]
+                    .iter()
+                    .all(|[start, _]| *start == Vec3::ZERO)
+            );
+        }
+        let roll = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let corner = spot(roll, 10.0, 20.0, 30.0, Some(2.0), true)[8 + 2][0];
+        assert!((corner.y / -corner.x - 2.0).abs() < 1e-4, "{corner}");
+        assert_eq!(spot(roll, 10.0, 20.0, 30.0, Some(2.0), false).len(), 8);
+    }
+
+    #[test]
+    fn rect_beam_uses_the_image_basis_of_the_rendered_projector() {
+        for (rotation, scale) in [
+            ("20.0, 35.0, 50.0", "1.0, 1.0, 1.0"),
+            ("-90.0, 0.0, 30.0", "1.0, 1.0, 1.0"),
+            ("20.0, 35.0, 50.0", "-2.0, 3.0, 0.5"),
+            ("20.0, 35.0, 50.0", "1.0, -1.0, 1.0"),
+        ] {
+            let text = format!(
+                "[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"beam\"\n\
+                 [objects.transform]\nrotation = [{rotation}]\nscale = [{scale}]\n\
+                 [objects.spot_light]\n[objects.projector]\nshape = \"rect\"\n"
+            );
+            let document = engine_scene::SceneDocument::parse("beam.rvescene", &text).unwrap();
+            let mut world = engine_scene::World::from_document(&document).unwrap();
+            let [
+                engine_scene::LocalLightState::Spot {
+                    direction,
+                    projector: Some(projector),
+                    ..
+                },
+            ] = world.build_frame().0.local_lights[..]
+            else {
+                panic!("ожидался один проектор");
+            };
+            let beam = world.handle("beam").unwrap();
+            let matrix = world
+                .view_matrix(beam, engine_scene::ViewOrigin::default())
+                .unwrap();
+            let basis = Basis::new(matrix).unwrap();
+            assert!(basis.right.abs_diff_eq(projector.right.into(), 1e-4));
+            assert!(basis.front.abs_diff_eq(direction.into(), 1e-4));
+        }
     }
 }

@@ -1117,6 +1117,7 @@ pub enum OverrideField {
     ReflectionProbe,
     PointLight,
     SpotLight,
+    Projector,
     Environment,
     Collider,
     RigidBody,
@@ -1167,6 +1168,7 @@ impl EditorScene {
             OverrideField::ReflectionProbe => change.reflection_probe.is_some(),
             OverrideField::PointLight => change.point_light.is_some(),
             OverrideField::SpotLight => change.spot_light.is_some(),
+            OverrideField::Projector => change.projector.is_some(),
             OverrideField::Environment => change.environment.is_some(),
             OverrideField::Collider => change.collider.is_some(),
             OverrideField::RigidBody => change.rigid_body.is_some(),
@@ -1229,6 +1231,7 @@ impl EditorScene {
                     OverrideField::ReflectionProbe => change.reflection_probe = None,
                     OverrideField::PointLight => change.point_light = None,
                     OverrideField::SpotLight => change.spot_light = None,
+                    OverrideField::Projector => change.projector = None,
                     OverrideField::Environment => change.environment = None,
                     OverrideField::Collider => change.collider = None,
                     OverrideField::RigidBody => change.rigid_body = None,
@@ -3169,6 +3172,39 @@ params = { model = { asset = "/models/base-b.fbx" } }
         merge_override(&mut merged, &change);
         assert_eq!(merged.projector, change.projector);
         assert!(scene.remove_spot_light("beam").is_err());
+
+        assert!(scene.is_overridden("beam", &OverrideField::Projector));
+        scene
+            .revert_field("beam", &OverrideField::Projector)
+            .unwrap();
+        assert!(!scene.is_overridden("beam", &OverrideField::Projector));
+        let projector = |scene: &EditorScene| scene.object("beam").unwrap().projector.clone();
+        assert_eq!(projector(&scene), base.objects[0].projector);
+        assert!(scene.undo());
+        assert_eq!(projector(&scene), change.projector);
+    }
+
+    #[test]
+    fn prefab_created_from_a_projector_keeps_its_image() {
+        let files = Files::default();
+        let mut scene = scene_with(&files);
+        let id = scene.create_object(&NewObject::Projector, None).unwrap();
+        let projector = engine_scene::ProjectorComponent {
+            shape: engine_scene::ProjectorShape::Rect,
+            image: Some(path("/img/a.png")),
+        };
+        scene
+            .set_component(&id, Component::Projector(projector.clone()))
+            .unwrap();
+        let prefab = scene
+            .prefab_from_subtree(&id, "/prefabs/beam.rveprefab")
+            .unwrap();
+        files.write("prefabs/beam.rveprefab", &prefab.to_toml().unwrap());
+        scene
+            .replace_with_instance(&id, &path("/prefabs/beam.rveprefab"))
+            .unwrap();
+        assert!(scene.instance(&id).is_some());
+        assert_eq!(scene.object(&id).unwrap().projector, Some(projector));
     }
 
     #[test]
