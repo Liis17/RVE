@@ -215,6 +215,64 @@ fn extreme_angles_stay_finite() {
 }
 
 #[test]
+fn widest_beam_ends_inside_the_picture_and_plain_spots_keep_their_angle() {
+    let smoothstep = |from: f32, to: f32, value: f32| {
+        let amount = ((value - from) / (to - from)).clamp(0.0, 1.0);
+        amount * amount * (3.0 - 2.0 * amount)
+    };
+    let limit = MAX_FOV as f32 * 0.5;
+    for inner in [30.0, 90.0] {
+        let wide = spot(
+            [0.0, 0.0, -1.0],
+            [inner, 90.0],
+            projector(Some(4), ProjectorShape::Cone, [1.0, 0.0, 0.0]),
+        );
+        let light = pack(&slots(&[(4, 2.0)]), wide);
+        let [inner_cosine, outer_cosine, ..] = light.cone_params;
+        // Копии затухания из mesh.frag и fog.frag.
+        let attenuation = |cosine: f32| {
+            let mesh = if inner_cosine <= outer_cosine + 1e-6 {
+                f32::from(cosine >= outer_cosine)
+            } else {
+                smoothstep(outer_cosine, inner_cosine, cosine)
+            };
+            let fog = smoothstep(outer_cosine, inner_cosine.max(outer_cosine + 1e-5), cosine);
+            [mesh, fog]
+        };
+        for step in 0..=1000 {
+            // Последние полградуса до 90° вдоль короткой стороны картинки.
+            let angle = (89.5 + step as f32 * 0.0005).to_radians();
+            let lit = attenuation(angle.cos());
+            if angle > limit + 1e-5 {
+                assert_eq!(lit, [0.0; 2], "{angle}");
+            } else if angle < limit - 1e-4 {
+                assert!(lit.iter().all(|lit| *lit > 0.0), "{angle}");
+                let [_, v] = project(&light, [0.0, angle.sin(), -angle.cos()]).0;
+                assert!((0.0..=1.0).contains(&v), "{angle}: {v}");
+            }
+        }
+        let LocalLight::Spot {
+            cos_outer_angle, ..
+        } = validate_local_light(wide).unwrap()
+        else {
+            unreachable!()
+        };
+        // По тому же косинусу источник отбирается пирамидой вида.
+        assert_eq!(cos_outer_angle, outer_cosine);
+    }
+    let mut plain = spot(
+        [0.0, 0.0, -1.0],
+        [90.0; 2],
+        projector(None, ProjectorShape::Cone, [1.0, 0.0, 0.0]),
+    );
+    if let LocalLight::Spot { projector, .. } = &mut plain {
+        *projector = None;
+    }
+    let packed = pack(&ProjectorSlots::default(), plain);
+    assert_eq!(packed.cone_params, [0.0; 4]);
+}
+
+#[test]
 fn right_must_be_a_unit_vector_across_the_beam() {
     for (right, valid) in [
         ([1.0, 0.0, 0.0], true),
@@ -274,6 +332,87 @@ fn ninth_source_gets_no_layer_and_one_warning() {
     slots.release(texture(3));
     slots.assign(&sources(&[(99, 1.0)]));
     assert_eq!(slots.get(texture(99)), Some((3, 1.0)));
+}
+
+#[test]
+fn source_without_a_layer_leaves_light_and_shadow_budgets_to_others() {
+    let all: Vec<_> = (0..LAYERS).map(|id| (id, 1.0)).collect();
+    let slots = slots(&all);
+    // Ближайший к камере проектор остался без слоя, за ним очередь на все слои теней.
+    let lights: Vec<_> = (0..=MAX_LOCAL_SHADOW_LAYERS)
+        .map(|index| {
+            let source = if index == 0 { 99 } else { index % LAYERS };
+            let mut light = spot(
+                [0.0, 0.0, -1.0],
+                [20.0, 30.0],
+                projector(Some(source), ProjectorShape::Cone, [1.0, 0.0, 0.0]),
+            );
+            if let LocalLight::Spot { position, .. } = &mut light {
+                position[2] = -1.0 - 0.1 * index as f32;
+            }
+            light
+        })
+        .collect();
+    let shadows: Vec<_> = (0..lights.len())
+        .map(|light_index| LocalLightShadow {
+            light_index,
+            matrices: LocalLightShadowMatrices::Spot {
+                matrix: [[light_index as f32; 4]; 4],
+            },
+        })
+        .collect();
+    let (near, far) = (0.1, 20.0);
+    let mut projection = IDENTITY_MATRIX;
+    projection[2] = [0.0, 0.0, far / (near - far), -1.0];
+    projection[3] = [0.0, 0.0, near * far / (near - far), 0.0];
+    let frame = Frame {
+        origin: ViewOrigin::Absolute,
+        light_positions: &[],
+        probe_draws: None,
+        wind: Default::default(),
+        scene_time: 0.0,
+        clear_color: [0.0; 4],
+        camera: FrameCamera {
+            view: IDENTITY_MATRIX,
+            projection,
+            position: [0.0; 3],
+        },
+        environment: None,
+        shadow_cascades: &[],
+        light: DirectionalLight::default(),
+        lights: &lights,
+        local_light_shadows: &shadows,
+        draws: &[],
+        joint_palettes: &[],
+        overlay: &[],
+        ui: &[],
+        debug_view: DebugView::Lit,
+        view: ViewSettings::default(),
+        reset_history: false,
+        particles: &[],
+        particle_step: 0.0,
+        ribbons: Default::default(),
+        terrains: &[],
+        fog_volumes: &[],
+        decals: &[],
+        reflection_probes: &[],
+    };
+    let extent = vk::Extent2D {
+        width: 1,
+        height: 1,
+    };
+    let prepared = prepare_frame_with_temporal(&frame, extent, None, None, &slots).unwrap();
+    assert_eq!(
+        prepared.light_bytes.len(),
+        MAX_LOCAL_SHADOW_LAYERS * LOCAL_LIGHT_GPU_SIZE
+    );
+    // Тень достаётся и последнему источнику, матрицы соответствуют исходным индексам.
+    let owners: Vec<_> = prepared
+        .local_shadow_matrices
+        .iter()
+        .map(|matrix| matrix[0][0] as usize)
+        .collect();
+    assert_eq!(owners, (1..=MAX_LOCAL_SHADOW_LAYERS).collect::<Vec<_>>());
 }
 
 #[test]

@@ -646,7 +646,7 @@ Numpad в Scene повторяет раскладку Blender. `app.rs` (`numpad
 - Создание: GameObject и меню Hierarchy, Add Component, MCP `create_object` и `set_component` с видом `projector`. Если у объекта нет `spot_light`, он добавляется с тенями в той же правке undo; существующий свет не меняется. Удаление Spot Light удаляет и проектор.
 - Инспектор (`show_projector`): форма `Cone`/`Rect` и PNG; выбранная картинка объявляется в `[[assets]]`. Prefab override `OverrideField::Projector` заменяет компонент целиком.
 - Viewport (`viewport/render.rs`): картинка грузится в фоне через `sync_texture`. Пока она не готова, источник в рендер не передаётся. При ошибке hot reload остаётся прежняя картинка.
-- Каркас (`component_wires.rs`, `spot`): конус или пирамида для `rect`. Пропорции берутся из `EditorState::projector_image_size` последнего отправленного кадра, без картинки — 1:1.
+- Каркас (`component_wires.rs`, `spot`): конус или пирамида для `rect`. Пропорции берутся из `EditorState::projector_image_sizes` последнего отправленного кадра, без картинки — 1:1. Угол проектора ограничен как в рендере, поэтому каркас виден и при 90°.
 
 ## Объёмный туман
 

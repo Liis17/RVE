@@ -3952,15 +3952,13 @@ fn render_scene_frame(
     } else {
         None
     };
-    let projector_images = scene.projector_images(parts.world);
+    let (projector_images, projector_image_sizes) = scene.projector_images(renderer, parts.world);
     for view in [&mut scene_world, &mut game_world]
         .into_iter()
         .chain(capture_world.as_mut())
     {
         view.light(&projector_images);
     }
-    let projector_image_sizes =
-        scene.projector_image_sizes(renderer, parts.world, &projector_images);
     let joint_palettes = scene.joint_palette_refs(parts.world, parts.animation);
     let mut scene_view = scene_size.map(|[width, height]| {
         scene.frame(

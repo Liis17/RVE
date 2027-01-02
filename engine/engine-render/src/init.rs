@@ -113,6 +113,7 @@ impl Renderer {
             post_descriptor_pool: None,
             frame_uniforms: Vec::new(),
             sampler: None,
+            projector_sampler: None,
             builtin_user_uniform: None,
             post_sampler: None,
             shadow_sampler: None,

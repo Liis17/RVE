@@ -593,7 +593,8 @@ pub(crate) fn prepare_frame_with_temporal(
     let culling_padding = temporal.map_or([0.0; 2], |plan| {
         [plan.jitter_ndc[0].abs(), plan.jitter_ndc[1].abs()]
     });
-    let lights = select_local_light_entries(frame.camera, frame.lights, culling_padding)?;
+    let lights =
+        select_local_light_entries(frame.camera, frame.lights, culling_padding, projectors)?;
     let (depth_range, cluster_bounds) = match camera_cluster_bounds(frame.camera.projection) {
         Ok(bounds) => bounds,
         // Unlit frames also support clip-space cameras, such as sandbox's triangle.

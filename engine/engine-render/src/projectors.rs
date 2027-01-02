@@ -29,6 +29,11 @@ pub(crate) struct ProjectorSlots {
     warned: Vec<ProjectorSource>,
 }
 
+/// Ограничивает угол проектора пределом проекции теней: за ним нет ни картинки, ни карты теней.
+pub(crate) fn limit_projector_cosine(cosine: f32) -> f32 {
+    cosine.max((MAX_FOV * 0.5).cos() as f32)
+}
+
 impl ProjectorSlots {
     /// Вызывается один раз на отправку с источниками всех её видов и их пропорциями.
     pub(crate) fn assign(&mut self, wanted: &[(ProjectorSource, f32)]) {
@@ -70,6 +75,20 @@ impl ProjectorSlots {
         })
     }
 
+    /// Картинке источника не хватило слоя.
+    pub(crate) fn is_dark(&self, light: LocalLight) -> bool {
+        matches!(
+            light,
+            LocalLight::Spot {
+                projector: Some(SpotProjector {
+                    source: Some(source),
+                    ..
+                }),
+                ..
+            } if self.get(source).is_none()
+        )
+    }
+
     /// Слои этой отправки, картинка которых ещё не записана.
     fn unfilled(&self) -> Vec<(u32, ProjectorSource)> {
         self.slots
@@ -105,7 +124,8 @@ impl ProjectorSlots {
         self.warned.retain(|warned| *warned != source);
     }
 
-    /// Дописывает проектор в упакованный spot с косинусами углов в `cone_params.xy`.
+    /// Дописывает проектор в упакованный spot с косинусами углов в `cone_params.xy`. Источники без
+    /// слоя убирает [`Self::is_dark`] до упаковки.
     pub(crate) fn pack(&self, projector: SpotProjector, light: &mut GpuLocalLight) {
         let (layer, aspect) = match projector.source {
             None => (0, 1.0),
@@ -118,10 +138,7 @@ impl ProjectorSlots {
                 }
             },
         };
-        let tangent = |cosine: f32| {
-            let angle = f64::from(cosine).acos().min(MAX_FOV * 0.5);
-            angle.tan().max(1e-4)
-        };
+        let tangent = |cosine: f32| f64::from(cosine).acos().tan().max(1e-4);
         let [inner, outer] = [light.cone_params[0], light.cone_params[1]].map(tangent);
         let aspect = f64::from(aspect);
         let half = match projector.shape {

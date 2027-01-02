@@ -286,6 +286,10 @@ impl Drop for Renderer {
                 // SAFETY: the pipeline layout and all descriptor pools using it are gone.
                 unsafe { device.destroy_descriptor_set_layout(layout, None) };
             }
+            if let Some(sampler) = self.projector_sampler.take() {
+                // SAFETY: the frame set layout holding this immutable sampler was destroyed above.
+                unsafe { device.destroy_sampler(sampler, None) };
+            }
             if let Some(cache) = self.pipeline_cache.take() {
                 // SAFETY: every pipeline created from the cache was destroyed above.
                 unsafe { device.destroy_pipeline_cache(cache, None) };

@@ -27,16 +27,17 @@ use super::{
     missing_offscreen_format_features, missing_post_format_features,
     missing_texture_format_features, missing_velocity_format_features, normal_matrix,
     offscreen_previous_use, offscreen_sampled_stages, overlay_vertex_bytes,
-    point_shadow_face_index, push_constant_bytes, sampler_anisotropy, scale3, scaled_extent,
-    scene_viewport, select_composite_alpha, select_local_light_entries, select_local_lights,
-    select_local_shadow_slots, select_present_mode, select_surface_extent, select_temporal_backend,
-    shadow_array_limits_suitable, shadow_caster_is_outside, shadow_casters, shadow_layout_source,
-    shadow_subresource_range, skinned_vertex_tangent, texture_format, texture_format_reasons,
-    texture_mip_blit_region, texture_mip_destination_shader_barrier, texture_mip_shader_barrier,
-    texture_mip_source_barrier, texture_staging_size, texture_upload_barrier, timestamp_duration,
-    transform_tangent_normal, transform_vertex_tangent, upload_batch_capacity,
-    upload_batch_flush_required, upload_data_layout, usable_surface_extent, validate_debug_view,
-    validate_draws, validate_material, validate_mesh, validate_overlay, validate_pipeline_cache,
+    point_shadow_face_index, projector_sampler_info, push_constant_bytes, sampler_anisotropy,
+    scale3, scaled_extent, scene_viewport, select_composite_alpha, select_local_light_entries,
+    select_local_lights, select_local_shadow_slots, select_present_mode, select_surface_extent,
+    select_temporal_backend, shadow_array_limits_suitable, shadow_caster_is_outside,
+    shadow_casters, shadow_layout_source, shadow_subresource_range, skinned_vertex_tangent,
+    texture_format, texture_format_reasons, texture_mip_blit_region,
+    texture_mip_destination_shader_barrier, texture_mip_shader_barrier, texture_mip_source_barrier,
+    texture_staging_size, texture_upload_barrier, timestamp_duration, transform_tangent_normal,
+    transform_vertex_tangent, upload_batch_capacity, upload_batch_flush_required,
+    upload_data_layout, usable_surface_extent, validate_debug_view, validate_draws,
+    validate_material, validate_mesh, validate_overlay, validate_pipeline_cache,
     validate_render_scale, validate_texture, validate_view_settings, vertex_bytes,
     vertex_input_attribute_reasons, vertex_tangent_basis,
 };
@@ -459,6 +460,15 @@ fn material_sampler_enables_mip_filtering_and_optional_anisotropy() {
             expected_anisotropy.is_some()
         );
         assert_eq!(info.max_anisotropy, expected_anisotropy.unwrap_or(1.0));
+
+        // Картинка проектора фильтруется так же, но не повторяется за краем.
+        let projector = projector_sampler_info(anisotropy);
+        for mode in [projector.address_mode_u, projector.address_mode_v] {
+            assert_eq!(mode, vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        }
+        assert_eq!(projector.mipmap_mode, info.mipmap_mode);
+        assert_eq!(projector.max_lod, info.max_lod);
+        assert_eq!(projector.max_anisotropy, info.max_anisotropy);
     }
 }
 
@@ -1966,7 +1976,13 @@ fn local_shadow_flags_follow_light_indices_after_contribution_sort_and_cap() {
         },
     });
     let indexed = index_local_light_shadows(&lights, &requests).unwrap();
-    let selected = select_local_light_entries(camera([0.0; 3]), &lights, [0.0; 2]).unwrap();
+    let selected = select_local_light_entries(
+        camera([0.0; 3]),
+        &lights,
+        [0.0; 2],
+        &ProjectorSlots::default(),
+    )
+    .unwrap();
     assert_eq!(selected.len(), MAX_RENDERED_LIGHTS);
     assert_eq!(selected[0].source_index, MAX_RENDERED_LIGHTS);
     assert_eq!(selected[MAX_RENDERED_LIGHTS - 1].source_index, 1);

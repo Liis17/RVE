@@ -94,18 +94,28 @@ pub type ProjectorImages = HashMap<ObjectHandle, TextureId>;
 /// Убирает из кадра источники проекторов, картинка которых не готова: вместо неё светил бы белый
 /// луч. Позиции источников остаются согласованы с ними по индексам. Возвращает объекты убранных.
 pub fn drop_dark_projectors(frame: &mut SceneFrame, images: &ProjectorImages) -> Vec<ObjectHandle> {
+    let dark_object = |light: &LocalLightState| match light {
+        LocalLightState::Spot {
+            projector: Some(projector),
+            ..
+        } if projector.has_image && !images.contains_key(&projector.object) => {
+            Some(projector.object)
+        }
+        _ => None,
+    };
     let mut dark = Vec::new();
+    if !frame
+        .local_lights
+        .iter()
+        .any(|light| dark_object(light).is_some())
+    {
+        return dark;
+    }
     let positions = std::mem::take(&mut frame.local_light_positions);
     let lights = std::mem::take(&mut frame.local_lights);
     for (light, position) in lights.into_iter().zip(positions) {
-        if let LocalLightState::Spot {
-            projector: Some(projector),
-            ..
-        } = &light
-            && projector.has_image
-            && !images.contains_key(&projector.object)
-        {
-            dark.push(projector.object);
+        if let Some(object) = dark_object(&light) {
+            dark.push(object);
             continue;
         }
         frame.local_lights.push(light);

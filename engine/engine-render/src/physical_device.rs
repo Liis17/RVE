@@ -477,8 +477,8 @@ pub(crate) fn inspect_device(
 /// Дескрипторы остальных наборов, которые вместе с bindless-набором считаются в лимиты
 /// update-after-bind: карты теней, IBL, буферы и attachments. Взято с запасом.
 const BINDLESS_OTHER_RESOURCES: u32 = 64;
-/// Samplers fragment-этапа: материалы, тени и два IBL.
-const BINDLESS_SAMPLERS: u32 = 4;
+/// Samplers fragment-этапа: материалы, тени, проекторы и два IBL.
+const BINDLESS_SAMPLERS: u32 = 5;
 /// SSBO pipeline layout растительности: четыре набора кадра, четыре карточек и таблица материалов.
 const BINDLESS_STORAGE_BUFFERS: u32 = 9;
 

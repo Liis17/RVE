@@ -438,6 +438,8 @@ pub struct Renderer {
     post_descriptor_pool: Option<vk::DescriptorPool>,
     frame_uniforms: Vec<FrameUniforms>,
     sampler: Option<vk::Sampler>,
+    /// Неизменяемый сэмплер layout-а набора кадра.
+    projector_sampler: Option<vk::Sampler>,
     /// Нулевой user-UBO, общий для материалов без шейдера; живёт, пока есть материалы, и уходит с renderer.
     builtin_user_uniform: Option<Arc<HostBuffer>>,
     post_sampler: Option<vk::Sampler>,

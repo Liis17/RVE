@@ -2761,25 +2761,15 @@ impl SceneRenderer {
         &self.decals[Panel::Scene as usize]
     }
 
-    /// Загруженные картинки проекторов сцены.
-    pub fn projector_images(&self, world: &World) -> ProjectorImages {
-        projector_images(world, &self.textures)
-    }
-
-    /// Размеры загруженных картинок проекторов по пути без ведущего `/`.
-    pub fn projector_image_sizes(
+    /// Загруженные картинки проекторов сцены и их размеры по пути без ведущего `/`.
+    pub fn projector_images(
         &self,
         renderer: &Renderer,
         world: &World,
-        images: &ProjectorImages,
-    ) -> HashMap<String, [u32; 2]> {
-        images
-            .iter()
-            .filter_map(|(&object, &texture)| {
-                let image = world.object(object)?.projector.as_ref()?.image.as_ref()?;
-                Some((image.as_str().to_owned(), renderer.texture_size(texture)?))
-            })
-            .collect()
+    ) -> (ProjectorImages, HashMap<String, [u32; 2]>) {
+        projector_images(world, &self.textures, |texture| {
+            renderer.texture_size(texture)
+        })
     }
 
     pub fn probe_asset_revisions(&self) -> [u64; 2] {
@@ -5760,16 +5750,28 @@ fn color_texture_paths(world: &World) -> impl Iterator<Item = &VirtualPath> {
 fn projector_images(
     world: &World,
     textures: &HashMap<EditorTextureKey, Option<TextureId>>,
-) -> ProjectorImages {
-    world
-        .objects()
-        .iter()
-        .filter_map(|object| {
-            let path = object.projector.as_ref()?.image.as_ref()?.as_str();
-            let key = (path.to_owned(), TextureColorSpace::Srgb, TextureRole::Color);
-            Some((object.handle, (*textures.get(&key)?)?))
-        })
-        .collect()
+    size: impl Fn(TextureId) -> Option<[u32; 2]>,
+) -> (ProjectorImages, HashMap<String, [u32; 2]>) {
+    let mut images = ProjectorImages::new();
+    let mut sizes = HashMap::new();
+    for object in world.objects() {
+        let Some(path) = object.projector.as_ref().and_then(|p| p.image.as_ref()) else {
+            continue;
+        };
+        let key = (
+            path.as_str().to_owned(),
+            TextureColorSpace::Srgb,
+            TextureRole::Color,
+        );
+        let Some(&Some(texture)) = textures.get(&key) else {
+            continue;
+        };
+        images.insert(object.handle, texture);
+        if let Some(size) = size(texture) {
+            sizes.insert(key.0, size);
+        }
+    }
+    (images, sizes)
 }
 
 pub(crate) fn render_local_lights(
@@ -7266,7 +7268,9 @@ distance=10.0
         let lights = |textures: &HashMap<EditorTextureKey, Option<TextureId>>| {
             let camera = frame.world_camera;
             let mut view = ViewScene::new(&frame, camera, engine_scene::FogQuality::default());
-            view.light(&projector_images(&world, textures));
+            let (images, sizes) = projector_images(&world, textures, |_| Some([512, 256]));
+            assert_eq!(sizes.len(), images.len());
+            view.light(&images);
             assert_eq!(
                 view.local_lights.len(),
                 view.frame.local_light_positions.len()

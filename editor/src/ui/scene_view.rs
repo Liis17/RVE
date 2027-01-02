@@ -1131,6 +1131,7 @@ fn draw_component_wires(
         rect.width() / rect.height().max(1.0)
     };
     let viewing = state.viewer.is_some();
+    let image_sizes = std::mem::take(&mut state.projector_image_sizes);
     let Some(world) = state.world_mut() else {
         return;
     };
@@ -1233,15 +1234,19 @@ fn draw_component_wires(
                     projector
                         .image
                         .as_ref()
-                        .and_then(|image| state.projector_image_size(image))
-                        .map_or(1.0, |[width, height]| width as f32 / height as f32)
+                        .and_then(|image| image_sizes.get(image.as_str()))
+                        .map_or(1.0, |&[width, height]| width as f32 / height as f32)
                 });
+            let mut angles = [light.inner_angle_deg, light.outer_angle_deg];
+            if object.projector.is_some() {
+                angles = angles.map(wires::projector_angle);
+            }
             draw(
                 wires::spot(
                     matrix,
                     light.range,
-                    light.inner_angle_deg,
-                    light.outer_angle_deg,
+                    angles[0],
+                    angles[1],
                     rect_aspect,
                     is_selected,
                 ),
@@ -1249,6 +1254,7 @@ fn draw_component_wires(
             );
         }
     }
+    state.projector_image_sizes = image_sizes;
 }
 
 fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, rect: Rect) {

@@ -30,16 +30,20 @@ pub(crate) fn select_local_lights(
     camera: FrameCamera,
     lights: &[LocalLight],
 ) -> Result<Vec<LocalLight>, RenderError> {
-    Ok(select_local_light_entries(camera, lights, [0.0; 2])?
-        .into_iter()
-        .map(|selected| selected.light)
-        .collect())
+    let projectors = ProjectorSlots::default();
+    Ok(
+        select_local_light_entries(camera, lights, [0.0; 2], &projectors)?
+            .into_iter()
+            .map(|selected| selected.light)
+            .collect(),
+    )
 }
 
 pub(crate) fn select_local_light_entries(
     camera: FrameCamera,
     lights: &[LocalLight],
     culling_padding: [f32; 2],
+    projectors: &ProjectorSlots,
 ) -> Result<Vec<SelectedLocalLight>, RenderError> {
     if !camera.position.into_iter().all(f32::is_finite)
         || !camera.view.iter().flatten().all(|value| value.is_finite())
@@ -58,7 +62,8 @@ pub(crate) fn select_local_light_entries(
     let mut visible = Vec::with_capacity(lights.len().min(MAX_RENDERED_LIGHTS));
     for (index, light) in lights.iter().copied().enumerate() {
         let light = validate_local_light(light)?;
-        if local_light_visible(frustum, light) {
+        // Источник без слоя тёмный: он не занимает места среди источников и теней.
+        if !projectors.is_dark(light) && local_light_visible(frustum, light) {
             visible.push((
                 index,
                 local_light_contribution(camera.position, light),
@@ -268,7 +273,9 @@ pub(crate) fn validate_local_light(light: LocalLight) -> Result<LocalLight, Rend
                 ));
             }
             let direction = direction.map(|value| (f64::from(value) / length) as f32);
+            let mut cos_angles = [cos_inner_angle, cos_outer_angle];
             if let Some(SpotProjector { right, .. }) = projector {
+                cos_angles = cos_angles.map(limit_projector_cosine);
                 let dot =
                     |other: [f32; 3]| (0..3).map(|axis| right[axis] * other[axis]).sum::<f32>();
                 // Отрицание отклоняет и нечисловые значения.
@@ -283,8 +290,8 @@ pub(crate) fn validate_local_light(light: LocalLight) -> Result<LocalLight, Rend
                 direction,
                 color_intensity,
                 range,
-                cos_inner_angle,
-                cos_outer_angle,
+                cos_inner_angle: cos_angles[0],
+                cos_outer_angle: cos_angles[1],
                 projector,
             })
         }

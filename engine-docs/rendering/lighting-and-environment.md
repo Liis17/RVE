@@ -59,6 +59,7 @@ Turns the spot light of the same object into a picture projector.
 
 - **Color.** The light is multiplied by the RGB of the picture and by its alpha. Black and transparent pixels give no light. Overlapping projections add up.
 - **Soft edge.** The inner and outer angles set it for both shapes. In `rect` the rectangle replaces the round falloff. Keep the angles close for a sharp frame.
+- **Widest beam.** Cone angles of a projector stop at about 89.7 degrees, the limit of shadow coverage.
 - **Resolution.** Every picture is resampled to 1024 × 1024 pixels.
 - **Limit.** Up to 8 different pictures light the scene at once. Every active projector counts, including those out of view. Projectors with the same file share one picture. The light of a ninth picture is off and the log shows one warning.
 - **Loading.** A missing or broken PNG stops the scene or prefab from loading, like a particle texture. In the editor the beam stays dark until the PNG is ready. A broken file leaves an error in Console, and a picture loaded before it stays in use.

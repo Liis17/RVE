@@ -98,6 +98,7 @@ layout(set = 0, binding = 6, std430) readonly buffer LocalShadowMatrixBuffer {
 layout(set = 0, binding = 7) uniform texture2DArray local_shadow_map;
 // Картинки проекторов; до первой привязана заглушка 1×1.
 layout(set = 0, binding = 9) uniform texture2DArray rve_projector_images;
+layout(set = 0, binding = 10) uniform sampler rve_projector_sampler;
 #ifndef NO_SCREEN_AO
 // Экранный AO цели; при выключенном эффекте привязана 1×1 белая текстура.
 layout(set = 0, binding = 8) uniform texture2D ao_image;
@@ -1440,14 +1441,6 @@ void surface(inout Surface s) { }
 
 // Depth variants keep the surface above and define their own main.
 #ifndef DEPTH_ONLY
-// Анизотропный сэмплер материалов, доступный в каждом варианте шейдера.
-#ifdef TERRAIN
-#define RVE_SURFACE_SAMPLER terrain_material_sampler
-#elif defined(BINDLESS)
-#define RVE_SURFACE_SAMPLER rve_bindless_sampler
-#else
-#define RVE_SURFACE_SAMPLER material_sampler
-#endif
 #ifdef rve_decals
 struct RveProjector {
     vec4 row_x;
@@ -1464,6 +1457,13 @@ layout(set = 3, binding = 1) uniform texture2D rve_decal_0;
 layout(set = 3, binding = 2) uniform texture2D rve_decal_1;
 layout(set = 3, binding = 3) uniform texture2D rve_decal_2;
 layout(set = 3, binding = 4) uniform texture2D rve_decal_3;
+#ifdef TERRAIN
+#define RVE_DECAL_SAMPLER terrain_material_sampler
+#elif defined(BINDLESS)
+#define RVE_DECAL_SAMPLER rve_bindless_sampler
+#else
+#define RVE_DECAL_SAMPLER material_sampler
+#endif
 
 vec3 rve_project_decals(vec3 albedo, vec3 world_dx, vec3 world_dy) {
     vec4 point = vec4(in_world_position, 1.0);
@@ -1477,10 +1477,10 @@ vec3 rve_project_decals(vec3 albedo, vec3 world_dx, vec3 world_dy) {
         vec2 dy = vec2(dot(p.row_x.xyz, world_dy), dot(p.row_y.xyz, world_dy)) * scale;
         vec4 texel = vec4(1.0);
         int slot = int(p.texture_slot.x);
-        if (slot == 0) texel = textureGrad(sampler2D(rve_decal_0, RVE_SURFACE_SAMPLER), uv, dx, dy);
-        else if (slot == 1) texel = textureGrad(sampler2D(rve_decal_1, RVE_SURFACE_SAMPLER), uv, dx, dy);
-        else if (slot == 2) texel = textureGrad(sampler2D(rve_decal_2, RVE_SURFACE_SAMPLER), uv, dx, dy);
-        else if (slot == 3) texel = textureGrad(sampler2D(rve_decal_3, RVE_SURFACE_SAMPLER), uv, dx, dy);
+        if (slot == 0) texel = textureGrad(sampler2D(rve_decal_0, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 1) texel = textureGrad(sampler2D(rve_decal_1, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 2) texel = textureGrad(sampler2D(rve_decal_2, RVE_DECAL_SAMPLER), uv, dx, dy);
+        else if (slot == 3) texel = textureGrad(sampler2D(rve_decal_3, RVE_DECAL_SAMPLER), uv, dx, dy);
         albedo = mix(albedo, p.tint_scale.rgb * texel.rgb, texel.a);
     }
     return albedo;
@@ -1536,12 +1536,9 @@ vec3 rve_projector_light(LocalLightData light, vec3 ray, vec3 world_dx, vec3 wor
         - point.xy * dot(world_dx, forward)) * uv_scale;
     vec2 dy = (vec2(dot(world_dy, right), dot(world_dy, up)) * scale
         - point.xy * dot(world_dy, forward)) * uv_scale;
-    // Сэмплер материалов повторяет картинку: выборка вместе с её следом не выходит за край.
-    float texel = max(min(length(dx), length(dy)), 0.5 / float(textureSize(rve_projector_images, 0).x));
-    vec2 margin = min(0.5 * (abs(dx) + abs(dy)) + vec2(texel), vec2(0.5));
-    vec2 uv = clamp(point.xy * to_uv + vec2(0.5), margin, vec2(1.0) - margin);
     vec4 picture = textureGrad(
-        sampler2DArray(rve_projector_images, RVE_SURFACE_SAMPLER), vec3(uv, float(layer - 1u)), dx, dy
+        sampler2DArray(rve_projector_images, rve_projector_sampler),
+        vec3(point.xy * to_uv + vec2(0.5), float(layer - 1u)), dx, dy
     );
     return mask * picture.rgb * picture.a;
 }

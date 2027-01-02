@@ -358,7 +358,7 @@ impl State {
     }
 }
 
-// Sets 0 and 2 have eight images, two UBOs, three samplers and four storage buffers.
+// Sets 0 and 2 have eight images, two UBOs, four samplers and four storage buffers.
 // Set 3 adds four images and one UBO. The terrain set is always classic.
 fn supported(
     l: &vk::PhysicalDeviceLimits,
@@ -367,11 +367,11 @@ fn supported(
     bindless: bool,
 ) -> bool {
     let (images, uniforms, samplers, storage) = if terrain {
-        (23, 4, 5, 6)
+        (23, 4, 6, 6)
     } else if bindless {
-        (12, 3, 3, 4)
+        (12, 3, 4, 4)
     } else {
-        (27, 5, 4, 4)
+        (27, 5, 5, 4)
     };
     l.max_bound_descriptor_sets >= 4
         && l.max_uniform_buffer_range >= (FLOATS * 4) as u32
@@ -841,8 +841,8 @@ mod tests {
             max_descriptor_set_sampled_images: 27,
             max_per_stage_descriptor_uniform_buffers: 5,
             max_descriptor_set_uniform_buffers: 5,
-            max_per_stage_descriptor_samplers: 5,
-            max_descriptor_set_samplers: 5,
+            max_per_stage_descriptor_samplers: 6,
+            max_descriptor_set_samplers: 6,
             max_per_stage_resources: 128,
             ..Default::default()
         };
