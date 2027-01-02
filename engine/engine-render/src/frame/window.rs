@@ -122,6 +122,7 @@ impl Renderer {
         self.flush_frame_uploads()?;
         self.complete_frame_slot(frame_slot);
         self.fill_projectors()?;
+        let projector_uploads = self.prepare_projector_uploads(frame_slot)?;
         environment_set =
             self.prepare_probes(TemporalViewId::Screen, frame, frame_slot, environment_set)?;
         if frame.view.post.ssr_requested(frame.debug_view) {
@@ -885,6 +886,7 @@ impl Renderer {
             let temporal_outcome = record_frame(
                 &device,
                 command_buffer,
+                &projector_uploads,
                 target,
                 shadow_image,
                 &mut shadow_layout,

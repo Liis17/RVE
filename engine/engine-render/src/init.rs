@@ -74,6 +74,8 @@ impl Renderer {
             occlusion_pipelines: None,
             decals: Default::default(),
             projector_slots: Default::default(),
+            projector_videos: Default::default(),
+            projector_fills: Vec::new(),
             projector_image: None,
             projector_fallback: None,
             ssr: Default::default(),

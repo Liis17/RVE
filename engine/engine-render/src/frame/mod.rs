@@ -355,6 +355,8 @@ impl Renderer {
             }
         }
         self.commit_skin(skin);
+        let projector_fills = std::mem::take(&mut self.projector_fills);
+        self.projector_slots.finish_fill(&projector_fills);
         self.shadow_layout = shadow_layout;
         self.local_shadow_layout = local_shadow_layout;
         self.commit_temporal_submissions(temporal_submissions);

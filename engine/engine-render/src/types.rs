@@ -294,6 +294,9 @@ pub enum LocalLight {
 pub enum ProjectorSource {
     /// An sRGB texture of [`Renderer::create_texture_with_color_space`].
     Texture(TextureId),
+    /// Frames passed to [`Renderer::set_projector_video`] with this key. The beam is dark until the
+    /// first frame.
+    Video(u64),
 }
 
 /// Cross-section of a projector beam.

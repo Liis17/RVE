@@ -11,7 +11,7 @@ pub use cache::{
     save_data_path, save_pipeline_cache, screenshots_dir, write_pipeline_cache,
     write_user_data_atomically,
 };
-pub use video::{TempFile, VideoOptions, VideoStream};
+pub use video::{FrameSource, TempFile, VideoOptions, VideoStream};
 
 #[cfg(target_os = "windows")]
 pub use engine_platform_windows::*;

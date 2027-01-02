@@ -40,6 +40,7 @@ fn with_projector(image: Option<&str>) -> (Harness, String) {
         let value = ProjectorComponent {
             shape: ProjectorShape::Rect,
             image: Some(VirtualPath::parse(path).unwrap()),
+            ..Default::default()
         };
         scene
             .set_component(&id, Component::Projector(value))

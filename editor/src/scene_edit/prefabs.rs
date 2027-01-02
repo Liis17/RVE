@@ -3158,6 +3158,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let edited = engine_scene::ProjectorComponent {
             shape: engine_scene::ProjectorShape::Rect,
             image: Some(path("/img/b.png")),
+            ..Default::default()
         };
         scene
             .set_component("beam", Component::Projector(edited.clone()))
@@ -3192,6 +3193,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let projector = engine_scene::ProjectorComponent {
             shape: engine_scene::ProjectorShape::Rect,
             image: Some(path("/img/a.png")),
+            ..Default::default()
         };
         scene
             .set_component(&id, Component::Projector(projector.clone()))

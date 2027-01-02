@@ -5897,6 +5897,38 @@ distance = 10.0
     }
 
     #[test]
+    fn projector_video_is_not_read_with_the_scene_and_a_missing_file_does_not_reject_it() {
+        let project = TempProject::new();
+        let resources = LooseResources::new(project.root());
+        let text = format!(
+            "[[assets]]\npath = \"/clip.mp4\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nvideo = \"/clip.mp4\"\n{CAMERA_SCENE}"
+        );
+        project.write("scene.rvescene", text.as_bytes());
+        for broken in [None, Some(b"not a video")] {
+            if let Some(bytes) = broken {
+                project.write("clip.mp4", bytes);
+            }
+            for graphical in [false, true] {
+                let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hook = Arc::clone(&read);
+                let handle =
+                    resources
+                        .system
+                        .handle()
+                        .with_job_hook(Arc::new(move |path: &str, _| {
+                            if path.ends_with("clip.mp4") {
+                                hook.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }));
+                let assets = Assets::with_resources(handle.clone());
+                let prepared = load_scene(&handle, &assets, "scene.rvescene", graphical).unwrap();
+                assert!(prepared.world.handle("beam").is_some());
+                assert!(!read.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[test]
     fn projector_texture_is_cached_once_and_apart_from_the_cooked_material() {
         let mut cache = GpuTextureCache::<usize>::default();
         let mut created = 0;

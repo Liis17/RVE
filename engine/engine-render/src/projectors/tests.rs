@@ -41,10 +41,10 @@ fn slots(wanted: &[(usize, f32)]) -> ProjectorSlots {
     slots
 }
 
-fn sources(wanted: &[(usize, f32)]) -> Vec<(ProjectorSource, f32)> {
+fn sources(wanted: &[(usize, f32)]) -> Vec<WantedSource> {
     wanted
         .iter()
-        .map(|&(id, aspect)| (texture(id), aspect))
+        .map(|&(id, aspect)| (texture(id), aspect, 0))
         .collect()
 }
 
@@ -420,10 +420,10 @@ fn failed_submission_and_reassignment_fill_the_layer_again() {
     let mut slots = slots(&[(4, 1.0)]);
     let layers = slots.unfilled();
     assert_eq!(layers, [(0, texture(4))]);
-    let lost = Err(RenderError::Vulkan(vk::Result::ERROR_DEVICE_LOST));
-    assert!(slots.finish_fill(&layers, lost).is_err());
+    // Отправка не удалась: `finish_fill` не вызван, следующий кадр заливает слой снова.
+    slots.assign(&sources(&[(4, 1.0)]));
     assert_eq!(slots.unfilled(), layers);
-    slots.finish_fill(&layers, Ok(())).unwrap();
+    slots.finish_fill(&layers);
     assert!(slots.unfilled().is_empty());
     slots.assign(&sources(&[(4, 1.0)]));
     assert!(slots.unfilled().is_empty());
@@ -431,6 +431,91 @@ fn failed_submission_and_reassignment_fill_the_layer_again() {
     slots.release(texture(4));
     slots.assign(&sources(&[(5, 1.0)]));
     assert_eq!(slots.unfilled(), [(0, texture(5))]);
+}
+
+fn video_light(key: u64) -> LocalLight {
+    let mut projector = projector(None, ProjectorShape::Rect, [1.0, 0.0, 0.0]);
+    projector.source = Some(ProjectorSource::Video(key));
+    spot([0.0, 0.0, -1.0], [20.0, 30.0], projector)
+}
+
+fn assign_videos(slots: &mut ProjectorSlots, videos: &HashMap<u64, ProjectorVideo>, keys: &[u64]) {
+    let wanted: Vec<_> = keys
+        .iter()
+        .filter_map(|key| wanted_video(videos, *key))
+        .collect();
+    slots.assign(&wanted);
+}
+
+fn show(videos: &mut HashMap<u64, ProjectorVideo>, key: u64, width: u32, height: u32) {
+    let rgba = vec![255; (width * height * 4) as usize];
+    assert!(
+        store_video(videos, key, [width, height], rgba)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn video_without_a_frame_is_dark_and_takes_no_layer() {
+    let mut slots = ProjectorSlots::default();
+    let mut videos = HashMap::new();
+    assign_videos(&mut slots, &videos, &[7]);
+    assert!(slots.is_dark(video_light(7)));
+    assert!(slots.slots.iter().all(Option::is_none));
+    assert!(slots.warned.is_empty());
+
+    show(&mut videos, 7, 16, 9);
+    assign_videos(&mut slots, &videos, &[7]);
+    assert!(!slots.is_dark(video_light(7)));
+    slots.release(ProjectorSource::Video(7));
+    assert!(slots.is_dark(video_light(7)));
+}
+
+#[test]
+fn video_frame_is_uploaded_once_and_again_after_a_failed_submission() {
+    let mut slots = ProjectorSlots::default();
+    let mut videos = HashMap::new();
+    let layer = vec![(0, ProjectorSource::Video(7))];
+    show(&mut videos, 7, 16, 8);
+    assign_videos(&mut slots, &videos, &[7]);
+    assert_eq!(slots.unfilled(), layer);
+    // Зонды до первой заливки не читают чужую картинку слоя.
+    assert!(slots.filled().is_dark(video_light(7)));
+    // Отправка не удалась.
+    assign_videos(&mut slots, &videos, &[7]);
+    assert_eq!(slots.unfilled(), layer);
+    slots.finish_fill(&layer);
+    assign_videos(&mut slots, &videos, &[7]);
+    assert!(slots.unfilled().is_empty(), "кадр прежний");
+
+    // Новый кадр другого размера сразу меняет пропорции, прежний остаётся годным для зондов.
+    show(&mut videos, 7, 8, 16);
+    assign_videos(&mut slots, &videos, &[7]);
+    assert_eq!(slots.get(ProjectorSource::Video(7)), Some((0, 0.5)));
+    assert_eq!(slots.unfilled(), layer);
+    assert!(!slots.filled().is_dark(video_light(7)));
+    slots.finish_fill(&layer);
+
+    // Вытесненный слой заливается последним кадром и без новых кадров видео.
+    slots.release(ProjectorSource::Video(7));
+    assign_videos(&mut slots, &videos, &[7]);
+    assert_eq!(slots.unfilled(), layer);
+}
+
+#[test]
+fn invalid_video_frames_are_rejected() {
+    let mut videos = HashMap::new();
+    for (size, bytes) in [
+        ([0, 4], 0),
+        ([4, 0], 0),
+        ([1025, 1], 1025 * 4),
+        ([2, 2], 15),
+        ([2, 2], 17),
+    ] {
+        assert!(store_video(&mut videos, 7, size, vec![0; bytes]).is_err());
+    }
+    assert!(videos.is_empty());
 }
 
 #[test]

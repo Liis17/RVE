@@ -14,6 +14,8 @@ pub(crate) struct FrameResources {
     pub(crate) overlay_buffer: GrowingBuffer,
     pub(crate) ui_vertices: GrowingBuffer,
     pub(crate) ui_indices: GrowingBuffer,
+    /// Кадры видео проекторов, которые заливает этот слот.
+    pub(crate) projector_staging: GrowingBuffer,
     /// Пул границ GPU-проходов слота; `None`, если очередь не поддерживает timestamp queries.
     pub(crate) timestamps: Option<vk::QueryPool>,
     /// Границы записаны и отправлены, но ещё не прочитаны.
@@ -48,6 +50,7 @@ impl FrameResources {
             output_set: vk::DescriptorSet::null(),
             overlay_buffer: GrowingBuffer::default(),
             ui_vertices: GrowingBuffer::default(),
+            projector_staging: GrowingBuffer::default(),
             ui_indices: GrowingBuffer::default(),
             timestamps: None,
             timestamps_pending: false,

@@ -112,6 +112,33 @@ pub(crate) fn plan_probe_frame<'a>(
     }
 }
 
+/// Файлы проекта для видео проекторов; вызывается из потока чтения.
+pub(crate) struct ProjectFiles(pub(crate) ResourceHandle);
+
+impl ProjectFiles {
+    /// Очередь ресурсов бывает полна при загрузке сцены: поток чтения ждёт место в ней.
+    fn wait<T>(
+        request: impl Fn() -> Result<engine_resources::ResourceRequest<T>, ResourceError>,
+    ) -> Result<T, String> {
+        loop {
+            match request().and_then(|request| request.wait()) {
+                Err(ResourceError::QueueFull) => std::thread::sleep(Duration::from_millis(10)),
+                result => return result.map_err(|error| error.to_string()),
+            }
+        }
+    }
+}
+
+impl VideoFiles for ProjectFiles {
+    fn size(&self, path: &VirtualPath) -> Result<u64, String> {
+        Self::wait(|| self.0.stat(path)).map(|stat| stat.size)
+    }
+
+    fn read(&self, path: &VirtualPath, range: std::ops::Range<u64>) -> Result<Vec<u8>, String> {
+        Self::wait(|| self.0.read_range(path, range.clone()))
+    }
+}
+
 pub(crate) struct VulkanBackend {
     /// Последние применённые [`FrameSnapshot::probe_revision`] окна и вида консоли.
     probe_revision: u64,
@@ -158,6 +185,7 @@ pub(crate) struct VulkanBackend {
     pub(crate) screenshots: Option<Receiver<PathBuf>>,
     /// Захваты окна, ждущие readback, и пути их PNG.
     pub(crate) pending_screenshots: Vec<(engine_render::CaptureTicket, PathBuf)>,
+    projector_videos: VideoPlayer,
 }
 
 #[cfg(feature = "dev-console")]
@@ -171,9 +199,11 @@ impl VulkanBackend {
         renderer: Renderer,
         pipeline_cache_path: Option<std::path::PathBuf>,
         debug_view: DebugView,
+        resources: ResourceHandle,
     ) -> Self {
         Self {
             renderer,
+            projector_videos: VideoPlayer::new(Arc::new(ProjectFiles(resources))),
             probe_revision: 0,
             #[cfg(feature = "dev-console")]
             console_probe_revision: 0,
@@ -210,6 +240,17 @@ impl VulkanBackend {
     pub fn with_screenshots(mut self, screenshots: Receiver<PathBuf>) -> Self {
         self.screenshots = Some(screenshots);
         self
+    }
+
+    /// Двигает видео проекторов и отдаёт их новые кадры в renderer.
+    fn update_projector_videos(&mut self, snapshot: &FrameSnapshot) {
+        for warning in self.projector_videos.update(
+            &snapshot.projector_videos,
+            snapshot.sim_time,
+            &mut self.renderer,
+        ) {
+            log::warn!("{warning}");
+        }
     }
 
     /// Один раз на объект и материал сообщает, что частицы-меши пропускают часть модели.
@@ -726,6 +767,7 @@ impl RenderBackend for VulkanBackend {
         height: u32,
     ) -> Result<FrameOutcome, String> {
         self.queue_screenshots();
+        self.update_projector_videos(snapshot);
         let probes = probe_frame(&mut self.renderer, None, &mut self.probe_revision, snapshot);
         if let Some(output) = &snapshot.terrain_output {
             output.publish(&mut self.renderer, &self.scene_terrains)?;
@@ -918,6 +960,7 @@ impl RenderBackend for VulkanBackend {
             }
         };
 
+        self.update_projector_videos(snapshot);
         let probes = probe_frame(
             &mut self.renderer,
             Some(viewport),

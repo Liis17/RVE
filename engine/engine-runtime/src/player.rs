@@ -546,15 +546,19 @@ impl PlayerWindow<'_> {
         };
         let (render_stopped_tx, render_stopped_rx) = flume::bounded(1);
         self.render_stopped_rx = Some(render_stopped_rx);
-        let backend =
-            VulkanBackend::new(renderer, self.pipeline_cache_path.clone(), self.debug_view)
-                .with_particle_emitters(std::mem::take(&mut gpu_scene.particles))
-                .with_scene_skin_instances(gpu_scene.skin_instance_ids())
-                .with_scene_terrains(gpu_scene.terrain_resources())
-                .with_ui_images(std::mem::take(&mut gpu_scene.ui_images))
-                .with_scene_screen_shaders(gpu_scene.screen_shader_ids())
-                .with_scene_color_luts(gpu_scene.color_lut_ids())
-                .with_material_uploads(Arc::clone(&render_assets), material_caches);
+        let backend = VulkanBackend::new(
+            renderer,
+            self.pipeline_cache_path.clone(),
+            self.debug_view,
+            self.resource_stats.clone(),
+        )
+        .with_particle_emitters(std::mem::take(&mut gpu_scene.particles))
+        .with_scene_skin_instances(gpu_scene.skin_instance_ids())
+        .with_scene_terrains(gpu_scene.terrain_resources())
+        .with_ui_images(std::mem::take(&mut gpu_scene.ui_images))
+        .with_scene_screen_shaders(gpu_scene.screen_shader_ids())
+        .with_scene_color_luts(gpu_scene.color_lut_ids())
+        .with_material_uploads(Arc::clone(&render_assets), material_caches);
         let backend = match self.platform.take_screenshot_queue() {
             Some(screenshots) => backend.with_screenshots(screenshots),
             None => backend,

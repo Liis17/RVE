@@ -15,6 +15,9 @@ use std::time::Duration;
 
 /// Кадров видео, которые декодер держит наперёд.
 const VIDEO_QUEUE: usize = 4;
+/// Сколько опоздавших кадров подряд декодер пропускает, не уменьшая. Показ медленного ролика при
+/// этом не замирает.
+const MAX_SKIPPED: usize = 3;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Временный файл видео: системному декодеру нужен путь, а ресурс может лежать в `.rvepak`.
@@ -86,6 +89,7 @@ enum Pending {
 /// Видео, которое декодируется в своём потоке.
 ///
 /// Drop не ждёт поток: тот завершается сам на закрытой очереди и отпускает временный файл.
+/// Дождаться этого можно через [`Self::close`].
 pub struct VideoStream {
     /// `None` — ролик закончился или декодер сообщил об ошибке.
     messages: Option<Receiver<Message>>,
@@ -94,6 +98,9 @@ pub struct VideoStream {
     current: Option<VideoFrame>,
     pending: Option<Pending>,
     generation: u64,
+    /// Позиция показа в наносекундах: по ней декодер узнаёт опоздавшие кадры.
+    position: Arc<AtomicU64>,
+    thread: JoinHandle<()>,
 }
 
 impl VideoStream {
@@ -104,33 +111,44 @@ impl VideoStream {
         file: Arc<TempFile>,
         options: VideoOptions,
     ) -> Result<Self, String> {
-        Self::spawn(thread_name, file, options, VideoReader::open).map(|(stream, _)| stream)
+        Self::open_with(thread_name, file, options, VideoReader::open)
     }
 
-    fn spawn<S: FrameSource>(
+    /// Как [`Self::open`], но кадры даёт источник, который `open` создаёт для каждого прохода.
+    pub fn open_with<S: FrameSource>(
         thread_name: &str,
         file: Arc<TempFile>,
         options: VideoOptions,
         open: impl Fn(&Path) -> Result<S, String> + Send + 'static,
-    ) -> Result<(Self, JoinHandle<()>), String> {
+    ) -> Result<Self, String> {
         let (sender, messages) = sync_channel(VIDEO_QUEUE);
+        let position = Arc::new(AtomicU64::new(0));
+        let shown = Arc::clone(&position);
         let thread = std::thread::Builder::new()
             .name(thread_name.to_owned())
             .spawn(move || {
-                if let Err(error) = decode(|| open(file.path()), options.max_size, &sender) {
+                if let Err(error) = decode(|| open(file.path()), options.max_size, &shown, &sender)
+                {
                     let _ = sender.send(Message::Failed(error));
                 }
             })
             .map_err(|error| format!("поток декодера: {error}"))?;
-        let stream = Self {
+        Ok(Self {
             messages: Some(messages),
             looped: options.looped,
             duration: None,
             current: None,
             pending: None,
             generation: 0,
-        };
-        Ok((stream, thread))
+            position,
+            thread,
+        })
+    }
+
+    /// Останавливает показ и отдаёт поток декодера: после его завершения временный файл удалён,
+    /// если на него больше нет ссылок.
+    pub fn close(self) -> JoinHandle<()> {
+        self.thread
     }
 
     /// Переходит к последнему готовому кадру, время которого наступило к `position`, и
@@ -140,9 +158,11 @@ impl VideoStream {
     /// Ошибка декодера возвращается один раз, после неё остаётся последний кадр.
     pub fn poll(&mut self, position: Duration) -> Result<bool, String> {
         let generation = self.generation;
+        self.position
+            .store(position.as_nanos() as u64, Ordering::Relaxed);
         while let Some(messages) = &self.messages {
             match self.pending.take() {
-                Some(Pending::Frame(frame)) if self.current.is_none() || frame.time <= position => {
+                Some(Pending::Frame(frame)) if self.generation == 0 || frame.time <= position => {
                     self.current = Some(frame);
                     self.generation += 1;
                 }
@@ -174,10 +194,15 @@ impl VideoStream {
         Ok(self.generation != generation)
     }
 
-    /// Последний наступивший кадр; `None` — первый кадр ещё не готов. `time` при цикле
-    /// отсчитывается от начала первого прохода.
+    /// Последний наступивший кадр; `None` — первый кадр ещё не готов или кадр уже забрали. `time`
+    /// при цикле отсчитывается от начала первого прохода.
     pub fn frame(&self) -> Option<&VideoFrame> {
         self.current.as_ref()
+    }
+
+    /// Забирает текущий кадр без копирования пикселей.
+    pub fn take_frame(&mut self) -> Option<VideoFrame> {
+        self.current.take()
     }
 
     /// Номер кадра: растёт при каждой смене [`Self::frame`].
@@ -203,7 +228,7 @@ impl VideoStream {
 }
 
 /// Источник кадров: системный декодер или подставной в тестах.
-trait FrameSource {
+pub trait FrameSource {
     fn duration(&self) -> Duration;
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, String>;
 }
@@ -223,8 +248,17 @@ impl FrameSource for VideoReader {
 fn decode<S: FrameSource>(
     open: impl Fn() -> Result<S, String>,
     max_size: Option<u32>,
+    position: &AtomicU64,
     messages: &SyncSender<Message>,
 ) -> Result<(), String> {
+    // Ошибка отправки — видео уже не нужно: поток завершается.
+    let send = |frame| {
+        let frame = match max_size {
+            Some(max_size) => shrink(frame, max_size),
+            None => frame,
+        };
+        messages.send(Message::Frame(frame)).is_ok()
+    };
     let mut offset = Duration::ZERO;
     loop {
         let mut source = open()?;
@@ -236,16 +270,24 @@ fn decode<S: FrameSource>(
             return Ok(());
         }
         let mut last = None;
+        // Опоздавший кадр ждёт следующего: последний кадр прохода нужен, даже если опоздал.
+        let (mut late, mut skipped) = (None, 0);
         while let Some(mut frame) = source.next_frame()? {
             last = Some(frame.time);
             frame.time += offset;
-            if let Some(max_size) = max_size {
-                frame = shrink(frame, max_size);
+            let now = Duration::from_nanos(position.load(Ordering::Relaxed));
+            if frame.time < now && skipped < MAX_SKIPPED {
+                late = Some(frame);
+                skipped += 1;
+                continue;
             }
-            // Ошибка отправки — видео уже не нужно: поток завершается.
-            if messages.send(Message::Frame(frame)).is_err() {
+            (late, skipped) = (None, 0);
+            if !send(frame) {
                 return Ok(());
             }
+        }
+        if late.is_some_and(|frame| !send(frame)) {
+            return Ok(());
         }
         let last = last.ok_or_else(|| "в видео нет кадров".to_owned())?;
         // Длительность в заголовке бывает меньше времени последнего кадра.
@@ -268,25 +310,29 @@ fn shrink(frame: VideoFrame, max_size: u32) -> VideoFrame {
     };
     let (width, height) = (scale(frame.width), scale(frame.height));
     let (source_width, source_height) = (frame.width as usize, frame.height as usize);
-    let area = source_width as u64 * source_height as u64;
+    // Веса столбцов одинаковы для всех строк: они считаются один раз.
+    let columns: Vec<Vec<(usize, f32)>> = (0..width as usize)
+        .map(|x| overlaps(x, source_width, width as usize).collect())
+        .collect();
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    let mut columns = vec![0u32; source_width * 4];
+    let mut sums = vec![0.0f32; source_width * 4];
     for y in 0..height as usize {
-        columns.fill(0);
+        sums.fill(0.0);
         for (row, weight) in overlaps(y, source_height, height as usize) {
             let row = &frame.rgba[row * source_width * 4..][..source_width * 4];
-            for (sum, value) in columns.iter_mut().zip(row) {
-                *sum += u32::from(*value) * weight;
+            for (sum, value) in sums.iter_mut().zip(row) {
+                *sum += f32::from(*value) * weight;
             }
         }
-        for x in 0..width as usize {
-            let mut sums = [0u64; 4];
-            for (column, weight) in overlaps(x, source_width, width as usize) {
-                for (sum, value) in sums.iter_mut().zip(&columns[column * 4..][..4]) {
-                    *sum += u64::from(*value) * u64::from(weight);
+        let pixels = sums.as_chunks::<4>().0;
+        for column in &columns {
+            let mut mean = [0.0f32; 4];
+            for &(x, weight) in column {
+                for (mean, sum) in mean.iter_mut().zip(&pixels[x]) {
+                    *mean += sum * weight;
                 }
             }
-            rgba.extend(sums.map(|sum| ((sum + area / 2) / area) as u8));
+            rgba.extend_from_slice(&mean.map(|mean| (mean + 0.5) as u8));
         }
     }
     VideoFrame {
@@ -297,12 +343,12 @@ fn shrink(frame: VideoFrame, max_size: u32) -> VideoFrame {
     }
 }
 
-/// Исходные пиксели под пикселем `index` уменьшенной стороны и их веса с суммой `source`.
-fn overlaps(index: usize, source: usize, target: usize) -> impl Iterator<Item = (usize, u32)> {
+/// Исходные пиксели под пикселем `index` уменьшенной стороны и их веса с суммой 1.
+fn overlaps(index: usize, source: usize, target: usize) -> impl Iterator<Item = (usize, f32)> {
     let (start, end) = (index * source, (index + 1) * source);
     (start / target..end.div_ceil(target)).map(move |pixel| {
         let weight = ((pixel + 1) * target).min(end) - (pixel * target).max(start);
-        (pixel, weight as u32)
+        (pixel, weight as f32 / source as f32)
     })
 }
 
@@ -380,9 +426,7 @@ mod tests {
                 next: 0,
             })
         };
-        VideoStream::spawn("test-video", file, options, open)
-            .unwrap()
-            .0
+        VideoStream::open_with("test-video", file, options, open).unwrap()
     }
 
     /// Опрашивает поток в `position`, пока не выполнится `done`.
@@ -419,10 +463,49 @@ mod tests {
         let mut stream = play(clip(100, &[40, 80]), VideoOptions::default());
         assert!(stream.frame().is_none());
         poll_until(&mut stream, Duration::ZERO, shows(40));
+        assert_eq!(stream.take_frame().unwrap().time, ms(40));
+        assert_eq!(
+            stream.poll(ms(79)),
+            Ok(false),
+            "второй кадр ещё не наступил"
+        );
+        assert!(stream.frame().is_none());
+        poll_until(&mut stream, ms(80), shows(80));
+    }
+
+    #[test]
+    fn first_frame_stays_until_the_second_is_due() {
+        let mut stream = play(clip(100, &[40, 80]), VideoOptions::default());
+        poll_until(&mut stream, Duration::ZERO, shows(40));
         assert_eq!(stream.duration(), Some(ms(100)));
         assert_eq!(stream.generation(), 1);
         assert_eq!(stream.poll(ms(79)), Ok(false));
         assert!(shows(40)(&stream));
+    }
+
+    #[test]
+    fn decoder_skips_late_frames_but_keeps_the_last_one_and_never_stalls() {
+        let clip = clip(100, &[0, 10, 20, 30, 40, 50, 60]);
+        let open = move || {
+            Ok(FakeSource {
+                clip: clip.clone(),
+                next: 0,
+            })
+        };
+        let (sender, messages) = sync_channel(1);
+        let position = AtomicU64::new(ms(95).as_nanos() as u64);
+        let thread = std::thread::spawn(move || decode(open, None, &position, &sender));
+        let times: Vec<_> = messages
+            .iter()
+            .take_while(|message| !matches!(message, Message::End(_)))
+            .filter_map(|message| match message {
+                Message::Frame(frame) => Some(frame.time),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times, [ms(30), ms(60)]);
+        drop(messages);
+        assert_eq!(thread.join().unwrap(), Ok(()));
     }
 
     #[test]
@@ -528,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_does_not_wait_for_the_decoder_which_then_removes_the_file() {
+    fn close_does_not_wait_for_the_decoder_which_then_removes_the_file() {
         struct Blocked(Sender<()>, Receiver<()>);
         impl FrameSource for Blocked {
             fn duration(&self) -> Duration {
@@ -551,10 +634,10 @@ mod tests {
         let (release, gate) = channel();
         let gate = std::cell::Cell::new(Some(gate));
         let open = move |_: &Path| Ok(Blocked(entered.clone(), gate.take().unwrap()));
-        let (stream, thread) =
-            VideoStream::spawn("test-video", file, VideoOptions::default(), open).unwrap();
+        let stream =
+            VideoStream::open_with("test-video", file, VideoOptions::default(), open).unwrap();
         decoding.recv().unwrap();
-        drop(stream);
+        let thread = stream.close();
         assert!(path.exists());
         drop(release);
         thread.join().unwrap();
@@ -565,15 +648,14 @@ mod tests {
     fn full_queue_does_not_keep_the_decoder_after_drop() {
         let file = Arc::new(TempFile::create("clip.mp4").unwrap());
         let path = file.path().to_owned();
-        let (stream, thread) = VideoStream::spawn("test-video", file, LOOPED, |_| {
+        let stream = VideoStream::open_with("test-video", file, LOOPED, |_| {
             Ok(FakeSource {
                 clip: clip(30, &[0, 10, 20]),
                 next: 0,
             })
         })
         .unwrap();
-        drop(stream);
-        thread.join().unwrap();
+        stream.close().join().unwrap();
         assert!(!path.exists());
     }
 
@@ -620,8 +702,7 @@ mod tests {
             looped: true,
             max_size: Some(1024),
         };
-        let (mut stream, thread) =
-            VideoStream::spawn("test-video", file, options, VideoReader::open).unwrap();
+        let mut stream = VideoStream::open("test-video", file, options).unwrap();
         poll_until(&mut stream, Duration::ZERO, |stream| {
             stream.frame().is_some()
         });
@@ -645,8 +726,7 @@ mod tests {
             frame.height,
             stream.generation()
         );
-        drop(stream);
-        thread.join().unwrap();
+        stream.close().join().unwrap();
         assert!(!path.exists());
     }
 }

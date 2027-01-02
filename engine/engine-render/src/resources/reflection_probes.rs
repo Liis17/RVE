@@ -395,7 +395,7 @@ impl Renderer {
     ) -> Result<(), RenderError> {
         let previous_decal_views = self.decals.slots[slot].len();
         let prepared =
-            prepare_frame_with_temporal(frame, EXTENT, None, None, &self.projector_slots)?;
+            prepare_frame_with_temporal(frame, EXTENT, None, None, &self.projector_slots.filled())?;
         let terrain = self.prepare_terrain_geometry(
             &[TerrainFrameSource {
                 view: TemporalViewId::Screen,

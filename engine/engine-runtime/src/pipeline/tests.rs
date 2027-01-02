@@ -1252,6 +1252,7 @@ fn empty_snapshot() -> FrameSnapshot {
         sequence: 0,
         origin: ViewOrigin::Absolute,
         local_light_positions: Vec::new(),
+        projector_videos: Vec::new(),
         probe_draws: None,
         probe_revision: 0,
         probe_wanted: Arc::default(),
@@ -1325,6 +1326,7 @@ fn motion_snapshot(
         sequence: 0,
         origin: ViewOrigin::Absolute,
         local_light_positions: Vec::new(),
+        projector_videos: Vec::new(),
         probe_draws: None,
         probe_revision: 0,
         probe_wanted: Arc::default(),
@@ -1693,6 +1695,53 @@ fn spawned_decals_use_template_indices_but_keep_scene_order_until_despawn() {
     assert_eq!(snapshot(&gpu), decals[..1]);
     detach_object_render_data(&mut gpu, &[bottom]);
     assert!(snapshot(&gpu).is_empty());
+}
+
+#[test]
+fn projector_videos_follow_spawn_and_despawn_in_the_snapshot() {
+    let scene = SceneDocument::parse(
+        "scene.rvescene",
+        "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+    )
+    .unwrap();
+    let template = engine_scene::PrefabTemplate::load(
+        &engine_files::VirtualPath::parse("beam.rveprefab").unwrap(),
+        &mut |_| {
+            Ok("[[assets]]\npath = \"clip.mp4\"\n[[objects]]\nid = \"beam\"\n[objects.spot_light]\n[objects.projector]\nvideo = \"clip.mp4\"\nplaying = false\n".into())
+        },
+    )
+    .unwrap();
+    let mut world = World::from_document(&scene).unwrap();
+    let snapshot = |world: &mut World| {
+        let scene = world.build_frame().0;
+        make_snapshot(
+            scene,
+            world,
+            &GpuSceneTable::default(),
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::Off,
+        )
+        .unwrap()
+    };
+    assert!(snapshot(&mut world).projector_videos.is_empty());
+    let reserved = vec![world.reserve_object()];
+    let spawned = world
+        .spawn(reserved, &template, Default::default())
+        .unwrap();
+    let made = snapshot(&mut world);
+    let [video] = &made.projector_videos[..] else {
+        panic!("ожидалось одно видео: {:?}", made.projector_videos);
+    };
+    assert_eq!(video.path.as_str(), "clip.mp4");
+    assert!(!video.playing && video.looped);
+    assert!(matches!(
+        made.local_lights[..],
+        [LocalLight::Spot { projector: Some(projector), .. }]
+            if projector.source == Some(engine_render::ProjectorSource::Video(video.key))
+    ));
+    world.despawn_many(&spawned).unwrap();
+    assert!(snapshot(&mut world).projector_videos.is_empty());
 }
 
 #[test]

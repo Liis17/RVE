@@ -409,6 +409,7 @@ pub(crate) fn make_snapshot(
     let environment = resolve_environment_snapshot(scene.environment.as_ref(), gpu_scene)?;
     let (local_lights, local_light_shadows) =
         render_local_lights(&scene.local_lights, &gpu_scene.projectors);
+    let projector_videos = video_requests(&scene.local_lights, world);
     let particles = scene
         .particle_emitters
         .iter()
@@ -443,6 +444,7 @@ pub(crate) fn make_snapshot(
         local_lights,
         local_light_shadows,
         local_light_positions: scene.local_light_positions,
+        projector_videos,
         environment,
         draws,
         particles,

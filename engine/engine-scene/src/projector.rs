@@ -1,4 +1,5 @@
-//! Проектор: форма луча и картинка, которую `spot_light` того же объекта проецирует на сцену.
+//! Проектор: форма луча и картинка или видео, которые `spot_light` того же объекта проецирует на
+//! сцену.
 
 use crate::ObjectHandle;
 use crate::document::{
@@ -27,8 +28,8 @@ impl ProjectorShape {
 }
 
 /// Проекция через `spot_light` того же объекта. Цвет, яркость, дальность, углы и тени задаёт
-/// `spot_light`; без `image` луч белый.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// `spot_light`; без `image` и `video` луч белый.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectorComponent {
     #[serde(skip_serializing_if = "ProjectorShape::is_default")]
@@ -38,6 +39,55 @@ pub struct ProjectorComponent {
         skip_serializing_if = "Option::is_none"
     )]
     pub image: Option<VirtualPath>,
+    /// Видео без звука; вместе с `image` не задаётся.
+    #[serde(
+        with = "option_virtual_path_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub video: Option<VirtualPath>,
+    /// Повторять видео; без повтора остаётся последний кадр.
+    #[serde(rename = "loop", skip_serializing_if = "is_true")]
+    pub looped: bool,
+    /// Идёт ли видео; остановленное показывает текущий кадр.
+    #[serde(skip_serializing_if = "is_true")]
+    pub playing: bool,
+}
+
+impl Default for ProjectorComponent {
+    fn default() -> Self {
+        Self {
+            shape: ProjectorShape::default(),
+            image: None,
+            video: None,
+            looped: true,
+            playing: true,
+        }
+    }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl ProjectorComponent {
+    pub fn source(&self) -> ProjectorSourceKind {
+        if self.image.is_some() {
+            ProjectorSourceKind::Image
+        } else if self.video.is_some() {
+            ProjectorSourceKind::Video
+        } else {
+            ProjectorSourceKind::None
+        }
+    }
+}
+
+/// Вид источника проектора; путь хранит компонент объекта.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectorSourceKind {
+    /// Белый луч.
+    None,
+    Image,
+    Video,
 }
 
 /// Проектор источника `LocalLightState::Spot` в кадре.
@@ -45,12 +95,14 @@ pub struct ProjectorComponent {
 pub struct ProjectorState {
     pub object: ObjectHandle,
     pub shape: ProjectorShape,
-    /// Задана ли картинка; путь хранит компонент объекта.
-    pub has_image: bool,
+    pub source: ProjectorSourceKind,
     /// Единичный вектор «вправо по картинке», если смотреть вдоль луча; перпендикулярен
     /// `direction` источника. Направление вверх — `cross(right, direction)`.
     pub right: [f32; 3],
 }
+
+/// Расширения `projector.video`.
+pub const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "m4v", "mov"];
 
 /// Меньший синус угла между лучом и осью «вверх» не задаёт поворот картинки.
 const MIN_UP_SINE: f32 = 1e-3;
@@ -79,6 +131,22 @@ pub(crate) fn validate_projector(
         require_asset_path(source, object_id, assets, image, "projector.image")?;
         require_extension(source, object_id, image, "png", "projector.image")?;
     }
+    if let Some(video) = &projector.video {
+        let error = |message: String| Err(SceneError::new(source, Some(object_id), message));
+        if projector.image.is_some() {
+            return error("projector: задайте либо image, либо video".to_owned());
+        }
+        require_asset_path(source, object_id, assets, video, "projector.video")?;
+        let extension = video.as_str().rsplit_once('.').map_or("", |(_, end)| end);
+        if !VIDEO_EXTENSIONS
+            .iter()
+            .any(|supported| extension.eq_ignore_ascii_case(supported))
+        {
+            return error(format!(
+                "projector.video /{video} должен иметь расширение .mp4, .m4v или .mov"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -103,6 +171,7 @@ mod tests {
 
     const CAMERA: &str = "[[objects]]\nid = \"camera\"\n[objects.camera]\n";
     const IMAGE: &str = "[[assets]]\npath = \"/img/slide.png\"\n";
+    const VIDEO: &str = "[[assets]]\npath = \"/clip.MOV\"\n";
 
     fn parse(text: &str) -> Result<SceneDocument, SceneError> {
         SceneDocument::parse("projector.rvescene", text)
@@ -168,10 +237,9 @@ mod tests {
 
         let document = parse(&scene("")).unwrap();
         let saved = document.to_toml().unwrap();
-        assert!(
-            !saved.contains("shape") && !saved.contains("image"),
-            "{saved}"
-        );
+        for field in ["shape", "image", "video", "loop", "playing"] {
+            assert!(!saved.contains(field), "{saved}");
+        }
         assert_eq!(
             parse(&saved).unwrap().objects[1].projector,
             Some(ProjectorComponent::default())
@@ -184,6 +252,26 @@ mod tests {
     }
 
     #[test]
+    fn video_round_trips_and_plays_in_a_loop_by_default() {
+        for (fields, expected) in [
+            ("", [true, true]),
+            ("loop = false\n", [false, true]),
+            ("playing = false\n", [true, false]),
+        ] {
+            let text = scene(&format!("video = \"/clip.MOV\"\n{fields}"));
+            let document = parse(&format!("{VIDEO}{text}")).unwrap();
+            let projector = document.objects[1].projector.clone().unwrap();
+            assert_eq!([projector.looped, projector.playing], expected);
+            assert_eq!(projector.source(), ProjectorSourceKind::Video);
+            assert_eq!(projector.video.as_ref().unwrap().as_str(), "clip.MOV");
+            let saved = document.to_toml().unwrap();
+            assert_eq!(saved.contains("loop"), !expected[0], "{saved}");
+            assert_eq!(saved.contains("playing"), !expected[1], "{saved}");
+            assert_eq!(parse(&saved).unwrap().objects[1].projector, Some(projector));
+        }
+    }
+
+    #[test]
     fn invalid_components_are_rejected() {
         for (text, expected) in [
             (scene("image = \"/img/other.png\"\n"), "[[assets]]"),
@@ -192,7 +280,15 @@ mod tests {
                 ".png",
             ),
             (scene("shape = \"square\"\n"), "square"),
-            (scene("video = \"/a.mp4\"\n"), "video"),
+            (scene("video = \"/a.mp4\"\n"), "[[assets]]"),
+            (scene("video = \"/img/slide.png\"\n"), ".mp4"),
+            (
+                format!(
+                    "{VIDEO}{}",
+                    scene("image = \"/img/slide.png\"\nvideo = \"/clip.MOV\"\n")
+                ),
+                "либо image, либо video",
+            ),
             (
                 scene("").replace("[objects.spot_light]\n", ""),
                 "spot_light",
@@ -216,7 +312,7 @@ mod tests {
         let (_, state) = beam(&mut world);
         assert_eq!(state.object, handle);
         assert_eq!(state.shape, ProjectorShape::Rect);
-        assert!(state.has_image);
+        assert_eq!(state.source, ProjectorSourceKind::Image);
 
         let plain = scene("").replace("[objects.projector]\n", "");
         let mut world = World::from_document(&parse(&plain).unwrap()).unwrap();

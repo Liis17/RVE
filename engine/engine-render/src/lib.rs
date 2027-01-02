@@ -28,7 +28,7 @@ use culling::{Frustum, LocalBounds, back_to_front_order};
 pub use environment::{EnvironmentId, EnvironmentSource, ProceduralSky};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{CStr, CString};
 use std::fmt;
@@ -381,6 +381,9 @@ pub struct Renderer {
     occlusion_pipelines: Option<OcclusionPipelines>,
     decals: decals::State,
     projector_slots: ProjectorSlots,
+    projector_videos: HashMap<u64, ProjectorVideo>,
+    /// Слои, которые заливает записываемый command buffer кадра.
+    projector_fills: Vec<(u32, ProjectorSource)>,
     /// Картинки проекторов; создаются при первом проекторе с источником.
     projector_image: Option<DeviceImage>,
     projector_fallback: Option<DeviceImage>,

@@ -141,6 +141,7 @@ impl Renderer {
         self.flush_frame_uploads()?;
         self.complete_frame_slot(frame_slot);
         self.fill_projectors()?;
+        let projector_uploads = self.prepare_projector_uploads(frame_slot)?;
         for ((viewport, frame), (set, _)) in scenes.iter().zip(&mut scene_environment_sets) {
             *set =
                 self.prepare_probes(TemporalViewId::Viewport(*viewport), frame, frame_slot, *set)?;
@@ -1040,6 +1041,7 @@ impl Renderer {
         let record_started = Instant::now();
         let recorded = (|| {
             begin_command_buffer(&device, command_buffer, slot_timestamps)?;
+            record_projector_uploads(&device, command_buffer, &projector_uploads);
             if let Some(record) = skin_record {
                 skin::record_skin(&device, command_buffer, record);
             }

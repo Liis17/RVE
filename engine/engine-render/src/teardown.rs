@@ -84,6 +84,7 @@ impl Drop for Renderer {
         self.builtin_user_uniform.take();
         self.surface_shaders.clear();
         self.textures.clear();
+        self.projector_videos.clear();
         self.projector_image.take();
         self.projector_fallback.take();
         self.color_luts.clear();
@@ -356,6 +357,7 @@ impl Renderer {
         leak_option!(local_shadow_image);
         leak_vec!(meshes);
         leak_vec!(textures);
+        leak_vec!(projector_videos);
         leak_option!(projector_image);
         leak_option!(projector_fallback);
         leak_vec!(materials);

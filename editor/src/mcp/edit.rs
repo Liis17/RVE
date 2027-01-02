@@ -1006,6 +1006,7 @@ mod tests {
         let expected = engine_scene::ProjectorComponent {
             shape: engine_scene::ProjectorShape::Rect,
             image: Some(engine_files::VirtualPath::parse("/img/slide.png").unwrap()),
+            ..Default::default()
         };
         assert_eq!(object(&fixture).projector, Some(expected.clone()));
         assert_eq!(object(&fixture).spot_light.unwrap().intensity, 7.0);

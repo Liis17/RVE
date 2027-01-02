@@ -1475,6 +1475,7 @@ dependencies = [
  "engine-assets",
  "engine-files",
  "engine-physics",
+ "engine-platform",
  "engine-render",
  "engine-scene",
  "engine-terrain",

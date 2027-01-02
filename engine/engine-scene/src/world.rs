@@ -2189,7 +2189,7 @@ impl World {
                     let projector = object.projector.as_ref().map(|projector| ProjectorState {
                         object: object.handle,
                         shape: projector.shape,
-                        has_image: projector.image.is_some(),
+                        source: projector.source(),
                         right: projector_right(matrix, self.world_rotations[index], direction),
                     });
                     self.last_valid_local_lights[index].spot = Some((

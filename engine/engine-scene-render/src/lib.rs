@@ -13,7 +13,7 @@ use engine_render::{
 use engine_scene::{
     FogQuality, FogQualityMode, FogVolumeInstance, LocalLightState, ObjectHandle,
     ParticleBlendMode, ParticleEmitterComponent, ParticleRenderMode, ParticleShapeComponent,
-    ProjectorShape, ProjectorState, SceneFrame, ViewOrigin, WorldPoint,
+    ProjectorShape, ProjectorSourceKind, ProjectorState, SceneFrame, ViewOrigin, WorldPoint,
 };
 use std::collections::HashMap;
 
@@ -25,6 +25,7 @@ pub mod foliage;
 pub mod leaves;
 mod model;
 mod particle_commands;
+pub mod projector_video;
 pub mod ribbon;
 mod terrain;
 pub mod terrain_stream;
@@ -92,13 +93,15 @@ pub fn decal(
 pub type ProjectorImages = HashMap<ObjectHandle, TextureId>;
 
 /// Убирает из кадра источники проекторов, картинка которых не готова: вместо неё светил бы белый
-/// луч. Позиции источников остаются согласованы с ними по индексам. Возвращает объекты убранных.
+/// луч. Видео без кадра гасит сам рендер. Позиции источников остаются согласованы с ними по индексам. Возвращает объекты убранных.
 pub fn drop_dark_projectors(frame: &mut SceneFrame, images: &ProjectorImages) -> Vec<ObjectHandle> {
     let dark_object = |light: &LocalLightState| match light {
         LocalLightState::Spot {
             projector: Some(projector),
             ..
-        } if projector.has_image && !images.contains_key(&projector.object) => {
+        } if projector.source == ProjectorSourceKind::Image
+            && !images.contains_key(&projector.object) =>
+        {
             Some(projector.object)
         }
         _ => None,
@@ -127,11 +130,16 @@ pub fn drop_dark_projectors(frame: &mut SceneFrame, images: &ProjectorImages) ->
 /// Проектор источника кадра, из которого [`drop_dark_projectors`] убрал неготовые картинки.
 pub fn spot_projector(state: ProjectorState, images: &ProjectorImages) -> SpotProjector {
     SpotProjector {
-        source: state
-            .has_image
-            .then(|| images.get(&state.object).copied())
-            .flatten()
-            .map(ProjectorSource::Texture),
+        source: match state.source {
+            ProjectorSourceKind::None => None,
+            ProjectorSourceKind::Image => images
+                .get(&state.object)
+                .copied()
+                .map(ProjectorSource::Texture),
+            ProjectorSourceKind::Video => Some(ProjectorSource::Video(projector_video::video_key(
+                state.object,
+            ))),
+        },
         shape: match state.shape {
             ProjectorShape::Cone => engine_render::ProjectorShape::Cone,
             ProjectorShape::Rect => engine_render::ProjectorShape::Rect,

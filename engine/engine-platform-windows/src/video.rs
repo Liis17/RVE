@@ -331,16 +331,17 @@ fn bgrx_to_rgba(bytes: &[u8], width: u32, height: u32, stride: i32) -> Result<Ve
             bytes.len()
         ));
     }
-    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
-    for row in 0..height as usize {
+    let mut rgba = vec![255; row_bytes * height as usize];
+    for (row, target) in rgba.chunks_exact_mut(row_bytes).enumerate() {
         let source_row = if stride < 0 {
             height as usize - 1 - row
         } else {
             row
         };
         let start = source_row * pitch;
-        for pixel in bytes[start..start + row_bytes].as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        let source = bytes[start..start + row_bytes].as_chunks::<4>().0;
+        for (target, pixel) in target.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+            *target = [pixel[2], pixel[1], pixel[0], 255];
         }
     }
     Ok(rgba)

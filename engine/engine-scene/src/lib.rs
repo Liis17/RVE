@@ -159,7 +159,9 @@ pub use prefab::{
     PrefabInstance, PrefabOverride, PrefabTemplate, TransformOverride, apply_override, expand,
     expand_without_overrides, precision_warnings,
 };
-pub use projector::{ProjectorComponent, ProjectorShape, ProjectorState};
+pub use projector::{
+    ProjectorComponent, ProjectorShape, ProjectorSourceKind, ProjectorState, VIDEO_EXTENSIONS,
+};
 pub use world::{
     EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState, LocalPose,
     LocalTransform, LodSelector, LodSphere, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance,
